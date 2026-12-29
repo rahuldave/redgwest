@@ -2,6 +2,8 @@ id: sktyuvyvwtwwytopkzxmlvqozzwvtwmw
 title: 'Web: concurrent web and CLI writers can lose tags (upstream race; web_write_lock is per process)'
 status: open
 description: 'WP12 review: Rust has the same race (src/store.rs:145). Not a port bug; candidate upstream report.'
-metadata: {}
+metadata:
+  github:
+    issue: 22
 created_at: 2026-12-28T17:34:34.944344Z
-updated_at: 2026-12-28T17:34:34.944344Z
+updated_at: 2026-12-29T01:16:34.337688Z
