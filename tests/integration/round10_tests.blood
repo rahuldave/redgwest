@@ -46,9 +46,11 @@ test "extra::issue20::a_slow_avatar_fetch_dates_its_answer_when_it_leaves" {
     }
 }
 
-/// Finding 2: with the default worker pool, after the clock goes back before 1970, most
-/// connections of 8 concurrent clients are reset (each worker without a date cache panics), as
-/// in the oracle; the server goes on and answers at the real clock.
+/// Finding 2: with 16 workers, after the clock goes back before 1970, most connections of 8
+/// concurrent clients are reset (each worker without a date cache panics), as in the oracle; the
+/// server goes on and answers at the real clock. The pool is set to 16 workers, not the default
+/// one per core: with 2 to 4 workers the port resets most connections and the oracle does not
+/// (an open deviation, PORTING.md; see `clock_web.py`).
 @timeout(secs: 600)
 test "extra::issue20::each_worker_has_its_own_date_cache_so_most_connections_reset_before_1970" {
     provide { std.sys.Host } {

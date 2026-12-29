@@ -118,7 +118,7 @@ priv fn serve_load(check: str) -> bool needs { std.sys.Host } fails { std.sys.Io
 
 // Web review round 2, finding 1: a write whose client closes while it waits for the web write
 // lock is dropped by tokio; the port saved every one of them.
-@timeout(secs: 300)
+@timeout(secs: 600)
 test "extra::serve::a_write_whose_client_left_while_it_waited_for_the_lock_is_dropped_like_the_oracle" {
     provide { std.sys.Host } {
         assert serve_load("abort")?

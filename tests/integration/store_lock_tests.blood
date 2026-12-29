@@ -79,12 +79,42 @@ priv fn sl_unhold(root: str) needs { std.sys.Process } fails { std.sys.IoError }
     let _ = sl_sh(root, "touch \"$$1/release\"; i=0; while [ ! -e \"$$1/held-done\" ] && [ $$i -lt 600 ]; do sleep 0.05; i=$$((i+1)); done", [root.clone()])?
 }
 
-/// How many 5 s busy timeouts a run of `ms` milliseconds waited out: 0 below 4 s, 1 below 9 s,
-/// and so on. A wait never ends early, and the rest of a run takes under 4 s even on a loaded
-/// machine, so the count does not depend on the load, as a bound on the time difference did.
-priv fn sl_waits(ms: u64) -> u64 {
-    (ms + 1000) / 5000
+/// Runs `bin args` in `root/proj` at the debug log level, under a Python helper that stamps each
+/// stderr line as it comes. Returns the exit code, the stderr, and the 5 s busy timeouts the run
+/// waited out, as the length in ms of each gap of 4 s or more between two lines. gest logs a
+/// debug line before and after each step that can wait, so each wait is one such gap. A wait
+/// never ends early, and a slow machine only makes a wait longer, never two; a slow start comes
+/// before the first line and counts for nothing. (The count was the run's whole time divided by
+/// 5 s: on the 3-core GitHub macOS runner the oracle once took 9.8 s for one wait and counted 2.)
+priv fn sl_run_waits(bin: str, root: str, args: Vec<str>) -> (Run, Vec<u64>) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, ToolMissing } {
+    let .Some(py) = require_tool("python3", serve_python())? else {
+        fail ToolMissing { tool: "python3", note: "the waits are counted with python3" }
+    }
+    let argv: Vec<str> = [py, "-I", "-c", SL_STAMP_PY, "${root}/stamped.err", "/usr/bin/env", "GEST_LOG__LEVEL=debug", bin.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let out = sl_sh(root, "exec \"$$@\" < /dev/null", argv)?
+    let fields: Vec<str> = out.stdout.trim().split(" ")
+    assert fields.len() >= 1
+    let code = (std.num.parse_u64(fields[0]) ?? 255).to_u8()
+    let waits: Vec<u64> = [std.num.parse_u64(f) ?? 0 for f in fields.slice(1, fields.len())]
+    let err = std.sys.Fs.read_text("${root}/stamped.err")?
+    (Run { code, stdout: "", stderr: err }, waits)
 }
+
+/// The helper of `sl_run_waits`: `python3 -c SL_STAMP_PY out argv...` runs argv, writes its
+/// stderr to `out`, and prints the exit code and then the length in ms of each gap of 4 s or more.
+priv const SL_STAMP_PY: str = r#"import subprocess, sys, time
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+stamps, lines = [], []
+for line in p.stderr:
+    stamps.append(time.monotonic())
+    lines.append(line)
+code = p.wait()
+open(sys.argv[1], "wb").write(b"".join(lines))
+print(code if code >= 0 else 128 - code, *[round(1000 * (b - a)) for a, b in zip(stamps, stamps[1:]) if b - a >= 4])
+"#
 
 /// `text` with each 32-letter and 8-letter id as ID.
 priv fn sl_mask(root: str, text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
@@ -95,9 +125,9 @@ priv fn sl_mask(root: str, text: str) -> str needs { std.sys.Process } fails { s
 // the open SELECT) and the command's own write waits 5 s and fails: exit 74 after about 5 s. The
 // port used to wait 5 s in the import too, then got the lock (then held for 8 s) and created the
 // artifact (exit 0 after about 7 s). The lock is now held until the command has ended, not for a
-// fixed time, and the 5 s waits are counted, not timed to within a margin: on a loaded Mac the
-// oracle's write took up to 0.85 s longer than the port's, and the old bound of 1.5 s failed once
-// in a gate.
+// fixed time, and the 5 s waits are counted from the gaps in the debug log (`sl_run_waits`), not
+// timed to within a margin: on a loaded Mac the oracle's write took up to 0.85 s longer than the
+// port's, and the old bound of 1.5 s failed once in a gate.
 @timeout(secs: 300)
 test "extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does" {
     provide { std.sys.Host } {
@@ -115,41 +145,58 @@ test "extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does" {
         ]
         let n: u64 = 0
         for args in cmds {
-            let got: Vec<(u8, str, u64)> = []
+            let got: Vec<(u8, str, Vec<u64>)> = []
             for side in ["oracle", "port"] {
                 let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
                 let (root, id) = sl_project(bin, base, "${side}-${n}")?
                 let argv: Vec<str> = [if a == "@T" { id.clone() } else { a.clone() } for a in args]
                 sl_hold(root, 60)?
-                let t0 = std.sys.Clock.now()
-                let r = sl_run(bin, root, argv)?
-                let ms = (std.sys.Clock.now() - t0) / 1000000
+                let (r, waits) = sl_run_waits(bin, root, argv)?
                 // The lock was held for the whole run: the holder lets go only when asked.
                 let held = sl_still_held(root)
                 sl_unhold(root)?
                 assert held
-                got.push((r.code, sl_mask(root, r.stderr)?, ms))
+                got.push((r.code, sl_mask(root, r.stderr.replace(root, "ROOT"))?, waits))
             }
-            let (oc, oe, oms) = got[0].clone()
-            let (pc, pe, pms) = got[1].clone()
+            let (oc, oe, ow) = got[0].clone()
+            let (pc, pe, pw) = got[1].clone()
             assert pc == oc
-            assert pe == oe
+            // The debug log, line for line.
+            std.r#test.expect(pe, oe)
             // The same waits: one 5 s busy timeout for a write, none for a read.
-            if sl_waits(pms) != sl_waits(oms) {
-                std.sys.Stdio.eprintln("${n}: port ${pms} ms, oracle ${oms} ms")
+            std.r#test.expect("${n}: ${pw.len()} waits", "${n}: ${ow.len()} waits")
+            // Each of the port's waits lasts 5 s, as the oracle's: at least 4.5 s, and at most
+            // 8 s or 2 s more than the oracle's wait. On a loaded Mac and on 2 loaded cores the
+            // gaps lasted 5.0 to 5.4 s on both sides; a 9 s busy timeout fails here.
+            assert pw.len() == ow.len()
+            for i in 0..pw.len() {
+                let most = std.num.max(8000, ow[i] + 2000)
+                if pw[i] < 4500 || pw[i] > most {
+                    std.sys.Stdio.eprintln("${n}: port waited ${pw[i]} ms, oracle ${ow[i]} ms")
+                }
+                assert pw[i] >= 4500 && pw[i] <= most
             }
-            std.r#test.expect("${n}: ${sl_waits(pms)} waits", "${n}: ${sl_waits(oms)} waits")
             n += 1
         }
     }
 }
 
+/// Whether `line` is the WARN line of an import that read an empty, half-written or damaged task
+/// file, with a text that the oracle printed in this race: `missing field `id`` for an empty file
+/// (18 of 150 rounds, 2 cores beside 2 busy loops, revenant) and `could not find expected ':'`
+/// for a half-written or damaged one (2 of the same 150 rounds). The port printed only these.
+priv fn sl_damaged(line: str) -> bool {
+    line == "WARN  sync import failed: missing field `id`" || line.starts_with("WARN  sync import failed: could not find expected ':' at line ")
+}
+
 // 16 `task tag` runs at once on one task, in rounds. In both binaries the sync import and export
 // meet each other's locks inside an open statement and fail at once with a WARN line, and the
 // runs still exit 0. Tags get lost in this race on both sides (an import puts back the task file
-// that an earlier run's export had not yet rewritten); only links between the task and its tags
-// may go, never the task or a tag definition. Before the fix the port waited in those writes
-// instead, and printed no WARN line.
+// that an earlier run's export had not yet rewritten), so the test does not compare how many are
+// lost. It checks that no run fails, that each stderr line is one the oracle printed in this
+// race, that the task and the 16 tag definitions stay, and that after runs alone the task file
+// lists the database's tags. Before the fix the port waited in those writes instead, and printed
+// no WARN line.
 @timeout(secs: 600)
 test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_oracle_loses" {
     provide { std.sys.Host } {
@@ -159,14 +206,19 @@ test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_orac
         let t = std.r#test.TempDir.new_in("/tmp", "gsl")?
         defer std.r#test.TempDir.close_quiet(move t)
         let base = t.path()
-        // The third line: gest writes a sidecar file with `fs::write` (create or truncate, then
-        // write), so an import that reads the file in between sees it empty and fails with
-        // `missing field `id``. Both binaries print that for an empty file. Beside 8 busy
-        // processes it showed in 2 of 140 rounds of the port and 0 of 140 of the oracle.
+        // A sidecar file is written with `fs::write` (create or truncate, then write) by both
+        // binaries. So an import can read a task file that is empty or half written, and two
+        // runs that write it at once can leave it damaged: one run's text, then the end of the
+        // other's. The import then fails with a YAML error (`sl_damaged`), and the next export
+        // writes the file again. Beside 8 busy processes the empty file showed in 2 of 140
+        // rounds of the port and 0 of 140 of the oracle; on 2 cores beside 2 busy loops, in 18
+        // of 150 rounds of the oracle and 3 of 150 of the port. A half-written or damaged file
+        // showed in 2 of those 150 rounds of the oracle, and in 2 of about 230 of the port.
         let allowed: Vec<str> = [
             "WARN  sync import failed: SQLite failure: `database is locked`",
             "WARN  sync export failed: SQLite failure: `database is locked`",
-            "WARN  sync import failed: missing field `id`",
+            // Two exports remove the same orphan file: the oracle printed it once in 200 rounds.
+            "WARN  sync export failed: No such file or directory (os error 2)",
         ]
         let rounds: u64 = 4
         for side in ["oracle", "port"] {
@@ -185,12 +237,18 @@ test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_orac
                 let script = "bin=$$1; id=$$2; pids=; i=0; while [ $$i -lt 16 ]; do \"$$bin\" task tag \"$$id\" t$$i < /dev/null > /dev/null 2> \"err$$i\" & pids=\"$$pids $$!\"; i=$$((i+1)); done; fails=0; for j in $$pids; do wait $$j || fails=$$((fails+1)); done; echo $$fails; cat err*; rm -f err*"
                 let r = sl_sh(root, script, [bin.clone(), id.clone()])?
                 let lines = r.stdout.lines()
-                // Every row but the task's tag links is still there, and the task file lists the
-                // task's tags as the database has them.
-                let q = sl_sh(root, "/usr/bin/sqlite3 .gest/gest.db \"SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM tags WHERE label LIKE 't%'), (SELECT group_concat(label, ',') FROM (SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = '$$1' AND t.label LIKE 't%' ORDER BY t.label))\"; sed -n 's/^- \\(t[0-9]*\\)$$/\\1/p' \".gest/task/$$1.yaml\" | sort | paste -sd, -", [id.clone()])?
+                // Every row but the task's tag links is still there, and the task file is still
+                // there and lists only tags of the 16. It need not list the tags the database
+                // has: a run's export can write the file from a read that began before another
+                // run's tag. The oracle did so in 2 of 60 rounds on 1 core and 1 of 100 on 2
+                // cores (the port 3 of 60 and 5 of 60), and once listed a tag that the database
+                // had lost. The test asked for the same tags here until the first CI run, and
+                // failed on revenant with 4 cores; it now asks for them after one more run alone.
+                let query = "/usr/bin/sqlite3 .gest/gest.db \"SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM tags WHERE label LIKE 't%'), (SELECT group_concat(label, ',') FROM (SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = '$$1' AND t.label LIKE 't%' ORDER BY t.label))\"; sed -n 's/^- \\(t[0-9]*\\)$$/\\1/p' \".gest/task/$$1.yaml\" | LC_ALL=C sort | paste -sd, -"
+                let q = sl_sh(root, query, [id.clone()])?
                 let out = q.stdout.lines()
                 let file_tags = if out.len() > 1 { out[1].clone() } else { "" }
-                let ok = lines.len() > 0 && lines[0] == "0" && out.len() >= 1 && out[0] == "1|16|${file_tags}"
+                let ok = lines.len() > 0 && lines[0] == "0" && out.len() >= 1 && out[0].starts_with("1|16|")
                 if !ok {
                     std.sys.Stdio.eprintln("${side} round ${k}: runs ${r.stdout}\nquery ${q.stdout}${q.stderr}")
                 }
@@ -199,14 +257,47 @@ test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_orac
                 for l in lines.slice(1, lines.len()) {
                     if l == allowed[0] {
                         import_warns += 1
-                    } else if !allowed.contains(l) {
+                    } else if !allowed.contains(l) && !sl_damaged(l) {
                         others.push(l.clone())
                     }
                 }
                 assert out.len() >= 1
                 let cols = out[0].split("|")
                 assert cols.len() == 3 && cols[0] == "1" && cols[1] == "16"
-                assert cols[2] == file_tags
+                assert std.sys.Fs.exists("${root}/proj/.gest/task/${id}.yaml")?
+                let sixteen: Vec<str> = ["t${i}" for i in 0..16]
+                for tag in file_tags.split(",") {
+                    assert tag == "" || sixteen.contains(tag)
+                }
+                // One more `task tag`, alone: its export writes the task file from the database,
+                // so the file lists the database's tags, no more and no fewer.
+                let solo = sl_run(bin, root, ["task", "tag", id.clone(), "t16"])?
+                let after = sl_sh(root, query, [id.clone()])?.stdout.lines()
+                let db_after = if after.len() >= 1 { after[0].split("|") } else { [] }
+                let file_after = if after.len() > 1 { after[1].clone() } else { "" }
+                if solo.code != 0 || solo.stderr != "" || db_after.len() != 3 || db_after[2] != file_after {
+                    std.sys.Stdio.eprintln("${side} round ${k}: alone ${solo.code} ${solo.stderr}\nquery ${std.text.join(after, " / ")}")
+                }
+                // Its import may fail on a file that the race left damaged; its export then
+                // writes the file again.
+                assert solo.code == 0
+                for l in solo.stderr.lines() {
+                    assert sl_damaged(l)
+                }
+                assert db_after.len() == 3 && db_after[2].split(",").contains("t16")
+                assert db_after[2] == file_after
+                // A second run alone reads the file that a lone export wrote, which cannot be
+                // damaged: its import must not fail.
+                let solo2 = sl_run(bin, root, ["task", "tag", id.clone(), "t17"])?
+                let after2 = sl_sh(root, query, [id.clone()])?.stdout.lines()
+                let db_after2 = if after2.len() >= 1 { after2[0].split("|") } else { [] }
+                let file_after2 = if after2.len() > 1 { after2[1].clone() } else { "" }
+                if solo2.code != 0 || solo2.stderr != "" || db_after2.len() != 3 || db_after2[2] != file_after2 {
+                    std.sys.Stdio.eprintln("${side} round ${k}: second alone ${solo2.code} ${solo2.stderr}\nquery ${std.text.join(after2, " / ")}")
+                }
+                assert solo2.code == 0 && solo2.stderr == ""
+                assert db_after2.len() == 3 && db_after2[2].split(",").contains("t17")
+                assert db_after2[2] == file_after2
             }
             if !others.is_empty() {
                 std.sys.Stdio.eprintln("${side}: other stderr lines: ${std.text.join(others, " | ")}")
@@ -222,29 +313,33 @@ test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_orac
 // ---- Round 8 review, finding 1: each `write_all` loop writes inside its open statement.
 //
 // An edit made on the database side makes the next export rewrite that table's files and record
-// the new digests inside the loop's `Rows`. With the lock held for 8 s, the sync import's first
-// write waits the 5 s busy timeout and fails, and the export then runs while the lock is still
-// held. In both binaries the digest write inside the open statement fails at once, so `task list`
-// prints both WARN lines. A loop that read all its rows first would wait instead, get the lock at
-// 8 s, and print only the import's WARN line.
+// the new digests inside the loop's `Rows`. With the lock held, the sync import's first write
+// waits the 5 s busy timeout and fails, and the export then runs while the lock is still held. In
+// both binaries the digest write inside the open statement fails at once, so `task list` prints
+// both WARN lines. A loop that read all its rows first would wait instead; the holder lets go
+// 2.5 s after the import's WARN line, so that loop gets the lock and prints only the import's WARN
+// line. (The lock used to be held for a fixed 8 s. On the 3-core GitHub macOS runner, 16 runs at
+// once beside the rest of the suite, the export of a correct binary came after those 8 s.)
 
-/// Holds `BEGIN IMMEDIATE` on `$2/proj/.gest/gest.db` for 8 s for each pair `bin root` of the
-/// arguments, all at once, and runs `bin task list` in each `root/proj` while its lock is held.
-/// Each root gets `code` and `err` files. Each holder ends on its own after 8 s, and the script
-/// waits for every job before it returns.
+/// For each pair `bin root` of the arguments, all at once: holds `BEGIN IMMEDIATE` on
+/// `root/proj/.gest/gest.db` and runs `bin task list` in `root/proj`. The holder lets go when
+/// stderr has the export's WARN line, or 2.5 s after the import's WARN line, or when gest has
+/// ended, and in any case within 60 s. Each root gets `code` and `err` files; the script waits for
+/// every job before it returns.
 priv const SL_HELD_LIST: str = r#"while [ $# -gt 1 ]; do
   bin=$1; root=$2; shift 2
   (
     cd "$root/proj" || exit 1
     export HOME="$root/home" XDG_CONFIG_HOME="$root/home/.config" XDG_DATA_HOME="$root/home/.local/share"
     export XDG_STATE_HOME="$root/home/.local/state" XDG_CACHE_HOME="$root/home/.cache" TMPDIR="$root/tmp"
-    rm -f held
-    ( printf 'BEGIN IMMEDIATE;\n.shell touch held\n.shell sleep 8\nROLLBACK;\n' | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 &
-    h=$!
+    rm -f held release ended "$root/err"
+    ( printf 'BEGIN IMMEDIATE;\n.shell touch held; i=0; while [ ! -e release ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\nROLLBACK;\n' | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 &
     i=0; while [ ! -e held ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
-    sleep 0.3
-    "$bin" task list < /dev/null > /dev/null 2> "$root/err"; echo $? > "$root/code"
-    wait $h
+    ( "$bin" task list < /dev/null > /dev/null 2> "$root/err"; echo $? > "$root/code"; touch ended ) &
+    i=0; while [ ! -e ended ] && ! grep -q 'sync import failed' "$root/err" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
+    j=0; while [ ! -e ended ] && ! grep -q 'sync export failed' "$root/err" && [ $j -lt 25 ]; do sleep 0.1; j=$((j+1)); done
+    touch release
+    wait
   ) &
 done
 wait

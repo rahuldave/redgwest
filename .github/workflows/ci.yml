@@ -94,6 +94,9 @@ jobs:
           done
           clang --version
           test -f "$(xcrun --show-sdk-path)/usr/include/sqlite3.h"
+          # Whether dyld honours DYLD_INSERT_LIBRARIES in system binaries such as /usr/bin/curl
+          # (it does when System Integrity Protection is off): clock_web.py's shim depends on it.
+          csrutil status || true
       - name: Install just
         uses: extractions/setup-just@v3
       - name: Install uv

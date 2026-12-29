@@ -74,6 +74,21 @@ test "extra::store::sqlite::open sets WAL and foreign keys" {
     }
 }
 
+// CI round 2 review, finding 1: the held-lock integration test bounds the wait loosely (a slow
+// runner stalls), so a 7 s busy timeout passed it. The value is pinned here: Rust's
+// `BUSY_TIMEOUT` is 5 s, and `Conn.open` gives it to sqlite3_busy_timeout.
+test "extra::store::sqlite::open sets the busy timeout to gest's 5000 ms" {
+    provide { std.sys.Host, Lite } {
+        assert BUSY_TIMEOUT_MS == 5000
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let r = try c.query("PRAGMA busy_timeout", [])
+        assert r is .Ok(rows) && rows[0][0] == Val.Int(5000)
+    }
+}
+
 test "extra::store::sqlite::execute and query refuse a second statement and run nothing" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?

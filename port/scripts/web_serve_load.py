@@ -8,9 +8,17 @@ port, each in its own sandbox (HOME, XDG_*, TMPDIR inside it, the network blocke
 variables): `abort` and `hol` in copies of one local-mode project, `emfile` and `trace` in fresh
 global-mode ones. Every server started is stopped. Exits 1 when a check fails.
 
-- `abort`: a local project with many tasks; 6 clients post notes in a loop, so writes queue on
-  the web write lock, while 20 more clients each post a note and close 30 ms later. tokio drops
-  a write whose client closed while it waited for the lock: neither side may save any of the 20.
+- `abort`: a local project with many tasks; 12 clients post notes in a loop, so writes queue on
+  the web write lock, while 60 more clients (the victims) each post a note and close 30 ms
+  later. tokio drops a write whose client closed while it waited for the lock. A victim whose
+  write got the lock before the server saw the close is saved, by both sides: on the 3-core
+  GitHub macOS runner, with 6 looping clients and 20 victims, the oracle saved 1 and the port 3.
+  So the check runs 3 rounds and compares the totals: the port may save at most twice as many
+  as the oracle, plus 2. On revenant (2 and 4 cores) and on a loaded Mac, the oracle and the port
+  saved 0 in each of 80 rounds. A port that skips the drop for a third of its connections saved
+  0 to 17 a round, and at least 6 in any 3 rounds in a row (one that never drops saves all 60).
+  A lock held some other way does not help: a write blocked inside the lock blocks a tokio
+  worker, and the oracle then may not accept the victims.
 - `hol`: 12 clients post notes in a loop while one client fetches `/static/forms.js` 8 times. A
   write waiting for the lock must not hold up a read: the port's median read time must stay
   within 5 times the oracle's plus 50 ms.
@@ -115,6 +123,12 @@ def writers_loop(port, post, n, stop_flag, label):
     return ts
 
 
+# `abort`: the clients that keep the web write lock busy, and the victims.
+ABORT_WRITERS = 12
+ABORT_VICTIMS = 60
+ABORT_ROUNDS = 3
+
+
 def abort_once(binary, pristine):
     root = copy_of(pristine)
     try:
@@ -122,9 +136,9 @@ def abort_once(binary, pristine):
         try:
             post = note_post(port, root, "")
             flag = [False]
-            ts = writers_loop(port, post, 6, flag, "w")
+            ts = writers_loop(port, post, ABORT_WRITERS, flag, "w")
             time.sleep(1.0)
-            for j in range(20):
+            for j in range(ABORT_VICTIMS):
                 s = socket.create_connection(("127.0.0.1", port))
                 s.sendall(post(f"victim{j}"))
                 time.sleep(0.03)
@@ -147,10 +161,17 @@ def abort_once(binary, pristine):
 
 
 def check_abort(port_bin, pristine):
-    r = abort_once(ORACLE, pristine)
-    b = abort_once(port_bin, pristine)
-    print(f"abort: rust victims={r[0]} writes={r[1]} {r[2]}; blood victims={b[0]} writes={b[1]} {b[2]}")
-    return r[0] == 0 and b[0] == 0 and r[1] > 0 and b[1] > 0 and b[2] == "ok"
+    saved = {"rust": 0, "blood": 0}
+    ok = True
+    for k in range(ABORT_ROUNDS):
+        r = abort_once(ORACLE, pristine)
+        b = abort_once(port_bin, pristine)
+        print(f"abort {k}: rust victims={r[0]} writes={r[1]} {r[2]}; blood victims={b[0]} writes={b[1]} {b[2]}")
+        saved["rust"] += r[0]
+        saved["blood"] += b[0]
+        ok = ok and r[1] > 0 and b[1] > 0 and b[2] == "ok"
+    # The totals of the rounds, not each count: see the module's docstring.
+    return ok and saved["blood"] <= 2 * saved["rust"] + 2
 
 
 def hol_once(binary, pristine):

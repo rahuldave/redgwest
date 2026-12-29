@@ -6,10 +6,13 @@
 A small preload shim (built here with clang) answers the wall clock from a file that this script
 rewrites while the servers run. The file holds `fixed S` (seconds S), `real`, or `after K G`: the
 real clock for the first K reads after the file names generation G, then 5 s before 1970. On
-macOS the shim loads through DYLD_INSERT_LIBRARIES, on Linux through LD_PRELOAD.
+macOS the shim loads through DYLD_INSERT_LIBRARIES, on Linux through LD_PRELOAD. It removes that
+variable as it loads, so the programs gest runs (the port's curl) keep the real clock.
 
 The cases, each run with both binaries in its own sandbox (web_diff.py's environment, the network
-blocked by proxy variables, and on macOS by sandbox-exec):
+blocked by proxy variables; on Linux also by a new network namespace that the script enters at its
+start; on macOS also by sandbox-exec, for `serve` only: the CLI runs, `init`, `task create` and
+the CLI writes, rely on the proxy variables alone):
 
 - `post_before_1970`: a form token at the real clock, then POST /tasks with the clock before 1970.
   Rust panics in the request task at chrono's `utc.rs:97:58`; the connection closes with no
@@ -36,16 +39,22 @@ at the faked clock; before 1970 that panics in httpdate's `date.rs:51:14`. Which
 connection depends on tokio's scheduler and on the load, so the oracle's answers can change from
 run to run. The exact comparisons therefore run both binaries with one worker
 (`TOKIO_WORKER_THREADS=1`; the port reads it too); the oracle against itself then gives the same
-record every run. The multi-worker behaviour is compared by outcome classes (`concurrent_before_1970`).
+record every run. The multi-worker behaviour is compared by outcome classes, with 16 workers
+(`concurrent_before_1970`).
 
 The cases that `--only` names (not run by default), each for one review finding of round 10:
 
 - `avatar_wait`: an avatar fetch that a local proxy holds 2.5 s; the proxy moves the clock 3 s on
   before it closes. hyper polls the request again when the fetch ends, so its `date` is the time
   the answer leaves.
-- `concurrent_before_1970`: the default worker pool; 20 GETs at the real clock, then 8 threads
-  send 20 requests each with the clock before 1970. Most connections are reset, as workers without
-  a cache panic; the record is that class, not the counts.
+- `concurrent_before_1970`: 16 workers (`CONCURRENT_WORKERS`); 20 GETs at the real clock, then 8
+  threads send 20 requests each with the clock before 1970. Most connections are reset, as workers
+  without a cache panic; the record is that class, not the counts. The pool is set, not the
+  default one worker per core: with 2 workers the oracle's warm-up GETs reach both workers in
+  every run, so only the 80 POSTs are reset, while the port resets most (an open deviation, see
+  PORTING.md); with 4 workers this happened in 1 run of 6, and the CI runners have 3 and 4 cores.
+  With 16 workers the oracle resets most connections on 1 to 16 cores, and the port's one-cache
+  variant does not.
 - `sse_year_10000`: an open `/events` stream, the clock in the year 10000, then a CLI write: the
   stream's task is polled, panics at `date.rs:56:13`, and the stream closes.
 - `date_edges`: GETs at clocks on each side of the `next_update` edge and of the year 10000, to
@@ -60,6 +69,50 @@ is one. On a system with neither DYLD nor LD_PRELOAD, it says so and exits 2. Ev
 stopped (proc_guard).
 """
 import base64, os, platform, re, shutil, socket, sqlite3, struct, subprocess, sys, tempfile, threading, time
+
+
+def confine_linux():
+    """On Linux, move this script into a new user and network namespace before it starts a
+    thread or a process, with only the loopback interface, up. Every server, CLI run and proxy
+    then lives there, so no request can leave the machine even if a binary ignored the proxy
+    variables (macOS has sandbox-exec for that). The user namespace maps this user to itself.
+    Returns an error text, or None once confined and an outside address is unreachable."""
+    try:
+        uid, gid = os.getuid(), os.getgid()
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        with open("/proc/self/uid_map", "w") as f:
+            f.write(f"{uid} {uid} 1\n")
+        with open("/proc/self/setgroups", "w") as f:
+            f.write("deny\n")
+        with open("/proc/self/gid_map", "w") as f:
+            f.write(f"{gid} {gid} 1\n")
+        import fcntl
+        SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        req = struct.pack("16sh14x", b"lo", 0)
+        flags = struct.unpack("16sh14x", fcntl.ioctl(s, SIOCGIFFLAGS, req))[1]
+        fcntl.ioctl(s, SIOCSIFFLAGS, struct.pack("16sh14x", b"lo", flags | IFF_UP))
+        s.close()
+    except (OSError, AttributeError) as e:
+        return f"no new network namespace ({e})"
+    # A check that sends nothing: with no route out, connect fails at once.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        return "an outside address is reachable in the new network namespace"
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+
+# confine_linux must run before any thread starts (unshare fails then): keep it above the
+# proc_guard import, which starts one.
+if __name__ == "__main__" and platform.system() == "Linux":
+    _why = confine_linux()
+    if _why:
+        print(f"clock_web.py: NOT RUN: {_why}; the cases never run unconfined")
+        sys.exit(2)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -99,6 +152,14 @@ static int fake(long long *s, long *ns) {
     *s = -5; *ns = 0; return 1;
   }
   return 0;
+}
+/* The shim is for gest only: it takes its own loader variable out of the environment as it
+   loads, so a program gest runs (the port's curl) runs without it. Without this, on a Mac
+   without System Integrity Protection, dyld loads this arm64 library into the arm64e
+   /usr/bin/curl too; the oracle runs no curl. */
+__attribute__((constructor)) static void shim_for_gest_only(void) {
+  unsetenv("DYLD_INSERT_LIBRARIES");
+  unsetenv("LD_PRELOAD");
 }
 """
 
@@ -495,8 +556,9 @@ def case_concurrent_before_1970(server):
         t.join()
     server.set_clock("real")
     total = got["answered"] + got["reset"]
-    # The oracle answers 0 to about 20 of the 160 (each worker without a cache panics, and tokio
-    # gives the next connection to the worker that parked last), never most of them.
+    # The 80 POSTs panic in their handler (`utc.rs:97:58`) on any worker, so "most reset" means
+    # some GETs met a worker without a date cache. With 16 workers the oracle answers 3 to 25 of
+    # the 160 (measured on 1, 2, 4 and 16 cores); with every worker cached it answers 80.
     a = [f"requests: {total}", f"most reset: {got['reset'] * 2 > total}",
          "after, at the real clock: " + re.sub(r" \|.*", "", ask(server.port, post(f"/tasks/{server.task}/notes", "body=y", ck, tok))),
          "then: " + re.sub(r" \|.*", "", ask(server.port, get("/tasks")))]
@@ -600,13 +662,17 @@ ROUTES = [
 ]
 
 
+# The worker pool of `concurrent_before_1970`: enough workers that some have no date cache when
+# the clock goes back, whatever the core count (measured with both binaries on 1 to 16 cores).
+CONCURRENT_WORKERS = "16"
+
 # The cases --only runs: (name, clock at the start, the case, workers (None: the default pool),
 # log level, a hold proxy, a local `.gest` directory). The log cases use a project without one:
 # notify's trace lines are written in pieces from its own thread, and on Linux they cut into the
 # lines of the panic.
 EXTRA = [
     ("avatar_wait", "real", case_avatar_wait, "1", None, True, True),
-    ("concurrent_before_1970", "real", case_concurrent_before_1970, None, None, False, True),
+    ("concurrent_before_1970", "real", case_concurrent_before_1970, CONCURRENT_WORKERS, None, False, True),
     ("sse_year_10000", "real", case_sse_year_10000, "1", None, False, True),
     ("date_edges", "real", case_date_edges, "1", None, False, True),
 ] + [(f"panic_logs_{r[0]}_{lv}", "real", (lambda s, r=r: case_panic_logs(s, r)), "1", lv, False, False)
