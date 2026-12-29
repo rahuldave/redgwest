@@ -1,0 +1,77 @@
+namespace gest.cmdline.commands.task.link
+
+// Port of src/cli/commands/task/link.rs: `gest task link <id> <target>` links a task to another
+// entity (`--rel`, `--target-type`, `--artifact`). The arguments are declared in cli/app.blood
+// (`cmd_task_link`); clap fills the defaults `relates-to` and `task`.
+
+/// Create a relationship row from the task to the resolved target entity within a recorded
+/// transaction, then print the source task's envelope or a success message.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task link: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let rel = relationship_arg(args.one("rel") ?? "relates-to")
+    let target_type = if args.flag("artifact") { gest.store.model.primitives.entity_type.EntityType.Artifact } else { entity_type_arg(args.one("target_type") ?? "task") }
+    let done = gest.cmdline.commands.task.create.lift(try store_part(conn, project_id, args.one("id") ?? "", rel, target_type, args.one("target") ?? ""))?
+
+    let short_id = done.source_id.short().clone()
+    let target_short = done.target_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("linked task")
+        gest.ui.components.molecules.success_message.Component.new("linked task")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("rel", rel.to_string())
+            .field("target", target_short.clone())
+            .to_string()
+    })?
+}
+
+/// A clap-parsed relationship type (its `Display` name) as the type.
+pub fn relationship_arg(s: str) -> gest.store.model.primitives.relationship_type.RelationshipType {
+    let r: Option<gest.store.model.primitives.relationship_type.RelationshipType> = try gest.store.model.primitives.relationship_type.RelationshipType.parse(s)
+    r ?? .RelatesTo
+}
+
+/// A clap-parsed entity type (its `Display` name) as the type.
+pub fn entity_type_arg(s: str) -> gest.store.model.primitives.entity_type.EntityType {
+    let r: Option<gest.store.model.primitives.entity_type.EntityType> = try gest.store.model.primitives.entity_type.EntityType.parse(s)
+    r ?? .Task
+}
+
+/// The table that holds entities of `t`.
+pub fn table_of(t: gest.store.model.primitives.entity_type.EntityType) -> gest.store.repo.resolve.Table {
+    match t {
+        .Artifact => .Artifacts,
+        .Iteration => .Iterations,
+        .Task => .Tasks,
+    }
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    raw_id: str,
+    rel: gest.store.model.primitives.relationship_type.RelationshipType,
+    target_type: gest.store.model.primitives.entity_type.EntityType,
+    raw_target: str,
+) -> gest.cmdline.commands.task.block.Linked needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let source_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let target_id = gest.store.repo.resolve.resolve_id(conn, table_of(target_type), raw_target)?
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "task link")?
+    let created = gest.store.repo.relationship.create(conn, rel, .Task, source_id, target_type, target_id)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "relationships", created.id.to_string(), "created", .None)?
+
+    // Pool follows the source task's status.
+    let source_task = gest.store.repo.task.find_required_by_id(conn, source_id)?
+    let envelope = gest.ui.envelope.load_one(conn, .Task, source_task.id, source_task.to_json(), true)?
+
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(source_id.to_string()) ?? 1
+    gest.cmdline.commands.task.block.Linked { envelope, prefix_len, source_id: source_id.clone(), target_id: target_id.clone() }
+}

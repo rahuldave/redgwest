@@ -1,0 +1,7 @@
+id: zvkxtnvlwyvzzooxlmwynpnopsrxumwr
+title: An inherited ignored SIGINT/SIGQUIT still stops a version or self-update download (exit 74); Rust ignores it
+status: open
+description: 'Final fixes report: Blood''s signal watcher reports ignored signals. Check the inherited disposition before treating a watched signal as fatal.'
+metadata: {}
+created_at: 2026-12-29T01:00:14.038155Z
+updated_at: 2026-12-29T01:00:14.038155Z

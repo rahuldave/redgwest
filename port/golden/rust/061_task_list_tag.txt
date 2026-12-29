@@ -1,0 +1,8 @@
+cmd: gest task list -t release
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+tasks  1 task
+
+◐  <id5>  [P0]  Ship release  ◐ in progress  #release  #urgent
+--- stderr ---

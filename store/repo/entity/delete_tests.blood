@@ -1,0 +1,494 @@
+namespace gest.store.repo.entity.delete
+
+// Port of the tests in src/store/repo/entity/delete.rs. Rust's `setup()` opens a temp store and
+// inserts a project rooted at `/tmp/delete-test`; the port's `setup` takes the temp dir. Rust's
+// `json!({..})` literals are parsed from JSON text, which gives the same sorted object.
+
+priv fn setup(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let project = gest.store.model.project.Model.new("/tmp/delete-test")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [.Text(project.id.to_string()), .Text(project.root.clone()), .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339())],
+    )?
+    let pid = project.id.clone()
+    (store, conn, pid)
+}
+
+priv fn row_count(conn: gest.store.sqlite.Conn, sql: str, params: Vec<str>) -> i64
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let vals: Vec<gest.store.sqlite.Val> = [gest.store.sqlite.Val.Text(p.clone()) for p in params]
+    let rows = gest.store.repo.query(conn, sql, vals.view_of())?
+    gest.store.i64_at(rows[0], 0)?
+}
+
+priv fn json(text: str) -> gest.serde_json.Value {
+    match (try gest.serde_json.from_str(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            gest.serde_json.Value.Null
+        },
+    }
+}
+
+priv fn task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone() })?
+}
+
+priv fn iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.iteration.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: title.clone() })?
+}
+
+priv fn note(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, id: gest.store.model.primitives.id.Id, body: str)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let _ = gest.store.repo.note.create(conn, entity_type, id, gest.store.model.note.New { body: body.clone(), author_id: .None })?
+}
+
+// captured_child
+
+test "gest::store::repo::entity::delete::tests::captured_child::it_round_trips_entity_tag_payload" {
+    let child = CapturedChild.EntityTag { entity_id: "task-1", entity_type: "task", tag_id: "tag-1", created_at: "2025-01-01T00:00:00Z" }
+
+    assert child.table() == "entity_tags"
+    assert child.audit_row_id() == "task:task-1:tag-1"
+    assert child.to_audit_payload() == json("{\"entity_id\": \"task-1\", \"entity_type\": \"task\", \"tag_id\": \"tag-1\", \"created_at\": \"2025-01-01T00:00:00Z\"}")
+}
+
+test "gest::store::repo::entity::delete::tests::captured_child::it_round_trips_iteration_task_payload" {
+    let child = CapturedChild.IterationTask { iteration_id: "it-1", task_id: "t-1", phase: 3, created_at: "2025-01-01T00:00:00Z" }
+
+    assert child.table() == "iteration_tasks"
+    assert child.audit_row_id() == "it-1:t-1"
+    assert child.to_audit_payload() == json("{\"iteration_id\": \"it-1\", \"task_id\": \"t-1\", \"phase\": 3, \"created_at\": \"2025-01-01T00:00:00Z\"}")
+}
+
+test "gest::store::repo::entity::delete::tests::captured_child::it_round_trips_note_payload_with_null_author" {
+    let child = CapturedChild.Note {
+        id: "n-1",
+        entity_id: "task-1",
+        entity_type: "task",
+        author_id: .None,
+        body: "hello",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+
+    assert child.table() == "notes"
+    assert child.audit_row_id() == "n-1"
+    assert child.to_audit_payload() == json("{\"id\": \"n-1\", \"entity_id\": \"task-1\", \"entity_type\": \"task\", \"author_id\": null, \"body\": \"hello\", \"created_at\": \"2025-01-01T00:00:00Z\", \"updated_at\": \"2025-01-01T00:00:00Z\"}")
+}
+
+test "gest::store::repo::entity::delete::tests::captured_child::it_round_trips_relationship_payload" {
+    let child = CapturedChild.Relationship {
+        id: "r-1",
+        rel_type: "blocked-by",
+        source_id: "task-1",
+        source_type: "task",
+        target_id: "task-2",
+        target_type: "task",
+        created_at: "2025-01-01T00:00:00Z",
+        updated_at: "2025-01-01T00:00:00Z",
+    }
+
+    assert child.table() == "relationships"
+    assert child.audit_row_id() == "r-1"
+    assert child.to_audit_payload() == json("{\"id\": \"r-1\", \"rel_type\": \"blocked-by\", \"source_id\": \"task-1\", \"source_type\": \"task\", \"target_id\": \"task-2\", \"target_type\": \"task\", \"created_at\": \"2025-01-01T00:00:00Z\", \"updated_at\": \"2025-01-01T00:00:00Z\"}")
+}
+
+// delete_with_cascade
+
+test "gest::store::repo::entity::delete::tests::delete_with_cascade_fn::it_cascades_a_task_with_notes_tags_relationships_and_iteration_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let t = task(conn, pid, "Target")?
+        let other_task = task(conn, pid, "Other")?
+        let it = iteration(conn, pid, "Sprint")?
+        gest.store.repo.iteration.add_task(conn, it.id, t.id, 1)?
+
+        note(conn, .Task, t.id, "note body")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, t.id, "blocker")?
+        let _ = gest.store.repo.relationship.create(conn, .BlockedBy, .Task, t.id, .Task, other_task.id)?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task delete")?
+        let report = delete_with_cascade(conn, tx.id, .Task, t.id)?
+
+        assert report.notes == 1
+        assert report.tags == 1
+        assert report.relationships == 1
+        assert report.iteration_tasks == 1
+
+        let id = t.id.to_string()
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [id.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1", [id.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1", [id.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM relationships WHERE source_id = ?1 OR target_id = ?1", [id.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM iteration_tasks WHERE task_id = ?1", [id.clone()])? == 0
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_with_cascade_fn::it_cascades_an_artifact_with_notes_tags_and_relationships" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let artifact = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Spec" })?
+        let t = task(conn, pid, "Related")?
+
+        note(conn, .Artifact, artifact.id, "spec note")?
+        let _ = gest.store.repo.tag.attach(conn, .Artifact, artifact.id, "design")?
+        let _ = gest.store.repo.relationship.create(conn, .RelatesTo, .Task, t.id, .Artifact, artifact.id)?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "artifact delete")?
+        let report = delete_with_cascade(conn, tx.id, .Artifact, artifact.id)?
+
+        assert report.notes == 1
+        assert report.tags == 1
+        assert report.relationships == 1
+        assert report.iteration_tasks == 0
+
+        assert row_count(conn, "SELECT COUNT(*) FROM artifacts WHERE id = ?1", [artifact.id.to_string()])? == 0
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_with_cascade_fn::it_cascades_an_iteration_with_iteration_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let it = iteration(conn, pid, "Sprint")?
+        let task_a = task(conn, pid, "A")?
+        let task_b = task(conn, pid, "B")?
+        gest.store.repo.iteration.add_task(conn, it.id, task_a.id, 1)?
+        gest.store.repo.iteration.add_task(conn, it.id, task_b.id, 2)?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration delete")?
+        let report = delete_with_cascade(conn, tx.id, .Iteration, it.id)?
+
+        assert report.iteration_tasks == 2
+        assert row_count(conn, "SELECT COUNT(*) FROM iterations WHERE id = ?1", [it.id.to_string()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1", [it.id.to_string()])? == 0
+        // Sibling tasks must not be touched.
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [task_a.id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_with_cascade_fn::it_restores_object_metadata_unchanged_on_undo" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let t = task(conn, pid, "Keeps metadata")?
+        let _ = gest.store.repo.execute(conn, "UPDATE tasks SET metadata = '{\"a\":1}' WHERE id = ?1", [.Text(t.id.to_string())])?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task delete")?
+        let _ = delete_with_cascade(conn, tx.id, .Task, t.id)?
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT metadata FROM tasks WHERE id = ?1", [.Text(t.id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "{\"a\":1}"
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_with_cascade_fn::it_is_reversible_via_transaction_undo" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let t = task(conn, pid, "Reversible")?
+        let it = iteration(conn, pid, "Sprint")?
+        gest.store.repo.iteration.add_task(conn, it.id, t.id, 3)?
+
+        note(conn, .Task, t.id, "need")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, t.id, "urgent")?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task delete")?
+        let _ = delete_with_cascade(conn, tx.id, .Task, t.id)?
+
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+
+        let id = t.id.to_string()
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [id.clone()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1", [id.clone()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1", [id.clone()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2", [it.id.to_string(), id.clone()])? == 1
+    }
+}
+
+// delete_many_with_cascade
+
+test "gest::store::repo::entity::delete::tests::delete_many_with_cascade_fn::it_is_a_no_op_for_an_empty_slice" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = gest.store.repo.transaction.begin(conn, pid, "empty purge")?
+
+        let report = delete_many_with_cascade(conn, tx.id, .Task, [])?
+
+        assert report == DeleteReport {}
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_many_with_cascade_fn::it_cascades_multiple_tasks_in_a_single_batch" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task_a = task(conn, pid, "A")?
+        let task_b = task(conn, pid, "B")?
+        let survivor = task(conn, pid, "Keep")?
+        let it = iteration(conn, pid, "Sprint")?
+        gest.store.repo.iteration.add_task(conn, it.id, task_a.id, 1)?
+        gest.store.repo.iteration.add_task(conn, it.id, task_b.id, 2)?
+
+        note(conn, .Task, task_a.id, "a")?
+        note(conn, .Task, task_b.id, "b")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task_a.id, "urgent")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task_b.id, "blocker")?
+        let _ = gest.store.repo.relationship.create(conn, .BlockedBy, .Task, task_a.id, .Task, survivor.id)?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "batch delete")?
+        let ids: Vec<gest.store.model.primitives.id.Id> = [task_a.id.clone(), task_b.id.clone()]
+        let report = delete_many_with_cascade(conn, tx.id, .Task, ids)?
+
+        assert report.notes == 2
+        assert report.tags == 2
+        assert report.relationships == 1
+        assert report.iteration_tasks == 2
+
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id IN (?1, ?2)", [task_a.id.to_string(), task_b.id.to_string()])? == 0
+        // sibling task must not be touched
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [survivor.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1", [it.id.to_string()])? == 0
+    }
+}
+
+test "gest::store::repo::entity::delete::tests::delete_many_with_cascade_fn::it_is_reversible_via_transaction_undo" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task_a = task(conn, pid, "A")?
+        let task_b = task(conn, pid, "B")?
+        let it = iteration(conn, pid, "Sprint")?
+        gest.store.repo.iteration.add_task(conn, it.id, task_a.id, 1)?
+        note(conn, .Task, task_a.id, "hello")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task_b.id, "urgent")?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "batch purge")?
+        let ids: Vec<gest.store.model.primitives.id.Id> = [task_a.id.clone(), task_b.id.clone()]
+        let _ = delete_many_with_cascade(conn, tx.id, .Task, ids)?
+
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id IN (?1, ?2)", [task_a.id.to_string(), task_b.id.to_string()])? == 2
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1", [task_a.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1", [task_b.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2", [it.id.to_string(), task_a.id.to_string()])? == 1
+    }
+}
+
+// Beyond the Rust suite.
+
+/// `(table_name, event_type)` of every event of a transaction, in the order they were recorded.
+priv fn events(conn: gest.store.sqlite.Conn, tx_id: gest.store.model.primitives.id.Id) -> Vec<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, "SELECT table_name, event_type FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid", [.Text(tx_id.to_string())])?
+    let out: Vec<str> = []
+    for r in rows {
+        out.push("${gest.store.text_at(r, 0)?} ${gest.store.text_at(r, 1)?}")
+    }
+    out
+}
+
+test "extra::delete_with_cascade records notes, tags, relationships and iteration_tasks before the parent" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let t = task(conn, pid, "Target")?
+        let other = task(conn, pid, "Other")?
+        let it = iteration(conn, pid, "Sprint")?
+        gest.store.repo.iteration.add_task(conn, it.id, t.id, 1)?
+        let _ = gest.store.repo.relationship.create(conn, .Blocks, .Task, other.id, .Task, t.id)?
+        let _ = gest.store.repo.tag.attach(conn, .Task, t.id, "b")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, t.id, "a")?
+        note(conn, .Task, t.id, "one")?
+        note(conn, .Task, t.id, "two")?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task delete")?
+        let report = delete_with_cascade(conn, tx.id, .Task, t.id)?
+
+        assert report == DeleteReport { notes: 2, tags: 2, relationships: 1, iteration_tasks: 1 }
+        let want: Vec<str> = [
+            "notes deleted", "notes deleted", "entity_tags deleted", "entity_tags deleted",
+            "relationships deleted", "iteration_tasks deleted", "tasks deleted",
+        ]
+        assert events(conn, tx.id)? == want
+        // The sibling task keeps its row; only the relationship to the target went.
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [other.id.to_string()])? == 1
+    }
+}
+
+test "extra::delete_with_cascade fails not found with the full id and changes nothing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let missing = gest.store.model.primitives.id.Id.new()
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task delete")?
+
+        let r = try delete_with_cascade(conn, tx.id, .Iteration, missing)
+
+        assert r is .Err(e) && e.message() == "not found: iteration ${missing.to_string()}"
+        assert events(conn, tx.id)?.is_empty()
+    }
+}
+
+test "extra::delete_many_with_cascade fails not found for a missing id before it records or deletes anything" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t = task(conn, pid, "Kept")?
+        note(conn, .Task, t.id, "n")?
+        let missing = gest.store.model.primitives.id.Id.new()
+        let tx = gest.store.repo.transaction.begin(conn, pid, "batch")?
+
+        let ids: Vec<gest.store.model.primitives.id.Id> = [t.id.clone(), missing.clone()]
+        let r = try delete_many_with_cascade(conn, tx.id, .Task, ids)
+
+        assert r is .Err(e) && e.message() == "not found: task ${missing.to_string()}"
+        assert events(conn, tx.id)?.is_empty()
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [t.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_id = ?1", [t.id.to_string()])? == 1
+    }
+}
+
+test "extra::delete_many_with_cascade accepts a repeated id and deletes the entity once" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t = task(conn, pid, "Twice")?
+        note(conn, .Task, t.id, "n")?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "batch")?
+
+        let ids: Vec<gest.store.model.primitives.id.Id> = [t.id.clone(), t.id.clone()]
+        let report = delete_many_with_cascade(conn, tx.id, .Task, ids)?
+
+        assert report == DeleteReport { notes: 1 }
+        let want: Vec<str> = ["notes deleted", "tasks deleted"]
+        assert events(conn, tx.id)? == want
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [t.id.to_string()])? == 0
+    }
+}
+
+test "extra::delete_many_with_cascade counts a relationship between two deleted tasks once" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = task(conn, pid, "A")?
+        let b = task(conn, pid, "B")?
+        let _ = gest.store.repo.relationship.create(conn, .Blocks, .Task, a.id, .Task, b.id)?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "batch")?
+
+        let ids: Vec<gest.store.model.primitives.id.Id> = [a.id.clone(), b.id.clone()]
+        let report = delete_many_with_cascade(conn, tx.id, .Task, ids)?
+
+        assert report == DeleteReport { relationships: 1 }
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+        assert row_count(conn, "SELECT COUNT(*) FROM relationships WHERE source_id = ?1 AND target_id = ?2", [a.id.to_string(), b.id.to_string()])? == 1
+    }
+}
+
+test "extra::libsql_value_to_json maps each column type as libsql values do" {
+    assert libsql_value_to_json(.Null) == gest.serde_json.Value.Null
+    assert gest.serde_json.to_string(libsql_value_to_json(.Int(-7))) == "-7"
+    assert gest.serde_json.to_string(libsql_value_to_json(.Real(1.0))) == "1.0"
+    assert gest.serde_json.to_string(libsql_value_to_json(.Real(2.5))) == "2.5"
+    assert libsql_value_to_json(.Real(0.0 / 0.0)) == gest.serde_json.Value.Null
+    assert libsql_value_to_json(.Text("x")) == gest.serde_json.Value.String { s: "x" }
+    let blob: Vec<u8> = [1, 2, 3]
+    assert libsql_value_to_json(.Blob(blob)) == gest.serde_json.Value.String { s: "<blob 3 bytes>" }
+}
+
+test "extra::placeholders numbers from start and is empty for no ids" {
+    assert placeholders(1, 0) == ""
+    assert placeholders(1, 1) == "?1"
+    assert placeholders(3, 3) == "?3, ?4, ?5"
+}
+
+test "extra::parent_table_and_sql names each entity's table and delete statement" {
+    assert parent_table_and_sql(.Task) == ("tasks", "DELETE FROM tasks WHERE id = ?1")
+    assert parent_table_and_sql(.Iteration) == ("iterations", "DELETE FROM iterations WHERE id = ?1")
+    assert parent_table_and_sql(.Artifact) == ("artifacts", "DELETE FROM artifacts WHERE id = ?1")
+}
+
+// WP06 review finding 3 (mutant M11): a batch delete removes the notes of every entity, and undo
+// brings them back.
+test "extra::delete_many_with_cascade removes the notes of every task and undo restores them" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = task(conn, pid, "A")?
+        let b = task(conn, pid, "B")?
+        let keep = task(conn, pid, "Keep")?
+        note(conn, .Task, a.id, "a1")?
+        note(conn, .Task, a.id, "a2")?
+        note(conn, .Task, b.id, "b1")?
+        note(conn, .Task, keep.id, "k1")?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "purge")?
+        let report = delete_many_with_cascade(conn, tx.id, .Task, [a.id.clone(), b.id.clone()])?
+        assert report.notes == 3
+        assert row_count(conn, "SELECT COUNT(*) FROM notes", [])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_id = ?1", [keep.id.to_string()])? == 1
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+        assert row_count(conn, "SELECT COUNT(*) FROM notes", [])? == 4
+    }
+}

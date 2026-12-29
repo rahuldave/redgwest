@@ -1,0 +1,83 @@
+namespace gest.cmdline.commands.task.list
+
+// Port of src/cli/commands/task/list.rs: `gest task list` (alias `ls`) lists the tasks of the
+// current project. The arguments are declared in cli/app.blood (`cmd_task_list`).
+
+/// Query tasks with the requested filters and render them as a table, JSON, or plain IDs.
+/// `--quiet` wins over `--json` here, as in Rust.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task list: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let limit = gest.cmdline.limit.LimitArgs.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let status: Option<gest.store.model.primitives.task_status.TaskStatus> = match args.one("status") {
+        .Some(s) => {
+            let r: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(s)
+            r
+        },
+        .None => .None,
+    }
+    let filter = gest.store.model.task.Filter {
+        all: args.flag("all"),
+        assigned_to: args.one("assigned_to"),
+        status,
+        tag: args.one("tag"),
+    }
+
+    let tasks = gest.cmdline.commands.task.create.lift(try gest.store.repo.task.all(conn, project_id, filter))?
+    limit.apply(mut tasks)
+
+    if output.quiet {
+        output.print_short_ids([t.id.short().clone() for t in tasks])?
+        return
+    }
+
+    if output.json {
+        let pairs: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)> = []
+        for t in tasks {
+            pairs.push((t.id.clone(), t.to_json()))
+        }
+        let envelopes = gest.cmdline.commands.task.create.lift(try gest.ui.envelope.load_many(conn, .Task, pairs, false))?
+        // Rust passes `unreachable!()` closures: the json flag is set, so neither runs.
+        output.print_envelopes(envelopes, { => "" }, { => "" })?
+        return
+    }
+
+    let entries = gest.cmdline.commands.task.create.lift(try entries_of(conn, project_id, tasks))?
+    gest.io.pager.page("${gest.ui.components.views.task_list.Component.new(entries).to_string()}\n", context)?
+}
+
+/// One list row for each task, with its tags and its highlighted id prefix.
+priv fn entries_of(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, tasks: Vec<gest.store.model.task.Model>) -> Vec<gest.ui.components.views.task_list.TaskEntry> needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+
+    let task_ids: Vec<gest.store.model.primitives.id.Id> = [t.id.clone() for t in tasks]
+    let tag_map = gest.store.repo.tag.for_entities(conn, .Task, task_ids)?
+
+    let entries: Vec<gest.ui.components.views.task_list.TaskEntry> = []
+    for task in tasks {
+        let tags: Vec<str> = []
+        if tag_map.lookup(task.id) is .Some(list) {
+            for t in list {
+                tags.push(t.label.clone())
+            }
+        }
+        let prefix_len = prefix_map.lookup(task.id.to_string()) ?? 1
+        entries.push(gest.ui.components.views.task_list.TaskEntry {
+            blocked_by: .None,
+            blocked_by_prefix_len: .None,
+            blocking: false,
+            id: task.id.short().clone(),
+            prefix_len,
+            priority: task.priority,
+            status: task.status.to_string(),
+            tags,
+            title: task.title.clone(),
+        })
+    }
+    entries
+}

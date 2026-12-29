@@ -1,0 +1,22 @@
+cmd: gest artifact update <id25> -t one\,two --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "archived_at": null,
+  "created_at": "<TS1:T.6Z>",
+  "id": "<ID25>",
+  "metadata": {
+    "status": "final"
+  },
+  "project_id": "<ID1>",
+  "title": "Spec from file v2",
+  "updated_at": "<TS2:T.6Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": [
+    "one",
+    "two"
+  ]
+}
+--- stderr ---

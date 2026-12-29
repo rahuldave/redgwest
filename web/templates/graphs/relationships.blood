@@ -1,0 +1,157 @@
+namespace gest.web.templates.graphs.relationships
+
+/// Generated from templates/graphs/relationships.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls render_base.
+pub fn render_relationships(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.RelationshipGraphCtx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_relationships_block_title(mut b_title, ctx)
+    let b_nav_graphs = gest.web.templates.Html {}
+    render_relationships_block_nav_graphs(mut b_nav_graphs, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_relationships_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .None, .None, .Some(b_nav_graphs.out), .None, .Some(b_content.out))
+}
+
+priv fn render_relationships_block_title(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.RelationshipGraphCtx) {
+    h.raw(r#"graphs -- gest"#)
+}
+
+priv fn render_relationships_block_nav_graphs(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.RelationshipGraphCtx) {
+    h.raw(r#"class="active""#)
+}
+
+priv fn render_relationships_block_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.RelationshipGraphCtx) {
+    h.raw(r#"
+<div class="graph-nav">
+  <span class="section-heading">graphs</span>
+  <a class="active" href="/graphs/relationships"#)
+    if ctx.include_all {
+        h.raw(r#"?all=1"#)
+    }
+    h.raw(r#"">relationships</a>
+  <a href="/graphs/phases"#)
+    if ctx.include_all {
+        h.raw(r#"?all=1"#)
+    }
+    h.raw(r#"">phases</a>
+</div>
+
+<div class="graph-controls">
+  "#)
+    if ctx.include_all {
+        h.raw(r#"
+    <a class="btn" href="/graphs/relationships">active</a>
+    <a class="btn btn-primary" href="/graphs/relationships?all=1"#)
+        if ctx.single_diagram {
+            h.raw(r#"&amp;single=1"#)
+        }
+        h.raw(r#"">all</a>
+  "#)
+    } else {
+        h.raw(r#"
+    <a class="btn btn-primary" href="/graphs/relationships">active</a>
+    <a class="btn" href="/graphs/relationships?all=1"#)
+        if ctx.single_diagram {
+            h.raw(r#"&amp;single=1"#)
+        }
+        h.raw(r#"">all</a>
+  "#)
+    }
+    h.raw(r#"
+  <a class="btn" href="/graphs/relationships?direction=LR"#)
+    if ctx.include_all {
+        h.raw(r#"&amp;all=1"#)
+    }
+    if ctx.single_diagram {
+        h.raw(r#"&amp;single=1"#)
+    }
+    h.raw(r#"">LR</a>
+  <a class="btn" href="/graphs/relationships?direction=TB"#)
+    if ctx.include_all {
+        h.raw(r#"&amp;all=1"#)
+    }
+    if ctx.single_diagram {
+        h.raw(r#"&amp;single=1"#)
+    }
+    h.raw(r#"">TB</a>
+</div>
+
+<div class="graph-legend" aria-label="Legend">
+  <span><b class="graph-swatch iteration"></b>iteration</span>
+  <span><b class="graph-swatch open"></b>open task</span>
+  <span><b class="graph-swatch progress"></b>in progress</span>
+  <span><b class="graph-swatch done"></b>done/completed</span>
+  <span><b class="graph-swatch cancelled"></b>cancelled</span>
+  <span><b class="graph-line"></b>relationship</span>
+  <span><b class="graph-line dashed"></b>iteration order</span>
+</div>
+
+<p class="summary">"#)
+    h.text("${ctx.graph.task_count}")
+    h.raw(r#" tasks · "#)
+    h.text("${ctx.direction}")
+    h.raw(r#"</p>
+
+"#)
+    if ctx.sections.len() > 0 {
+        h.raw(r#"
+  <div class="graph-stack">
+    "#)
+        for section in ctx.sections {
+            h.raw(r#"
+      <section class="graph-section">
+        <h2 class="section-heading">
+          <a href="/iterations/"#)
+            h.text("${section.iteration_id}")
+            h.raw(r#"">"#)
+            h.text("${section.iteration_short_id}")
+            h.raw(r#"</a>
+          "#)
+            h.text("${section.iteration_title}")
+            h.raw(r#"
+          <span class="c-pewter">"#)
+            h.text("${section.iteration_status}")
+            h.raw(r#"</span>
+        </h2>
+        "#)
+            for phase in section.phases {
+                h.raw(r#"
+          <div class="graph-phase">
+            <div class="graph-phase-title">phase "#)
+                h.text("${phase.number}")
+                h.raw(r#"</div>
+            <div class="graph-frame graph-compact" aria-label=""#)
+                h.text("${phase.graph.title}")
+                h.raw(r#"">
+              <div class="mermaid" data-gest-graph>"#)
+                h.text("${phase.graph.mermaid}")
+                h.raw(r#"</div>
+            </div>
+          </div>
+        "#)
+            }
+            h.raw(r#"
+      </section>
+    "#)
+        }
+        h.raw(r#"
+  </div>
+"#)
+    } else if ctx.graph.task_count == 0 {
+        h.raw(r#"
+  <div class="empty">No graphable tasks.</div>
+"#)
+    } else {
+        h.raw(r#"
+  <div class="graph-frame" aria-label=""#)
+        h.text("${ctx.graph.title}")
+        h.raw(r#"">
+    <div class="mermaid" data-gest-graph>"#)
+        h.text("${ctx.graph.mermaid}")
+        h.raw(r#"</div>
+  </div>
+"#)
+    }
+    h.raw(r#"
+"#)
+}

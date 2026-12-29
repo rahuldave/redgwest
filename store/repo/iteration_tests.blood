@@ -1,0 +1,706 @@
+namespace gest.store.repo.iteration
+
+// Port of the tests in src/store/repo/iteration.rs. Rust's `setup()` opens a temp store and
+// inserts a project rooted at `/tmp/iteration-test`; the port's `setup` takes the temp dir.
+
+priv fn setup(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let project = gest.store.model.project.Model.new("/tmp/iteration-test")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [.Text(project.id.to_string()), .Text(project.root.clone()), .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339())],
+    )?
+    let pid = project.id.clone()
+    (store, conn, pid)
+}
+
+priv fn new(title: str) -> gest.store.model.iteration.New {
+    gest.store.model.iteration.New { title: title.clone() }
+}
+
+/// `INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)` with a fresh id.
+priv fn raw_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)", [.Text(task_id.to_string()), .Text(pid.to_string()), .Text(title.clone())])?
+    task_id
+}
+
+/// `INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, '<status>')`.
+priv fn raw_task_with_status(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, '${status}')", [.Text(task_id.to_string()), .Text(pid.to_string()), .Text(title.clone())])?
+    task_id
+}
+
+test "gest::store::repo::iteration::tests::add_task_fn::it_adds_a_task_to_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let task_id = raw_task(conn, pid, "Task")?
+
+        add_task(conn, iter.id, task_id, 1)?
+
+        let max = max_phase(conn, iter.id)?
+        assert max == .Some(1)
+    }
+}
+
+test "gest::store::repo::iteration::tests::all_fn::it_excludes_iterations_with_only_claimed_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let iter = create(conn, pid, new("All claimed"))?
+
+        let task_id = raw_task_with_status(conn, pid, "Claimed task", "in-progress")?
+        add_task(conn, iter.id, task_id, 0)?
+
+        let results = all(conn, pid, gest.store.model.iteration.Filter { has_available: true })?
+
+        assert results.len() == 0
+    }
+}
+
+test "gest::store::repo::iteration::tests::all_fn::it_filters_by_has_available" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let with_open = create(conn, pid, new("With open"))?
+        let _without_open = create(conn, pid, new("Without open"))?
+
+        let task_id = raw_task_with_status(conn, pid, "Open task", "open")?
+        add_task(conn, with_open.id, task_id, 0)?
+
+        let results = all(conn, pid, gest.store.model.iteration.Filter { has_available: true })?
+
+        assert results.len() == 1
+        assert results[0].title == "With open"
+    }
+}
+
+test "gest::store::repo::iteration::tests::create_fn::it_creates_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let n = gest.store.model.iteration.New { description: "Sprint 1", title: "Sprint 1" }
+        let iteration = create(conn, pid, n)?
+
+        assert iteration.title == "Sprint 1"
+        assert iteration.status == .Active
+        assert iteration.completed_at.is_none()
+    }
+}
+
+test "gest::store::repo::iteration::tests::prefix_length_for_id_fn::it_matches_prefix_lengths_for_active_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let ids: Vec<str> = []
+        for i in 0..3 {
+            let iter = create(conn, pid, new("Active ${i}"))?
+            ids.push(iter.id.to_string())
+        }
+
+        let batch = prefix_lengths_for_project(conn, pid, ids)?
+        assert batch.len() == 3
+        for i in 0..ids.len() {
+            let narrow = prefix_length_for_id(conn, pid, ids[i])?
+            assert narrow == batch[i]
+        }
+    }
+}
+
+test "gest::store::repo::iteration::tests::prefix_length_for_id_fn::it_matches_prefix_lengths_for_terminal_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active = create(conn, pid, new("Active"))?
+        let completed = create(conn, pid, new("Completed"))?
+        let _ = update(conn, completed.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+
+        let ids: Vec<str> = [active.id.to_string(), completed.id.to_string()]
+        let batch = prefix_lengths_for_project(conn, pid, ids)?
+
+        let active_narrow = prefix_length_for_id(conn, pid, ids[0])?
+        let completed_narrow = prefix_length_for_id(conn, pid, ids[1])?
+
+        assert active_narrow == batch[0]
+        assert completed_narrow == batch[1]
+    }
+}
+
+test "gest::store::repo::iteration::tests::prefix_length_for_id_fn::it_returns_one_when_no_other_iterations_exist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let iter = create(conn, pid, new("Only"))?
+
+        let got = prefix_length_for_id(conn, pid, iter.id.to_string())?
+
+        assert got == 1
+    }
+}
+
+test "gest::store::repo::iteration::tests::remove_task_fn::it_removes_a_task_from_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let task_id = raw_task(conn, pid, "Task")?
+
+        add_task(conn, iter.id, task_id, 1)?
+        let removed = delete_task_row(conn, iter.id, task_id)?
+        assert removed
+
+        let max = max_phase(conn, iter.id)?
+        assert max == .None
+    }
+}
+
+/// `(semantic_type, old_value, new_value)` of the one event of a transaction.
+priv fn semantic_row(conn: gest.store.sqlite.Conn, tx_id: gest.store.model.primitives.id.Id) -> (Option<str>, Option<str>, Option<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, "SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1", [.Text(tx_id.to_string())])?
+    let row = rows[0].clone()
+    (gest.store.opt_text_at(row, 0), gest.store.opt_text_at(row, 1), gest.store.opt_text_at(row, 2))
+}
+
+test "gest::store::repo::iteration::tests::semantic_events::it_records_a_completed_event_when_completing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let iter = create(conn, pid, new("Sprint"))?
+        let before = iter.to_json()
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration complete")?
+        let updated = update(conn, iter.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "iterations", iter.id.to_string(), "modified", .Some(before), .Some("completed"), .Some(iter.status.to_string()), .Some(updated.status.to_string()))?
+
+        let (semantic, old, new_value) = semantic_row(conn, tx.id)?
+        assert semantic == .Some("completed")
+        assert old == .Some("active")
+        assert new_value == .Some("completed")
+    }
+}
+
+test "gest::store::repo::iteration::tests::semantic_events::it_records_a_created_event_when_creating_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration create")?
+        let iter = create(conn, pid, new("Sprint"))?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "iterations", iter.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+
+        let (semantic, _, _) = semantic_row(conn, tx.id)?
+        assert semantic == .Some("created")
+    }
+}
+
+test "gest::store::repo::iteration::tests::semantic_events::it_records_a_phase_change_event_when_updating_task_phase" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let iter = create(conn, pid, new("Sprint"))?
+
+        let task_id = raw_task(conn, pid, "Task")?
+        add_task(conn, iter.id, task_id, 1)?
+
+        let .Some(old_phase) = task_phase(conn, task_id)? else {
+            assert false
+            return
+        }
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        update_task_phase(conn, task_id, 2)?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "iteration_tasks", task_id.to_string(), "modified", .None, .Some("phase-change"), .Some("${old_phase}"), .Some("2"))?
+
+        let (semantic, old, new_value) = semantic_row(conn, tx.id)?
+        assert semantic == .Some("phase-change")
+        assert old == .Some("1")
+        assert new_value == .Some("2")
+    }
+}
+
+test "gest::store::repo::iteration::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_active_iterations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active_ids: Vec<str> = []
+        for i in 0..4 {
+            let iter = create(conn, pid, new("Iter ${i}"))?
+            active_ids.push(iter.id.to_string())
+        }
+        let done = create(conn, pid, new("Done iter"))?
+        let _ = update(conn, done.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(active_ids)
+        let got = shortest_active_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::iteration::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_all_iterations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let all_ids: Vec<str> = []
+        for i in 0..3 {
+            let iter = create(conn, pid, new("Iter ${i}"))?
+            all_ids.push(iter.id.to_string())
+        }
+        let done = create(conn, pid, new("Done iter"))?
+        all_ids.push(done.id.to_string())
+        let _ = update(conn, done.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(all_ids)
+        let got = shortest_all_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::iteration::tests::shortest_prefix_fns::it_returns_one_for_empty_population" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        assert shortest_active_prefix(conn, pid)? == 1
+        assert shortest_all_prefix(conn, pid)? == 1
+    }
+}
+
+/// Rust's `tasks_with_phase_fn::insert_task`: the priority goes into the SQL text, not a
+/// parameter.
+priv fn insert_test_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, priority: Option<u8>) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let priority_sql: str = match priority {
+        .Some(p) => "${p}",
+        .None => "NULL",
+    }
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, priority) VALUES (?1, ?2, ?3, ${priority_sql})",
+        [.Text(id.to_string()), .Text(pid.to_string()), .Text(title.clone())],
+    )?
+    id
+}
+
+/// `rows.iter().find(|r| r.title == title).unwrap()`.
+priv fn row_titled(rows: Vec<IterationTaskRow>, title: str) -> IterationTaskRow {
+    for r in rows {
+        if r.title == title {
+            return r.clone()
+        }
+    }
+    assert false
+    rows[0].clone()
+}
+
+test "gest::store::repo::iteration::tests::tasks_with_phase_fn::it_populates_blocked_by_from_blocks_relationships" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let blocker = insert_test_task(conn, pid, "Blocker", .None)?
+        let blocked = insert_test_task(conn, pid, "Blocked", .None)?
+        add_task(conn, iter.id, blocker, 1)?
+        add_task(conn, iter.id, blocked, 1)?
+        let _ = gest.store.repo.relationship.create(conn, .Blocks, .Task, blocker, .Task, blocked)?
+
+        let rows = tasks_with_phase(conn, iter.id)?
+        let blocked_row = row_titled(rows, "Blocked")
+        let blocker_row = row_titled(rows, "Blocker")
+
+        let want: Vec<str> = [blocker.short().clone()]
+        assert blocked_row.blocked_by == want
+        assert !blocked_row.is_blocking
+
+        assert blocker_row.blocked_by.is_empty()
+        assert blocker_row.is_blocking
+    }
+}
+
+test "gest::store::repo::iteration::tests::tasks_with_phase_fn::it_populates_blocked_by_from_blocked_by_relationships" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let blocker = insert_test_task(conn, pid, "Blocker", .None)?
+        let blocked = insert_test_task(conn, pid, "Blocked", .None)?
+        add_task(conn, iter.id, blocker, 1)?
+        add_task(conn, iter.id, blocked, 1)?
+        let _ = gest.store.repo.relationship.create(conn, .BlockedBy, .Task, blocked, .Task, blocker)?
+
+        let rows = tasks_with_phase(conn, iter.id)?
+        let blocked_row = row_titled(rows, "Blocked")
+        let blocker_row = row_titled(rows, "Blocker")
+
+        let want: Vec<str> = [blocker.short().clone()]
+        assert blocked_row.blocked_by == want
+        assert blocker_row.is_blocking
+    }
+}
+
+test "gest::store::repo::iteration::tests::tasks_with_phase_fn::it_returns_priority_when_present_and_absent" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let with_priority = insert_test_task(conn, pid, "High", .Some(1))?
+        let without_priority = insert_test_task(conn, pid, "None", .None)?
+        add_task(conn, iter.id, with_priority, 1)?
+        add_task(conn, iter.id, without_priority, 1)?
+
+        let rows = tasks_with_phase(conn, iter.id)?
+        let high = row_titled(rows, "High")
+        let none = row_titled(rows, "None")
+
+        assert high.priority == .Some(1)
+        assert none.priority == .None
+    }
+}
+
+test "gest::store::repo::iteration::tests::tasks_with_phase_fn::it_returns_unblocked_rows_with_empty_blockers_and_no_blocking_flag" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let solo = insert_test_task(conn, pid, "Solo", .Some(2))?
+        add_task(conn, iter.id, solo, 1)?
+
+        let rows = tasks_with_phase(conn, iter.id)?
+
+        assert rows.len() == 1
+        assert rows[0].blocked_by.is_empty()
+        assert !rows[0].is_blocking
+        assert rows[0].priority == .Some(2)
+    }
+}
+
+test "gest::store::repo::iteration::tests::update_fn::it_completes_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+
+        let updated = update(conn, iter.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+
+        assert updated.status == .Completed
+        assert updated.completed_at.is_some()
+    }
+}
+
+// Beyond the Rust suite.
+
+test "extra::all numbers the tag parameter after the status one and ignores has_available for it" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let hit = create(conn, pid, new("Hit"))?
+        let no_open = create(conn, pid, new("No open task"))?
+        let untagged = create(conn, pid, new("Untagged"))?
+        let _ = gest.store.repo.tag.attach(conn, .Iteration, hit.id, "x")?
+        let _ = gest.store.repo.tag.attach(conn, .Iteration, no_open.id, "x")?
+        let open_task = raw_task_with_status(conn, pid, "Open", "open")?
+        let open_task2 = raw_task_with_status(conn, pid, "Open 2", "open")?
+        let done_task = raw_task_with_status(conn, pid, "Done", "done")?
+        add_task(conn, hit.id, open_task, 1)?
+        add_task(conn, no_open.id, done_task, 1)?
+        add_task(conn, untagged.id, open_task2, 1)?
+
+        let filter = gest.store.model.iteration.Filter { has_available: true, status: .Some(.Active), tag: .Some("x") }
+        let got = all(conn, pid, filter)?
+        assert got.len() == 1 && got[0].id == hit.id
+        assert all(conn, pid, gest.store.model.iteration.Filter { tag: .Some("x") })?.len() == 2
+    }
+}
+
+test "extra::all with a terminal status filter finds nothing unless all is set" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = create(conn, pid, new("Done"))?
+        let _ = update(conn, it.id, gest.store.model.iteration.Patch { status: .Some(.Cancelled) })?
+
+        assert all(conn, pid, gest.store.model.iteration.Filter { status: .Some(.Cancelled) })?.is_empty()
+        assert all(conn, pid, gest.store.model.iteration.Filter { all: true, status: .Some(.Cancelled) })?.len() == 1
+    }
+}
+
+test "extra::update with an active status clears completed_at, and a missing iteration fails not found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = create(conn, pid, new("Sprint"))?
+        let _ = update(conn, it.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+
+        let reopened = update(conn, it.id, gest.store.model.iteration.Patch { status: .Some(.Active), description: .Some("d") })?
+        assert reopened.completed_at.is_none()
+        assert reopened.description == "d"
+
+        let missing = gest.store.model.primitives.id.Id.new()
+        let r = try update(conn, missing, gest.store.model.iteration.Patch { title: .Some("x") })
+        assert r is .Err(e) && e.message() == "not found: iteration ${missing.short()}"
+    }
+}
+
+test "extra::max_phases_batch and task_status_counts_batch leave out iterations with no tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let full = create(conn, pid, new("Full"))?
+        let empty = create(conn, pid, new("Empty"))?
+        add_task(conn, full.id, raw_task_with_status(conn, pid, "A", "open")?, 1)?
+        add_task(conn, full.id, raw_task_with_status(conn, pid, "B", "open")?, 3)?
+        add_task(conn, full.id, raw_task_with_status(conn, pid, "C", "done")?, 2)?
+        add_task(conn, full.id, raw_task_with_status(conn, pid, "D", "in-progress")?, 2)?
+
+        let ids: Vec<gest.store.model.primitives.id.Id> = [full.id.clone(), empty.id.clone()]
+        let phases = max_phases_batch(conn, ids)?
+        assert phases.len() == 1
+        assert phases.lookup(full.id) == .Some(.Some(3))
+        let counts = task_status_counts_batch(conn, ids)?
+        assert counts.len() == 1
+        assert counts.lookup(full.id) == .Some(StatusCounts { open: 2, done: 1, in_progress: 1, total: 4 })
+        assert task_status_counts(conn, full.id)? == StatusCounts { open: 2, done: 1, in_progress: 1, total: 4 }
+        assert task_status_counts(conn, empty.id)? == StatusCounts {}
+
+        let none: Vec<gest.store.model.primitives.id.Id> = []
+        assert max_phases_batch(conn, none)?.len() == 0
+        assert task_status_counts_batch(conn, none)?.len() == 0
+    }
+}
+
+test "extra::prefix_lengths_for_project gives 2 for an id outside the project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = create(conn, pid, new("Only"))?
+
+        let ids: Vec<str> = [gest.store.model.primitives.id.Id.new().to_string(), it.id.to_string()]
+        let got = prefix_lengths_for_project(conn, pid, ids)?
+        let want: Vec<u64> = [2, 1]
+        assert got == want
+    }
+}
+
+test "extra::add_task keeps the first phase, and update_task_phase_recorded records only changed rows and undoes them" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let one = create(conn, pid, new("One"))?
+        let two = create(conn, pid, new("Two"))?
+        let task_id = raw_task(conn, pid, "T")?
+        add_task(conn, one.id, task_id, 1)?
+        add_task(conn, one.id, task_id, 9)?
+        add_task(conn, two.id, task_id, 5)?
+        assert max_phase(conn, one.id)? == .Some(1)
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        update_task_phase_recorded(conn, tx.id, task_id, 5)?
+        let rows = gest.store.repo.query(conn, "SELECT table_name, row_id, event_type, before_data FROM transaction_events WHERE transaction_id = ?1", [.Text(tx.id.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 1)? == task_id.to_string()
+        assert gest.store.text_at(rows[0], 3)? == "{\"iteration_id\":\"${one.id.to_string()}\",\"phase\":1,\"task_id\":\"${task_id.to_string()}\"}"
+        assert max_phase(conn, one.id)? == .Some(5)
+
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+        assert max_phase(conn, one.id)? == .Some(1)
+        assert max_phase(conn, two.id)? == .Some(5)
+    }
+}
+
+test "extra::remove_task_recorded records nothing when the task is not in the iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = create(conn, pid, new("Sprint"))?
+        let task_id = raw_task(conn, pid, "T")?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration remove")?
+
+        assert !remove_task_recorded(conn, tx.id, it.id, task_id)?
+        let rows = gest.store.repo.query(conn, "SELECT COUNT(*) FROM transaction_events WHERE transaction_id = ?1", [.Text(tx.id.to_string())])?
+        assert gest.store.i64_at(rows[0], 0)? == 0
+    }
+}
+
+/// SQL for a valid 32-char id made from the integer expression `n`: its 32 decimal digits, with
+/// `0`..`9` spelled `k`..`t`.
+priv fn xr_sql_id(n: str) -> str {
+    let e = "printf('%032d', ${n})"
+    let letters = "klmnopqrst"
+    for d in 0..10 {
+        e = "replace(${e}, '${d}', '${letters[d..d + 1]}')"
+    }
+    e
+}
+
+// WP06 review finding 2: `resolve_blocking_batch` copied a task's growing blocker list once per
+// row, so a task with k blockers cost O(k^2): about 4 s for 3,000 blockers under `blood test`,
+// 100 s for 30,000 and about 6 minutes for 60,000. Grouping in place is linear.
+@timeout(secs: 120)
+test "extra::tasks_with_phase lists 60k blockers of one task in linear time" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+        let hot = insert_test_task(conn, pid, "Hot", .None)?
+        add_task(conn, iter.id, hot, 1)?
+        let _ = gest.store.repo.execute(
+            conn,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000) INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) SELECT ${xr_sql_id("i + 1000000")}, 'blocks', ${xr_sql_id("i")}, 'task', ?1, 'task' FROM n",
+            [.Text(hot.to_string())],
+        )?
+        let rows = tasks_with_phase(conn, iter.id)?
+        let row = row_titled(rows, "Hot")
+        assert row.blocked_by.len() == 60000
+        assert row.blocked_by[0].len() == 8
+        assert !row.is_blocking
+    }
+}
+
+// WP06 review finding 3 (mutant M22): a stored phase is read with Rust's `as u32`, the low 32
+// bits, so -1 reads 4294967295 and 3000000000 stays 3000000000.
+test "extra::phases outside u32 are read as Rust's as u32 reads them" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = create(conn, pid, new("Iter"))?
+        let low = insert_test_task(conn, pid, "Low", .None)?
+        let high = insert_test_task(conn, pid, "High", .None)?
+        let wide = insert_test_task(conn, pid, "Wide", .None)?
+        add_task(conn, iter.id, low, 1)?
+        add_task(conn, iter.id, high, 1)?
+        add_task(conn, iter.id, wide, 1)?
+        let phases: Vec<(gest.store.model.primitives.id.Id, i64)> = [(low.clone(), -1), (high.clone(), 3000000000), (wide.clone(), 4294967297)]
+        for (id, p) in phases {
+            let _ = gest.store.repo.execute(conn, "UPDATE iteration_tasks SET phase = ?1 WHERE task_id = ?2", [.Int(p), .Text(id.to_string())])?
+        }
+        assert task_phase(conn, low)? == .Some(4294967295)
+        assert task_phase(conn, high)? == .Some(3000000000)
+        assert task_phase(conn, wide)? == .Some(1)
+        // MAX over the stored values is 4294967297, whose low bits are 1.
+        assert max_phase(conn, iter.id)? == .Some(1)
+        let rows = tasks_with_phase(conn, iter.id)?
+        assert row_titled(rows, "Low").phase == 4294967295
+        assert row_titled(rows, "High").phase == 3000000000
+        let _ = gest.store.repo.execute(conn, "DELETE FROM iteration_tasks WHERE task_id = ?1", [.Text(wide.to_string())])?
+        assert max_phase(conn, iter.id)? == .Some(3000000000)
+    }
+}
+
+// Rust's `remove_task_recorded` deletes while its `SELECT phase, created_at` is still on its row.
+// Under another connection's write lock that DELETE fails at once instead of waiting.
+test "extra::remove_task_recorded fails at once under another writer's lock, as in Rust" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-iteration")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = create(conn, pid, new("Sprint"))?
+        let task_id = raw_task(conn, pid, "T")?
+        add_task(conn, it.id, task_id, 1)?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration remove")?
+        let holder = store.connect()?
+        defer gest.store.sqlite.Conn.close(move holder)
+        holder.begin_write()?
+        conn.set_busy_timeout(1000)
+        let t0 = std.sys.Clock.now()
+        let r = try remove_task_recorded(conn, tx.id, it.id, task_id)
+        let ms = (std.sys.Clock.now() - t0) / 1000000
+        holder.rollback()?
+        assert r is .Err(e) && e.message() == "SQLite failure: `database is locked`"
+        assert ms < 500
+    }
+}

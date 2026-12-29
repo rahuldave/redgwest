@@ -1,0 +1,387 @@
+namespace gest.web.csrf
+
+// CSRF protection middleware, signed-cookie double-submit pattern (src/web/csrf.rs).
+//
+// 1. A random per-session token is issued in a `SameSite=Strict` cookie named `gest_csrf`. The
+//    cookie value is
+//    `base64url(token) . base64url(issued_at_be) . base64url(HMAC-SHA256(key, token || issued_at_be))`.
+// 2. Mutating requests (POST/PUT/PATCH/DELETE) must include a `_csrf` form field whose value
+//    matches the cookie's raw token; a mismatch is rejected with `403 Forbidden`.
+// 3. Safe methods are exempt and still get a fresh cookie when theirs is missing or invalid.
+// 4. Templates write the token placeholder; the layer rewrites it in `text/html` bodies.
+//
+// Rust's `csrf_layer(key, request, next)` is split in two here: `check` runs before the inner
+// layers and `finish` after them.
+
+/// Name of the cookie carrying the signed CSRF token.
+pub const CSRF_COOKIE: str = "gest_csrf"
+
+/// Cookie `Max-Age` in seconds (24 hours).
+pub const CSRF_COOKIE_MAX_AGE_SECS: u64 = 86_400
+
+/// Maximum age of a signed cookie accepted on verification.
+pub const CSRF_MAX_AGE_SECS: u64 = CSRF_COOKIE_MAX_AGE_SECS
+
+/// Length in bytes of the random CSRF token before base64 encoding.
+pub const CSRF_TOKEN_BYTE_LEN: u64 = 32
+
+/// The placeholder that templates write in place of the CSRF token: `__CSRF_TOKEN_`, 32 random
+/// hex digits and `__`, the same for the life of the process (see `gest.web.nonce.Markers`).
+pub fn csrf_token_placeholder() -> str needs { gest.web.nonce.Markers } {
+    gest.web.nonce.Markers.csrf()
+}
+
+/// The 32-byte HMAC-SHA256 key that signs CSRF cookies.
+@derive(Eq, Show)
+pub struct CsrfKey {
+    priv bytes: Vec<u8>
+}
+
+/// Build a key from 32 bytes.
+pub fn CsrfKey.from_bytes(bytes: Vec<u8>) -> CsrfKey {
+    assert bytes.len() == 32
+    CsrfKey { bytes: bytes.clone() }
+}
+
+/// Parse a hex-encoded 32-byte key: 64 hex digits, in any case.
+pub fn CsrfKey.from_hex(hex: str) -> CsrfKey fails { KeyError } {
+    let .Some(bytes) = decode_hex(hex) else {
+        fail KeyError { msg: "csrf signing key must be hex" }
+    }
+    if bytes.len() != 32 {
+        fail KeyError { msg: "csrf signing key must be exactly 32 bytes" }
+    }
+    CsrfKey.from_bytes(bytes)
+}
+
+/// Why `CsrfKey.from_hex` refused a value (Rust: the `String` error).
+@derive(Eq, Show)
+pub struct KeyError {
+    pub msg: str
+}
+
+/// Generate a fresh random 32-byte key.
+pub fn CsrfKey.generate() -> CsrfKey needs { std.sys.Random } {
+    CsrfKey.from_bytes(gest.web.nonce.random_bytes(32))
+}
+
+/// Encode the key bytes as lowercase hex, for config.toml.
+pub fn CsrfKey.to_hex(k: CsrfKey) -> str {
+    encode_hex(k.bytes.view_of())
+}
+
+/// The raw key for HMAC.
+pub fn CsrfKey.as_bytes(k: CsrfKey) -> Vec<u8> {
+    k.bytes.clone()
+}
+
+/// What the request half of the layer decided.
+@derive(Eq, Show)
+pub enum Check {
+    /// The request goes on. `token` is the current token: the cookie's, or a new one, in which
+    /// case `set_cookie` holds the `Set-Cookie` value to append to the response.
+    Pass { token: str, set_cookie: Option<str> }
+    /// The layer answers at once (403), skipping every inner layer.
+    Reject { response: gest.web.axum.Response }
+}
+
+/// The request half of `csrf_layer`: read and verify the cookie, issue a token when it is not
+/// valid, and on a mutating method compare the body's first `_csrf` field with the token.
+pub fn check(key: CsrfKey, request: gest.web.axum.Request) -> Check needs { std.sys.Random, std.sys.Clock, gest.logging.Logger } {
+    check_at(key, request, unix_secs())
+}
+
+/// `check` at a given time, in seconds since the Unix epoch.
+pub fn check_at(key: CsrfKey, request: gest.web.axum.Request, now_secs: u64) -> Check needs { std.sys.Random, gest.logging.Logger } {
+    let existing: Option<str> = match request.headers.get_str("cookie") {
+        .Some(h) => parse_csrf_cookie(h, key, now_secs),
+        .None => .None,
+    }
+    let current_token = ""
+    let set_cookie: Option<str> = .None
+    match existing {
+        .Some(t) => {
+            current_token = t
+        },
+        .None => {
+            let token = generate_token()
+            set_cookie = .Some(build_signed_cookie(token, now_secs, key))
+            current_token = token
+        },
+    }
+    if is_mutating(request.method) {
+        let submitted = extract_csrf_field(request.body.view_of())
+        let ok = match submitted {
+            .Some(s) => ct_eq(s, current_token),
+            .None => false,
+        }
+        if !ok {
+            gest.logging.warn("csrf_layer: rejected ${request.method} ${request.uri} -- missing or mismatched token")
+            return .Reject { response: gest.web.axum.Response.text(403, "csrf token missing or invalid") }
+        }
+    }
+    .Pass { token: current_token, set_cookie }
+}
+
+/// The response half of `csrf_layer`: rewrite the token placeholder in an HTML body, then append
+/// the new cookie when one was issued.
+pub fn finish(move response: gest.web.axum.Response, token: str, set_cookie: Option<str>) -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    let out = rewrite_html_body(move response, token)
+    match set_cookie {
+        .Some(cookie) => attach_cookie(move out, cookie),
+        .None => out,
+    }
+}
+
+/// Append a `Set-Cookie` header.
+pub fn attach_cookie(move response: gest.web.axum.Response, cookie: str) -> gest.web.axum.Response {
+    response.headers.append("set-cookie", cookie)
+    response
+}
+
+/// Base64-url decode (no padding). Leftover bits of a final partial character are dropped.
+/// `None` when the text holds a character outside the alphabet.
+pub fn base64url_decode(input: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..input.len() {
+        let .Some(v) = b64_value(input.byte(i)) else {
+            return .None
+        }
+        buf = ((buf << 6) | v.to_u32()) & 0xffffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xff).to_u8())
+        }
+    }
+    .Some(out)
+}
+
+priv fn b64_value(c: u8) -> Option<u8> {
+    if c >= 'A' && c <= 'Z' {
+        .Some(c - 'A')
+    } else if c >= 'a' && c <= 'z' {
+        .Some(c - 'a' + 26)
+    } else if c >= '0' && c <= '9' {
+        .Some(c - '0' + 52)
+    } else if c == '-' {
+        .Some(62)
+    } else if c == '_' {
+        .Some(63)
+    } else {
+        .None
+    }
+}
+
+/// Base64-url encode (no padding), the same alphabet as `base64url_decode`.
+pub fn base64url_encode(input: [u8]) -> str {
+    gest.web.nonce.base64_encode(input)
+}
+
+/// The `Set-Cookie` value for a freshly issued cookie.
+pub fn build_signed_cookie(token: str, issued_at: u64, key: CsrfKey) -> str {
+    let signed = sign_token(token, issued_at, key)
+    "${CSRF_COOKIE}=${signed}; Path=/; Max-Age=${CSRF_COOKIE_MAX_AGE_SECS}; SameSite=Strict; HttpOnly"
+}
+
+/// Constant-time compare; strings of different lengths return early.
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// Decode hex in either case; `None` for an odd length or a non-hex character.
+pub fn decode_hex(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let .Some(hi) = hex_nibble(s.byte(i)) else {
+            return .None
+        }
+        let .Some(lo) = hex_nibble(s.byte(i + 1)) else {
+            return .None
+        }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+/// Encode bytes as lowercase hex.
+pub fn encode_hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(gest.web.nonce.hex2(b))
+    }
+    out
+}
+
+/// The value of the first `_csrf` field of a url-encoded body.
+pub fn extract_csrf_field(body: [u8]) -> Option<str> {
+    for p in gest.web.form_urlencoded.parse(body) {
+        if p.name == "_csrf" {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+/// 32 random bytes as base64url text.
+pub fn generate_token() -> str needs { std.sys.Random } {
+    base64url_encode(gest.web.nonce.random_bytes(CSRF_TOKEN_BYTE_LEN).view_of())
+}
+
+/// One hex digit's value.
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// True for POST, PUT, PATCH and DELETE.
+pub fn is_mutating(method: str) -> bool {
+    method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+}
+
+/// Parse a `Cookie:` header, verify the CSRF cookie's HMAC, and return the raw token when the
+/// cookie is fresh (issued no more than 24 hours before `now_secs`, or later) and genuine.
+pub fn parse_csrf_cookie(header_value: str, key: CsrfKey, now_secs: u64) -> Option<str> {
+    let prefix = "${CSRF_COOKIE}="
+    let raw: Option<str> = .None
+    for pair in header_value.split(";") {
+        let t = rust_trim(pair)
+        if t.starts_with(prefix) {
+            raw = .Some(t[prefix.len()..].clone())
+            break
+        }
+    }
+    let .Some(raw) = raw else {
+        return .None
+    }
+    // splitn(3, '.')
+    let .Ok(d1) = (try raw.find(".")) else {
+        return .None
+    }
+    let token_b64 = raw[0..d1].clone()
+    let rest = raw[d1 + 1..].clone()
+    let .Ok(d2) = (try rest.find(".")) else {
+        return .None
+    }
+    let issued_b64 = rest[0..d2].clone()
+    let mac_b64 = rest[d2 + 1..].clone()
+    let .Some(token_bytes) = base64url_decode(token_b64) else {
+        return .None
+    }
+    let .Some(issued_bytes) = base64url_decode(issued_b64) else {
+        return .None
+    }
+    if issued_bytes.len() != 8 {
+        return .None
+    }
+    let .Some(mac_bytes) = base64url_decode(mac_b64) else {
+        return .None
+    }
+    let issued_at: u64 = 0
+    for b in issued_bytes {
+        issued_at = (issued_at << 8) | b.to_u64()
+    }
+    let age = if now_secs > issued_at { now_secs - issued_at } else { 0 }
+    if age > CSRF_MAX_AGE_SECS {
+        return .None
+    }
+    let expected = mac_of(key, token_bytes, issued_bytes)
+    if mac_bytes.len() != expected.len() || !std.crypto.ct_eq(mac_bytes.view_of(), expected.view_of()) {
+        return .None
+    }
+    .Some(token_b64)
+}
+
+priv fn mac_of(key: CsrfKey, token_bytes: Vec<u8>, issued_be: Vec<u8>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for b in token_bytes {
+        data.push(b)
+    }
+    for b in issued_be {
+        data.push(b)
+    }
+    let tag = std.crypto.hmac_sha256(key.bytes.view_of(), data.view_of())
+    let out: Vec<u8> = []
+    for b in tag {
+        out.push(b)
+    }
+    out
+}
+
+/// `str::trim` on header text, which holds only tabs and visible ASCII.
+pub fn rust_trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_ws(s.byte(a)) {
+        a += 1
+    }
+    while b > a && is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+}
+
+/// Replace every copy of the token placeholder in a UTF-8 `text/html` body with `token`, and
+/// drop `Content-Length` when something was replaced.
+pub fn rewrite_html_body(move response: gest.web.axum.Response, token: str) -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    if !response.is_html() {
+        return response
+    }
+    let .Some(body_str) = response.body_text() else {
+        return response
+    }
+    let placeholder = csrf_token_placeholder()
+    if !body_str.contains(placeholder) {
+        return response
+    }
+    let rewritten = body_str.replace(placeholder, token)
+    response.headers.remove("content-length")
+    response.set_body_text(rewritten)
+    response
+}
+
+/// `base64(token) . base64(issued_at_be) . base64(HMAC-SHA256(key, token_bytes || issued_at_be))`.
+/// Traps if `token` is not base64url, which `generate_token` never produces.
+pub fn sign_token(token: str, issued_at: u64, key: CsrfKey) -> str {
+    let .Some(token_bytes) = base64url_decode(token) else {
+        assert false
+        return ""
+    }
+    let issued_be: Vec<u8> = []
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        issued_be.push(((issued_at >> shift) & 0xff).to_u8())
+    }
+    let tag = mac_of(key, token_bytes, issued_be)
+    "${token}.${base64url_encode(issued_be.view_of())}.${base64url_encode(tag.view_of())}"
+}
+
+/// Seconds since the Unix epoch, saturating to 0 on clocks set before 1970.
+pub fn unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 {
+        return 0
+    }
+    (ns / 1_000_000_000).to_u64()
+}

@@ -1,0 +1,8 @@
+id: twvkxlvrxoxzotozsstnoxootlmrllzy
+title: task create priority must use gest.rust_str.to_lowercase
+status: done
+description: cli/commands/task/create.blood:29 uses ascii_lower_str; Rust's priority FromStr uses to_lowercase.
+metadata: {}
+created_at: 2026-12-28T09:50:32.138476Z
+updated_at: 2026-12-29T01:15:27.466365Z
+resolved_at: 2026-12-29T01:15:27.466365Z

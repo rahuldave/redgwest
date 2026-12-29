@@ -1,0 +1,398 @@
+namespace gest.unicode_width
+
+// Port of the unicode-width 0.2.3 crate (non-CJK widths), which gest uses through
+// `UnicodeWidthStr::width` in `ui::components::molecules::row::display_width` and the markdown
+// word wrap. The string width is not the sum of character widths: the crate folds the text from
+// the end with a small state machine (`WidthInfo`) for emoji presentation and ZWJ sequences,
+// keycaps, flags, tag sequences, variation selectors and a few script ligatures. Every code point
+// up to U+00A0 counts 1, control characters too, and `\r\n` counts 1. The tables come from the
+// crate itself (`unicode_width_tables.blood`, made by `port/scripts/unicode_width_tables.py`).
+
+// `WidthInfo` states (gen/width_info.rs).
+priv const DEFAULT: u16 = 0
+priv const LINE_FEED: u16 = 1
+priv const EMOJI_MODIFIER: u16 = 2
+priv const REGIONAL_INDICATOR: u16 = 3
+priv const SEVERAL_REGIONAL_INDICATOR: u16 = 4
+priv const EMOJI_PRESENTATION: u16 = 5
+priv const ZWJ_EMOJI_PRESENTATION: u16 = 0x1006
+priv const VS16_ZWJ_EMOJI_PRESENTATION: u16 = 0x9006
+priv const KEYCAP_ZWJ_EMOJI_PRESENTATION: u16 = 0x1007
+priv const VS16_KEYCAP_ZWJ_EMOJI_PRESENTATION: u16 = 0x9007
+priv const REGIONAL_INDICATOR_ZWJ_PRESENTATION: u16 = 0x0009
+priv const EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION: u16 = 0x000A
+priv const ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION: u16 = 0x000B
+priv const TAG_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x0010
+priv const TAG_D1_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x0011
+priv const TAG_D2_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x0012
+priv const TAG_D3_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x0013
+priv const TAG_A1_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x0019
+priv const TAG_A2_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x001A
+priv const TAG_A3_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x001B
+priv const TAG_A4_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x001C
+priv const TAG_A5_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x001D
+priv const TAG_A6_END_ZWJ_EMOJI_PRESENTATION: u16 = 0x001E
+priv const KIRAT_RAI_VOWEL_SIGN_E: u16 = 0x0020
+priv const KIRAT_RAI_VOWEL_SIGN_AI: u16 = 0x0021
+priv const VARIATION_SELECTOR_1_2_OR_3: u16 = 0x0200
+priv const VARIATION_SELECTOR_15: u16 = 0x4000
+priv const VARIATION_SELECTOR_16: u16 = 0x8000
+priv const JOINING_GROUP_ALEF: u16 = 0x30FF
+priv const ZWJ_HEBREW_LETTER_LAMED: u16 = 0x3C00
+priv const ZWJ_BUGINESE_LETTER_YA: u16 = 0x3C01
+priv const BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA: u16 = 0x3C02
+priv const TIFINAGH_CONSONANT: u16 = 0x3803
+priv const ZWJ_TIFINAGH_CONSONANT: u16 = 0x3C03
+priv const TIFINAGH_JOINER_CONSONANT: u16 = 0x3C04
+priv const LISU_TONE_LETTER_MYA_NA_JEU: u16 = 0x3C05
+priv const ZWJ_OLD_TURKIC_LETTER_ORKHON_I: u16 = 0x3C06
+priv const KHMER_COENG_ELIGIBLE_LETTER: u16 = 0x3C07
+
+priv const LIGATURE_TRANSPARENT_MASK: u16 = 0x2000
+
+priv const FLAG_JOINING_GROUP_LAM: u8 = 1
+priv const FLAG_LIGATURE_TRANSPARENT: u8 = 2
+priv const FLAG_EMOJI_PRESENTATION_SEQ: u8 = 4
+priv const FLAG_TEXT_PRESENTATION_SEQ: u8 = 8
+priv const FLAG_EMOJI_MODIFIER_BASE: u8 = 16
+priv const FLAG_TRANSPARENT_ZERO_WIDTH: u8 = 32
+
+/// The table row that holds code point `c`.
+priv fn row_of(c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = RANGE_START.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if RANGE_START[mid] <= c {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// `lookup_width(c).0`: the table width of `c`.
+priv fn lookup_w(c: u32) -> u64 {
+    RANGE_WIDTH[row_of(c)].to_u64()
+}
+
+/// `lookup_width(c).1`: the `WidthInfo` that `c` starts.
+priv fn lookup_info(c: u32) -> u16 {
+    RANGE_INFO[row_of(c)]
+}
+
+priv fn has_flag(c: u32, flag: u8) -> bool {
+    (RANGE_FLAGS[row_of(c)] & flag) != 0
+}
+
+priv fn is_ligature_transparent_info(info: u16) -> bool {
+    (info & 0x0800) == 0x0800
+}
+
+priv fn set_zwj_bit(info: u16) -> u16 {
+    info | 0x0400
+}
+
+priv fn is_emoji_presentation(info: u16) -> bool {
+    (info & VARIATION_SELECTOR_16) == VARIATION_SELECTOR_16
+}
+
+priv fn is_zwj_emoji_presentation(info: u16) -> bool {
+    (info & 0xB000) == 0x9000
+}
+
+priv fn set_emoji_presentation(info: u16) -> u16 {
+    if (info & LIGATURE_TRANSPARENT_MASK) == LIGATURE_TRANSPARENT_MASK || (info & 0x9000) == 0x1000 {
+        // Rust: `self.0 | VS16 & !VS15 & !VS1_2_3`, where `&` binds tighter than `|`.
+        info | (VARIATION_SELECTOR_16 & ~VARIATION_SELECTOR_15 & ~VARIATION_SELECTOR_1_2_OR_3)
+    } else {
+        VARIATION_SELECTOR_16
+    }
+}
+
+priv fn unset_emoji_presentation(info: u16) -> u16 {
+    if (info & LIGATURE_TRANSPARENT_MASK) == LIGATURE_TRANSPARENT_MASK {
+        info & ~VARIATION_SELECTOR_16
+    } else {
+        DEFAULT
+    }
+}
+
+priv fn is_text_presentation(info: u16) -> bool {
+    (info & VARIATION_SELECTOR_15) == VARIATION_SELECTOR_15
+}
+
+priv fn set_text_presentation(info: u16) -> u16 {
+    if (info & LIGATURE_TRANSPARENT_MASK) == LIGATURE_TRANSPARENT_MASK {
+        info | (VARIATION_SELECTOR_15 & ~VARIATION_SELECTOR_16 & ~VARIATION_SELECTOR_1_2_OR_3)
+    } else {
+        VARIATION_SELECTOR_15
+    }
+}
+
+priv fn unset_text_presentation(info: u16) -> u16 {
+    info & ~VARIATION_SELECTOR_15
+}
+
+priv fn is_vs1_2_3(info: u16) -> bool {
+    (info & VARIATION_SELECTOR_1_2_OR_3) == VARIATION_SELECTOR_1_2_OR_3
+}
+
+priv fn set_vs1_2_3(info: u16) -> u16 {
+    if (info & LIGATURE_TRANSPARENT_MASK) == LIGATURE_TRANSPARENT_MASK {
+        info | (VARIATION_SELECTOR_1_2_OR_3 & ~VARIATION_SELECTOR_15 & ~VARIATION_SELECTOR_16)
+    } else {
+        VARIATION_SELECTOR_1_2_OR_3
+    }
+}
+
+priv fn unset_vs1_2_3(info: u16) -> u16 {
+    info & ~VARIATION_SELECTOR_1_2_OR_3
+}
+
+priv fn is_regional_indicator(c: u32) -> bool {
+    c >= 0x1F1E6 && c <= 0x1F1FF
+}
+
+priv fn is_tag_letter(c: u32) -> bool {
+    c >= 0xE0061 && c <= 0xE007A
+}
+
+priv fn is_tag_digit(c: u32) -> bool {
+    c >= 0xE0030 && c <= 0xE0039
+}
+
+priv fn is_tifinagh_letter(c: u32) -> bool {
+    (c >= 0x2D31 && c <= 0x2D65) || c == 0x2D6F
+}
+
+/// `width_in_str(c, next_info)`: the width `c` adds, given the state of the text after it, and
+/// the state that `c` leaves for the character before it.
+priv fn width_in_str(c: u32, next_info_in: u16) -> (i64, u16) {
+    let next_info = next_info_in
+    if is_emoji_presentation(next_info) {
+        if has_flag(c, FLAG_EMOJI_PRESENTATION_SEQ) {
+            let width: i64 = if is_zwj_emoji_presentation(next_info) { 0 } else { 2 }
+            return (width, EMOJI_PRESENTATION)
+        } else {
+            next_info = unset_emoji_presentation(next_info)
+        }
+    }
+
+    if c <= 0xA0 {
+        if c == '\n' {
+            return (1, LINE_FEED)
+        }
+        if c == '\r' && next_info == LINE_FEED {
+            return (0, DEFAULT)
+        }
+        return (1, DEFAULT)
+    }
+
+    if next_info != DEFAULT {
+        if c == 0xFE0F {
+            return (0, set_emoji_presentation(next_info))
+        }
+        if c == 0xFE01 {
+            return (0, set_vs1_2_3(next_info))
+        }
+        if c == 0xFE0E {
+            return (0, set_text_presentation(next_info))
+        }
+        if is_text_presentation(next_info) {
+            if has_flag(c, FLAG_TEXT_PRESENTATION_SEQ) {
+                return (1, DEFAULT)
+            } else {
+                next_info = unset_text_presentation(next_info)
+            }
+        }
+        if is_vs1_2_3(next_info) {
+            if c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D {
+                return (2, DEFAULT)
+            } else {
+                next_info = unset_vs1_2_3(next_info)
+            }
+        }
+        if is_ligature_transparent_info(next_info) {
+            if c == 0x200D {
+                return (0, set_zwj_bit(next_info))
+            } else if has_flag(c, FLAG_LIGATURE_TRANSPARENT) {
+                return (0, next_info)
+            }
+        }
+
+        if next_info == JOINING_GROUP_ALEF && has_flag(c, FLAG_JOINING_GROUP_LAM) {
+            return (0, DEFAULT)
+        }
+        if next_info == JOINING_GROUP_ALEF && lookup_w(c) == 0 && has_flag(c, FLAG_TRANSPARENT_ZERO_WIDTH) {
+            return (0, JOINING_GROUP_ALEF)
+        }
+        if next_info == ZWJ_HEBREW_LETTER_LAMED && c == 0x05D0 {
+            return (0, DEFAULT)
+        }
+        if next_info == KHMER_COENG_ELIGIBLE_LETTER && c == 0x17D2 {
+            return (-1, DEFAULT)
+        }
+        if next_info == ZWJ_BUGINESE_LETTER_YA && c == 0x1A17 {
+            return (0, BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA)
+        }
+        if next_info == BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA && c == 0x1A15 {
+            return (0, DEFAULT)
+        }
+        if (next_info == TIFINAGH_CONSONANT || next_info == ZWJ_TIFINAGH_CONSONANT) && c == 0x2D7F {
+            return (1, TIFINAGH_JOINER_CONSONANT)
+        }
+        if next_info == ZWJ_TIFINAGH_CONSONANT && is_tifinagh_letter(c) {
+            return (0, DEFAULT)
+        }
+        if next_info == TIFINAGH_JOINER_CONSONANT && is_tifinagh_letter(c) {
+            return (-1, DEFAULT)
+        }
+        if next_info == LISU_TONE_LETTER_MYA_NA_JEU && c >= 0xA4F8 && c <= 0xA4FB {
+            return (0, DEFAULT)
+        }
+        if next_info == ZWJ_OLD_TURKIC_LETTER_ORKHON_I && c == 0x10C32 {
+            return (0, DEFAULT)
+        }
+        if next_info == EMOJI_MODIFIER && has_flag(c, FLAG_EMOJI_MODIFIER_BASE) {
+            return (0, EMOJI_PRESENTATION)
+        }
+        if (next_info == REGIONAL_INDICATOR || next_info == SEVERAL_REGIONAL_INDICATOR) && is_regional_indicator(c) {
+            return (1, SEVERAL_REGIONAL_INDICATOR)
+        }
+        if c == 0x200D && (next_info == EMOJI_PRESENTATION || next_info == SEVERAL_REGIONAL_INDICATOR
+            || next_info == EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION
+            || next_info == ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION || next_info == EMOJI_MODIFIER) {
+            return (0, ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == ZWJ_EMOJI_PRESENTATION && c == 0x20E3 {
+            return (0, KEYCAP_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == VS16_ZWJ_EMOJI_PRESENTATION && has_flag(c, FLAG_EMOJI_PRESENTATION_SEQ) {
+            return (0, EMOJI_PRESENTATION)
+        }
+        if next_info == VS16_KEYCAP_ZWJ_EMOJI_PRESENTATION && ((c >= '0' && c <= '9') || c == '#' || c == '*') {
+            return (0, EMOJI_PRESENTATION)
+        }
+        if next_info == ZWJ_EMOJI_PRESENTATION && is_regional_indicator(c) {
+            return (1, REGIONAL_INDICATOR_ZWJ_PRESENTATION)
+        }
+        if (next_info == REGIONAL_INDICATOR_ZWJ_PRESENTATION || next_info == ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION)
+            && is_regional_indicator(c) {
+            return (-1, EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION)
+        }
+        if next_info == EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION && is_regional_indicator(c) {
+            return (3, ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION)
+        }
+        if next_info == ZWJ_EMOJI_PRESENTATION && c >= 0x1F3FB && c <= 0x1F3FF {
+            return (0, EMOJI_MODIFIER)
+        }
+        if next_info == ZWJ_EMOJI_PRESENTATION && c == 0xE007F {
+            return (0, TAG_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A1_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_A1_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A2_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_A2_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A3_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_A3_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A4_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_A4_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A5_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_A5_END_ZWJ_EMOJI_PRESENTATION && is_tag_letter(c) {
+            return (0, TAG_A6_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if is_tag_digit(c) && (next_info == TAG_END_ZWJ_EMOJI_PRESENTATION
+            || next_info == TAG_A1_END_ZWJ_EMOJI_PRESENTATION || next_info == TAG_A2_END_ZWJ_EMOJI_PRESENTATION
+            || next_info == TAG_A3_END_ZWJ_EMOJI_PRESENTATION || next_info == TAG_A4_END_ZWJ_EMOJI_PRESENTATION) {
+            return (0, TAG_D1_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_D1_END_ZWJ_EMOJI_PRESENTATION && is_tag_digit(c) {
+            return (0, TAG_D2_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if next_info == TAG_D2_END_ZWJ_EMOJI_PRESENTATION && is_tag_digit(c) {
+            return (0, TAG_D3_END_ZWJ_EMOJI_PRESENTATION)
+        }
+        if c == 0x1F3F4 && (next_info == TAG_A3_END_ZWJ_EMOJI_PRESENTATION
+            || next_info == TAG_A4_END_ZWJ_EMOJI_PRESENTATION || next_info == TAG_A5_END_ZWJ_EMOJI_PRESENTATION
+            || next_info == TAG_A6_END_ZWJ_EMOJI_PRESENTATION || next_info == TAG_D3_END_ZWJ_EMOJI_PRESENTATION) {
+            return (0, EMOJI_PRESENTATION)
+        }
+        if next_info == ZWJ_EMOJI_PRESENTATION && lookup_info(c) == EMOJI_PRESENTATION {
+            return (0, EMOJI_PRESENTATION)
+        }
+        if next_info == KIRAT_RAI_VOWEL_SIGN_E && c == 0x16D63 {
+            return (0, DEFAULT)
+        }
+        if next_info == KIRAT_RAI_VOWEL_SIGN_E && c == 0x16D67 {
+            return (0, KIRAT_RAI_VOWEL_SIGN_AI)
+        }
+        if next_info == KIRAT_RAI_VOWEL_SIGN_E && c == 0x16D68 {
+            return (1, KIRAT_RAI_VOWEL_SIGN_E)
+        }
+        if next_info == KIRAT_RAI_VOWEL_SIGN_E && c == 0x16D69 {
+            return (0, DEFAULT)
+        }
+        if next_info == KIRAT_RAI_VOWEL_SIGN_AI && c == 0x16D63 {
+            return (0, DEFAULT)
+        }
+    }
+
+    let row = row_of(c)
+    (RANGE_WIDTH[row].to_i64(), RANGE_INFO[row])
+}
+
+/// `UnicodeWidthStr::width`: the display width of `s` in columns.
+pub fn str_width(s: str) -> u64 {
+    // Fast path: printable ASCII is one column a byte, and no state machine rule involves it
+    // except `\r\n`, which needs a control byte.
+    let ascii = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x7F || b == '\r' {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        return s.len()
+    }
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        chars.push(cp)
+        at += d.len
+    }
+    let sum: i64 = 0
+    let info: u16 = DEFAULT
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        let (add, next) = width_in_str(chars[i], info)
+        sum += add
+        info = next
+    }
+    // Rust adds with `wrapping_add_signed` on `usize`; the bit pattern is the same.
+    sum.to_u64()
+}
+
+/// `UnicodeWidthChar::width`: the width of one character on its own, `.None` for a control
+/// character (below U+0020, and U+007F to U+009F).
+pub fn char_width(c: u32) -> Option<u64> {
+    if c < 0x7F {
+        if c >= 0x20 { .Some(1) } else { .None }
+    } else if c >= 0xA0 {
+        .Some(lookup_w(c))
+    } else {
+        .None
+    }
+}

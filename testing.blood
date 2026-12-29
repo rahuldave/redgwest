@@ -1,0 +1,155 @@
+namespace gest.testing
+
+// Sandboxes for unit tests. `blood test` runs with the package root as the current directory
+// (this repository holds a live `.gest/` tracker) and with the user's real HOME, so no test may
+// resolve config, data, state, cache or project paths through the real environment. A test that
+// needs `std.sys.Env` runs under `std.sys.Env.Fixed(gest.testing.env(root)?)`, which holds only the
+// variables below, every path inside `root` (a `std.r#test.TempDir`, which lives under $TMPDIR),
+// and passes a directory under `root` wherever the code takes a current directory.
+
+/// A fixed environment for a sandbox at `root`: `HOME`, the XDG directories, `TMPDIR` and `PATH`.
+/// No `GEST_*` variable is set, so gest falls back to the XDG directories inside `root`.
+pub fn env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs(root, false))?
+}
+
+/// `env(root)` plus `GEST_CONFIG`, `GEST_STORAGE__DATA_DIR`, `GEST_STORAGE__CACHE_DIR`,
+/// `GEST_STATE_DIR` and `GEST_PROJECT_DIR`, all inside `root`.
+pub fn env_with_gest(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(pairs(root, true))?
+}
+
+priv fn pairs(root: str, gest_vars: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("HOME", "${root}/home"),
+        ("XDG_CONFIG_HOME", "${root}/xdg/config"),
+        ("XDG_DATA_HOME", "${root}/xdg/data"),
+        ("XDG_STATE_HOME", "${root}/xdg/state"),
+        ("XDG_CACHE_HOME", "${root}/xdg/cache"),
+        ("TMPDIR", "${root}/tmp"),
+        ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+    ]
+    if gest_vars {
+        out.push(("GEST_CONFIG", "${root}/gest-config.toml"))
+        out.push(("GEST_STORAGE__DATA_DIR", "${root}/gest-data"))
+        out.push(("GEST_STORAGE__CACHE_DIR", "${root}/gest-cache"))
+        out.push(("GEST_STATE_DIR", "${root}/gest-state"))
+        out.push(("GEST_PROJECT_DIR", "${root}/project"))
+    }
+    out
+}
+
+/// Makes the sandbox directories under `root` (`home`, the XDG directories, `tmp`, `project`) and
+/// returns the project directory, the current directory to pass to code under test.
+pub fn make_dirs(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["home", "xdg/config", "xdg/data", "xdg/state", "xdg/cache", "tmp", "project"] {
+        std.sys.Fs.make_dir_all("${root}/${d}")?
+    }
+    "${root}/project"
+}
+
+/// A differential test found no oracle, python3 or node, and `GEST_SKIP_ORACLE=1` is not set.
+@derive(Show)
+pub struct ToolMissing {
+    pub tool: str
+    pub note: str
+}
+
+/// What a differential test does without `tool`: `found` when it is there. When it is absent
+/// (`found` is `None`), the test skips (`None`, with a note on stderr) only when
+/// `GEST_SKIP_ORACLE=1` is set; else it fails with `ToolMissing`, so that a test never passes
+/// without comparing.
+pub fn require_tool(tool: str, found: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { ToolMissing } {
+    if found is .Some(path) {
+        return .Some(path.clone())
+    }
+    if std.sys.Env.var("GEST_SKIP_ORACLE") == .Some("1") {
+        std.sys.Stdio.eprintln("skipped: ${tool} is missing (GEST_SKIP_ORACLE=1)")
+        return .None
+    }
+    std.sys.Stdio.eprintln("FAIL: ${tool} is missing; set GEST_SKIP_ORACLE=1 to skip the tests that need it")
+    fail ToolMissing { tool: tool.clone(), note: "set GEST_SKIP_ORACLE=1 to skip the tests that need it" }
+}
+
+/// The oracle, the Rust gest 0.6.0 binary at `oracle/gest-rust` under the package root (the
+/// current directory of `blood test`), as an absolute path. When it is absent: `None` (the
+/// test skips) under `GEST_SKIP_ORACLE=1`, else `ToolMissing` (`require_tool`).
+pub fn oracle() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ToolMissing } {
+    require_tool("oracle/gest-rust", oracle_path())?
+}
+
+priv fn oracle_path() -> Option<str> needs { std.sys.Fs } {
+    let p: Option<str> = try std.sys.Fs.resolve("oracle/gest-rust")
+    let .Some(path) = p else { return .None }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st {
+        .Some(s) => if s.kind == .File { .Some(path) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The proxy variables port/scripts/golden.sh sets, which point every HTTP client of the oracle
+/// at a closed port so that it cannot reach the network.
+pub fn proxy_pairs() -> Vec<(str, str)> {
+    [
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+    ]
+}
+
+/// Runs the oracle with `args` in the sandbox at `root` (made with `make_dirs`): the environment
+/// is `env(root)` plus `NO_COLOR=1`, the proxy variables (`proxy_pairs`) and `extra`, and the
+/// current directory is `<root>/project`.
+/// Stdout and stderr are captured.
+pub fn run_oracle(oracle: str, root: str, args: Vec<str>, extra: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(oracle)
+    cmd.args = args.clone()
+    cmd.cwd = "${root}/project"
+    let env: Vec<str> = ["NO_COLOR=1"]
+    for (k, v) in pairs(root, false) {
+        env.push("${k}=${v}")
+    }
+    for (k, v) in proxy_pairs() {
+        env.push("${k}=${v}")
+    }
+    for (k, v) in extra {
+        env.push("${k}=${v}")
+    }
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+/// `run_oracle` with each extra variable as raw bytes, so a test can hand the oracle a key or
+/// value that is not UTF-8. Stdout and stderr are captured as bytes.
+pub fn run_oracle_bytes(oracle: str, root: str, args: Vec<str>, extra: Vec<(std.bytes.Bytes, std.bytes.Bytes)>) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let argv: Vec<std.bytes.Bytes> = [gest.io.bytes(oracle)]
+    for a in args {
+        argv.push(gest.io.bytes(a))
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.cwd = "${root}/project"
+    let env = std.sys.EnvMap.from(pairs(root, false))?.set("NO_COLOR", "1")?
+    for (k, v) in proxy_pairs() {
+        env = env.set(k, v)?
+    }
+    for (k, v) in extra {
+        env = env.set_bytes(k.view_of(), v.view_of())?
+    }
+    cmd.env = .Some(env)
+    let outs = std.sys.run_bytes_batch([cmd], 1)?
+    let .Some(o) = outs.get_cloned(0) else { fail std.sys.IoError { kind: .Invalid, path: oracle.clone() } }
+    o
+}
+
+/// The askama templates and static scripts of Rust gest 0.6.0 (`templates/` of its checkout),
+/// copied byte for byte into this package's `templates/` directory: the source that
+/// tools/askama_to_blood.py and tools/embed_assets.py generate the web layer from. A path
+/// relative to the package root, the current directory of `blood test`.
+pub fn rust_templates_dir() -> str {
+    "templates"
+}

@@ -1,0 +1,125 @@
+namespace gest.serde_json
+
+// Tests of the serde_json port. Each expected text is what serde_json 1.0.154 (with
+// float_roundtrip, without preserve_order) prints or reports for the same input.
+
+priv fn parse_err(s: str) -> str {
+    match (try from_str(s)) {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+}
+
+priv fn round(s: str) -> str {
+    match (try from_str(s)) {
+        .Ok(v) => to_string(v),
+        .Err(e) => e.message(),
+    }
+}
+
+test "from_str sorts object keys and keeps the last duplicate" {
+    assert round("{\"b\":1,\"a\":{\"z\":true,\"y\":null},\"b\":2}") == "{\"a\":{\"y\":null,\"z\":true},\"b\":2}"
+    assert round(" [1, -2, 2.5, \"x\", [], {}] ") == "[1,-2,2.5,\"x\",[],{}]"
+}
+
+test "numbers parse to PosInt, NegInt or Float as serde_json does" {
+    assert from_str("42")? == Value.Number { n: .PosInt { v: 42 } }
+    assert from_str("-42")? == Value.Number { n: .NegInt { v: -42 } }
+    assert from_str("-0")? == Value.Number { n: .Float { v: -0.0 } }
+    assert from_str("18446744073709551615")? == Value.Number { n: .PosInt { v: 18446744073709551615 } }
+    assert from_str("-9223372036854775808")? == Value.Number { n: .NegInt { v: std.i64.MIN } }
+    assert round("18446744073709551616") == "1.8446744073709552e+19"
+    assert round("-9223372036854775809") == "-9.223372036854776e+18"
+    assert round("1e16") == "1e+16"
+    assert round("1E2") == "100.0"
+    assert round("0.1") == "0.1"
+    assert round("1e-7") == "1e-7"
+    assert round("0.00001") == "0.00001"
+    assert round("123456789012345678901234567890") == "1.2345678901234568e+29"
+    assert round("0e99999999999") == "0.0"
+}
+
+test "string escapes decode and encode as serde_json does" {
+    assert from_str("\"a\\u00e9\\ud83d\\ude00\\n\\/\"")? == Value.String { s: "a\u{e9}\u{1F600}\n/" }
+    let out = ""
+    quote(mut out, "q\"b\\\u{1}\u{7f}\t")
+    assert out == "\"q\\\"b\\\\\\u0001\u{7f}\\t\""
+}
+
+test "parse errors carry serde_json's message and position" {
+    assert parse_err("") == "EOF while parsing a value at line 1 column 0"
+    assert parse_err("{not json}") == "key must be a string at line 1 column 2"
+    assert parse_err("{not json") == "key must be a string at line 1 column 2"
+    assert parse_err("x") == "expected value at line 1 column 1"
+    assert parse_err("[1,]") == "trailing comma at line 1 column 4"
+    assert parse_err("{\"a\":1,}") == "trailing comma at line 1 column 8"
+    assert parse_err("[1 2]") == "expected `,` or `]` at line 1 column 4"
+    assert parse_err("{\"a\" 1}") == "expected `:` at line 1 column 6"
+    assert parse_err("{\"a\":1 \"b\":2}") == "expected `,` or `}` at line 1 column 8"
+    assert parse_err("[1") == "EOF while parsing a list at line 1 column 2"
+    assert parse_err("{\"a\":1") == "EOF while parsing an object at line 1 column 6"
+    assert parse_err("\"abc") == "EOF while parsing a string at line 1 column 4"
+    assert parse_err("1 2") == "trailing characters at line 1 column 3"
+    assert parse_err("tru") == "EOF while parsing a value at line 1 column 3"
+    assert parse_err("trux") == "expected ident at line 1 column 4"
+    assert parse_err("01") == "invalid number at line 1 column 2"
+    assert parse_err("-x") == "invalid number at line 1 column 2"
+    assert parse_err("1.") == "EOF while parsing a value at line 1 column 2"
+    assert parse_err("1.x") == "invalid number at line 1 column 3"
+    assert parse_err("1e") == "EOF while parsing a value at line 1 column 2"
+    assert parse_err("1e400") == "number out of range at line 1 column 5"
+    assert parse_err("1e99999999999") == "number out of range at line 1 column 12"
+    assert round("-1e-99999999999") == "-0.0"
+    assert round("-0") == "-0.0"
+    assert parse_err("\"\\x\"") == "invalid escape at line 1 column 3"
+    assert parse_err("\"\\udc00\"") == "lone leading surrogate in hex escape at line 1 column 7"
+    assert parse_err("\"\\ud800x\"") == "unexpected end of hex escape at line 1 column 8"
+    assert parse_err("\"a\nb\"") == "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"
+    assert parse_err("{\n  \"a\": x}") == "expected value at line 2 column 8"
+}
+
+test "the recursion limit is 128 levels" {
+    let deep = ""
+    for _ in 0..127 {
+        deep.push("[")
+    }
+    for _ in 0..127 {
+        deep.push("]")
+    }
+    assert parse_err(deep) == "ok"
+    assert parse_err("[${deep}]") == "recursion limit exceeded at line 1 column 128"
+}
+
+test "to_string_pretty indents by two and writes empty containers inline" {
+    let v = from_str("{\"k\":1,\"a\":[],\"o\":{},\"l\":[true,{\"x\":null}]}")?
+    assert to_string_pretty(v) == "{\n  \"a\": [],\n  \"k\": 1,\n  \"l\": [\n    true,\n    {\n      \"x\": null\n    }\n  ],\n  \"o\": {}\n}"
+    assert to_string_pretty(Value.from_f64(2.0)) == "2.0"
+    assert Value.from_f64(std.f64.INFINITY) == Value.Null
+}
+
+test "map_insert keeps keys sorted by bytes and map_remove removes" {
+    let m: Vec<Entry> = []
+    assert map_insert(mut m, "b", Value.from_i64(1)) == .None
+    assert map_insert(mut m, "B", Value.from_i64(2)) == .None
+    assert map_insert(mut m, "a", Value.from_i64(3)) == .None
+    assert map_insert(mut m, "b", Value.from_i64(4)) == .Some(Value.from_i64(1))
+    assert to_string(Value.Object { entries: m.clone() }) == "{\"B\":2,\"a\":3,\"b\":4}"
+    assert map_remove(mut m, "a") == .Some(Value.from_i64(3))
+    assert map_remove(mut m, "a") == .None
+    assert m.len() == 2
+}
+
+test "extra::serde_json::quote_escapes_form_feed_and_lowercase_hex" {
+    // serde_json::to_string("\u{c}\u{1}\u{1b}\u{7f}") in Rust.
+    let out = ""
+    quote(mut out, "\u{c}\u{1}\u{1b}\u{7f}")
+    assert out == "\"\\f\\u0001\\u001b\u{7f}\""
+}
+
+test "extra::serde_json::unit_separator_is_escaped_and_shorter_keys_sort_first" {
+    let out = ""
+    quote(mut out, "\u{1f} ")
+    assert out == "\"\\u001f \""
+    // serde_json (no preserve_order) writes `{"a":2,"ab":1,"b":3}`.
+    assert to_string(from_str("{\"ab\":1,\"a\":2,\"b\":3}")?) == "{\"a\":2,\"ab\":1,\"b\":3}"
+}

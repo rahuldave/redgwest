@@ -1,0 +1,31 @@
+namespace gest.ui.components.views.search_result
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle's
+// `gest search`, piped.
+
+priv fn plain(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { c.to_string() }
+}
+
+test "extra::search_result::compact_and_expanded" {
+    assert plain(Component.task("ysnnwrnq", "My task", "open", 1)) == "  task  ysnnwrnq  My task  open"
+    assert plain(Component.iteration("yvvkwqsl", "S", "active", 1)) == "  iteration  yvvkwqsl  S  active"
+    assert plain(Component.artifact("oqkyvkov", "Spec doc", 1)) == "  artifact  oqkyvkov  Spec doc"
+    let e = plain(Component.artifact("oqkyvkov", "Spec doc", 1).body(.Some("body text\r\nline2")).expanded(true))
+    assert e == "  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ artifact oqkyvkov ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  artifact  oqkyvkov  Spec doc\n\n    body text\n    line2\n"
+    // The body shows only when expanded.
+    assert plain(Component.task("a", "t", "done", 1).body(.Some("hidden"))) == "  task  a  t  done"
+}
+
+test "extra::search_result::status_styles" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On, gest.ui.Terminal.None } {
+        let theme = gest.ui.style.global()
+        assert status_to_style("cancelled") == theme.status_cancelled()
+        assert status_to_style("done") == theme.status_done()
+        assert status_to_style("in_progress") == theme.status_in_progress()
+        assert status_to_style("in-progress") == theme.status_in_progress()
+        assert status_to_style("whatever") == theme.status_open()
+        let out = Component.artifact("a", "t", 1).to_string()
+        assert out.starts_with("  ${gest.ui.yansi.paint("artifact", theme.status_open())}")
+    }
+}

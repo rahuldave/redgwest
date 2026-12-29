@@ -1,0 +1,7 @@
+cmd: gest project archive <id1>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  About to archive project <id1> (<ROOT>/proj). This will detach 0 workspace paths and hide 13 tasks, 3 iterations, 6 artifacts from list views. Continue? [y/N] 
+<no newline at end>
+--- stderr ---

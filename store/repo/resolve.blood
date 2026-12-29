@@ -1,0 +1,272 @@
+namespace gest.store.repo.resolve
+
+// Port of src/store/repo/resolve.rs: resolve a short id prefix, as a user types it, to one full
+// `Id`.
+//
+// A prefix is looked up first among active rows (not archived, not in a terminal status) and then
+// among all rows, so a short prefix keeps working after an old entity with the same prefix is
+// archived. `Table` is the closed list of table names that may be read back from the database,
+// such as `transaction_events.table_name`, and used in dynamic SQL.
+
+/// Tables that can be searched by id prefix resolution or referenced in persisted audit rows
+/// (e.g. `transaction_events.table_name`).
+///
+/// Every SQL string built against one of these tables interpolates a canonical, hand-audited
+/// identifier. The allowlist is closed: `Table.from_sql_ident` is the gate call sites use to
+/// reject any unknown name stored in the database.
+@derive(Copy, Eq, Hash, Show)
+pub enum Table {
+    /// The `artifacts` table.
+    Artifacts
+    /// The `entity_tags` join table associating tags with arbitrary entities.
+    EntityTags
+    /// The `iteration_tasks` join table assigning tasks to iteration phases.
+    IterationTasks
+    /// The `iterations` table.
+    Iterations
+    /// The `notes` table.
+    Notes
+    /// The `projects` table.
+    Projects
+    /// The `relationships` table linking entities via typed directed edges.
+    Relationships
+    /// The `tasks` table.
+    Tasks
+}
+
+/// Parses a SQL table identifier back into a `Table`, matched exactly and case-sensitively.
+/// `None` for any identifier outside the closed allowlist.
+pub fn Table.from_sql_ident(s: str) -> Option<Table> {
+    match s {
+        "artifacts" => .Some(Table.Artifacts),
+        "entity_tags" => .Some(Table.EntityTags),
+        "iteration_tasks" => .Some(Table.IterationTasks),
+        "iterations" => .Some(Table.Iterations),
+        "notes" => .Some(Table.Notes),
+        "projects" => .Some(Table.Projects),
+        "relationships" => .Some(Table.Relationships),
+        "tasks" => .Some(Table.Tasks),
+        _ => .None,
+    }
+}
+
+/// The SQL condition that filters this table to its "active" set, to put after `WHERE` or `AND`:
+/// artifacts and projects not archived, tasks and iterations not in a terminal status. Notes and
+/// the join and audit tables have no active concept and return `None`.
+pub fn Table.active_filter(t: Table) -> Option<str> {
+    match t {
+        .Artifacts => .Some("archived_at IS NULL"),
+        .Projects => .Some("archived_at IS NULL"),
+        .EntityTags => .None,
+        .IterationTasks => .None,
+        .Notes => .None,
+        .Relationships => .None,
+        .Iterations => .Some("status NOT IN ('completed', 'cancelled')"),
+        .Tasks => .Some("status NOT IN ('done', 'cancelled')"),
+    }
+}
+
+/// The canonical SQL identifier for this table, e.g. `tasks`.
+pub fn Table.as_sql_ident(t: Table) -> str {
+    match t {
+        .Artifacts => "artifacts",
+        .EntityTags => "entity_tags",
+        .IterationTasks => "iteration_tasks",
+        .Iterations => "iterations",
+        .Notes => "notes",
+        .Projects => "projects",
+        .Relationships => "relationships",
+        .Tasks => "tasks",
+    }
+}
+
+/// The closed allowlist of column identifiers on this table's schema, in alphabetical order.
+///
+/// Call sites that interpolate column names into dynamic SQL (replaying
+/// `transaction_events.before_data` keys into `UPDATE .. SET` or `INSERT .. (columns)`) must
+/// validate each key against this list. The lists are kept in sync by hand with the migrations.
+pub fn Table.columns(t: Table) -> Vec<str> {
+    match t {
+        .Artifacts => ["archived_at", "body", "created_at", "id", "metadata", "project_id", "title", "updated_at"],
+        .EntityTags => ["created_at", "entity_id", "entity_type", "tag_id"],
+        .IterationTasks => ["created_at", "iteration_id", "phase", "task_id"],
+        .Iterations => [
+            "completed_at", "created_at", "description", "id", "metadata", "project_id", "status", "title", "updated_at",
+        ],
+        .Notes => ["author_id", "body", "created_at", "entity_id", "entity_type", "id", "updated_at"],
+        .Projects => ["archived_at", "created_at", "id", "root", "updated_at"],
+        .Relationships => [
+            "created_at", "id", "rel_type", "source_id", "source_type", "target_id", "target_type", "updated_at",
+        ],
+        .Tasks => [
+            "assigned_to", "created_at", "description", "id", "metadata", "priority", "project_id", "resolved_at",
+            "status", "title", "updated_at",
+        ],
+    }
+}
+
+/// The columns that together identify one row of this table: `["id"]` for every table with an
+/// `id` column; the join tables return their primary key, `entity_type`, `entity_id` and `tag_id`
+/// for `entity_tags`, and `iteration_id` and `task_id` for `iteration_tasks`.
+pub fn Table.key_columns(t: Table) -> Vec<str> {
+    match t {
+        .EntityTags => ["entity_type", "entity_id", "tag_id"],
+        .IterationTasks => ["iteration_id", "task_id"],
+        _ => ["id"],
+    }
+}
+
+/// True when the key columns are exactly `["id"]` (Rust: `keys == ["id"]`).
+pub fn Table.keyed_by_id(t: Table) -> bool {
+    let keys = t.key_columns()
+    keys.len() == 1 && keys[0] == "id"
+}
+
+/// True iff `column` is an allowlisted identifier on this table, matched exactly.
+pub fn Table.has_column(t: Table, column: str) -> bool {
+    for c in t.columns() {
+        if c == column {
+            return true
+        }
+    }
+    false
+}
+
+/// `s.parse::<Id>().map_err(Error::InvalidPrefix)`.
+priv fn parse_as_prefix_error(s: str) -> gest.store.model.primitives.id.Id fails { gest.store.Error } {
+    match (try gest.store.model.primitives.id.Id.parse(s)) {
+        .Ok(id) => id,
+        .Err(e) => fail gest.store.Error.InvalidPrefix { msg: e.msg.clone() },
+    }
+}
+
+/// `Id::validate_prefix(prefix).map_err(Error::InvalidPrefix)?`.
+priv fn validate(prefix: str) fails { gest.store.Error } {
+    let r: Result<str, gest.store.model.primitives.Invalid> = try gest.store.model.primitives.id.Id.validate_prefix(prefix)
+    if r is .Err(e) {
+        fail gest.store.Error.InvalidPrefix { msg: e.msg.clone() }
+    }
+}
+
+/// Query the given table for ids matching the prefix with SQL `LIKE`, optionally restricted to
+/// the active set; a table without an active filter is searched whole.
+priv fn query_matches(conn: gest.store.sqlite.Conn, table: Table, prefix: str, active_only: bool) -> Vec<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let ident = table.as_sql_ident()
+    let filter = table.active_filter()
+    let sql = if active_only && filter is .Some(f) {
+        "SELECT id FROM ${ident} WHERE id LIKE ?1 || '%' AND ${f}"
+    } else {
+        "SELECT id FROM ${ident} WHERE id LIKE ?1 || '%'"
+    }
+
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(prefix)])?
+    let out: Vec<str> = []
+    for row in rows {
+        out.push(gest.store.text_at(row, 0)?)
+    }
+    out
+}
+
+/// Resolve an id prefix to a full id by querying the given table.
+///
+/// Resolution is two-phase: first the active set (non-archived, non-terminal rows); one match
+/// returns it, several are ambiguous. With zero active matches it falls back to all rows with the
+/// same one/many/none logic. The fallback is silent: a prefix matching one active and one
+/// archived or terminal entity returns the active one.
+///
+/// Fails `InvalidPrefix` for a malformed prefix or a stored id that does not parse, `Ambiguous`
+/// when several rows match, `NotFound` when none does, or a database error.
+pub fn resolve_id(conn: gest.store.sqlite.Conn, table: Table, prefix: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::resolve::resolve_id")
+    validate(prefix)?
+
+    // Phase 1: active set
+    let active_matches = query_matches(conn, table, prefix, true)?
+    let n = active_matches.len()
+    if n == 1 {
+        return parse_as_prefix_error(active_matches[0])?
+    }
+    if n > 1 {
+        fail gest.store.Error.Ambiguous { prefix: prefix.clone(), count: n }
+    }
+
+    // Phase 2: fallback to all rows
+    let all_matches = query_matches(conn, table, prefix, false)?
+    let m = all_matches.len()
+    if m == 0 {
+        fail gest.store.Error.NotFound { what: "id prefix '${prefix}'" }
+    }
+    if m == 1 {
+        return parse_as_prefix_error(all_matches[0])?
+    }
+    fail gest.store.Error.Ambiguous { prefix: prefix.clone(), count: m }
+}
+
+/// Tables to search when resolving an entity across all types: artifacts, iterations, tasks.
+priv fn entity_tables() -> Vec<(gest.store.model.primitives.entity_type.EntityType, Table)> {
+    [
+        (gest.store.model.primitives.entity_type.EntityType.Artifact, Table.Artifacts),
+        (gest.store.model.primitives.entity_type.EntityType.Iteration, Table.Iterations),
+        (gest.store.model.primitives.entity_type.EntityType.Task, Table.Tasks),
+    ]
+}
+
+/// Collect matches across all entity tables, optionally restricted to active rows: artifacts
+/// first, then iterations, then tasks. Fails `InvalidPrefix` when a stored id does not parse.
+priv fn collect_entity_matches(conn: gest.store.sqlite.Conn, prefix: str, active_only: bool)
+    -> Vec<(gest.store.model.primitives.entity_type.EntityType, gest.store.model.primitives.id.Id)>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let matches: Vec<(gest.store.model.primitives.entity_type.EntityType, gest.store.model.primitives.id.Id)> = []
+    for pair in entity_tables() {
+        let ids = query_matches(conn, pair.1, prefix, active_only)?
+        for id_str in ids {
+            let id = parse_as_prefix_error(id_str)?
+            matches.push((pair.0, id))
+        }
+    }
+    matches
+}
+
+/// Resolve an id prefix across all entity tables (artifacts, iterations, tasks), with the same
+/// two-phase rule as `resolve_id`.
+///
+/// Returns the type and full id of the one match. Fails `InvalidPrefix` for a malformed prefix or
+/// a stored id that does not parse, `Ambiguous` when several entities match, `NotFound` when none
+/// does, or a database error.
+pub fn resolve_entity(conn: gest.store.sqlite.Conn, prefix: str)
+    -> (gest.store.model.primitives.entity_type.EntityType, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::resolve::resolve_entity")
+    validate(prefix)?
+
+    // Phase 1: active set
+    let active_matches = collect_entity_matches(conn, prefix, true)?
+    let n = active_matches.len()
+    if n == 1 {
+        return active_matches[0].clone()
+    }
+    if n > 1 {
+        fail gest.store.Error.Ambiguous { prefix: prefix.clone(), count: n }
+    }
+
+    // Phase 2: fallback to all rows
+    let all_matches = collect_entity_matches(conn, prefix, false)?
+    let m = all_matches.len()
+    if m == 0 {
+        fail gest.store.Error.NotFound { what: "id prefix '${prefix}'" }
+    }
+    if m == 1 {
+        return all_matches[0].clone()
+    }
+    fail gest.store.Error.Ambiguous { prefix: prefix.clone(), count: m }
+}

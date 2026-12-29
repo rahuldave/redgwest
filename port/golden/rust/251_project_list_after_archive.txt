@@ -1,0 +1,6 @@
+cmd: gest project list
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  no projects
+--- stderr ---

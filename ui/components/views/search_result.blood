@@ -1,0 +1,91 @@
+namespace gest.ui.components.views.search_result
+
+// Port of src/ui/components/views/search_result.rs: one search hit, compact or expanded with a
+// dashed header and the full body.
+
+@derive(Copy, Eq, Show)
+pub enum EntityType {
+    Artifact
+    Iteration
+    Task
+}
+
+pub fn EntityType.label(e: EntityType) -> str {
+    match e {
+        .Artifact => "artifact",
+        .Iteration => "iteration",
+        .Task => "task",
+    }
+}
+
+pub struct Component {
+    pub body: Option<str>
+    pub entity_type: EntityType
+    pub expanded: bool
+    pub id: str
+    pub prefix_len: u64
+    pub status_or_kind: Option<str>
+    pub title: str
+}
+
+pub fn Component.artifact(id: str, title: str, prefix_len: u64) -> Component {
+    Component { body: .None, entity_type: .Artifact, expanded: false, id: id.clone(), prefix_len, status_or_kind: .None, title: title.clone() }
+}
+
+pub fn Component.iteration(id: str, title: str, status: str, prefix_len: u64) -> Component {
+    Component { body: .None, entity_type: .Iteration, expanded: false, id: id.clone(), prefix_len, status_or_kind: .Some(status.clone()), title: title.clone() }
+}
+
+pub fn Component.task(id: str, title: str, status: str, prefix_len: u64) -> Component {
+    Component { body: .None, entity_type: .Task, expanded: false, id: id.clone(), prefix_len, status_or_kind: .Some(status.clone()), title: title.clone() }
+}
+
+pub fn Component.body(move c: Component, body: Option<str>) -> Component {
+    Component { body: body.clone(), ..c }
+}
+
+pub fn Component.expanded(move c: Component, expanded: bool) -> Component {
+    Component { expanded, ..c }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    let theme = gest.ui.style.global()
+    let f = ""
+    if c.expanded {
+        let label = "${c.entity_type.label()} ${c.id}"
+        f.push("  ${gest.ui.components.atoms.separator.Component.dashed(label, theme.search_expand_separator()).to_string()}")
+        f.push("\n")
+    }
+    let type_style = match c.entity_type {
+        .Task => theme.status_in_progress(),
+        .Artifact => theme.status_open(),
+        .Iteration => theme.status_done(),
+    }
+    f.push("  ${gest.ui.yansi.paint(c.entity_type.label(), type_style)}")
+    f.push("  ${gest.ui.components.atoms.id.Component.new(c.id).prefix_len(c.prefix_len).to_string()}")
+    f.push("  ${c.title}")
+    if c.status_or_kind is .Some(value) {
+        match c.entity_type {
+            .Artifact => f.push("  ${gest.ui.yansi.paint(value, theme.search_type_label())}"),
+            _ => f.push("  ${gest.ui.components.atoms.badge.Component.new(value, status_to_style(value)).to_string()}"),
+        }
+    }
+    if c.expanded && c.body is .Some(body) {
+        f.push("\n")
+        f.push("\n")
+        for line in gest.ui.markdown.render.rust_lines(body) {
+            f.push("    ${gest.ui.yansi.paint(line, theme.muted())}\n")
+        }
+    }
+    f
+}
+
+priv fn status_to_style(status: str) -> gest.ui.yansi.Style needs { gest.ui.style.Themes } {
+    let theme = gest.ui.style.global()
+    match status {
+        "cancelled" => theme.status_cancelled(),
+        "done" => theme.status_done(),
+        "in_progress" | "in-progress" => theme.status_in_progress(),
+        _ => theme.status_open(),
+    }
+}

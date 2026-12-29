@@ -1,0 +1,25 @@
+namespace gest.cmdline.tag_arg
+
+// Port of src/cli/tag_arg.rs: the shared parser and normalizer for `--tag`/`tags` arguments.
+//
+// clap splits a tag argument on `,` (`value_delimiter`) and trims each piece with `trim_tag`
+// (the `.TrimTag` value parser in cli/values.blood). Because a value parser cannot drop values,
+// callers then run the collected list through `normalize_tags` to discard the blank entries of
+// stray or trailing commas (`"a,,b"`, `"a,b,"`).
+
+/// The non-empty labels of `raw` (already trimmed), each once, in the order they first appear.
+pub fn normalize_tags(raw: Vec<str>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for label in raw {
+        if !label.is_empty() && !labels.contains(label) {
+            labels.push(label.clone())
+        }
+    }
+    labels
+}
+
+/// Trim Unicode whitespace around one tag value (Rust's `str::trim`). It never fails in Rust
+/// (`Result<String, String>` that is always `Ok`); the port returns the value.
+pub fn trim_tag(s: str) -> str {
+    gest.cmdline.style.trim(s)
+}

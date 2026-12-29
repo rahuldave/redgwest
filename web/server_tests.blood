@@ -1,0 +1,577 @@
+namespace gest.web.server
+
+// Socket-level tests of the server: the port's server runs in the test's own task (SQLite is
+// reachable only there) and a forked task plays the client, then makes the stop descriptor
+// readable. The oracle comparison drives both servers from port/scripts/web_diff.py.
+
+priv fn nap_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    f.close()
+}
+
+/// Send `data` to 127.0.0.1:`port` and read until the server closes or `wait_ms` passes.
+priv fn exchange(port: u16, data: str, wait_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(data).view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 65536)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind != .WouldBlock {
+                    break
+                }
+                nap_ms(2)
+            },
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn signal_stop(stop_end: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(stop_end))
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = bind(std.sys.Ipv4Addr.LOCALHOST, 0)?
+    let p = local_port(l)?
+    close_fd(l)
+    p
+}
+
+priv fn sandbox_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"), ("HOME", "${root}/home"), ("USER", "probe"), ("LANG", "C.UTF-8"), ("TZ", "UTC"),
+        ("TERM", "dumb"), ("NO_COLOR", "1"),
+        ("GIT_CONFIG_GLOBAL", "${root}/home/.gitconfig"), ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("XDG_CONFIG_HOME", "${root}/home/.config"), ("XDG_DATA_HOME", "${root}/home/.local/share"),
+        ("XDG_STATE_HOME", "${root}/home/.local/state"), ("XDG_CACHE_HOME", "${root}/home/.cache"),
+        ("TMPDIR", "${root}/tmp"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"), ("HTTP_PROXY", "http://127.0.0.1:9"), ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"), ("http_proxy", "http://127.0.0.1:9"), ("all_proxy", "http://127.0.0.1:9"),
+    ])?
+}
+
+priv fn find_python() -> Option<str> needs { std.sys.Fs } {
+    for p in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        if (try std.sys.Fs.exists(p)) is .Ok(true) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn python(py: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    python_script(py, "port/scripts/web_diff.py", args)?
+}
+
+priv fn python_script(py: str, script: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(py)
+    let all: Vec<str> = [script.clone()]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Run port/scripts/web_diff.py against the oracle and this process's server; "" when every
+/// case matches (or python3 or the oracle is missing under GEST_SKIP_ORACLE=1), else the
+/// script's report. Without python3 or the oracle it fails (`gest.testing.require_tool`).
+priv fn oracle_diff() -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.store.WebWriteLock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.store.Error, gest.testing.ToolMissing }
+{
+    let .Some(py) = gest.testing.require_tool("python3", find_python())? else {
+        return ""
+    }
+    if gest.testing.oracle()?.is_none() {
+        return ""
+    }
+    let tmp = std.r#test.TempDir.new_in("/tmp", "gwd")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let setup = python(py, ["setup", root.clone()])?
+    let set_up = setup.status == .Code { code: 0 }
+    if !set_up {
+        return "setup failed: ${setup.stderr}"
+    }
+    let sock = "${root}/port.sock"
+    let port = free_port()?
+    let (stop_a, stop_b) = std.sys.Unix.pair()?
+    let stop_raw = std.os.into_raw(move stop_a)
+    let client_end = std.os.into_raw(move stop_b)
+    let report = provide { std.sys.Env.Fixed(sandbox_env(root)?) } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let data_dir = "${root}/home/.local/share/gest"
+            let store = gest.store.open_with_gest_dir(gest.config.Settings.default(), .Some(data_dir))?
+            let conn = store.connect()?
+            let listed = try gest.store.repo.project.all(conn, false)
+            gest.store.sqlite.Conn.close(move conn)
+            let projects = listed?
+            let pid = projects[0].id.clone()
+            let (served, result) = scope {
+                let client = fork {
+                    // Wait for the listener, then run the comparison and stop the server.
+                    let tries: u64 = 0
+                    while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                        nap_ms(10)
+                        tries += 1
+                    }
+                    let out = try python(py, ["compare", root.clone(), "${port}", sock.clone()])
+                    signal_stop(client_end)
+                    out
+                }
+                let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .None, .Some(sock.clone()), 0, gest.web.csrf.CsrfKey.generate(), "${root}/home/.cache/gest", .Some(stop_raw))
+                (served, std.tasks.Task.join(move client))
+            }
+            close_fd(stop_raw)
+            if served is .Err(e) {
+                "serve failed: ${e.message()}"
+            } else if result is .Ok(.Ok(out)) {
+                let passed = out.status == .Code { code: 0 }
+                if passed {
+                    // The guard removed the reload socket when the server stopped.
+                    if (try std.sys.Fs.exists(sock)) is .Ok(false) { "" } else { "web.sock left behind" }
+                } else {
+                    "${out.stdout}${out.stderr}"
+                }
+            } else {
+                "the client task failed"
+            }
+        }
+    }
+    report
+}
+
+@timeout(secs: 900)
+test "extra::web::server::it_answers_like_the_oracle_byte_for_byte" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = oracle_diff()?
+        if !report.is_empty() {
+            std.sys.Stdio.eprintln(report)
+        }
+        assert report == ""
+    }
+}
+
+/// Open `/events`, run `poke`'s effect (a file write in `dir`), and return what the stream sent
+/// within `wait_ms`.
+priv fn events_after_write(port: u16, dir: str, wait_ms: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /events HTTP/1.1\r\nhost: x\r\n\r\n").view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let wrote = false
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4096)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(_) => nap_ms(5),
+        }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if !wrote && text.contains("\r\n\r\n") {
+            // The stream is open: give the watcher a moment, then change a file.
+            nap_ms(200)
+            std.sys.Fs.write("${dir}/task.yaml", std.bytes.of_str("x"))?
+            wrote = true
+        }
+        if text.contains("data: reload") {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "extra::web::server::a_file_change_in_the_gest_dir_pings_every_events_stream" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gws")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let gest_dir = "${root}/.gest"
+        std.sys.Fs.make_dir_all(gest_dir)?
+        let port = free_port()?
+        let (stop_a, stop_b) = std.sys.Unix.pair()?
+        let stop_raw = std.os.into_raw(move stop_a)
+        let client_end = std.os.into_raw(move stop_b)
+        provide { std.sys.Env.Fixed(sandbox_env(root)?) } {
+            provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+                let (store, conn, pid) = gest.store.testing.setup_project_db(root)?
+                gest.store.sqlite.Conn.close(move conn)
+                let (served, result) = scope {
+                    let client = fork {
+                        let tries: u64 = 0
+                        while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                            nap_ms(10)
+                            tries += 1
+                        }
+                        let got = try events_after_write(port, gest_dir, 5000)
+                        signal_stop(client_end)
+                        got
+                    }
+                    let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .Some(gest_dir.clone()), .None, 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .Some(stop_raw))
+                    (served, std.tasks.Task.join(move client))
+                }
+                close_fd(stop_raw)
+                assert served.is_ok()
+                let .Ok(.Ok(text)) = result else {
+                    assert false
+                    return
+                }
+                assert text.starts_with("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n")
+                assert text.contains("\r\ntransfer-encoding: chunked\r\n")
+                assert text.contains("\r\n\r\n1A\r\nevent: ping\ndata: reload\n\n\r\n")
+            }
+        }
+    }
+}
+
+test "extra::web::server::serve_fails_notify_for_a_missing_gest_dir_and_io_for_a_taken_port" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gws")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Fixed(sandbox_env(root)?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(root)?
+            gest.store.sqlite.Conn.close(move conn)
+            let missing = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, 0, .Some("${root}/nope"), .None, 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .None)
+            let want = "No path was found. about [\"${root}/nope\"]"
+            let notify_msg = match missing {
+                .Err(.Notify { msg }) => msg.clone(),
+                _ => "",
+            }
+            assert notify_msg == want
+            let held = bind(std.sys.Ipv4Addr.LOCALHOST, 0)?
+            let taken = local_port(held)?
+            let busy = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, taken, .None, .Some("${root}/w.sock"), 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .None)
+            close_fd(held)
+            assert busy is .Err(.Io { .. })
+            if busy is .Err(e) {
+                assert e.message().starts_with("Address already in use (os error ")
+            }
+            // The reload socket bound before the TCP bind failed is closed, but, as in Rust
+            // (the guard is dropped on the error path), its file is removed.
+            assert !std.sys.Fs.exists("${root}/w.sock")?
+        }
+    }
+}
+
+/// Serve a fresh project in this task while port/scripts/web_conn.py runs `check` against it
+/// (`leaks`: finding 1 of the WP11 review; `backpressure`: finding 8); the script's report, or ""
+/// when it passed.
+priv fn connection_report(check: str) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.store.WebWriteLock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.store.Error, gest.testing.ToolMissing }
+{
+    let .Some(py) = gest.testing.require_tool("python3", find_python())? else {
+        return ""
+    }
+    let tmp = std.r#test.TempDir.new_in("/tmp", "gwc")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let port = free_port()?
+    let (stop_a, stop_b) = std.sys.Unix.pair()?
+    let stop_raw = std.os.into_raw(move stop_a)
+    let client_end = std.os.into_raw(move stop_b)
+    let report = provide { std.sys.Env.Fixed(sandbox_env(root)?) } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(root)?
+            gest.store.sqlite.Conn.close(move conn)
+            let (served, result) = scope {
+                let client = fork {
+                    let tries: u64 = 0
+                    while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                        nap_ms(10)
+                        tries += 1
+                    }
+                    let out = try python_script(py, "port/scripts/web_conn.py", [check.clone(), "${port}"])
+                    signal_stop(client_end)
+                    out
+                }
+                let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .None, .None, 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .Some(stop_raw))
+                (served, std.tasks.Task.join(move client))
+            }
+            close_fd(stop_raw)
+            if served is .Err(e) {
+                "serve failed: ${e.message()}"
+            } else if result is .Ok(.Ok(out)) {
+                let passed = out.status == .Code { code: 0 }
+                if passed { "" } else { "${out.stdout}${out.stderr}" }
+            } else {
+                "the client task failed"
+            }
+        }
+    }
+    report
+}
+
+// Finding 1 of the WP11 review: connections the client ended (keep-alive then close, half-close,
+// EOF inside a head or body, a bad chunked body, a reset) stayed open in CLOSE_WAIT and the loop
+// spun on them. After them no socket on the port may be left and the idle server may use almost
+// no CPU.
+@timeout(secs: 180)
+test "extra::web::server::ended_connections_are_closed_and_the_loop_idles" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = connection_report("leaks")?
+        if !report.is_empty() {
+            std.sys.Stdio.eprintln(report)
+        }
+        assert report == ""
+    }
+}
+
+priv fn pings_in(c: Conn) -> u64 {
+    let text = std.text.from_utf8_lossy(c.tx.view_of())
+    let n: u64 = 0
+    let at: u64 = 0
+    while (try text[at..].find("data: reload")) is .Ok(k) {
+        n += 1
+        at = at + k + 1
+    }
+    n
+}
+
+// Review finding 10: each reload signal is one ping on every stream, up to the broadcast
+// channel's 16 plus the lag item; over HTTP/1.0 the stream is not chunked.
+test "extra::web::server::a_burst_of_signals_pings_each_stream_once_per_signal_up_to_the_lag" {
+    provide { std.sys.Host } {
+        let conns: Vec<Conn> = [Conn { fd: -1, sse: true }, Conn { fd: -1, sse: true, chunked: false }]
+        broadcast(mut conns, 3)
+        assert pings_in(conns[0]) == 3
+        assert pings_in(conns[1]) == 3
+        assert std.text.from_utf8_lossy(conns[0].tx.view_of()).starts_with("1A\r\nevent: ping\ndata: reload\n\n\r\n")
+        assert std.text.from_utf8_lossy(conns[1].tx.view_of()).starts_with("event: ping\ndata: reload\n\n")
+        let many: Vec<Conn> = [Conn { fd: -1, sse: true }]
+        broadcast(mut many, 16)
+        assert pings_in(many[0]) == 16
+        let lagged: Vec<Conn> = [Conn { fd: -1, sse: true }]
+        broadcast(mut lagged, 20)
+        assert pings_in(lagged[0]) == 17
+        assert gest.web.sse.pings_for(16) == 16
+        assert gest.web.sse.pings_for(17) == 17
+        assert gest.web.sse.pings_for(1) == 1
+    }
+}
+
+// Review finding 8: a client that pipelines requests and never reads must not make the server
+// read (and buffer answers) without bound; hyper reads no new request while an answer is
+// unwritten.
+@timeout(secs: 120)
+test "extra::web::server::pipelined_requests_wait_for_their_answers_to_be_written" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = connection_report("backpressure")?
+        if !report.is_empty() {
+            std.sys.Stdio.eprintln(report)
+        }
+        assert report == ""
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write lane (web review round 2, findings 1 and 2)
+
+/// A web write lock that another holder keeps until the file `gate` exists: `acquire` waits for
+/// the file, `release` does nothing.
+priv layer GateLock(gate: str): gest.store.WebWriteLock needs { std.sys.Fs } {
+    fn acquire() {
+        while (try std.sys.Fs.exists(gate)) is .Ok(false) {
+            nap_ms(5)
+        }
+    }
+    fn release() {}
+}
+
+/// Connect to 127.0.0.1:`port` and send `data`; the raw descriptor, still open.
+priv fn send_open(port: u16, data: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    let sent = try std.sys.Net.send(fd, std.bytes.of_str(data).view_of())
+    let raw = std.os.into_raw(move fd)
+    if sent is .Err(e) {
+        close_fd(raw)
+        fail e
+    }
+    raw
+}
+
+/// Read the open descriptor `raw` until the server closes it or `wait_ms` passes, then close it.
+priv fn read_close(raw: i32, wait_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 65536)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind != .WouldBlock {
+                    break
+                }
+                nap_ms(2)
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// The text between the first `start` and the next `end` in `text`, or "".
+priv fn cut_between(text: str, start: str, end: str) -> str {
+    let .Ok(a) = try text.find(start) else {
+        return ""
+    }
+    let from = a + start.len()
+    let .Ok(b) = try text.find_from(end, from) else {
+        return ""
+    }
+    text[from..b].clone()
+}
+
+/// A `POST /tasks/<id>/notes` with the page's cookie and token.
+priv fn note_post(task: str, cookie: str, token: str, body: str) -> str {
+    let form = "_csrf=${token}&body=${body}"
+    "POST /tasks/${task}/notes HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncookie: gest_csrf=${cookie}\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: ${form.len()}\r\n\r\n${form}"
+}
+
+/// Finding 1's client: `held` takes the lock and waits at the gate; `left` queues behind it,
+/// then its client goes away; `after` comes once the gate is open.
+priv fn client_that_leaves(port: u16, gate: str, tid: str, cookie: str, token: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let held = send_open(port, note_post(tid, cookie, token, "held"))?
+    nap_ms(300)
+    let left = send_open(port, note_post(tid, cookie, token, "left"))?
+    nap_ms(300)
+    close_fd(left)
+    nap_ms(300)
+    std.sys.Fs.write(gate, std.bytes.of_str("open"))?
+    let a = read_close(held, 10000)
+    let c = exchange(port, note_post(tid, cookie, token, "after"), 10000)?
+    "${a.starts_with("HTTP/1.1 303 ")} ${c.starts_with("HTTP/1.1 303 ")}"
+}
+
+/// Finding 2's client: `writers` writes queue on the shut gate, 30 ms apart; then a read, which
+/// must be answered while they wait; then the gate opens. "<read answered> <writes answered>".
+priv fn client_that_reads_behind_writes(port: u16, gate: str, tid: str, cookie: str, token: str, writers: u64) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let open: Vec<i32> = []
+    for k in 0..writers {
+        open.push(send_open(port, note_post(tid, cookie, token, "w${k}"))?)
+        nap_ms(30)
+    }
+    let page = exchange(port, "GET /static/forms.js HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n", 5000)?
+    let read_ok = page.starts_with("HTTP/1.1 200 OK\r\n")
+    std.sys.Fs.write(gate, std.bytes.of_str("open"))?
+    let answered: u64 = 0
+    for raw in open {
+        if read_close(raw, 30000).starts_with("HTTP/1.1 303 ") {
+            answered += 1
+        }
+    }
+    "${read_ok} ${answered}"
+}
+
+/// Serve a project with one task under `GateLock(<root>/gate)` while a client runs against it
+/// (`writers` 0: `client_that_leaves`, else `client_that_reads_behind_writes`); the client's
+/// result, and the note bodies saved on the task, oldest first.
+priv fn with_gated_server(writers: u64) -> (str, Vec<str>)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.store.Error }
+{
+    let tmp = std.r#test.TempDir.new_in("/tmp", "gwl")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let gate = "${root}/gate"
+    let port = free_port()?
+    let (stop_a, stop_b) = std.sys.Unix.pair()?
+    let stop_raw = std.os.into_raw(move stop_a)
+    let client_end = std.os.into_raw(move stop_b)
+    let out = provide { std.sys.Env.Fixed(sandbox_env(root)?), GateLock(gate.clone()) } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(root)?
+            let made = try gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Gated" })
+            gest.store.sqlite.Conn.close(move conn)
+            let task = made?
+            let tid = task.id.to_string()
+            let (served, result) = scope {
+                let runner = fork {
+                    let tries: u64 = 0
+                    while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                        nap_ms(10)
+                        tries += 1
+                    }
+                    let page = try exchange(port, "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n", 3000)
+                    let got: Result<str, std.sys.IoError> = match page {
+                        .Ok(text) => {
+                            let cookie = cut_between(text, "set-cookie: gest_csrf=", ";")
+                            let token = cut_between(text, "<meta name=\"csrf-token\" content=\"", "\"")
+                            if writers == 0 {
+                                try client_that_leaves(port, gate, tid, cookie, token)
+                            } else {
+                                try client_that_reads_behind_writes(port, gate, tid, cookie, token, writers)
+                            }
+                        },
+                        .Err(e) => .Err(e),
+                    }
+                    signal_stop(client_end)
+                    got
+                }
+                let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .None, .None, 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .Some(stop_raw))
+                (served, std.tasks.Task.join(move runner))
+            }
+            close_fd(stop_raw)
+            let text = match result {
+                .Ok(.Ok(t)) => if served.is_ok() { t } else { "serve failed" },
+                _ => "the client failed",
+            }
+            let conn2 = store.connect()?
+            let notes = try gest.store.repo.note.for_entity(conn2, .Task, task.id)
+            gest.store.sqlite.Conn.close(move conn2)
+            let bodies: Vec<str> = []
+            let listed = notes?
+            let k = listed.len()
+            while k > 0 {
+                k -= 1
+                bodies.push(listed[k].body.clone())
+            }
+            (text, bodies)
+        }
+    }
+    out
+}
+
+// Finding 1: tokio drops a connection's service future when hyper sees the client close, and a
+// write that waits for the web write lock dies there. The port froze the connection and saved
+// the write anyway.
+@timeout(secs: 120)
+test "extra::web::server::a_write_whose_client_left_while_it_waited_for_the_lock_never_runs" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (text, bodies) = with_gated_server(0)?
+        assert text == "true true"
+        assert bodies == ["held", "after"]
+    }
+}
+
+// Finding 2: each write that waited for the lock held a pool worker, so with more waiting writes
+// than workers a read waited behind them. And the lock was not fair: tokio's mutex serves the
+// waiters in the order they came.
+@timeout(secs: 180)
+test "extra::web::server::reads_are_answered_while_writes_wait_for_the_lock_and_writes_run_in_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let writers = 2 * std.tasks.Tasks.width() + 4
+        let (text, bodies) = with_gated_server(writers)?
+        assert text == "true ${writers}"
+        let want: Vec<str> = []
+        for k in 0..writers {
+            want.push("w${k}")
+        }
+        assert bodies == want
+    }
+}

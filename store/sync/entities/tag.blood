@@ -1,0 +1,128 @@
+namespace gest.store.sync.entities.tag
+
+// Port of src/store/sync/entities/tag.rs: the tag sync adapter, which writes
+// `.gest/tag/<id>.yaml`. Tags are global (no `project_id` column) but are written into whichever
+// project's `.gest/` is currently being synced, so collaborators share the full tag vocabulary.
+
+/// The on-disk shape of a tag file (`TagFile`).
+@derive(Eq, Show)
+pub struct TagFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub label: str
+}
+
+/// `Serialize` for `TagFile`.
+pub fn TagFile.to_node(f: TagFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("label", gest.yaml_serde.str_node(f.label)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `TagFile`.
+pub fn TagFile.from_de(mut de: gest.yaml_serde.De) -> TagFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct TagFile")?
+    let r: Result<TagFile, gest.yaml_serde.Error> = try TagFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<TagFile>` on a loaded document.
+pub fn TagFile.decode(mut de: gest.yaml_serde.De) -> TagFile fails { gest.yaml_serde.Error } {
+    let f = TagFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `TagFile`.
+priv fn TagFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> TagFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "label"]
+    let seen: Vec<str> = []
+    let f = TagFile { deleted_at: .None, id: gest.store.sync.entities.zero_id(), label: "" }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "label" {
+            f.label = de.de_string()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "label")?
+    f
+}
+
+/// `yaml::read::<TagFile>`.
+pub fn read_file(path: str) -> Option<TagFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try TagFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every tag file under `.gest/tag/` into SQLite. Tombstoned files hard-delete the row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let _ = project_id
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TAG_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(dir, "yaml")? {
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for tag ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM tags WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        gest.store.sync.entities.execute(
+            conn,
+            "INSERT INTO tags (id, label) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET label = ?2",
+            [gest.store.sync.entities.text(file.id.to_string()), gest.store.sync.entities.text(file.label)],
+        )?
+    }
+}
+
+/// Export every tag to `.gest/tag/<id>.yaml`.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(conn, "SELECT id, label FROM tags ORDER BY id", [])?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let label = gest.store.text_at(row, 1)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let file = TagFile { deleted_at: .None, id: id.clone(), label }
+        let path = gest.store.sync.paths.tag_path(gest_dir, id)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive.push(id.to_string())
+    }
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TAG_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, dir, "yaml", alive)?
+}

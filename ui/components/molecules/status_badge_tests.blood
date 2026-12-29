@@ -1,0 +1,48 @@
+namespace gest.ui.components.molecules.status_badge
+
+// Port of the tests in src/ui/components/molecules/status_badge.rs.
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "gest::ui::components::molecules::status_badge::tests::it_renders_blocked_with_blocked_icon" {
+    let out = render(Component.new("blocked"))
+    assert out.contains("\u{2297}")
+    assert out.contains("blocked")
+}
+
+test "gest::ui::components::molecules::status_badge::tests::it_renders_icon_only" {
+    let out = render(Component.new("done").icon_only())
+    assert out.contains("\u{25CF}")
+    assert !out.contains("done")
+}
+
+test "gest::ui::components::molecules::status_badge::tests::it_renders_in_progress_with_space" {
+    let out = render(Component.new("in-progress"))
+    assert out.contains("in progress")
+}
+
+test "gest::ui::components::molecules::status_badge::tests::it_renders_open_status" {
+    let out = render(Component.new("open"))
+    assert out.contains("\u{25CB}")
+    assert out.contains("open")
+}
+
+// Not in the Rust suite: every status's plain bytes and label style, and an unknown status.
+test "extra::status_badge::all_statuses" {
+    assert render(Component.new("cancelled")) == "\u{2298} cancelled"
+    assert render(Component.new("done")) == "\u{25CF} done"
+    assert render(Component.new("in-progress")) == "\u{25D0} in progress"
+    assert render(Component.new("blocked")) == "\u{2297} blocked"
+    assert render(Component.new("weird")) == "\u{25CB} weird"
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let theme = gest.ui.style.global()
+        let blocked = Component.new("blocked").to_string()
+        assert blocked == "${theme.indicator_blocked().prefix()}\u{2297}\x1b[0m ${theme.indicator_blocked().prefix()}blocked\x1b[0m"
+        assert Component.new("weird").style() == theme.status_open()
+        assert Component.new("done").style() == theme.status_done()
+        assert Component.new("cancelled").style() == theme.status_cancelled()
+        assert Component.new("in-progress").style() == theme.status_in_progress()
+    }
+}

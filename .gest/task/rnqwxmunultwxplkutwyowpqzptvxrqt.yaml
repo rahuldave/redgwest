@@ -1,0 +1,8 @@
+id: rnqwxmunultwxplkutwyowpqzptvxrqt
+title: config set must reject values the whole-config check rejects
+status: done
+description: 'Round-2 fix report: 12 corpus cases (log.level 6, float port) where the port''s config set accepts a value and the oracle rejects it. Also palette warning order (2), which bad colour is reported first (1), read-only data_dir error text (1).'
+metadata: {}
+created_at: 2026-12-28T09:50:31.853657Z
+updated_at: 2026-12-29T01:15:27.393112Z
+resolved_at: 2026-12-29T01:15:27.393112Z

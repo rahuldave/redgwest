@@ -1,0 +1,307 @@
+namespace gest.cmdline
+
+// Port of the tests in src/cli.rs (`App::call`, `AppContext`, `App::try_parse_from` and the
+// exit-code table). The `App::call` tests run under every service `main` provides, with a fixed
+// sandbox environment whose proxies point at a closed local port, so `gest version`'s update
+// check fails at once and never reaches the network.
+
+/// A sandbox environment under `root`, with the proxies set.
+priv fn sandbox_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    gest.testing.env(root)?
+        .set("HTTPS_PROXY", "http://127.0.0.1:9")?
+        .set("HTTP_PROXY", "http://127.0.0.1:9")?
+        .set("ALL_PROXY", "http://127.0.0.1:9")?
+}
+
+priv fn context_with(move store: gest.store.Db, no_pager: bool) -> gest.AppContext {
+    gest.AppContext { gest_dir: .None, no_pager, project_id: .None, settings: gest.config.Settings.default(), store }
+}
+
+/// `app.call(&context).await.is_ok()`: neither an error nor a panic.
+priv fn call_ok(app: App, context: gest.AppContext) -> bool needs { Services } {
+    let r: Result<Option<Error>, gest.io.Panic> = try dispatch_or_call(app, context)
+    r is .Ok(.None)
+}
+
+/// The error `call` fails with, as its exit code and message; `""` when it succeeds or panics.
+priv fn call_error(app: App, context: gest.AppContext) -> str needs { Services } {
+    let r: Result<Option<Error>, gest.io.Panic> = try dispatch_or_call(app, context)
+    match r {
+        .Ok(.Some(e)) => "${e.exit_code_u8()} ${e.message()}",
+        _ => "",
+    }
+}
+
+priv fn dispatch_or_call(app: App, context: gest.AppContext) -> Option<Error> needs { Services } fails { gest.io.Panic } {
+    try {
+        call(app, context)?
+        .None
+    } catch {
+        Error.Argument { msg } => .Some(Error.Argument { msg }),
+        Error.Editor { msg } => .Some(Error.Editor { msg }),
+        Error.Store { err } => .Some(Error.Store { err }),
+        Error.UninitializedProject => .Some(Error.UninitializedProject),
+        Error.Io { msg } => .Some(Error.Io { msg }),
+        Error.Config { err } => .Some(Error.Config { err }),
+        Error.InvalidState { msg } => .Some(Error.InvalidState { msg }),
+        Error.MetaKeyNotFound { key } => .Some(Error.MetaKeyNotFound { key }),
+        Error.NoTasksAvailable => .Some(Error.NoTasksAvailable),
+        Error.NotFound { msg } => .Some(Error.NotFound { msg }),
+        Error.Serialize { msg } => .Some(Error.Serialize { msg }),
+        Error.TomlSerialize { msg } => .Some(Error.TomlSerialize { msg }),
+        _ => ?,
+    }
+}
+
+test "gest::cli::tests::app_call::it_dispatches_to_subcommand" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let app = App.try_parse_from(["gest", "version"])?
+            assert app.command_path() == "version"
+            let store = gest.store.open_temp(tmp.path())?
+            assert call_ok(app, context_with(store, false))
+        }
+    }
+}
+
+test "gest::cli::tests::app_call::it_dispatches_version_flag" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let app = App { command: .None, no_color: false, no_pager: false, print_version: true, verbosity_level: 0 }
+            let store = gest.store.open_temp(tmp.path())?
+            assert call_ok(app, context_with(store, false))
+        }
+    }
+}
+
+test "gest::cli::tests::app_call::it_prints_long_help_when_no_command" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let app = App { command: .None, no_color: false, no_pager: false, print_version: false, verbosity_level: 0 }
+            let store = gest.store.open_temp(tmp.path())?
+            assert call_ok(app, context_with(store, false))
+        }
+    }
+}
+
+test "gest::cli::tests::app_context_no_pager::it_defaults_no_pager_accessor_to_false" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let context = context_with(gest.store.open_temp(tmp.path())?, false)
+        assert !context.no_pager
+        // The field's default, too.
+        let d = gest.AppContext { settings: gest.config.Settings.default(), store: context.store.clone() }
+        assert !d.no_pager
+    }
+}
+
+test "gest::cli::tests::app_context_no_pager::it_exposes_no_pager_accessor" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let context = context_with(gest.store.open_temp(tmp.path())?, true)
+        assert context.no_pager
+    }
+}
+
+test "gest::cli::tests::app_parse::it_defaults_no_pager_to_false" {
+    let app = App.try_parse_from(["gest", "version"])?
+    assert !app.no_pager
+}
+
+test "gest::cli::tests::app_parse::it_parses_no_pager_flag" {
+    let app = App.try_parse_from(["gest", "--no-pager", "version"])?
+    assert app.no_pager
+}
+
+test "gest::cli::tests::app_parse::it_parses_no_pager_flag_after_subcommand" {
+    let app = App.try_parse_from(["gest", "version", "--no-pager"])?
+    assert app.no_pager
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_argument_to_64" {
+    assert Error.Argument { msg: "bad flag" }.exit_code_u8() == 64
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_config_to_78" {
+    assert Error.Config { err: .XDGDirNotFound { what: "config" } }.exit_code_u8() == 78
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_editor_to_70" {
+    assert Error.Editor { msg: "editor failed" }.exit_code_u8() == 70
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_invalid_state_to_69" {
+    assert Error.InvalidState { msg: "iteration is not active" }.exit_code_u8() == 69
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_io_to_74" {
+    // `std::io::Error::other("boom")`.
+    assert Error.Io { msg: "boom" }.exit_code_u8() == 74
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_meta_key_not_found_to_66" {
+    assert Error.MetaKeyNotFound { key: "foo.bar" }.exit_code_u8() == 66
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_no_tasks_available_to_75" {
+    assert Error.NoTasksAvailable.exit_code_u8() == 75
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_not_found_to_66" {
+    assert Error.NotFound { msg: "project not found" }.exit_code_u8() == 66
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_serialize_to_65" {
+    let r = try gest.serde_json.from_str("{not json")
+    let .Err(json_err) = r else {
+        assert false
+        return
+    }
+    assert Error.from_json(json_err).exit_code_u8() == 65
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_io_to_74" {
+    // `std::io::Error::other("db gone")`.
+    let store_err = gest.store.Error.Io { kind: .Other { code: 0 }, msg: "db gone" }
+    assert Error.Store { err: store_err }.exit_code_u8() == 74
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_invalid_value_to_74" {
+    assert Error.Store { err: .InvalidValue { msg: "bad row" } }.exit_code_u8() == 74
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_invalid_prefix_to_64" {
+    assert Error.Store { err: .InvalidPrefix { msg: "xx" } }.exit_code_u8() == 64
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_not_found_to_66" {
+    assert Error.Store { err: .NotFound { what: "task abc" } }.exit_code_u8() == 66
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_ambiguous_to_66" {
+    assert Error.Store { err: .Ambiguous { prefix: "abc", count: 3 } }.exit_code_u8() == 66
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_nothing_to_undo_to_69" {
+    assert Error.Store { err: .NothingToUndo }.exit_code_u8() == 69
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_serialization_to_65" {
+    let r = try gest.serde_json.from_str("{not json")
+    let .Err(json_err) = r else {
+        assert false
+        return
+    }
+    assert Error.Store { err: .Serialization { msg: json_err.message() } }.exit_code_u8() == 65
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_store_config_to_78" {
+    assert Error.Store { err: .Config { err: .XDGDirNotFound { what: "config" } } }.exit_code_u8() == 78
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_toml_serialize_to_65" {
+    // Rust forces a `toml::ser::Error` with `toml::to_string(&42_i32)`; its text is this.
+    assert Error.TomlSerialize { msg: "unsupported i32 type" }.exit_code_u8() == 65
+}
+
+test "gest::cli::tests::error_exit_code::it_maps_uninitialized_project_to_78" {
+    assert Error.UninitializedProject.exit_code_u8() == 78
+}
+
+// ---- Beyond the Rust suite.
+
+test "extra::cli::error_messages_match_thiserror" {
+    assert Error.MetaKeyNotFound { key: "a.b" }.message() == "metadata key not found: a.b"
+    assert Error.NoTasksAvailable.message() == "no available tasks"
+    assert Error.UninitializedProject.message() == "not a gest project (run `gest init` to initialize)"
+    assert Error.Store { err: .Ambiguous { prefix: "ab", count: 2 } }.message() == "ambiguous id prefix 'ab': matches 2 entities"
+    assert Error.Store { err: .Yaml { msg: "y" } }.exit_code_u8() == 65
+    assert Error.Store { err: .Database { code: 1, message: "m" } }.exit_code_u8() == 74
+    assert Error.Config { err: .RemoteDatabaseUnsupported }.exit_code() == 78
+}
+
+test "extra::cli::requires_project_by_command" {
+    let cases: Vec<(Vec<str>, bool)> = [
+        (["task", "list"], true), (["artifact", "list"], true), (["iteration", "list"], true),
+        (["search", "x"], true), (["serve"], true), (["tag"], false), (["tag", "list"], false),
+        (["tag", "add", "abc", "x"], true), (["tag", "remove", "abc", "x"], true),
+        (["version"], false), (["project"], false), (["config", "show"], false), (["init"], false),
+        (["undo"], false), (["purge"], false), (["generate", "man-pages"], false), (["migrate", "--from", "v0.4"], false),
+    ]
+    for (argv, want) in cases {
+        let .Run { m } = parse(argv) else {
+            assert false
+            return
+        }
+        assert requires_project(m) == want
+    }
+}
+
+test "extra::cli::group_entry_logs_outermost_first" {
+    assert group_entry_logs(["task", "note", "add"]) == ["task: entry", "task note: entry"]
+    assert group_entry_logs(["task", "cancel"]) == ["task: entry"]
+    assert group_entry_logs(["iteration", "meta", "get"]) == ["iteration: entry", "iteration meta: entry"]
+    assert group_entry_logs(["iteration", "note"]) == ["iteration: entry"]
+    assert group_entry_logs(["version"]).is_empty()
+    assert group_entry_logs(["init"]).is_empty()
+    assert group_entry_logs(["tag"]) == ["tag: entry"]
+    assert group_entry_logs(["generate", "completions"]) == ["generate: entry"]
+}
+
+test "extra::cli::a_project_command_outside_a_project_fails_before_dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let store = gest.store.open_temp(tmp.path())?
+            let ctx = context_with(store, false)
+            assert call_error(App.try_parse_from(["gest", "task", "cancel", "abc"])?, ctx) == "78 not a gest project (run `gest init` to initialize)"
+            assert call_error(App.try_parse_from(["gest", "tag", "add", "abc", "x"])?, ctx) == "78 not a gest project (run `gest init` to initialize)"
+            // `config show` (WP10) needs no project.
+            assert call_error(App.try_parse_from(["gest", "config", "show"])?, ctx) == ""
+            assert call_error(App.try_parse_from(["gest", "version"])?, ctx) == ""
+        }
+    }
+}
+
+test "extra::cli::every_command_path_has_a_dispatch_arm" {
+    // Each leaf the parser accepts reaches `dispatch`, which either runs it or names it as not
+    // ported: the error text names the exact path, so no arm falls through to another command.
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let store = gest.store.open_temp(tmp.path())?
+            let ctx = context_with(store, false)
+            // WP10's paths are ported now: none may answer "not ported". (Only paths that write
+            // nothing here: init, migrate, generate man-pages and self-update would write into the
+            // current directory or reach for the network.)
+            let lines: Vec<Vec<str>> = [["project"], ["project", "list"], ["config", "get", "k"], ["purge"]]
+            for argv in lines {
+                let .Run { m } = parse(argv) else {
+                    assert false
+                    return
+                }
+                let path = m.command()
+                let argv_full: Vec<str> = ["gest"]
+                for a in argv {
+                    argv_full.push(a.clone())
+                }
+                assert call_error(App.try_parse_from(argv_full)?, ctx) != "70 `gest ${path}` is not ported yet"
+            }
+        }
+    }
+}

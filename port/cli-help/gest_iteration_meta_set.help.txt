@@ -1,0 +1,18 @@
+Set a metadata value at a dot-delimited path
+
+Usage: gest iteration meta set [OPTIONS] <ID> <PATH> <VALUE>
+
+Arguments:
+  <ID>     The iteration ID or prefix
+  <PATH>   The dot-delimited metadata path
+  <VALUE>  The metadata value (auto-detected scalar unless --as-json is set)
+
+Options:
+      --as-json     Parse the value as a JSON literal instead of auto-detecting
+  -j, --json        Emit output as JSON
+  -q, --quiet       Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw         Emit script-friendly plain output (no themed styling)
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

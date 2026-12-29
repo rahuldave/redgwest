@@ -1,0 +1,113 @@
+namespace gest.cmdline.dump
+
+// The parse dumps that port/scripts/cli_fuzz.py and the reviewers' fuzzers compare with the
+// instrumented oracle. Only the fuzzers' own binary calls `run`: `cli_fuzz.py build-port-dump`
+// builds it from a copy of the tree whose main.blood calls `gest.cmdline.dump.run()`. The gest
+// binary never dumps.
+
+/// The dump binary's whole run: parse the process's command line; on a parse print the two dump
+/// lines and exit 0, else print what gest prints (help, usage errors) with its exit status.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let outcome = gest.cmdline.parse_process()
+    let .Run { m } = outcome else {
+        return gest.cmdline.finish(outcome)
+    }
+    std.sys.Stdio.write_out("${m.dump()}\n${typed(gest.cmdline.tree(), m)}\n") ?? ()
+    0
+}
+
+/// The typed values each command on the path receives, one list per level: every argument the
+/// command declares (not the globals a parent copied in, not the help flag), in declaration
+/// order, with its typed values in hex (`Level.many`, or `Level.path` bytes for a `PathBuf`).
+/// An absent `Option` is `[]`; a flag or count has its default. cli_fuzz.py compares it with the
+/// `Debug` text of the Rust derive struct the oracle builds.
+pub fn typed(root: gest.cmdline.spec.Cmd, m: gest.cmdline.matches.Matches) -> str {
+    let levels: Vec<str> = []
+    let cur = root.clone()
+    for i in 0..m.levels.len() {
+        if i > 0 {
+            let .Some(k) = cur.find_sub(m.levels[i].name) else {
+                break
+            }
+            let next = cur.subs[k].clone()
+            cur = next
+        }
+        let parts: Vec<str> = []
+        for a in cur.args {
+            if a.action_or_set().is_builtin() || (i > 0 && a.global) {
+                continue
+            }
+            let vals: Vec<str> = []
+            let is_path = if a.kind is .Some(k) { k is .PathBuf } else { false }
+            if m.levels[i].get(a.id) is .Some(got) {
+                if is_path {
+                    for g in got.bytes {
+                        for b in g {
+                            vals.push("\"${hex(b)}\"")
+                        }
+                    }
+                } else {
+                    for v in gest.cmdline.matches.flatten(got.vals) {
+                        vals.push("\"${hex(std.bytes.of_str(v))}\"")
+                    }
+                }
+            }
+            parts.push("[${gest.cmdline.matches.json_str(a.id)},[${std.text.join(vals, ",")}]]")
+        }
+        levels.push("[${std.text.join(parts, ",")}]")
+    }
+    "[${std.text.join(levels, ",")}]"
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b {
+        let hi = (x / 16).to_u64()
+        let lo = (x % 16).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+/// `typed` in the corpus's form (tests/integration/cli_corpus.txt `P` lines): per level, each
+/// argument as `id=hex.hex`, sorted by id and joined by `;`; the levels joined by `|`.
+pub fn typed_canonical(root: gest.cmdline.spec.Cmd, m: gest.cmdline.matches.Matches) -> str {
+    let levels: Vec<str> = []
+    let cur = root.clone()
+    for i in 0..m.levels.len() {
+        if i > 0 {
+            let .Some(k) = cur.find_sub(m.levels[i].name) else {
+                break
+            }
+            let next = cur.subs[k].clone()
+            cur = next
+        }
+        let parts: Vec<str> = []
+        for a in cur.args {
+            if a.action_or_set().is_builtin() || (i > 0 && a.global) {
+                continue
+            }
+            let vals: Vec<str> = []
+            let is_path = if a.kind is .Some(k) { k is .PathBuf } else { false }
+            if m.levels[i].get(a.id) is .Some(got) {
+                if is_path {
+                    for g in got.bytes {
+                        for b in g {
+                            vals.push(hex(b))
+                        }
+                    }
+                } else {
+                    for v in gest.cmdline.matches.flatten(got.vals) {
+                        vals.push(hex(std.bytes.of_str(v)))
+                    }
+                }
+            }
+            parts.push("${a.id}=${std.text.join(vals, ".")}")
+        }
+        parts.sort()
+        levels.push(std.text.join(parts, ";"))
+    }
+    std.text.join(levels, "|")
+}

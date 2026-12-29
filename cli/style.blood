@@ -1,0 +1,240 @@
+namespace gest.cmdline.style
+
+// clap 4.6.7's default `Styles` (builder/styling.rs) as the SGR text anstyle 1.0.14 renders, the
+// "did you mean" search (parser/features/suggestions.rs with strsim 0.11.1 `jaro`), and
+// `util::Escape`. clap builds every message styled; gest.cmdline.strip removes the styles when
+// the stream gets no colors.
+
+/// `error:`: bold red.
+pub const ERROR: str = "\x1b[1m\x1b[31m"
+/// `Usage:` and help headers: bold underlined.
+pub const HEADER: str = "\x1b[1m\x1b[4m"
+/// Flags and command names: bold.
+pub const LITERAL: str = "\x1b[1m"
+/// A suggestion: green.
+pub const VALID: str = "\x1b[32m"
+/// The offending text: yellow.
+pub const INVALID: str = "\x1b[33m"
+/// anstyle's reset.
+pub const RESET: str = "\x1b[0m"
+
+/// `s` in bold (clap's `literal`).
+pub fn lit(s: str) -> str {
+    "${LITERAL}${s}${RESET}"
+}
+
+/// `s` in green (clap's `valid`).
+pub fn valid(s: str) -> str {
+    "${VALID}${s}${RESET}"
+}
+
+/// `s` in yellow (clap's `invalid`).
+pub fn invalid(s: str) -> str {
+    "${INVALID}${s}${RESET}"
+}
+
+/// The code points of `s`.
+pub fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        out.push(c)
+        i += d.len
+    }
+    out
+}
+
+/// strsim 0.11.1 `jaro` over code points.
+pub fn jaro(a: str, b: str) -> f64 {
+    let ac = chars_of(a)
+    let bc = chars_of(b)
+    let a_len = ac.len()
+    let b_len = bc.len()
+    if a_len == 0 && b_len == 0 {
+        return 1.0
+    }
+    if a_len == 0 || b_len == 0 {
+        return 0.0
+    }
+    let longest = if a_len > b_len { a_len } else { b_len }
+    let search_range = longest / 2
+    search_range = if search_range > 0 { search_range - 1 } else { 0 }
+    let a_flags: Vec<bool> = []
+    for _i in 0..a_len {
+        a_flags.push(false)
+    }
+    let b_flags: Vec<bool> = []
+    for _j in 0..b_len {
+        b_flags.push(false)
+    }
+    let matches: u64 = 0
+    for i in 0..a_len {
+        let min_bound = if i > search_range { i - search_range } else { 0 }
+        let max_bound = if i + search_range + 1 < b_len { i + search_range + 1 } else { b_len }
+        for j in 0..max_bound {
+            if min_bound <= j && ac[i] == bc[j] && !b_flags[j] {
+                a_flags[i] = true
+                b_flags[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+    let transpositions: u64 = 0
+    if matches != 0 {
+        let k: u64 = 0
+        for i in 0..a_len {
+            if a_flags[i] {
+                while k < b_len && !b_flags[k] {
+                    k += 1
+                }
+                if k < b_len {
+                    if ac[i] != bc[k] {
+                        transpositions += 1
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+    transpositions = transpositions / 2
+    if matches == 0 {
+        return 0.0
+    }
+    let m = matches.to_f64()
+    ((m / a_len.to_f64()) + (m / b_len.to_f64()) + ((matches - transpositions).to_f64() / m)) / 3.0
+}
+
+/// clap `did_you_mean`: the candidates with Jaro similarity above 0.7, least similar first (ties
+/// in input order), so the best is last.
+pub fn did_you_mean(v: str, possible: Vec<str>) -> Vec<str> {
+    let scores: Vec<f64> = []
+    let names: Vec<str> = []
+    for pv in possible {
+        let confidence = jaro(v, pv)
+        if confidence > 0.7 {
+            // `binary_search_by` with a comparator that never answers Equal: the first position
+            // whose score is above `confidence`.
+            let pos: u64 = 0
+            while pos < scores.len() && !(scores[pos] > confidence) {
+                pos += 1
+            }
+            let new_scores: Vec<f64> = []
+            let new_names: Vec<str> = []
+            for k in 0..scores.len() {
+                if k == pos {
+                    new_scores.push(confidence)
+                    new_names.push(pv.clone())
+                }
+                new_scores.push(scores[k])
+                new_names.push(names[k].clone())
+            }
+            if pos == scores.len() {
+                new_scores.push(confidence)
+                new_names.push(pv.clone())
+            }
+            scores = new_scores
+            names = new_names
+        }
+    }
+    names
+}
+
+/// clap `util::Escape`: Rust's `{:?}` of `s` when it is empty or has whitespace, else `s`.
+pub fn escape(s: str) -> str {
+    if !s.is_empty() && !has_whitespace(s) {
+        return s.clone()
+    }
+    debug_str(s)
+}
+
+/// Rust's `char::is_whitespace`.
+pub fn is_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for c in chars_of(s) {
+        if is_whitespace(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Rust's `<str as Debug>::fmt` for the characters gest's values can hold: quotes, backslash
+/// escapes for `"`, `\`, tab, newline, carriage return, and `\u{..}` for other control
+/// characters.
+pub fn debug_str(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        if c == 0x22 {
+            out.push("\\\"")
+        } else if c == 0x5c {
+            out.push("\\\\")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c < 32 || c == 0x7f || (c >= 0x80 && c < 0xa0) {
+            out.push("\\u{${hex_lower(c)}}")
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_lower(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = c.to_u64()
+    let started = false
+    let shift: u64 = 28
+    loop {
+        let d = (v >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            started = true
+            out.push(digits[d..d + 1])
+        }
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}
+
+/// Rust's `str::trim`: Unicode whitespace at both ends removed.
+pub fn trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !is_whitespace(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end = s.len()
+    while end > start {
+        let b = end - 1
+        let p = s.floor_char_boundary(b)
+        let d = std.text.decode_char(s, p)
+        if !is_whitespace(d.c) {
+            break
+        }
+        end = p
+    }
+    s[start..end].clone()
+}

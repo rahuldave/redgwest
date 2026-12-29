@@ -1,0 +1,463 @@
+file	line	test	sql
+src/cli/commands/artifact/create.rs	174	0	COMMIT
+src/cli/commands/artifact/create.rs	178	0	ROLLBACK
+src/cli/commands/migrate/v0_4.rs	1070	1	SELECT count(*), count(CASE WHEN target_id IN (SELECT id FROM tasks UNION SELECT id FROM artifacts UNION SELECT id FROM iterations) THEN 1 END) FROM relationships
+src/cli/commands/migrate/v0_4.rs	1091	1	SELECT source_type, rel_type, target_type FROM relationships
+src/cli/commands/task/create.rs	225	0	COMMIT
+src/cli/commands/task/create.rs	229	0	ROLLBACK
+src/cli/commands/task/delete.rs	122	0	SELECT iteration_id FROM iteration_tasks WHERE task_id = ?1 ORDER BY iteration_id
+src/store/migration/m00001_create_projects.rs	8	0	CREATE TABLE projects ( id TEXT PRIMARY KEY NOT NULL, root TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) );
+src/store/migration/m00002_create_project_workspaces.rs	8	0	CREATE TABLE project_workspaces ( id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), UNIQUE(path, project_id) ); CREATE INDEX idx_project_workspaces_path ON project_workspaces(path);
+src/store/migration/m00003_create_authors.rs	8	0	CREATE TABLE authors ( id TEXT PRIMARY KEY, author_type TEXT NOT NULL DEFAULT 'human', name TEXT NOT NULL, email TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE UNIQUE INDEX idx_authors_name_email ON authors (name, email);
+src/store/migration/m00004_create_tasks.rs	8	0	CREATE TABLE tasks ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, priority INTEGER, status TEXT NOT NULL DEFAULT 'open', description TEXT NOT NULL DEFAULT '', assigned_to TEXT REFERENCES authors(id), metadata TEXT NOT NULL DEFAULT '{}', resolved_at TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_tasks_project_id ON tasks (project_id); CREATE INDEX idx_tasks_status ON tasks (project_id, status);
+src/store/migration/m00005_create_artifacts.rs	8	0	CREATE TABLE artifacts ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', archived_at TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_artifacts_project_id ON artifacts (project_id);
+src/store/migration/m00006_create_iterations.rs	8	0	CREATE TABLE iterations ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', description TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', completed_at TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_iterations_project_id ON iterations (project_id); CREATE INDEX idx_iterations_status ON iterations (project_id, status);
+src/store/migration/m00007_create_tags.rs	8	0	CREATE TABLE tags ( id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) );
+src/store/migration/m00008_create_entity_tags.rs	8	0	CREATE TABLE entity_tags ( entity_id TEXT NOT NULL, entity_type TEXT NOT NULL, tag_id TEXT NOT NULL REFERENCES tags(id), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (entity_type, entity_id, tag_id) ); CREATE INDEX idx_entity_tags_tag_id ON entity_tags (tag_id);
+src/store/migration/m00009_create_notes.rs	8	0	CREATE TABLE notes ( id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, entity_type TEXT NOT NULL, author_id TEXT REFERENCES authors(id), body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_notes_entity ON notes (entity_type, entity_id);
+src/store/migration/m00010_create_relationships.rs	8	0	CREATE TABLE relationships ( id TEXT PRIMARY KEY, rel_type TEXT NOT NULL, source_id TEXT NOT NULL, source_type TEXT NOT NULL, target_id TEXT NOT NULL, target_type TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_relationships_source ON relationships (source_type, source_id); CREATE INDEX idx_relationships_target ON relationships (target_type, target_id); CREATE UNIQUE INDEX idx_relationships_unique ON relationships (rel_type, source_type, source_id, target_type, target_id);
+src/store/migration/m00011_create_iteration_tasks.rs	8	0	CREATE TABLE iteration_tasks ( iteration_id TEXT NOT NULL REFERENCES iterations(id), task_id TEXT NOT NULL REFERENCES tasks(id), phase INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (iteration_id, task_id) ); CREATE INDEX idx_iteration_tasks_task_id ON iteration_tasks (task_id);
+src/store/migration/m00012_create_transactions.rs	8	0	CREATE TABLE transactions ( id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), author_id TEXT REFERENCES authors(id), command TEXT NOT NULL, undone_at TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_transactions_project_id ON transactions (project_id);
+src/store/migration/m00013_create_transaction_events.rs	8	0	CREATE TABLE transaction_events ( id TEXT PRIMARY KEY, transaction_id TEXT NOT NULL REFERENCES transactions(id), before_data TEXT, event_type TEXT NOT NULL, row_id TEXT NOT NULL, table_name TEXT NOT NULL, semantic_type TEXT, old_value TEXT, new_value TEXT, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); CREATE INDEX idx_transaction_events_transaction_id ON transaction_events (transaction_id);
+src/store/migration/m00014_create_sync_digests.rs	8	0	CREATE TABLE sync_digests ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, relative_path TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), synced_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (project_id, relative_path) );
+src/store/migration/m00015_add_projects_archived_at.rs	8	0	ALTER TABLE projects ADD COLUMN archived_at TEXT;
+src/store/migration.rs	69	0	CREATE TABLE IF NOT EXISTS _migrations ( version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) )
+src/store/migration.rs	80	0	SELECT 1 FROM _migrations WHERE version = ?1
+src/store/migration.rs	94	0	INSERT INTO _migrations (version, name) VALUES (?1, ?2)
+src/store/migration.rs	117	1	SELECT version FROM _migrations ORDER BY version
+src/store/migration.rs	133	1	SELECT count(*) FROM _migrations
+src/store/repo/artifact.rs	51	0	id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'artifact' AND t.label = ?{idx})
+src/store/repo/artifact.rs	59	0	SELECT {SELECT_COLUMNS} FROM artifacts WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/artifact.rs	86	0	UPDATE artifacts SET archived_at = ?1, updated_at = ?2 WHERE id = ?3
+src/store/repo/artifact.rs	126	0	INSERT INTO artifacts ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+src/store/repo/artifact.rs	161	0	SELECT {SELECT_COLUMNS} FROM artifacts WHERE id = ?1
+src/store/repo/artifact.rs	218	0	SELECT id, archived_at IS NULL FROM artifacts WHERE project_id = ?1 AND id LIKE ?2
+src/store/repo/artifact.rs	264	0	SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NULL
+src/store/repo/artifact.rs	268	0	SELECT id FROM artifacts WHERE project_id = ?1
+src/store/repo/artifact.rs	287	1	SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NULL
+src/store/repo/artifact.rs	300	1	SELECT id FROM artifacts WHERE project_id = ?1
+src/store/repo/artifact.rs	365	0	UPDATE artifacts SET {set_clause} WHERE id = ?{idx}
+src/store/repo/artifact.rs	567	1	SELECT semantic_type FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/author.rs	21	1	SELECT {SELECT_COLUMNS} FROM authors ORDER BY name
+src/store/repo/author.rs	50	0	INSERT INTO authors ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+src/store/repo/author.rs	82	0	SELECT {SELECT_COLUMNS} FROM authors WHERE id = ?1
+src/store/repo/author.rs	109	0	SELECT {SELECT_COLUMNS} FROM authors WHERE name = ?1 AND email = ?2
+src/store/repo/author.rs	116	0	SELECT {SELECT_COLUMNS} FROM authors WHERE name = ?1 AND email IS NULL
+src/store/repo/entity/delete.rs	138	0	DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3
+src/store/repo/entity/delete.rs	150	0	DELETE FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/entity/delete.rs	158	0	DELETE FROM notes WHERE id = ?1
+src/store/repo/entity/delete.rs	164	0	DELETE FROM relationships WHERE id = ?1
+src/store/repo/entity/delete.rs	453	0	SELECT entity_id, entity_type, tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2
+src/store/repo/entity/delete.rs	487	0	SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE iteration_id = ?1
+src/store/repo/entity/delete.rs	509	0	SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE task_id = ?1
+src/store/repo/entity/delete.rs	532	0	SELECT id, entity_id, entity_type, author_id, body, created_at, updated_at FROM notes WHERE entity_type = ?1 AND entity_id = ?2
+src/store/repo/entity/delete.rs	572	0	SELECT {select_columns} FROM {table} WHERE id = ?1
+src/store/repo/entity/delete.rs	606	0	SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2)
+src/store/repo/entity/delete.rs	737	0	DELETE FROM artifacts WHERE id = ?1
+src/store/repo/entity/delete.rs	738	0	DELETE FROM iterations WHERE id = ?1
+src/store/repo/entity/delete.rs	739	0	DELETE FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	782	0	SELECT entity_id, entity_type, tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id IN ({holders})
+src/store/repo/entity/delete.rs	824	0	SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE iteration_id IN ({holders})
+src/store/repo/entity/delete.rs	853	0	SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE task_id IN ({holders})
+src/store/repo/entity/delete.rs	884	0	SELECT id, entity_id, entity_type, author_id, body, created_at, updated_at FROM notes WHERE entity_type = ?1 AND entity_id IN ({holders})
+src/store/repo/entity/delete.rs	941	0	SELECT {select_columns} FROM {table} WHERE id IN ({holders})
+src/store/repo/entity/delete.rs	997	0	SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = ?1 AND source_id IN ({source_holders})) OR (target_type = ?1 AND target_id IN ({target_holders}))
+src/store/repo/entity/delete.rs	1050	0	DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id IN ({holders})
+src/store/repo/entity/delete.rs	1072	0	DELETE FROM iteration_tasks WHERE iteration_id IN ({holders})
+src/store/repo/entity/delete.rs	1090	0	DELETE FROM iteration_tasks WHERE task_id IN ({holders})
+src/store/repo/entity/delete.rs	1118	0	DELETE FROM notes WHERE entity_type = ?1 AND entity_id IN ({holders})
+src/store/repo/entity/delete.rs	1146	0	DELETE FROM {table} WHERE id IN ({holders})
+src/store/repo/entity/delete.rs	1176	0	DELETE FROM relationships WHERE (source_type = ?1 AND source_id IN ({source_holders})) OR (target_type = ?1 AND target_id IN ({target_holders}))
+src/store/repo/entity/delete.rs	1217	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/entity/delete.rs	1427	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	1436	1	SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1445	1	SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1454	1	SELECT COUNT(*) FROM relationships WHERE source_id = ?1 OR target_id = ?1
+src/store/repo/entity/delete.rs	1463	1	SELECT COUNT(*) FROM iteration_tasks WHERE task_id = ?1
+src/store/repo/entity/delete.rs	1534	1	SELECT COUNT(*) FROM artifacts WHERE id = ?1
+src/store/repo/entity/delete.rs	1592	1	SELECT COUNT(*) FROM iterations WHERE id = ?1
+src/store/repo/entity/delete.rs	1601	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1
+src/store/repo/entity/delete.rs	1611	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	1635	1	UPDATE tasks SET metadata = '{"a":1}' WHERE id = ?1
+src/store/repo/entity/delete.rs	1648	1	SELECT metadata FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	1708	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	1717	1	SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1726	1	SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1735	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/entity/delete.rs	1865	1	SELECT COUNT(*) FROM tasks WHERE id IN (?1, ?2)
+src/store/repo/entity/delete.rs	1874	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/entity/delete.rs	1884	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1
+src/store/repo/entity/delete.rs	1955	1	SELECT COUNT(*) FROM tasks WHERE id IN (?1, ?2)
+src/store/repo/entity/delete.rs	1964	1	SELECT COUNT(*) FROM notes WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1973	1	SELECT COUNT(*) FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1
+src/store/repo/entity/delete.rs	1982	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/iteration.rs	135	0	INSERT OR IGNORE INTO iteration_tasks (iteration_id, task_id, phase, created_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/iteration.rs	177	0	id IN (SELECT it.iteration_id FROM iteration_tasks it INNER JOIN tasks t ON t.id = it.task_id WHERE t.status = 'open')
+src/store/repo/iteration.rs	186	0	id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'iteration' AND t.label = ?{idx})
+src/store/repo/iteration.rs	195	0	SELECT {SELECT_COLUMNS} FROM iterations WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/iteration.rs	231	0	INSERT INTO iterations ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
+src/store/repo/iteration.rs	267	0	SELECT {SELECT_COLUMNS} FROM iterations WHERE id = ?1
+src/store/repo/iteration.rs	309	0	SELECT MAX(phase) FROM iteration_tasks WHERE iteration_id = ?1
+src/store/repo/iteration.rs	345	0	SELECT iteration_id, MAX(phase) FROM iteration_tasks WHERE iteration_id IN ({placeholders}) GROUP BY iteration_id
+src/store/repo/iteration.rs	385	0	SELECT it.iteration_id, t.status, COUNT(*) FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id IN ({placeholders}) GROUP BY it.iteration_id, t.status
+src/store/repo/iteration.rs	440	0	SELECT id, status NOT IN ('completed', 'cancelled') FROM iterations WHERE project_id = ?1 AND id LIKE ?2
+src/store/repo/iteration.rs	490	0	SELECT id FROM iterations WHERE project_id = ?1 AND status NOT IN ('completed', 'cancelled')
+src/store/repo/iteration.rs	494	0	SELECT id FROM iterations WHERE project_id = ?1
+src/store/repo/iteration.rs	536	0	SELECT phase, created_at FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/iteration.rs	570	0	DELETE FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/iteration.rs	591	0	SELECT t.status, COUNT(*) FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id = ?1 GROUP BY t.status
+src/store/repo/iteration.rs	638	0	SELECT t.id, t.title, t.status, t.priority, it.phase FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id = ?1 ORDER BY it.phase, t.title
+src/store/repo/iteration.rs	697	1	SELECT id FROM iterations WHERE project_id = ?1 AND status NOT IN ('completed', 'cancelled')
+src/store/repo/iteration.rs	709	1	SELECT id FROM iterations WHERE project_id = ?1
+src/store/repo/iteration.rs	729	0	SELECT r.source_id, r.target_id, r.rel_type FROM relationships r WHERE r.source_type = 'task' AND r.target_type = 'task' AND r.rel_type IN ('blocks', 'blocked-by') AND (r.source_id IN (SELECT task_id FROM iteration_tasks WHERE iteration_id = ?1) OR r.target_id IN (SELECT task_id FROM iteration_tasks WHERE iteration_id = ?1))
+src/store/repo/iteration.rs	833	0	UPDATE iterations SET {set_clause} WHERE id = ?{idx}
+src/store/repo/iteration.rs	860	0	SELECT phase FROM iteration_tasks WHERE task_id = ?1
+src/store/repo/iteration.rs	891	0	UPDATE iteration_tasks SET phase = ?1 WHERE task_id = ?2
+src/store/repo/iteration.rs	923	0	SELECT iteration_id, phase FROM iteration_tasks WHERE task_id = ?1
+src/store/repo/iteration.rs	968	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/iteration.rs	1002	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/iteration.rs	1038	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, 'in-progress')
+src/store/repo/iteration.rs	1083	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, 'open')
+src/store/repo/iteration.rs	1242	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/iteration.rs	1266	1	SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/iteration.rs	1373	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/iteration.rs	1526	1	INSERT INTO tasks (id, project_id, title, priority) VALUES (?1, ?2, ?3, {priority_sql})
+src/store/repo/note.rs	45	0	INSERT INTO notes ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+src/store/repo/note.rs	76	0	DELETE FROM notes WHERE id = ?1
+src/store/repo/note.rs	96	0	SELECT {SELECT_COLUMNS} FROM notes WHERE id = ?1
+src/store/repo/note.rs	153	0	SELECT {SELECT_COLUMNS} FROM notes WHERE entity_type = ?1 AND entity_id IN ({placeholders}) ORDER BY entity_id, created_at DESC
+src/store/repo/note.rs	191	0	SELECT {SELECT_COLUMNS} FROM notes WHERE entity_type = ?1 AND entity_id = ?2 ORDER BY created_at DESC
+src/store/repo/note.rs	212	1	SELECT id FROM notes WHERE entity_type = 'artifact' AND entity_id = ?1
+src/store/repo/note.rs	252	0	UPDATE notes SET {set_clause} WHERE id = ?{idx}
+src/store/repo/note.rs	280	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/note.rs	294	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/note.rs	360	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/note.rs	482	1	INSERT INTO artifacts (id, project_id, title, body, created_at, updated_at, metadata) VALUES (?1, ?2, 'A', '', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', '{}')
+src/store/repo/project.rs	52	0	SELECT id, root, archived_at, created_at, updated_at FROM projects ORDER BY created_at DESC
+src/store/repo/project.rs	54	0	SELECT id, root, archived_at, created_at, updated_at FROM projects WHERE archived_at IS NULL ORDER BY created_at DESC
+src/store/repo/project.rs	82	0	UPDATE projects SET archived_at = ?1, updated_at = ?1 WHERE id = ?2
+src/store/repo/project.rs	87	0	DELETE FROM project_workspaces WHERE project_id = ?1
+src/store/repo/project.rs	113	0	INSERT INTO project_workspaces (id, project_id, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/project.rs	140	0	SELECT COUNT(*) FROM {ident} WHERE project_id = ?1
+src/store/repo/project.rs	186	0	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/project.rs	313	0	INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/project.rs	361	0	DELETE FROM transaction_events WHERE transaction_id IN (SELECT id FROM transactions WHERE project_id = ?1)
+src/store/repo/project.rs	367	0	DELETE FROM transactions WHERE project_id = ?1
+src/store/repo/project.rs	372	0	DELETE FROM project_workspaces WHERE project_id = ?1
+src/store/repo/project.rs	377	0	DELETE FROM projects WHERE id = ?1
+src/store/repo/project.rs	397	0	DELETE FROM project_workspaces WHERE path = ?1
+src/store/repo/project.rs	417	0	SELECT id, root, archived_at, created_at, updated_at FROM projects WHERE id = ?1
+src/store/repo/project.rs	445	0	SELECT DISTINCT p.id, p.root, p.archived_at, p.created_at, p.updated_at FROM projects p LEFT JOIN project_workspaces pw ON pw.project_id = p.id WHERE p.root = ?1 OR pw.path = ?1 LIMIT 1
+src/store/repo/project.rs	517	0	UPDATE projects SET archived_at = NULL, updated_at = ?1 WHERE id = ?2
+src/store/repo/project.rs	537	0	SELECT id FROM {ident} WHERE project_id = ?1
+src/store/repo/project.rs	564	0	SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1
+src/store/repo/project.rs	613	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/repo/project.rs	705	1	SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1
+src/store/repo/project.rs	929	1	SELECT COUNT(*) FROM projects WHERE id = ?1
+src/store/repo/project.rs	938	1	SELECT COUNT(*) FROM tasks WHERE project_id = ?1
+src/store/repo/project.rs	947	1	SELECT COUNT(*) FROM iterations WHERE project_id = ?1
+src/store/repo/project.rs	956	1	SELECT COUNT(*) FROM artifacts WHERE project_id = ?1
+src/store/repo/project.rs	965	1	SELECT COUNT(*) FROM transactions WHERE project_id = ?1
+src/store/repo/project.rs	974	1	SELECT COUNT(*) FROM notes WHERE entity_id = ?1
+src/store/repo/project.rs	983	1	SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1
+src/store/repo/project.rs	992	1	SELECT COUNT(*) FROM relationships WHERE source_id = ?1 OR target_id = ?1
+src/store/repo/project.rs	1136	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/project.rs	1146	1	SELECT COUNT(*) FROM projects WHERE id = ?1
+src/store/repo/project.rs	1216	1	INSERT INTO project_workspaces (id, project_id, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/purge.rs	117	0	SELECT id, status FROM tasks WHERE status IN ('done', 'cancelled')
+src/store/repo/purge.rs	121	0	SELECT id, status FROM tasks WHERE project_id = ?1 AND status IN ('done', 'cancelled')
+src/store/repo/purge.rs	157	0	SELECT id, status FROM iterations WHERE status IN ('completed', 'cancelled')
+src/store/repo/purge.rs	161	0	SELECT id, status FROM iterations WHERE project_id = ?1 AND status IN ('completed', 'cancelled')
+src/store/repo/purge.rs	197	0	SELECT id FROM artifacts WHERE archived_at IS NOT NULL
+src/store/repo/purge.rs	201	0	SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NOT NULL
+src/store/repo/purge.rs	232	0	SELECT id FROM projects WHERE archived_at IS NOT NULL
+src/store/repo/purge.rs	236	0	SELECT id FROM projects WHERE id = ?1 AND archived_at IS NOT NULL
+src/store/repo/purge.rs	274	0	SELECT r.id FROM relationships r WHERE NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id AND r.source_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id AND r.source_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND r.source_type = 'artifact' ) OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.target_id AND r.target_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id AND r.target_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND r.target_type = 'artifact' )
+src/store/repo/purge.rs	288	0	SELECT r.id FROM relationships r WHERE ( NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id AND r.source_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id AND r.source_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND r.source_type = 'artifact' ) OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.target_id AND r.target_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id AND r.target_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND r.target_type = 'artifact' ) ) AND ( EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.source_id AND t.project_id = '{pid}') OR EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.target_id AND t.project_id = '{pid}') OR EXISTS (SELECT 1 FROM iterations i WHERE i.id = r.source_id AND i.project_id = '{pid}') OR EXISTS (SELECT 1 FROM iterations i WHERE i.id = r.target_id AND i.project_id = '{pid}') OR EXISTS (SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND a.project_id = '{pid}') OR EXISTS (SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND a.project_id = '{pid}') OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id UNION ALL SELECT 1 FROM tasks t WHERE t.id = r.target_id UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id ) )
+src/store/repo/purge.rs	509	0	SELECT 1 FROM {table} WHERE id = ?1 LIMIT 1
+src/store/repo/purge.rs	537	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/purge.rs	558	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/purge.rs	572	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/purge.rs	618	1	UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	658	1	UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	665	1	UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	709	1	UPDATE projects SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	727	1	UPDATE projects SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	1069	1	UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1
+src/store/repo/purge.rs	1349	1	SELECT COUNT(*) FROM {table}
+src/store/repo/relationship.rs	50	0	INSERT INTO relationships ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+src/store/repo/relationship.rs	82	0	DELETE FROM relationships WHERE id = ?1
+src/store/repo/relationship.rs	119	0	SELECT {SELECT_COLUMNS} FROM relationships WHERE source_type = ?1 AND source_id = ?2 AND target_type = ?3 AND target_id = ?4 AND rel_type = ?5 ORDER BY rel_type ASC
+src/store/repo/relationship.rs	139	0	SELECT {SELECT_COLUMNS} FROM relationships WHERE source_type = ?1 AND source_id = ?2 AND target_type = ?3 AND target_id = ?4 ORDER BY rel_type ASC
+src/store/repo/relationship.rs	177	0	SELECT {SELECT_COLUMNS} FROM relationships WHERE id = ?1
+src/store/repo/relationship.rs	220	0	SELECT {SELECT_COLUMNS} FROM relationships WHERE (source_type = ?1 AND source_id IN ({placeholders})) OR (target_type = ?1 AND target_id IN ({placeholders}))
+src/store/repo/relationship.rs	274	0	SELECT {SELECT_COLUMNS} FROM relationships WHERE (source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2)
+src/store/repo/relationship.rs	330	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/relationship.rs	346	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/relationship.rs	353	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/relationship.rs	584	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/relationship.rs	637	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/resolve.rs	250	0	SELECT id FROM {ident} WHERE id LIKE ?1 || '%' AND {filter}
+src/store/repo/resolve.rs	252	0	SELECT id FROM {ident} WHERE id LIKE ?1 || '%'
+src/store/repo/resolve.rs	415	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/resolve.rs	433	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/resolve.rs	445	1	INSERT INTO artifacts (id, project_id, title, body, archived_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/resolve.rs	459	1	INSERT INTO artifacts (id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/resolve.rs	635	1	status; DROP TABLE tasks;--
+src/store/repo/resolve.rs	706	1	INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/search.rs	161	0	EXISTS (SELECT 1 FROM entity_tags JOIN tags ON tags.id = entity_tags.tag_id WHERE tags.label = ?{i} AND entity_tags.entity_id = {table}.id AND entity_tags.entity_type = '{entity_type}')
+src/store/repo/search.rs	193	0	NOT EXISTS (SELECT 1 FROM entity_tags JOIN tags ON tags.id = entity_tags.tag_id WHERE tags.label = ?{i} AND entity_tags.entity_id = {table}.id AND entity_tags.entity_type = '{entity_type}')
+src/store/repo/search.rs	233	0	LOWER(status) IN ({})
+src/store/repo/search.rs	266	0	LOWER(status) NOT IN ({})
+src/store/repo/search.rs	284	0	{col} LIKE ?{i}
+src/store/repo/search.rs	329	0	SELECT id, project_id, title, body, metadata, archived_at, created_at, updated_at FROM artifacts WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/search.rs	375	0	SELECT id, project_id, title, status, description, metadata, completed_at, created_at, updated_at FROM iterations WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/search.rs	420	0	SELECT id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at FROM tasks WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/search.rs	448	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/search.rs	467	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/search.rs	480	1	INSERT INTO artifacts (id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/search.rs	493	1	INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/search.rs	506	1	INSERT OR IGNORE INTO tags (id, label) VALUES (?1, ?2)
+src/store/repo/search.rs	513	1	SELECT id FROM tags WHERE label = ?1
+src/store/repo/search.rs	520	1	INSERT INTO entity_tags (entity_id, entity_type, tag_id) VALUES (?1, ?2, ?3)
+src/store/repo/search.rs	554	1	INSERT INTO artifacts (id, project_id, title, body, archived_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/search.rs	621	1	INSERT INTO tasks (id, project_id, title, status, resolved_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/search.rs	662	1	INSERT INTO artifacts (id, project_id, title, body, archived_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/search.rs	688	1	INSERT INTO tasks (id, project_id, title, status, resolved_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/tag.rs	34	0	SELECT {SELECT_COLUMNS} FROM tags ORDER BY label
+src/store/repo/tag.rs	121	0	INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id, created_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/tag.rs	147	0	SELECT DISTINCT t.id, t.label, t.created_at, t.updated_at FROM tags t INNER JOIN entity_tags et ON et.tag_id = t.id WHERE et.entity_type = ?1 ORDER BY t.label
+src/store/repo/tag.rs	177	0	INSERT INTO tags ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/tag.rs	222	0	SELECT created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3
+src/store/repo/tag.rs	271	0	DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3
+src/store/repo/tag.rs	293	0	DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2
+src/store/repo/tag.rs	324	0	SELECT tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2
+src/store/repo/tag.rs	360	0	SELECT {SELECT_COLUMNS} FROM tags WHERE id = ?1
+src/store/repo/tag.rs	385	0	SELECT {SELECT_COLUMNS} FROM tags WHERE label = ?1
+src/store/repo/tag.rs	444	0	SELECT t.id, t.label, t.created_at, t.updated_at, et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = ?1 AND et.entity_id IN ({placeholders}) ORDER BY et.entity_id, t.label
+src/store/repo/tag.rs	483	0	SELECT t.label FROM tags t INNER JOIN entity_tags et ON et.tag_id = t.id WHERE et.entity_type = ?1 AND et.entity_id = ?2 ORDER BY t.label
+src/store/repo/tag.rs	518	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/tag.rs	535	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/task.rs	55	0	assigned_to IN (SELECT id FROM authors WHERE name = ?{idx})
+src/store/repo/task.rs	62	0	id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'task' AND t.label = ?{idx})
+src/store/repo/task.rs	71	0	SELECT {SELECT_COLUMNS} FROM tasks WHERE {where_clause} ORDER BY created_at DESC
+src/store/repo/task.rs	122	0	INSERT INTO tasks ({SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+src/store/repo/task.rs	151	1	DELETE FROM tasks WHERE id = ?1
+src/store/repo/task.rs	171	0	SELECT {SELECT_COLUMNS} FROM tasks WHERE id = ?1
+src/store/repo/task.rs	206	1	SELECT id FROM tasks WHERE project_id = ?1 AND status NOT IN ('done', 'cancelled')
+src/store/repo/task.rs	219	1	SELECT id FROM tasks WHERE project_id = ?1
+src/store/repo/task.rs	241	0	SELECT id FROM tasks WHERE project_id = ?1 AND status NOT IN ('done', 'cancelled')
+src/store/repo/task.rs	245	0	SELECT id FROM tasks WHERE project_id = ?1
+src/store/repo/task.rs	284	0	SELECT id, status NOT IN ('done', 'cancelled') FROM tasks WHERE project_id = ?1 AND id LIKE ?2
+src/store/repo/task.rs	329	0	SELECT status, COUNT(*) FROM tasks WHERE project_id = ?1 GROUP BY status
+src/store/repo/task.rs	449	0	UPDATE tasks SET {set_clause} WHERE id = ?{idx}
+src/store/repo/task.rs	547	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/task.rs	801	1	SELECT event_type, semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/task.rs	1214	1	SELECT semantic_type FROM transaction_events WHERE row_id = ?1 ORDER BY rowid
+src/store/repo/transaction.rs	65	0	INSERT INTO transactions (id, project_id, author_id, command, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/repo/transaction.rs	97	0	SELECT {SELECT_COLUMNS} FROM transactions WHERE id = ?1
+src/store/repo/transaction.rs	126	0	SELECT {SELECT_COLUMNS} FROM transactions WHERE project_id = ?1 AND undone_at IS NULL AND EXISTS (SELECT 1 FROM transaction_events WHERE transaction_id = transactions.id) ORDER BY created_at DESC LIMIT 1
+src/store/repo/transaction.rs	239	0	INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+src/store/repo/transaction.rs	304	0	SELECT te.id, te.row_id, te.table_name, te.semantic_type, te.old_value, te.new_value, te.created_at, t.author_id FROM transaction_events te JOIN transactions t ON t.id = te.transaction_id WHERE te.table_name = ?1 AND te.row_id = ?2 AND te.semantic_type IS NOT NULL AND t.undone_at IS NULL ORDER BY te.created_at ASC
+src/store/repo/transaction.rs	387	0	BEGIN IMMEDIATE
+src/store/repo/transaction.rs	387	0	COMMIT
+src/store/repo/transaction.rs	387	0	ROLLBACK
+src/store/repo/transaction.rs	389	0	SAVEPOINT gest_undo
+src/store/repo/transaction.rs	389	0	RELEASE gest_undo
+src/store/repo/transaction.rs	389	0	ROLLBACK TO gest_undo
+src/store/repo/transaction.rs	402	0	RELEASE gest_undo
+src/store/repo/transaction.rs	428	0	SELECT id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid DESC
+src/store/repo/transaction.rs	486	0	UPDATE transactions SET undone_at = ?1 WHERE id = ?2 AND undone_at IS NULL
+src/store/repo/transaction.rs	513	0	SELECT id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid DESC
+src/store/repo/transaction.rs	540	0	DELETE FROM {ident} WHERE id = ?1
+src/store/repo/transaction.rs	558	0	DELETE FROM {ident} WHERE {}
+src/store/repo/transaction.rs	601	0	UPDATE {ident} SET {} WHERE {}
+src/store/repo/transaction.rs	626	0	INSERT OR IGNORE INTO {ident} ({}) VALUES ({})
+src/store/repo/transaction.rs	640	0	UPDATE transactions SET undone_at = ?1 WHERE id = ?2
+src/store/repo/transaction.rs	707	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/repo/transaction.rs	863	1	SELECT COUNT(*) FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/transaction.rs	886	1	SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/transaction.rs	920	1	SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1
+src/store/repo/transaction.rs	1119	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, 'T')
+src/store/repo/transaction.rs	1126	1	INSERT INTO iterations (id, project_id, title) VALUES (?1, ?2, 'I')
+src/store/repo/transaction.rs	1153	1	SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1
+src/store/repo/transaction.rs	1172	1	SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1
+src/store/repo/transaction.rs	1191	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/transaction.rs	1216	1	SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2
+src/store/repo/transaction.rs	1241	1	UPDATE transaction_events SET created_at = '2000-01-01T00:00:00+00:00' WHERE transaction_id = ?1 AND event_type = 'created'
+src/store/repo/transaction.rs	1249	1	SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1
+src/store/repo/transaction.rs	1302	1	INSERT INTO tasks (id, project_id, title, metadata) VALUES (?1, ?2, 'Task', '{"a":1}')
+src/store/repo/transaction.rs	1321	1	SELECT metadata FROM tasks WHERE id = ?1
+src/store/repo/transaction.rs	1335	1	INSERT INTO tasks (id, project_id, title, description, priority) VALUES (?1, ?2, 'New title', 'new desc', 1)
+src/store/repo/transaction.rs	1358	1	SELECT title, description, priority FROM tasks WHERE id = ?1
+src/store/repo/transaction.rs	1377	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/transaction.rs	1395	1	SELECT id FROM tasks WHERE id = ?1
+src/store/repo/transaction.rs	1430	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, 'Keep me')
+src/store/repo/transaction.rs	1449	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/transaction.rs	1462	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/transaction.rs	1472	1	SELECT COUNT(*) FROM tasks WHERE id = ?1
+src/store/repo/transaction.rs	1487	1	BEGIN
+src/store/repo/transaction.rs	1490	1	COMMIT
+src/store/repo/transaction.rs	1508	1	BEGIN
+src/store/repo/transaction.rs	1515	1	COMMIT
+src/store/repo/transaction.rs	1528	1	INSERT INTO iterations (id, project_id, title) VALUES (?1, ?2, 'I')
+src/store/repo/transaction.rs	1542	1	PRAGMA defer_foreign_keys = ON
+src/store/repo/transaction.rs	1566	1	INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)
+src/store/repo/transaction.rs	1614	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, 'open')
+src/store/repo/transaction.rs	1628	1	UPDATE tasks SET status = 'in-progress' WHERE id = ?1
+src/store/repo/transaction.rs	1653	1	SELECT status FROM tasks WHERE id = ?1
+src/store/sync/digest.rs	50	0	SELECT digest FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/sync/digest.rs	76	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/sync/digest.rs	100	0	INSERT INTO sync_digests (project_id, relative_path, digest, synced_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(project_id, relative_path) DO UPDATE SET digest = ?3, synced_at = ?4
+src/store/sync/entities/artifact.rs	94	0	DELETE FROM artifacts WHERE id = ?1
+src/store/sync/entities/artifact.rs	109	0	DELETE FROM notes WHERE id = ?1
+src/store/sync/entities/artifact.rs	139	0	SELECT id, archived_at, body, created_at, metadata, title, updated_at FROM artifacts WHERE project_id = ?1 ORDER BY id
+src/store/sync/entities/artifact.rs	178	0	SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'artifact' AND n.entity_id IN (SELECT id FROM artifacts WHERE project_id = ?1) ORDER BY n.id
+src/store/sync/entities/artifact.rs	232	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/sync/entities/artifact.rs	311	0	SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'artifact' AND et.entity_id = ?1 ORDER BY t.label
+src/store/sync/entities/artifact.rs	382	0	DELETE FROM entity_tags WHERE entity_type = 'artifact' AND entity_id = ?1
+src/store/sync/entities/artifact.rs	388	0	SELECT id FROM tags WHERE label = ?1
+src/store/sync/entities/artifact.rs	396	0	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/artifact.rs	405	0	INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('artifact', ?1, ?2)
+src/store/sync/entities/artifact.rs	437	0	INSERT INTO artifacts (id, project_id, archived_at, body, created_at, metadata, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET archived_at = ?3, body = ?4, metadata = ?6, title = ?7, updated_at = ?8
+src/store/sync/entities/artifact.rs	468	0	INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'artifact', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6
+src/store/sync/entities/artifact.rs	546	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/artifact.rs	564	1	INSERT INTO artifacts (id, project_id, title, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+src/store/sync/entities/artifact.rs	600	1	SELECT id FROM artifacts WHERE id = ?1
+src/store/sync/entities/artifact.rs	612	1	DELETE FROM artifacts
+src/store/sync/entities/artifact.rs	617	1	SELECT title, body FROM artifacts WHERE id = ?1
+src/store/sync/entities/author.rs	62	0	DELETE FROM authors WHERE id = ?1
+src/store/sync/entities/author.rs	89	0	SELECT id, name, email, author_type, created_at, updated_at FROM authors ORDER BY id
+src/store/sync/entities/author.rs	148	0	INSERT INTO authors (id, author_type, name, email, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET author_type = ?2, name = ?3, email = ?4, updated_at = ?6
+src/store/sync/entities/author.rs	181	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/author.rs	199	1	INSERT INTO authors (id, name, email, author_type, created_at) VALUES (?1, ?2, ?3, 'human', ?4)
+src/store/sync/entities/author.rs	232	1	SELECT id FROM authors WHERE id = ?1
+src/store/sync/entities/author.rs	245	1	DELETE FROM authors WHERE id = ?1
+src/store/sync/entities/author.rs	252	1	SELECT name, email FROM authors WHERE id = ?1
+src/store/sync/entities/event.rs	29	0	INSERT INTO transaction_events (id, transaction_id, before_data, created_at, event_type, row_id, table_name, semantic_type, old_value, new_value) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING
+src/store/sync/entities/event.rs	35	0	SELECT te.id, te.table_name, te.row_id, te.event_type, te.semantic_type, te.old_value, te.new_value, te.created_at FROM transaction_events te JOIN transactions t ON t.id = te.transaction_id WHERE t.project_id = ?1 AND te.semantic_type IS NOT NULL ORDER BY te.created_at, te.id
+src/store/sync/entities/event.rs	102	0	INSERT INTO transactions (id, project_id, command, created_at, undone_at) VALUES (?1, ?2, 'sync import', ?3, ?3)
+src/store/sync/entities/event.rs	116	0	DELETE FROM transaction_events WHERE id = ?1
+src/store/sync/entities/event.rs	143	0	DELETE FROM transactions WHERE id = ?1
+src/store/sync/entities/event.rs	225	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/event.rs	243	1	INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 'test', ?3)
+src/store/sync/entities/event.rs	256	1	INSERT INTO transaction_events (id, transaction_id, created_at, event_type, row_id, table_name, semantic_type, old_value, new_value) VALUES (?1, ?2, ?3, 'modified', 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk', 'tasks', 'status-change', 'open', 'in-progress')
+src/store/sync/entities/event.rs	278	1	DELETE FROM transaction_events
+src/store/sync/entities/event.rs	284	1	SELECT semantic_type FROM transaction_events WHERE id = ?1
+src/store/sync/entities/event.rs	318	1	INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 't', ?3)
+src/store/sync/entities/event.rs	326	1	INSERT INTO transaction_events (id, transaction_id, created_at, event_type, row_id, table_name) VALUES (?1, ?2, ?3, 'modified', 'k', 'tasks')
+src/store/sync/entities/iteration.rs	24	0	INSERT INTO iterations (id, project_id, completed_at, created_at, description, metadata, status, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET completed_at = ?3, description = ?5, metadata = ?6, status = ?7, title = ?8, updated_at = ?9
+src/store/sync/entities/iteration.rs	122	0	DELETE FROM iteration_tasks WHERE iteration_id = ?1
+src/store/sync/entities/iteration.rs	127	0	DELETE FROM iterations WHERE id = ?1
+src/store/sync/entities/iteration.rs	143	0	DELETE FROM notes WHERE id = ?1
+src/store/sync/entities/iteration.rs	172	0	SELECT id, completed_at, created_at, description, metadata, status, title, updated_at FROM iterations WHERE project_id = ?1 ORDER BY id
+src/store/sync/entities/iteration.rs	215	0	SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'iteration' AND n.entity_id IN (SELECT id FROM iterations WHERE project_id = ?1) ORDER BY n.id
+src/store/sync/entities/iteration.rs	269	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/sync/entities/iteration.rs	293	0	SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'iteration' AND et.entity_id = ?1 ORDER BY t.label
+src/store/sync/entities/iteration.rs	319	0	SELECT phase, task_id FROM iteration_tasks WHERE iteration_id = ?1 ORDER BY phase, task_id
+src/store/sync/entities/iteration.rs	373	0	DELETE FROM entity_tags WHERE entity_type = 'iteration' AND entity_id = ?1
+src/store/sync/entities/iteration.rs	379	0	SELECT id FROM tags WHERE label = ?1
+src/store/sync/entities/iteration.rs	387	0	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/iteration.rs	396	0	INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('iteration', ?1, ?2)
+src/store/sync/entities/iteration.rs	417	0	DELETE FROM iteration_tasks WHERE iteration_id = ?1
+src/store/sync/entities/iteration.rs	425	0	INSERT OR IGNORE INTO iteration_tasks (iteration_id, task_id, phase) VALUES (?1, ?2, ?3)
+src/store/sync/entities/iteration.rs	481	0	INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'iteration', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6
+src/store/sync/entities/iteration.rs	515	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/iteration.rs	533	1	INSERT INTO iterations (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?4)
+src/store/sync/entities/iteration.rs	551	1	INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, 'a task', 'open', ?3, ?3)
+src/store/sync/entities/iteration.rs	577	1	INSERT INTO iteration_tasks (iteration_id, task_id, phase) VALUES (?1, ?2, 3)
+src/store/sync/entities/iteration.rs	585	1	DELETE FROM iteration_tasks
+src/store/sync/entities/iteration.rs	586	1	DELETE FROM iterations
+src/store/sync/entities/iteration.rs	591	1	SELECT title FROM iterations WHERE id = ?1
+src/store/sync/entities/iteration.rs	600	1	SELECT phase, task_id FROM iteration_tasks WHERE iteration_id = ?1
+src/store/sync/entities/iteration.rs	625	1	INSERT INTO iteration_tasks (iteration_id, task_id, phase) VALUES (?1, ?2, 1), (?1, ?3, 2)
+src/store/sync/entities/project.rs	65	0	DELETE FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	73	0	SELECT root FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	80	0	UPDATE projects SET archived_at = ?2, created_at = ?3, updated_at = ?4, root = ?5 WHERE id = ?1
+src/store/sync/entities/project.rs	97	0	INSERT INTO projects (id, root, archived_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+src/store/sync/entities/project.rs	128	0	SELECT id, archived_at, created_at, updated_at FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	187	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/project.rs	225	1	SELECT id FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	239	1	SELECT id FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	252	1	DELETE FROM projects WHERE id = ?1
+src/store/sync/entities/project.rs	259	1	SELECT id FROM projects WHERE id = ?1
+src/store/sync/entities/relationship.rs	61	0	DELETE FROM relationships WHERE id = ?1
+src/store/sync/entities/relationship.rs	67	0	INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET rel_type = ?2, source_id = ?3, source_type = ?4, target_id = ?5, target_type = ?6
+src/store/sync/entities/relationship.rs	104	0	SELECT DISTINCT r.id, r.rel_type, r.source_id, r.source_type, r.target_id, r.target_type FROM relationships r WHERE r.source_id IN (SELECT id FROM tasks WHERE project_id = ?1) OR r.source_id IN (SELECT id FROM artifacts WHERE project_id = ?1) OR r.source_id IN (SELECT id FROM iterations WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM tasks WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM artifacts WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM iterations WHERE project_id = ?1) ORDER BY r.id
+src/store/sync/entities/relationship.rs	171	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/relationship.rs	189	1	INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, 't', 'open', ?3, ?3)
+src/store/sync/entities/relationship.rs	216	1	INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, 'blocks', ?2, 'task', ?3, 'task')
+src/store/sync/entities/relationship.rs	223	1	DELETE FROM relationships
+src/store/sync/entities/relationship.rs	228	1	SELECT rel_type FROM relationships WHERE id = ?1
+src/store/sync/entities/relationship.rs	249	1	INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, 'blocks', ?2, 'task', ?3, 'task')
+src/store/sync/entities/tag.rs	54	0	DELETE FROM tags WHERE id = ?1
+src/store/sync/entities/tag.rs	60	0	INSERT INTO tags (id, label) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET label = ?2
+src/store/sync/entities/tag.rs	85	0	SELECT id, label FROM tags ORDER BY id
+src/store/sync/entities/tag.rs	126	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/tag.rs	144	1	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/tag.rs	171	1	SELECT id FROM tags WHERE id = ?1
+src/store/sync/entities/tag.rs	184	1	DELETE FROM tags WHERE id = ?1
+src/store/sync/entities/tag.rs	191	1	SELECT label FROM tags WHERE id = ?1
+src/store/sync/entities/task.rs	107	0	DELETE FROM tasks WHERE id = ?1
+src/store/sync/entities/task.rs	122	0	DELETE FROM notes WHERE id = ?1
+src/store/sync/entities/task.rs	153	0	SELECT id, assigned_to, created_at, description, metadata, priority, resolved_at, status, title, updated_at FROM tasks WHERE project_id = ?1 ORDER BY id
+src/store/sync/entities/task.rs	206	0	SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'task' AND n.entity_id IN (SELECT id FROM tasks WHERE project_id = ?1) ORDER BY n.id
+src/store/sync/entities/task.rs	264	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store/sync/entities/task.rs	288	0	SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'task' AND et.entity_id = ?1 ORDER BY t.label
+src/store/sync/entities/task.rs	333	0	DELETE FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1
+src/store/sync/entities/task.rs	339	0	SELECT id FROM tags WHERE label = ?1
+src/store/sync/entities/task.rs	348	0	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/task.rs	357	0	INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('task', ?1, ?2)
+src/store/sync/entities/task.rs	378	0	INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'task', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6
+src/store/sync/entities/task.rs	411	0	INSERT INTO tasks (id, project_id, assigned_to, created_at, description, metadata, priority, resolved_at, status, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET assigned_to = ?3, description = ?5, metadata = ?6, priority = ?7, resolved_at = ?8, status = ?9, title = ?10, updated_at = ?11
+src/store/sync/entities/task.rs	453	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store/sync/entities/task.rs	471	1	INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'open', ?4, ?4)
+src/store/sync/entities/task.rs	489	1	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/task.rs	496	1	INSERT INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('task', ?1, ?2)
+src/store/sync/entities/task.rs	523	1	SELECT id FROM tasks WHERE id = ?1
+src/store/sync/entities/task.rs	539	1	DELETE FROM entity_tags
+src/store/sync/entities/task.rs	540	1	DELETE FROM tasks
+src/store/sync/entities/task.rs	541	1	DELETE FROM tags
+src/store/sync/entities/task.rs	547	1	INSERT INTO tags (id, label) VALUES (?1, ?2)
+src/store/sync/entities/task.rs	556	1	SELECT title FROM tasks WHERE id = ?1
+src/store/sync/entities/task.rs	565	1	SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = ?1
+src/store/sync/entities/task.rs	608	1	INSERT INTO notes (id, entity_id, entity_type, body, created_at, updated_at) VALUES (?1, ?2, 'task', ?3, ?4, ?4)
+src/store/sync/yaml.rs	165	0	DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2
+src/store.rs	78	0	PRAGMA journal_mode = WAL
+src/store.rs	81	0	PRAGMA foreign_keys = ON
+src/store.rs	223	0	BEGIN IMMEDIATE
+src/store.rs	311	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/store.rs	364	1	BEGIN IMMEDIATE
+src/store.rs	365	1	ROLLBACK
+src/store.rs	381	1	BEGIN IMMEDIATE
+src/store.rs	385	1	COMMIT
+src/store.rs	389	1	BEGIN IMMEDIATE
+src/store.rs	398	1	COMMIT
+src/store.rs	433	1	CREATE TABLE test (id INTEGER PRIMARY KEY)
+src/store.rs	436	1	INSERT INTO test (id) VALUES (1)
+src/store.rs	437	1	SELECT id FROM test
+src/store.rs	450	1	PRAGMA journal_mode
+src/web/handlers/artifact.rs	691	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/artifact.rs	785	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/artifact.rs	832	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/artifact.rs	1024	1	SELECT count(*) FROM transaction_events WHERE table_name = 'relationships'
+src/web/handlers/avatar.rs	97	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/avatar.rs	183	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/dashboard.rs	236	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/graph.rs	364	0	SELECT iteration_id, task_id, phase FROM iteration_tasks WHERE iteration_id IN ({placeholders}) ORDER BY iteration_id, phase, created_at
+src/web/handlers/graph.rs	408	0	SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = 'task' AND source_id IN ({placeholders})) OR (target_type = 'task' AND target_id IN ({placeholders})) ORDER BY rel_type, created_at
+src/web/handlers/graph.rs	465	0	SELECT {} FROM tasks WHERE project_id = ?1 AND id IN ({placeholders}){task_filter} ORDER BY created_at, title
+src/web/handlers/graph.rs	866	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/iteration.rs	590	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/iteration.rs	648	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/iteration.rs	687	1	INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/iteration.rs	796	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1117	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1376	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1408	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1574	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1620	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web/handlers/task.rs	1773	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web.rs	654	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web.rs	789	1	INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)
+src/web.rs	967	1	CREATE TRIGGER adv_fail BEFORE INSERT ON relationships BEGIN SELECT RAISE(ABORT, 'boom'); END

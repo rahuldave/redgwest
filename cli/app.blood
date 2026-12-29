@@ -1,0 +1,1211 @@
+namespace gest.cmdline.spec
+
+// gest's command line, as the clap derive structs in src/cli.rs and src/cli/** declare it.
+// One function per command; `app()` is the root. Field order is clap's argument order, which the
+// usage line, the matches and the suggestions follow. Read PORTING.md "Command line" before an
+// edit: the cross-check test in app_tests.blood compares this file with port/cli-help.
+// The builders (`cmd`, `opt`, `flag`, `pos`, `group`) are in cli/spec.blood.
+
+/// The whole command tree, as declared (before clap's build step).
+pub fn app() -> Cmd {
+    root()
+}
+
+/// `gest`
+priv fn root() -> Cmd {
+    cmd("gest")
+        .long_help()
+        .no_version_flag()
+        .arg(flag("no_color").long("no-color").value_name("NO_COLOR").global())
+        .arg(flag("no_pager").long("no-pager").value_name("NO_PAGER").global())
+        .arg(flag("print_version").short("V").long("version").value_name("PRINT_VERSION"))
+        .arg(opt("verbosity_level").count().short("v").long("verbose").value_name("VERBOSITY_LEVEL").global())
+        .group(group("App", ["no_color", "no_pager", "print_version", "verbosity_level"]))
+        .sub(cmd_artifact())
+        .sub(cmd_config())
+        .sub(cmd_generate())
+        .sub(cmd_init())
+        .sub(cmd_iteration())
+        .sub(cmd_migrate())
+        .sub(cmd_project())
+        .sub(cmd_purge())
+        .sub(cmd_search())
+        .sub(cmd_self_update())
+        .sub(cmd_serve())
+        .sub(cmd_tag())
+        .sub(cmd_task())
+        .sub(cmd_undo())
+        .sub(cmd_version())
+}
+
+/// `gest artifact`
+priv fn cmd_artifact() -> Cmd {
+    cmd("artifact")
+        .alias("a")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_artifact_archive())
+        .sub(cmd_artifact_create())
+        .sub(cmd_artifact_delete())
+        .sub(cmd_artifact_list())
+        .sub(cmd_artifact_meta())
+        .sub(cmd_artifact_note())
+        .sub(cmd_artifact_show())
+        .sub(cmd_artifact_tag())
+        .sub(cmd_artifact_untag())
+        .sub(cmd_artifact_update())
+}
+
+/// `gest artifact archive`
+priv fn cmd_artifact_archive() -> Cmd {
+    cmd("archive")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact create`
+priv fn cmd_artifact_create() -> Cmd {
+    cmd("create")
+        .visible_alias("new")
+        .arg(pos("title").value_name("TITLE"))
+        .arg(flag("batch").long("batch").value_name("BATCH").conflicts_with("title").conflicts_with("body").conflicts_with("iteration").conflicts_with("metadata").conflicts_with("metadata_json").conflicts_with("source").conflicts_with("tag"))
+        .arg(opt("body").short("b").long("body").value_name("BODY"))
+        .arg(opt("iteration").short("i").long("iteration").value_name("ITERATION"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("source").short("s").long("source").value_name("SOURCE").conflicts_with("body"))
+        .arg(opt("tag").append().short("t").long("tag").value_name("TAG").kind(.TrimTag).delimiter(","))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact delete`
+priv fn cmd_artifact_delete() -> Cmd {
+    cmd("delete")
+        .visible_alias("rm")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("force").long("force").value_name("FORCE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact list`
+priv fn cmd_artifact_list() -> Cmd {
+    cmd("list")
+        .visible_alias("ls")
+        .arg(flag("all").short("a").long("all").value_name("ALL"))
+        .arg(flag("archived").long("archived").visible_alias("archived-only").value_name("ARCHIVED"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(opt("tag").short("t").long("tag").value_name("TAG"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact meta`
+priv fn cmd_artifact_meta() -> Cmd {
+    cmd("meta")
+        .arg(pos("id").value_name("ID"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+        .sub(cmd_artifact_meta_get())
+        .sub(cmd_artifact_meta_set())
+        .sub(cmd_artifact_meta_unset())
+}
+
+/// `gest artifact meta get`
+priv fn cmd_artifact_meta_get() -> Cmd {
+    cmd("get")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact meta set`
+priv fn cmd_artifact_meta_set() -> Cmd {
+    cmd("set")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(pos("value").value_name("VALUE").required())
+        .arg(flag("as_json").long("as-json").value_name("AS_JSON"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact meta unset`
+priv fn cmd_artifact_meta_unset() -> Cmd {
+    cmd("unset")
+        .alias("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact note`
+priv fn cmd_artifact_note() -> Cmd {
+    cmd("note")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_artifact_note_add())
+        .sub(cmd_artifact_note_delete())
+        .sub(cmd_artifact_note_list())
+        .sub(cmd_artifact_note_show())
+        .sub(cmd_artifact_note_update())
+}
+
+/// `gest artifact note add`
+priv fn cmd_artifact_note_add() -> Cmd {
+    cmd("add")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("body").short("b").long("body").value_name("BODY").required())
+        .arg(opt("agent").long("agent").value_name("AGENT"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact note delete`
+priv fn cmd_artifact_note_delete() -> Cmd {
+    cmd("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact note list`
+priv fn cmd_artifact_note_list() -> Cmd {
+    cmd("list")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact note show`
+priv fn cmd_artifact_note_show() -> Cmd {
+    cmd("show")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact note update`
+priv fn cmd_artifact_note_update() -> Cmd {
+    cmd("update")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("body").short("b").long("body").value_name("BODY"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact show`
+priv fn cmd_artifact_show() -> Cmd {
+    cmd("show")
+        .visible_alias("view")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact tag`
+priv fn cmd_artifact_tag() -> Cmd {
+    cmd("tag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact untag`
+priv fn cmd_artifact_untag() -> Cmd {
+    cmd("untag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest artifact update`
+priv fn cmd_artifact_update() -> Cmd {
+    cmd("update")
+        .visible_alias("edit")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("body").short("b").long("body").value_name("BODY"))
+        .arg(flag("edit").short("e").long("edit").value_name("EDIT").conflicts_with("body"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("tag").append().short("t").long("tag").value_name("TAG").kind(.TrimTag).delimiter(","))
+        .arg(opt("title").short("T").long("title").value_name("TITLE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest config`
+priv fn cmd_config() -> Cmd {
+    cmd("config")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_config_get())
+        .sub(cmd_config_set())
+        .sub(cmd_config_show())
+}
+
+/// `gest config get`
+priv fn cmd_config_get() -> Cmd {
+    cmd("get")
+        .arg(pos("key").value_name("KEY").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest config set`
+priv fn cmd_config_set() -> Cmd {
+    cmd("set")
+        .arg(pos("key").value_name("KEY").required())
+        .arg(pos("value").value_name("VALUE").required())
+        .arg(flag("global").short("g").long("global").value_name("GLOBAL"))
+        .group(group("Command", ["key", "value", "global"]))
+}
+
+/// `gest config show`
+priv fn cmd_config_show() -> Cmd {
+    cmd("show")
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest generate`
+priv fn cmd_generate() -> Cmd {
+    cmd("generate")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_generate_completions())
+        .sub(cmd_generate_man_pages())
+}
+
+/// `gest generate completions`
+priv fn cmd_generate_completions() -> Cmd {
+    cmd("completions")
+        .arg(pos("shell").value_name("SHELL").kind(.Choice { values: ["bash", "elvish", "fish", "powershell", "zsh"] }).required())
+        .group(group("Command", ["shell"]))
+}
+
+/// `gest generate man-pages`
+priv fn cmd_generate_man_pages() -> Cmd {
+    cmd("man-pages")
+        .arg(pos("output_dir").value_name("OUTPUT_DIR").kind(.PathBuf).default("man"))
+        .group(group("Command", ["output_dir"]))
+}
+
+/// `gest init`
+priv fn cmd_init() -> Cmd {
+    cmd("init")
+        .arg(flag("local").long("local").value_name("LOCAL"))
+        .group(group("Command", ["local"]))
+}
+
+/// `gest iteration`
+priv fn cmd_iteration() -> Cmd {
+    cmd("iteration")
+        .alias("i")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_iteration_add())
+        .sub(cmd_iteration_advance())
+        .sub(cmd_iteration_cancel())
+        .sub(cmd_iteration_complete())
+        .sub(cmd_iteration_create())
+        .sub(cmd_iteration_delete())
+        .sub(cmd_iteration_graph())
+        .sub(cmd_iteration_link())
+        .sub(cmd_iteration_list())
+        .sub(cmd_iteration_meta())
+        .sub(cmd_iteration_next())
+        .sub(cmd_iteration_remove())
+        .sub(cmd_iteration_reopen())
+        .sub(cmd_iteration_show())
+        .sub(cmd_iteration_status())
+        .sub(cmd_iteration_tag())
+        .sub(cmd_iteration_unlink())
+        .sub(cmd_iteration_untag())
+        .sub(cmd_iteration_update())
+}
+
+/// `gest iteration add`
+priv fn cmd_iteration_add() -> Cmd {
+    cmd("add")
+        .arg(pos("iteration").value_name("ITERATION").required())
+        .arg(pos("task").value_name("TASK").conflicts_with("batch"))
+        .arg(flag("batch").long("batch").value_name("BATCH").conflicts_with("task").conflicts_with("phase"))
+        .arg(opt("phase").short("p").long("phase").value_name("PHASE").kind(.Ranged { min: 0, max: 4294967295 }).conflicts_with("batch"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration advance`
+priv fn cmd_iteration_advance() -> Cmd {
+    cmd("advance")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("force").long("force").value_name("FORCE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration cancel`
+priv fn cmd_iteration_cancel() -> Cmd {
+    cmd("cancel")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration complete`
+priv fn cmd_iteration_complete() -> Cmd {
+    cmd("complete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration create`
+priv fn cmd_iteration_create() -> Cmd {
+    cmd("create")
+        .visible_alias("new")
+        .arg(pos("title").value_name("TITLE").required())
+        .arg(opt("description").short("d").long("description").value_name("DESCRIPTION"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("status").short("s").long("status").value_name("STATUS"))
+        .arg(opt("tag").append().short("t").long("tag").value_name("TAG").kind(.TrimTag).delimiter(","))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration delete`
+priv fn cmd_iteration_delete() -> Cmd {
+    cmd("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("force").long("force").value_name("FORCE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration graph`
+priv fn cmd_iteration_graph() -> Cmd {
+    cmd("graph")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration link`
+priv fn cmd_iteration_link() -> Cmd {
+    cmd("link")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("args").append().value_name("[REL] TARGET").num(1, 2))
+        .arg(flag("artifact").long("artifact").value_name("ARTIFACT"))
+        .arg(opt("rel").long("rel").value_name("REL").kind(.RelationshipType))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration list`
+priv fn cmd_iteration_list() -> Cmd {
+    cmd("list")
+        .visible_alias("ls")
+        .arg(flag("all").short("a").long("all").value_name("ALL"))
+        .arg(flag("has_available").long("has-available").value_name("HAS_AVAILABLE"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(opt("status").short("s").long("status").value_name("STATUS").kind(.IterationStatus))
+        .arg(opt("tag").short("t").long("tag").value_name("TAG"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration meta`
+priv fn cmd_iteration_meta() -> Cmd {
+    cmd("meta")
+        .arg(pos("id").value_name("ID"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+        .sub(cmd_iteration_meta_get())
+        .sub(cmd_iteration_meta_set())
+        .sub(cmd_iteration_meta_unset())
+}
+
+/// `gest iteration meta get`
+priv fn cmd_iteration_meta_get() -> Cmd {
+    cmd("get")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration meta set`
+priv fn cmd_iteration_meta_set() -> Cmd {
+    cmd("set")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(pos("value").value_name("VALUE").required())
+        .arg(flag("as_json").long("as-json").value_name("AS_JSON"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration meta unset`
+priv fn cmd_iteration_meta_unset() -> Cmd {
+    cmd("unset")
+        .alias("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration next`
+priv fn cmd_iteration_next() -> Cmd {
+    cmd("next")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("agent").long("agent").value_name("AGENT"))
+        .arg(flag("claim").long("claim").value_name("CLAIM"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration remove`
+priv fn cmd_iteration_remove() -> Cmd {
+    cmd("remove")
+        .visible_alias("rm")
+        .arg(pos("iteration").value_name("ITERATION").required())
+        .arg(pos("task").value_name("TASK").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration reopen`
+priv fn cmd_iteration_reopen() -> Cmd {
+    cmd("reopen")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration show`
+priv fn cmd_iteration_show() -> Cmd {
+    cmd("show")
+        .visible_alias("view")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration status`
+priv fn cmd_iteration_status() -> Cmd {
+    cmd("status")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration tag`
+priv fn cmd_iteration_tag() -> Cmd {
+    cmd("tag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration unlink`
+priv fn cmd_iteration_unlink() -> Cmd {
+    cmd("unlink")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("target").value_name("TARGET").required())
+        .arg(flag("artifact").long("artifact").value_name("ARTIFACT"))
+        .arg(opt("rel").long("rel").value_name("REL").kind(.RelationshipType))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration untag`
+priv fn cmd_iteration_untag() -> Cmd {
+    cmd("untag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest iteration update`
+priv fn cmd_iteration_update() -> Cmd {
+    cmd("update")
+        .visible_alias("edit")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("description").short("d").long("description").value_name("DESCRIPTION"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("title").short("t").long("title").value_name("TITLE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest migrate`
+priv fn cmd_migrate() -> Cmd {
+    cmd("migrate")
+        .long_help()
+        .arg(opt("from").long("from").value_name("FROM").kind(.Choice { values: ["v0.4"] }).required())
+        .arg(opt("path").long("path").value_name("PATH").kind(.PathBuf))
+        .group(group("Command", ["from", "path"]))
+}
+
+/// `gest project`
+priv fn cmd_project() -> Cmd {
+    cmd("project")
+        .visible_alias("p")
+        .arg(flag("json").long("json").value_name("JSON"))
+        .group(group("Command", ["json"]))
+        .sub(cmd_project_archive())
+        .sub(cmd_project_attach())
+        .sub(cmd_project_delete())
+        .sub(cmd_project_detach())
+        .sub(cmd_project_list())
+        .sub(cmd_project_unarchive())
+}
+
+/// `gest project archive`
+priv fn cmd_project_archive() -> Cmd {
+    cmd("archive")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest project attach`
+priv fn cmd_project_attach() -> Cmd {
+    cmd("attach")
+        .arg(pos("id").value_name("ID").required())
+        .group(group("Command", ["id"]))
+}
+
+/// `gest project delete`
+priv fn cmd_project_delete() -> Cmd {
+    cmd("delete")
+        .visible_alias("rm")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest project detach`
+priv fn cmd_project_detach() -> Cmd {
+    cmd("detach")
+        .group(group("Command", []))
+}
+
+/// `gest project list`
+priv fn cmd_project_list() -> Cmd {
+    cmd("list")
+        .visible_alias("ls")
+        .arg(flag("all").short("a").long("all").value_name("ALL"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest project unarchive`
+priv fn cmd_project_unarchive() -> Cmd {
+    cmd("unarchive")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest purge`
+priv fn cmd_purge() -> Cmd {
+    cmd("purge")
+        .arg(flag("all_projects").long("all-projects").value_name("ALL_PROJECTS"))
+        .arg(flag("dry_run").long("dry-run").value_name("DRY_RUN"))
+        .arg(flag("artifacts").long("artifacts").value_name("ARTIFACTS"))
+        .arg(flag("iterations").long("iterations").value_name("ITERATIONS"))
+        .arg(flag("projects").long("projects").value_name("PROJECTS"))
+        .arg(flag("relationships").long("relationships").value_name("RELATIONSHIPS"))
+        .arg(flag("tasks").long("tasks").value_name("TASKS"))
+        .arg(flag("tombstones").long("tombstones").value_name("TOMBSTONES"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", ["all_projects", "dry_run", "artifacts", "iterations", "projects", "relationships", "tasks", "tombstones", "yes"]))
+}
+
+/// `gest search`
+priv fn cmd_search() -> Cmd {
+    cmd("search")
+        .alias("grep")
+        .arg(pos("query").value_name("QUERY").required())
+        .arg(flag("expand").short("e").long("expand").value_name("EXPAND"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(flag("show_all").short("a").long("all").value_name("SHOW_ALL"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+}
+
+/// `gest self-update`
+priv fn cmd_self_update() -> Cmd {
+    cmd("self-update")
+        .arg(opt("target").long("target").value_name("TARGET"))
+        .group(group("Command", ["target"]))
+}
+
+/// `gest serve`
+priv fn cmd_serve() -> Cmd {
+    cmd("serve")
+        .alias("s")
+        .arg(opt("bind_address").short("b").long("bind").alias("host").value_name("BIND_ADDRESS").kind(.IpAddr))
+        .arg(opt("debounce_ms").long("debounce-ms").value_name("DEBOUNCE_MS").kind(.U64))
+        .arg(flag("no_open").long("no-open").value_name("NO_OPEN"))
+        .arg(opt("port").short("p").long("port").value_name("PORT").kind(.Ranged { min: 0, max: 65535 }))
+        .group(group("Command", ["bind_address", "debounce_ms", "no_open", "port"]))
+}
+
+/// `gest tag`
+priv fn cmd_tag() -> Cmd {
+    cmd("tag")
+        .group(group("Command", []))
+        .sub(cmd_tag_add())
+        .sub(cmd_tag_list())
+        .sub(cmd_tag_remove())
+}
+
+/// `gest tag add`
+priv fn cmd_tag_add() -> Cmd {
+    cmd("add")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("tags").append().value_name("TAGS").num(1, std.u64.MAX).kind(.TrimTag).required().delimiter(","))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest tag list`
+priv fn cmd_tag_list() -> Cmd {
+    cmd("list")
+        .arg(flag("artifact").long("artifact").value_name("ARTIFACT").conflicts_with("task").conflicts_with("iteration"))
+        .arg(flag("iteration").long("iteration").value_name("ITERATION").conflicts_with("task").conflicts_with("artifact"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(flag("task").long("task").value_name("TASK").conflicts_with("artifact").conflicts_with("iteration"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest tag remove`
+priv fn cmd_tag_remove() -> Cmd {
+    cmd("remove")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("tags").append().value_name("TAGS").num(1, std.u64.MAX).kind(.TrimTag).required().delimiter(","))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task`
+priv fn cmd_task() -> Cmd {
+    cmd("task")
+        .alias("t")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_task_block())
+        .sub(cmd_task_cancel())
+        .sub(cmd_task_claim())
+        .sub(cmd_task_complete())
+        .sub(cmd_task_create())
+        .sub(cmd_task_delete())
+        .sub(cmd_task_link())
+        .sub(cmd_task_list())
+        .sub(cmd_task_meta())
+        .sub(cmd_task_note())
+        .sub(cmd_task_show())
+        .sub(cmd_task_tag())
+        .sub(cmd_task_unlink())
+        .sub(cmd_task_untag())
+        .sub(cmd_task_update())
+}
+
+/// `gest task block`
+priv fn cmd_task_block() -> Cmd {
+    cmd("block")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("blocked").value_name("BLOCKED").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task cancel`
+priv fn cmd_task_cancel() -> Cmd {
+    cmd("cancel")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task claim`
+priv fn cmd_task_claim() -> Cmd {
+    cmd("claim")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("as_author").long("as").value_name("AS_AUTHOR"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task complete`
+priv fn cmd_task_complete() -> Cmd {
+    cmd("complete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task create`
+priv fn cmd_task_create() -> Cmd {
+    cmd("create")
+        .visible_alias("new")
+        .arg(pos("title").value_name("TITLE"))
+        .arg(opt("assign").long("assign").value_name("ASSIGN"))
+        .arg(flag("batch").long("batch").value_name("BATCH"))
+        .arg(opt("description").short("d").long("description").value_name("DESCRIPTION"))
+        .arg(opt("iteration").short("i").long("iteration").value_name("ITERATION"))
+        .arg(opt("link").append().short("l").long("link").value_name("LINK"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("phase").long("phase").value_name("PHASE").kind(.Ranged { min: 0, max: 4294967295 }).needs_arg("iteration"))
+        .arg(opt("priority").short("p").long("priority").value_name("PRIORITY").kind(.Priority))
+        .arg(opt("status").short("s").long("status").value_name("STATUS").kind(.TaskStatus))
+        .arg(opt("tag").append().long("tag").value_name("TAG").kind(.TrimTag).delimiter(","))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task delete`
+priv fn cmd_task_delete() -> Cmd {
+    cmd("delete")
+        .visible_alias("rm")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("force").long("force").value_name("FORCE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task link`
+priv fn cmd_task_link() -> Cmd {
+    cmd("link")
+        .arg(flag("artifact").long("artifact").value_name("ARTIFACT").conflicts_with("target_type"))
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("rel").long("rel").value_name("REL").kind(.RelationshipType).default("relates-to"))
+        .arg(pos("target").value_name("TARGET").required())
+        .arg(opt("target_type").long("target-type").value_name("TARGET_TYPE").kind(.EntityType).default("task"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task list`
+priv fn cmd_task_list() -> Cmd {
+    cmd("list")
+        .visible_alias("ls")
+        .arg(flag("all").short("a").long("all").value_name("ALL"))
+        .arg(opt("assigned_to").long("assigned-to").value_name("ASSIGNED_TO"))
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(opt("status").short("s").long("status").value_name("STATUS").kind(.TaskStatus))
+        .arg(opt("tag").short("t").long("tag").value_name("TAG"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task meta`
+priv fn cmd_task_meta() -> Cmd {
+    cmd("meta")
+        .arg(pos("id").value_name("ID"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+        .sub(cmd_task_meta_get())
+        .sub(cmd_task_meta_set())
+        .sub(cmd_task_meta_unset())
+}
+
+/// `gest task meta get`
+priv fn cmd_task_meta_get() -> Cmd {
+    cmd("get")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task meta set`
+priv fn cmd_task_meta_set() -> Cmd {
+    cmd("set")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(pos("value").value_name("VALUE").required())
+        .arg(flag("as_json").long("as-json").value_name("AS_JSON"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task meta unset`
+priv fn cmd_task_meta_unset() -> Cmd {
+    cmd("unset")
+        .alias("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("path").value_name("PATH").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task note`
+priv fn cmd_task_note() -> Cmd {
+    cmd("note")
+        .requires_subcommand()
+        .group(group("Command", []))
+        .sub(cmd_task_note_add())
+        .sub(cmd_task_note_delete())
+        .sub(cmd_task_note_list())
+        .sub(cmd_task_note_show())
+        .sub(cmd_task_note_update())
+}
+
+/// `gest task note add`
+priv fn cmd_task_note_add() -> Cmd {
+    cmd("add")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("body").short("b").long("body").value_name("BODY").required())
+        .arg(opt("agent").long("agent").value_name("AGENT"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task note delete`
+priv fn cmd_task_note_delete() -> Cmd {
+    cmd("delete")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .arg(flag("yes").long("yes").value_name("YES"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task note list`
+priv fn cmd_task_note_list() -> Cmd {
+    cmd("list")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("limit").long("limit").value_name("N").kind(.Usize))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("LimitArgs", ["limit"]))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task note show`
+priv fn cmd_task_note_show() -> Cmd {
+    cmd("show")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task note update`
+priv fn cmd_task_note_update() -> Cmd {
+    cmd("update")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("body").short("b").long("body").value_name("BODY"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task show`
+priv fn cmd_task_show() -> Cmd {
+    cmd("show")
+        .visible_alias("view")
+        .arg(pos("id").value_name("ID").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task tag`
+priv fn cmd_task_tag() -> Cmd {
+    cmd("tag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task unlink`
+priv fn cmd_task_unlink() -> Cmd {
+    cmd("unlink")
+        .arg(flag("artifact").long("artifact").value_name("ARTIFACT").conflicts_with("target_type"))
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("rel").long("rel").value_name("REL").kind(.RelationshipType))
+        .arg(pos("target").value_name("TARGET").required())
+        .arg(opt("target_type").long("target-type").value_name("TARGET_TYPE").kind(.EntityType).default("task"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task untag`
+priv fn cmd_task_untag() -> Cmd {
+    cmd("untag")
+        .arg(pos("id").value_name("ID").required())
+        .arg(pos("label").value_name("LABEL").required())
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest task update`
+priv fn cmd_task_update() -> Cmd {
+    cmd("update")
+        .visible_alias("edit")
+        .arg(pos("id").value_name("ID").required())
+        .arg(opt("assigned_to").long("assigned-to").value_name("ASSIGNED_TO"))
+        .arg(opt("description").short("d").long("description").value_name("DESCRIPTION"))
+        .arg(opt("metadata").append().short("m").long("metadata").value_name("KEY=VALUE"))
+        .arg(opt("metadata_json").append().long("metadata-json").value_name("JSON"))
+        .arg(opt("phase").long("phase").value_name("PHASE").kind(.Ranged { min: 0, max: 4294967295 }))
+        .arg(opt("priority").short("p").long("priority").value_name("PRIORITY").kind(.Priority))
+        .arg(opt("status").short("s").long("status").value_name("STATUS").kind(.TaskStatus))
+        .arg(opt("tag").append().long("tag").value_name("TAG").kind(.TrimTag).delimiter(","))
+        .arg(opt("title").short("t").long("title").value_name("TITLE"))
+        .arg(flag("json").short("j").long("json").value_name("JSON"))
+        .arg(flag("quiet").short("q").long("quiet").value_name("QUIET"))
+        .arg(flag("raw").short("r").long("raw").value_name("RAW"))
+        .group(group("Command", []))
+        .group(group("Flags", ["json", "quiet", "raw"]))
+}
+
+/// `gest undo`
+priv fn cmd_undo() -> Cmd {
+    cmd("undo")
+        .alias("u")
+        .arg(pos("steps").value_name("STEPS").kind(.Ranged { min: 0, max: 4294967295 }).default("1"))
+        .group(group("Command", ["steps"]))
+}
+
+/// `gest version`
+priv fn cmd_version() -> Cmd {
+    cmd("version")
+        .group(group("Command", []))
+}

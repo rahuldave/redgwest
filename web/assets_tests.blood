@@ -1,0 +1,148 @@
+namespace gest.web.assets
+
+test "gest::web::assets::tests::it_serves_the_scripts_that_base_html_loads" {
+    for (path, needle) in [("forms.js", "md-preview-btn"), ("live.js", "EventSource")] {
+        let response = serve(path)
+        assert response.status == 200
+        assert response.headers.get_str("content-type") == .Some("application/javascript; charset=utf-8")
+        let body = std.text.from_utf8_lossy(response.body_bytes().view_of())
+        assert body.contains(needle)
+    }
+}
+
+test "extra::web::assets::it_answers_unknown_paths_with_an_empty_404_and_no_content_type" {
+    for path in ["nope.js", "Forms.js", "forms.js/", "./forms.js", "base.html", "x.css"] {
+        let r = serve(path)
+        assert r.status == 404
+        assert r.headers.entries.len() == 0
+        assert r.body_bytes().len() == 0
+    }
+}
+
+test "extra::web::assets::mime_for_goes_by_suffix_only" {
+    assert mime_for("a.css") == "text/css; charset=utf-8"
+    assert mime_for("a.js") == "application/javascript; charset=utf-8"
+    assert mime_for("a.JS") == "application/octet-stream"
+    assert mime_for("js") == "application/octet-stream"
+    assert mime_for(".js") == "application/javascript; charset=utf-8"
+}
+
+test "extra::web::assets::the_embedded_copies_match_the_rust_templates" {
+    provide { std.sys.Host } {
+        let dir = gest.testing.rust_templates_dir()
+        let compared: u64 = 0
+        for name in names() {
+            let on_disk = std.sys.Fs.read_text("${dir}/${name}")?
+            assert asset(name) == .Some(on_disk)
+            compared += 1
+        }
+        // The loop ran over every embedded file, and there is at least one.
+        assert compared > 0 && compared == names().len()
+    }
+}
+
+// --- The JavaScript tests (Rust CI: `node tests/js/<test>.js templates/<file>.js`) -------------
+//
+// Each writes the port's embedded copy of the script to a temp file and runs the Rust repo's
+// node test (copied byte for byte to tests/js/) against it. These are ported Rust tests, so they
+// never skip: without node they fail, `GEST_SKIP_ORACLE=1` or not. port/scripts/js_tests.sh runs
+// the same checks from a shell.
+
+/// node: the first `node` on PATH, else one of the usual install paths, else `ToolMissing`.
+priv fn node() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { gest.testing.ToolMissing } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for d in path.split(":") {
+            if !d.is_empty() {
+                dirs.push(d.clone())
+            }
+        }
+    }
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        dirs.push(d.clone())
+    }
+    for d in dirs {
+        let p = "${d}/node"
+        if (try std.sys.Fs.exists(p)) is .Ok(true) {
+            return p
+        }
+    }
+    std.sys.Stdio.eprintln("FAIL: node is missing; the JavaScript tests need it (GEST_SKIP_ORACLE does not skip them)")
+    fail gest.testing.ToolMissing { tool: "node", note: "install node; the ported JavaScript tests need it" }
+}
+
+priv fn run_js_test(test_file: str, asset: str) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.testing.ToolMissing }
+{
+    let node = node()?
+    let tmp = std.r#test.TempDir.with_prefix("gest-js")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let script = "${tmp.path()}/${asset}"
+    std.sys.Fs.write(script, std.bytes.of_str(asset_text(asset)))?
+    let cmd = std.sys.command(node)
+    cmd.args = ["tests/js/${test_file}", script]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=${tmp.path()}", "TMPDIR=${tmp.path()}"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn asset_text(name: str) -> str {
+    match asset(name) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "js::forms_preview" {
+    provide { std.sys.Host } {
+        let o = run_js_test("forms_preview.js", "forms.js")?
+        let ok = o.status == .Code { code: 0 }
+        if !ok {
+            std.sys.Stdio.eprintln(o.stderr)
+        }
+        assert ok
+    }
+}
+
+test "js::live_update_draft" {
+    provide { std.sys.Host } {
+        let o = run_js_test("live_update_draft.js", "live.js")?
+        let ok = o.status == .Code { code: 0 }
+        if !ok {
+            std.sys.Stdio.eprintln(o.stderr)
+        }
+        assert ok
+    }
+}
+
+/// Whether forms_preview.js fails against a forms.js without its click handler (without node it
+/// fails with `ToolMissing`).
+priv fn broken_script_fails() -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, gest.testing.ToolMissing }
+{
+    let node = node()?
+    let tmp = std.r#test.TempDir.with_prefix("gest-js")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let script = "${tmp.path()}/forms.js"
+    std.sys.Fs.write(script, std.bytes.of_str("\"use strict\";\n"))?
+    let cmd = std.sys.command(node)
+    cmd.args = ["tests/js/forms_preview.js", script]
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=${tmp.path()}"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let ok = o.status == .Code { code: 0 }
+    !ok
+}
+
+test "extra::web::assets::the_js_tests_fail_on_a_broken_script" {
+    provide { std.sys.Host } {
+        assert broken_script_fails()?
+    }
+}

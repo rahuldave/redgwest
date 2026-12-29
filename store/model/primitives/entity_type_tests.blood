@@ -1,0 +1,25 @@
+namespace gest.store.model.primitives.entity_type
+
+// Port of the tests in src/store/model/primitives/entity_type.rs.
+
+test "gest::store::model::primitives::entity_type::tests::display::it_formats_artifact" {
+    assert EntityType.Artifact.to_string() == "artifact"
+}
+
+test "gest::store::model::primitives::entity_type::tests::display::it_formats_iteration" {
+    assert EntityType.Iteration.to_string() == "iteration"
+}
+
+test "gest::store::model::primitives::entity_type::tests::display::it_formats_task" {
+    assert EntityType.Task.to_string() == "task"
+}
+
+test "gest::store::model::primitives::entity_type::tests::from_str::it_parses_case_insensitively" {
+    assert EntityType.parse("ARTIFACT")? == EntityType.Artifact
+    assert EntityType.parse("Task")? == EntityType.Task
+}
+
+test "gest::store::model::primitives::entity_type::tests::from_str::it_rejects_invalid" {
+    let r: Option<EntityType> = try EntityType.parse("widget")
+    assert r.is_none()
+}

@@ -1,0 +1,6 @@
+cmd: gest iteration advance <id33>
+cwd: <ROOT>/proj
+exit: 69
+--- stdout ---
+--- stderr ---
+ERROR phase 1 has 2 non-terminal task(s); use --force to advance anyway

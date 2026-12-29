@@ -1,0 +1,200 @@
+1	Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+2	Os { code: 2, kind: NotFound, message: "No such file or directory" }
+3	Os { code: 3, kind: Uncategorized, message: "No such process" }
+4	Os { code: 4, kind: Interrupted, message: "Interrupted system call" }
+5	Os { code: 5, kind: Uncategorized, message: "Input/output error" }
+6	Os { code: 6, kind: Uncategorized, message: "Device not configured" }
+7	Os { code: 7, kind: ArgumentListTooLong, message: "Argument list too long" }
+8	Os { code: 8, kind: Uncategorized, message: "Exec format error" }
+9	Os { code: 9, kind: Uncategorized, message: "Bad file descriptor" }
+10	Os { code: 10, kind: Uncategorized, message: "No child processes" }
+11	Os { code: 11, kind: Deadlock, message: "Resource deadlock avoided" }
+12	Os { code: 12, kind: OutOfMemory, message: "Cannot allocate memory" }
+13	Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+14	Os { code: 14, kind: Uncategorized, message: "Bad address" }
+15	Os { code: 15, kind: Uncategorized, message: "Block device required" }
+16	Os { code: 16, kind: ResourceBusy, message: "Resource busy" }
+17	Os { code: 17, kind: AlreadyExists, message: "File exists" }
+18	Os { code: 18, kind: CrossesDevices, message: "Cross-device link" }
+19	Os { code: 19, kind: Uncategorized, message: "Operation not supported by device" }
+20	Os { code: 20, kind: NotADirectory, message: "Not a directory" }
+21	Os { code: 21, kind: IsADirectory, message: "Is a directory" }
+22	Os { code: 22, kind: InvalidInput, message: "Invalid argument" }
+23	Os { code: 23, kind: Uncategorized, message: "Too many open files in system" }
+24	Os { code: 24, kind: Uncategorized, message: "Too many open files" }
+25	Os { code: 25, kind: Uncategorized, message: "Inappropriate ioctl for device" }
+26	Os { code: 26, kind: ExecutableFileBusy, message: "Text file busy" }
+27	Os { code: 27, kind: FileTooLarge, message: "File too large" }
+28	Os { code: 28, kind: StorageFull, message: "No space left on device" }
+29	Os { code: 29, kind: NotSeekable, message: "Illegal seek" }
+30	Os { code: 30, kind: ReadOnlyFilesystem, message: "Read-only file system" }
+31	Os { code: 31, kind: TooManyLinks, message: "Too many links" }
+32	Os { code: 32, kind: BrokenPipe, message: "Broken pipe" }
+33	Os { code: 33, kind: Uncategorized, message: "Numerical argument out of domain" }
+34	Os { code: 34, kind: Uncategorized, message: "Result too large" }
+35	Os { code: 35, kind: WouldBlock, message: "Resource temporarily unavailable" }
+36	Os { code: 36, kind: InProgress, message: "Operation now in progress" }
+37	Os { code: 37, kind: Uncategorized, message: "Operation already in progress" }
+38	Os { code: 38, kind: Uncategorized, message: "Socket operation on non-socket" }
+39	Os { code: 39, kind: Uncategorized, message: "Destination address required" }
+40	Os { code: 40, kind: Uncategorized, message: "Message too long" }
+41	Os { code: 41, kind: Uncategorized, message: "Protocol wrong type for socket" }
+42	Os { code: 42, kind: Uncategorized, message: "Protocol not available" }
+43	Os { code: 43, kind: Uncategorized, message: "Protocol not supported" }
+44	Os { code: 44, kind: Uncategorized, message: "Socket type not supported" }
+45	Os { code: 45, kind: Uncategorized, message: "Operation not supported" }
+46	Os { code: 46, kind: Uncategorized, message: "Protocol family not supported" }
+47	Os { code: 47, kind: Uncategorized, message: "Address family not supported by protocol family" }
+48	Os { code: 48, kind: AddrInUse, message: "Address already in use" }
+49	Os { code: 49, kind: AddrNotAvailable, message: "Can't assign requested address" }
+50	Os { code: 50, kind: NetworkDown, message: "Network is down" }
+51	Os { code: 51, kind: NetworkUnreachable, message: "Network is unreachable" }
+52	Os { code: 52, kind: Uncategorized, message: "Network dropped connection on reset" }
+53	Os { code: 53, kind: ConnectionAborted, message: "Software caused connection abort" }
+54	Os { code: 54, kind: ConnectionReset, message: "Connection reset by peer" }
+55	Os { code: 55, kind: Uncategorized, message: "No buffer space available" }
+56	Os { code: 56, kind: Uncategorized, message: "Socket is already connected" }
+57	Os { code: 57, kind: NotConnected, message: "Socket is not connected" }
+58	Os { code: 58, kind: Uncategorized, message: "Can't send after socket shutdown" }
+59	Os { code: 59, kind: Uncategorized, message: "Too many references: can't splice" }
+60	Os { code: 60, kind: TimedOut, message: "Operation timed out" }
+61	Os { code: 61, kind: ConnectionRefused, message: "Connection refused" }
+62	Os { code: 62, kind: FilesystemLoop, message: "Too many levels of symbolic links" }
+63	Os { code: 63, kind: InvalidFilename, message: "File name too long" }
+64	Os { code: 64, kind: Uncategorized, message: "Host is down" }
+65	Os { code: 65, kind: HostUnreachable, message: "No route to host" }
+66	Os { code: 66, kind: DirectoryNotEmpty, message: "Directory not empty" }
+67	Os { code: 67, kind: Uncategorized, message: "Too many processes" }
+68	Os { code: 68, kind: Uncategorized, message: "Too many users" }
+69	Os { code: 69, kind: QuotaExceeded, message: "Disc quota exceeded" }
+70	Os { code: 70, kind: StaleNetworkFileHandle, message: "Stale NFS file handle" }
+71	Os { code: 71, kind: Uncategorized, message: "Too many levels of remote in path" }
+72	Os { code: 72, kind: Uncategorized, message: "RPC struct is bad" }
+73	Os { code: 73, kind: Uncategorized, message: "RPC version wrong" }
+74	Os { code: 74, kind: Uncategorized, message: "RPC prog. not avail" }
+75	Os { code: 75, kind: Uncategorized, message: "Program version wrong" }
+76	Os { code: 76, kind: Uncategorized, message: "Bad procedure for program" }
+77	Os { code: 77, kind: Uncategorized, message: "No locks available" }
+78	Os { code: 78, kind: Unsupported, message: "Function not implemented" }
+79	Os { code: 79, kind: Uncategorized, message: "Inappropriate file type or format" }
+80	Os { code: 80, kind: Uncategorized, message: "Authentication error" }
+81	Os { code: 81, kind: Uncategorized, message: "Need authenticator" }
+82	Os { code: 82, kind: Uncategorized, message: "Device power is off" }
+83	Os { code: 83, kind: Uncategorized, message: "Device error" }
+84	Os { code: 84, kind: Uncategorized, message: "Value too large to be stored in data type" }
+85	Os { code: 85, kind: Uncategorized, message: "Bad executable (or shared library)" }
+86	Os { code: 86, kind: Uncategorized, message: "Bad CPU type in executable" }
+87	Os { code: 87, kind: Uncategorized, message: "Shared library version mismatch" }
+88	Os { code: 88, kind: Uncategorized, message: "Malformed Mach-o file" }
+89	Os { code: 89, kind: Uncategorized, message: "Operation canceled" }
+90	Os { code: 90, kind: Uncategorized, message: "Identifier removed" }
+91	Os { code: 91, kind: Uncategorized, message: "No message of desired type" }
+92	Os { code: 92, kind: Uncategorized, message: "Illegal byte sequence" }
+93	Os { code: 93, kind: Uncategorized, message: "Attribute not found" }
+94	Os { code: 94, kind: Uncategorized, message: "Bad message" }
+95	Os { code: 95, kind: Uncategorized, message: "EMULTIHOP (Reserved)" }
+96	Os { code: 96, kind: Uncategorized, message: "No message available on STREAM" }
+97	Os { code: 97, kind: Uncategorized, message: "ENOLINK (Reserved)" }
+98	Os { code: 98, kind: Uncategorized, message: "No STREAM resources" }
+99	Os { code: 99, kind: Uncategorized, message: "Not a STREAM" }
+100	Os { code: 100, kind: Uncategorized, message: "Protocol error" }
+101	Os { code: 101, kind: Uncategorized, message: "STREAM ioctl timeout" }
+102	Os { code: 102, kind: Unsupported, message: "Operation not supported on socket" }
+103	Os { code: 103, kind: Uncategorized, message: "Policy not found" }
+104	Os { code: 104, kind: Uncategorized, message: "State not recoverable" }
+105	Os { code: 105, kind: Uncategorized, message: "Previous owner died" }
+106	Os { code: 106, kind: Uncategorized, message: "Interface output queue is full" }
+107	Os { code: 107, kind: Uncategorized, message: "Unknown error: 107" }
+108	Os { code: 108, kind: Uncategorized, message: "Unknown error: 108" }
+109	Os { code: 109, kind: Uncategorized, message: "Unknown error: 109" }
+110	Os { code: 110, kind: Uncategorized, message: "Unknown error: 110" }
+111	Os { code: 111, kind: Uncategorized, message: "Unknown error: 111" }
+112	Os { code: 112, kind: Uncategorized, message: "Unknown error: 112" }
+113	Os { code: 113, kind: Uncategorized, message: "Unknown error: 113" }
+114	Os { code: 114, kind: Uncategorized, message: "Unknown error: 114" }
+115	Os { code: 115, kind: Uncategorized, message: "Unknown error: 115" }
+116	Os { code: 116, kind: Uncategorized, message: "Unknown error: 116" }
+117	Os { code: 117, kind: Uncategorized, message: "Unknown error: 117" }
+118	Os { code: 118, kind: Uncategorized, message: "Unknown error: 118" }
+119	Os { code: 119, kind: Uncategorized, message: "Unknown error: 119" }
+120	Os { code: 120, kind: Uncategorized, message: "Unknown error: 120" }
+121	Os { code: 121, kind: Uncategorized, message: "Unknown error: 121" }
+122	Os { code: 122, kind: Uncategorized, message: "Unknown error: 122" }
+123	Os { code: 123, kind: Uncategorized, message: "Unknown error: 123" }
+124	Os { code: 124, kind: Uncategorized, message: "Unknown error: 124" }
+125	Os { code: 125, kind: Uncategorized, message: "Unknown error: 125" }
+126	Os { code: 126, kind: Uncategorized, message: "Unknown error: 126" }
+127	Os { code: 127, kind: Uncategorized, message: "Unknown error: 127" }
+128	Os { code: 128, kind: Uncategorized, message: "Unknown error: 128" }
+129	Os { code: 129, kind: Uncategorized, message: "Unknown error: 129" }
+130	Os { code: 130, kind: Uncategorized, message: "Unknown error: 130" }
+131	Os { code: 131, kind: Uncategorized, message: "Unknown error: 131" }
+132	Os { code: 132, kind: Uncategorized, message: "Unknown error: 132" }
+133	Os { code: 133, kind: Uncategorized, message: "Unknown error: 133" }
+134	Os { code: 134, kind: Uncategorized, message: "Unknown error: 134" }
+135	Os { code: 135, kind: Uncategorized, message: "Unknown error: 135" }
+136	Os { code: 136, kind: Uncategorized, message: "Unknown error: 136" }
+137	Os { code: 137, kind: Uncategorized, message: "Unknown error: 137" }
+138	Os { code: 138, kind: Uncategorized, message: "Unknown error: 138" }
+139	Os { code: 139, kind: Uncategorized, message: "Unknown error: 139" }
+140	Os { code: 140, kind: Uncategorized, message: "Unknown error: 140" }
+141	Os { code: 141, kind: Uncategorized, message: "Unknown error: 141" }
+142	Os { code: 142, kind: Uncategorized, message: "Unknown error: 142" }
+143	Os { code: 143, kind: Uncategorized, message: "Unknown error: 143" }
+144	Os { code: 144, kind: Uncategorized, message: "Unknown error: 144" }
+145	Os { code: 145, kind: Uncategorized, message: "Unknown error: 145" }
+146	Os { code: 146, kind: Uncategorized, message: "Unknown error: 146" }
+147	Os { code: 147, kind: Uncategorized, message: "Unknown error: 147" }
+148	Os { code: 148, kind: Uncategorized, message: "Unknown error: 148" }
+149	Os { code: 149, kind: Uncategorized, message: "Unknown error: 149" }
+150	Os { code: 150, kind: Uncategorized, message: "Unknown error: 150" }
+151	Os { code: 151, kind: Uncategorized, message: "Unknown error: 151" }
+152	Os { code: 152, kind: Uncategorized, message: "Unknown error: 152" }
+153	Os { code: 153, kind: Uncategorized, message: "Unknown error: 153" }
+154	Os { code: 154, kind: Uncategorized, message: "Unknown error: 154" }
+155	Os { code: 155, kind: Uncategorized, message: "Unknown error: 155" }
+156	Os { code: 156, kind: Uncategorized, message: "Unknown error: 156" }
+157	Os { code: 157, kind: Uncategorized, message: "Unknown error: 157" }
+158	Os { code: 158, kind: Uncategorized, message: "Unknown error: 158" }
+159	Os { code: 159, kind: Uncategorized, message: "Unknown error: 159" }
+160	Os { code: 160, kind: Uncategorized, message: "Unknown error: 160" }
+161	Os { code: 161, kind: Uncategorized, message: "Unknown error: 161" }
+162	Os { code: 162, kind: Uncategorized, message: "Unknown error: 162" }
+163	Os { code: 163, kind: Uncategorized, message: "Unknown error: 163" }
+164	Os { code: 164, kind: Uncategorized, message: "Unknown error: 164" }
+165	Os { code: 165, kind: Uncategorized, message: "Unknown error: 165" }
+166	Os { code: 166, kind: Uncategorized, message: "Unknown error: 166" }
+167	Os { code: 167, kind: Uncategorized, message: "Unknown error: 167" }
+168	Os { code: 168, kind: Uncategorized, message: "Unknown error: 168" }
+169	Os { code: 169, kind: Uncategorized, message: "Unknown error: 169" }
+170	Os { code: 170, kind: Uncategorized, message: "Unknown error: 170" }
+171	Os { code: 171, kind: Uncategorized, message: "Unknown error: 171" }
+172	Os { code: 172, kind: Uncategorized, message: "Unknown error: 172" }
+173	Os { code: 173, kind: Uncategorized, message: "Unknown error: 173" }
+174	Os { code: 174, kind: Uncategorized, message: "Unknown error: 174" }
+175	Os { code: 175, kind: Uncategorized, message: "Unknown error: 175" }
+176	Os { code: 176, kind: Uncategorized, message: "Unknown error: 176" }
+177	Os { code: 177, kind: Uncategorized, message: "Unknown error: 177" }
+178	Os { code: 178, kind: Uncategorized, message: "Unknown error: 178" }
+179	Os { code: 179, kind: Uncategorized, message: "Unknown error: 179" }
+180	Os { code: 180, kind: Uncategorized, message: "Unknown error: 180" }
+181	Os { code: 181, kind: Uncategorized, message: "Unknown error: 181" }
+182	Os { code: 182, kind: Uncategorized, message: "Unknown error: 182" }
+183	Os { code: 183, kind: Uncategorized, message: "Unknown error: 183" }
+184	Os { code: 184, kind: Uncategorized, message: "Unknown error: 184" }
+185	Os { code: 185, kind: Uncategorized, message: "Unknown error: 185" }
+186	Os { code: 186, kind: Uncategorized, message: "Unknown error: 186" }
+187	Os { code: 187, kind: Uncategorized, message: "Unknown error: 187" }
+188	Os { code: 188, kind: Uncategorized, message: "Unknown error: 188" }
+189	Os { code: 189, kind: Uncategorized, message: "Unknown error: 189" }
+190	Os { code: 190, kind: Uncategorized, message: "Unknown error: 190" }
+191	Os { code: 191, kind: Uncategorized, message: "Unknown error: 191" }
+192	Os { code: 192, kind: Uncategorized, message: "Unknown error: 192" }
+193	Os { code: 193, kind: Uncategorized, message: "Unknown error: 193" }
+194	Os { code: 194, kind: Uncategorized, message: "Unknown error: 194" }
+195	Os { code: 195, kind: Uncategorized, message: "Unknown error: 195" }
+196	Os { code: 196, kind: Uncategorized, message: "Unknown error: 196" }
+197	Os { code: 197, kind: Uncategorized, message: "Unknown error: 197" }
+198	Os { code: 198, kind: Uncategorized, message: "Unknown error: 198" }
+199	Os { code: 199, kind: Uncategorized, message: "Unknown error: 199" }
+200	Os { code: 200, kind: Uncategorized, message: "Unknown error: 200" }

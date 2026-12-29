@@ -1,0 +1,49 @@
+namespace gest.store.model.tag
+
+// Port of src/store/model/tag.rs: the `tags` table, labels stored once each, which the
+// `entity_tags` table attaches to entities.
+
+/// A deduplicated label that can be attached to any entity.
+@derive(Eq, Show)
+pub struct Model {
+    /// When the tag was first inserted.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Unique case-sensitive label text.
+    pub label: str
+    /// When the tag row was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// Create a new tag with a fresh `Id` and timestamps set to now; the label is stored as given.
+pub fn Model.new(label: str) -> Model needs { std.sys.Random, std.sys.Clock } {
+    let now = gest.chrono.DateTime.now()
+    Model { created_at: now, id: gest.store.model.primitives.id.Id.new(), label: label.clone(), updated_at: now }
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `label`, `created_at`, `updated_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let label = gest.store.text_at(row, 1)?
+    let created_at = gest.store.text_at(row, 2)?
+    let updated_at = gest.store.text_at(row, 3)?
+
+    let id = gest.store.parse_id(id)?
+    let created_at = gest.store.parse_time(created_at)?
+    let updated_at = gest.store.parse_time(updated_at)?
+
+    Model { created_at, id, label, updated_at }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("label", gest.store.json_str(m.label)),
+        gest.store.json_entry("updated_at", gest.store.json_time(m.updated_at)),
+    ])
+}

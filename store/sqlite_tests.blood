@@ -1,0 +1,759 @@
+namespace gest.store.sqlite
+
+/// A failure raised inside an `atomically` body by the tests.
+@derive(Show)
+priv struct Boom {
+    pub why: str
+}
+
+priv fn fresh(p: str) -> Conn needs { Lite } fails { SqlError } {
+    let c = Conn.open(p)?
+    errdefer Conn.close(move c)
+    c.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v)")?
+    c
+}
+
+priv fn count(c: Conn) -> i64 needs { Lite } fails { SqlError } {
+    let r = c.query("SELECT count(*) FROM t", [])?
+    let .Int(n) = r[0][0] else {
+        return -1
+    }
+    n
+}
+
+/// Writes `script` to the child's stdin, then reads its stdout until `marker` shows, the child
+/// closes stdout, or 10 s pass. A read that times out (a slow `sqlite3` start under load) only
+/// reads again; nothing but end of file, another read error or the deadline stops early.
+priv fn feed_and_wait(mut child: std.sys.PipeChild, script: str, marker: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } {
+    let seen = std.bytes.Bytes.new()
+    let w: Option<()> = try child.write_all(std.bytes.of_str(script))
+    child.close_stdin()
+    if w.is_none() {
+        return seen
+    }
+    let deadline = std.sys.Clock.now() + 10000000000
+    while !(seen.to_str() ?? "").contains(marker) && std.sys.Clock.now() < deadline {
+        let r = try child.read_within(mut seen, 100000000)
+        let more = match r {
+            .Ok(n) => n > 0,
+            .Err(e) => e.kind == std.sys.IoKind.TimedOut,
+        }
+        if !more {
+            break
+        }
+    }
+    seen
+}
+
+/// The `sqlite3` dot-command that holds the lock until the file `go` exists (at most 20 s) and
+/// then `ms` milliseconds more. The parent makes `go` when it starts timing, so the lock is held
+/// for at least `ms` of the measured time, however late the parent read the child's output.
+priv fn hold_after(go: str, ms: u64) -> str {
+    let f = ms % 1000
+    let frac = if f < 10 { "00${f}" } else if f < 100 { "0${f}" } else { "${f}" }
+    ".shell i=0; while [ ! -e '${go}' ] && [ $$i -lt 400 ]; do sleep 0.05; i=$$((i+1)); done; sleep ${ms / 1000}.${frac}\n"
+}
+
+priv fn code_of(r: Result<i64, SqlError>) -> i32 {
+    match r {
+        .Ok(_) => 0,
+        .Err(e) => e.code,
+    }
+}
+
+test "open sets WAL and foreign keys" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let r = try c.query("PRAGMA journal_mode", [])
+        assert r is .Ok(rows) && rows[0][0] == Val.Text("wal")
+        let f = try c.query("PRAGMA foreign_keys", [])
+        assert f is .Ok(rows) && rows[0][0] == Val.Int(1)
+    }
+}
+
+test "execute and query refuse a second statement and run nothing" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let e = try c.execute("INSERT INTO t(v) VALUES (1); INSERT INTO t(v) VALUES (2)", [])
+        assert code_of(e) == 21
+        let q: Option<Vec<Vec<Val>>> = try c.query("SELECT 1; SELECT 2", [])
+        assert q is .None
+        let x: Option<()> = try c.exec("DELETE FROM t; DROP TABLE t")
+        assert x is .None
+        assert count(c)? == 0
+    }
+}
+
+test "a tail of whitespace comments and semicolons is one statement" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let n = c.execute("INSERT INTO t(v) VALUES (1); -- trailing\n  ;  /* block */ ;\n", [])?
+        assert n == 1
+        assert count(c)? == 1
+    }
+}
+
+test "exec_batch runs every statement" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.exec_batch("INSERT INTO t(v) VALUES (1); INSERT INTO t(v) VALUES (2);\nINSERT INTO t(v) VALUES (3)")?
+        assert count(c)? == 3
+    }
+}
+
+test "empty SQL fails" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        assert code_of(try c.execute("  -- nothing", [])) == 21
+        assert code_of(try c.execute("", [])) == 21
+        assert code_of(try c.execute("SELEC 1", [])) == 1
+    }
+}
+
+test "the parameter count must match" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        assert code_of(try c.execute("INSERT INTO t(id, v) VALUES (?1, ?2)", [Val.Int(5)])) == 25
+        assert code_of(try c.execute("INSERT INTO t(id, v) VALUES (?1, 1)", [Val.Int(5), Val.Int(6)])) == 25
+        assert code_of(try c.execute("INSERT INTO t(v) VALUES (1)", [Val.Int(5)])) == 25
+        assert count(c)? == 0
+        let n = c.execute("INSERT INTO t(id, v) VALUES (?1, ?1)", [Val.Int(7)])?
+        assert n == 1
+    }
+}
+
+test "a BLOB round-trips as bytes" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (1, x'00ff41'), (2, x'')", [])?
+        let bytes: Vec<u8> = [0, 255, 65]
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (3, ?1)", [Val.Blob(bytes.clone())])?
+        let empty: Vec<u8> = []
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (4, ?1)", [Val.Blob(empty.clone())])?
+        let q = c.query("SELECT v, typeof(v) FROM t ORDER BY id", [])?
+        assert q[0][0] == Val.Blob(bytes.clone())
+        assert q[1][0] == Val.Blob(empty.clone())
+        assert q[2][0] == Val.Blob(bytes.clone())
+        assert q[3][0] == Val.Blob(empty.clone())
+        assert q[3][1] == Val.Text("blob")
+        let back = c.query("SELECT id FROM t WHERE v = ?1 ORDER BY id", [q[0][0].clone()])?
+        assert back.len() == 2
+    }
+}
+
+test "text that is not UTF-8 fails the read" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (1, CAST(x'ff41' AS TEXT))", [])?
+        let r = try c.query("SELECT v FROM t", [])
+        assert r is .Err(e) && e.code == 20
+        let ok = c.query("SELECT hex(v) FROM t", [])?
+        assert ok[0][0] == Val.Text("FF41")
+    }
+}
+
+test "bound text keeps a NUL byte, a read stops at it, and empty text is not NULL" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (1, ?1), (2, ?2)", [Val.Text("a\u{0}b"), Val.Text("")])?
+        let q = c.query("SELECT v, length(CAST(v AS BLOB)), v IS NULL FROM t ORDER BY id", [])?
+        // Stored whole (3 bytes); read as libsql reads it, up to the NUL (WP09 finding).
+        assert q[0][0] == Val.Text("a")
+        assert q[0][1] == Val.Int(3)
+        assert q[1][0] == Val.Text("")
+        assert q[1][2] == Val.Int(0)
+        let back = c.query("SELECT count(*) FROM t WHERE v = ?1", [Val.Text("a\u{0}b")])?
+        assert back[0][0] == Val.Int(1)
+    }
+}
+
+test "a NUL byte in SQL or a path is refused before SQLite sees it" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let _ = c.execute("INSERT INTO t(id, v) VALUES (1, 'x'), (2, 'y')", [])?
+        let a: Option<()> = try c.exec("DELETE FROM t WHERE id = 1\u{0} AND 0")
+        assert a is .None
+        let b: Option<()> = try c.exec_batch("DELETE FROM t\u{0}; SELECT 1")
+        assert b is .None
+        assert code_of(try c.execute("DELETE FROM t WHERE id = 2\u{0} AND 0", [])) == 21
+        assert count(c)? == 2
+        match (try Conn.open("${t.path()}/b.db\u{0}x")) {
+            .Ok(o) => {
+                Conn.close(move o)
+                assert false
+            },
+            .Err(e) => assert e.code == 21,
+        }
+        assert !std.sys.Fs.exists("${t.path()}/b.db")?
+    }
+}
+
+test "autocommit, begin_write, commit and rollback" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        assert c.is_autocommit()
+        c.begin_write()?
+        assert !c.is_autocommit()
+        c.exec("INSERT INTO t(v) VALUES (1)")?
+        c.rollback()?
+        assert c.is_autocommit()
+        assert count(c)? == 0
+        c.begin_write()?
+        c.exec("INSERT INTO t(v) VALUES (1)")?
+        c.commit()?
+        assert count(c)? == 1
+    }
+}
+
+test "begin_write holds the write lock before the first statement" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let writer = fresh("${t.path()}/a.db")?
+        defer Conn.close(move writer)
+        let other = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move other)
+        other.set_busy_timeout(0)
+        writer.begin_write()?
+        let r: Option<()> = try other.begin_write()
+        writer.rollback()?
+        assert r is .None
+    }
+}
+
+test "atomically commits on success" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let n = c.atomically("gest_undo", { => c.execute("INSERT INTO t(v) VALUES (1)", [])? })?
+        assert n == 1
+        assert c.is_autocommit()
+        assert count(c)? == 1
+    }
+}
+
+test "atomically rolls back when the body fails" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let r: Option<()> = try c.atomically("gest_undo", { =>
+            c.exec("INSERT INTO t(v) VALUES (1)")?
+            fail Boom { why: "after the insert" }
+        })
+        assert r is .None
+        assert c.is_autocommit()
+        assert count(c)? == 0
+    }
+}
+
+test "inside a transaction atomically uses a savepoint and keeps the caller's work" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.begin_write()?
+        c.exec("INSERT INTO t(v) VALUES ('caller')")?
+        let r: Option<()> = try c.atomically("gest_undo", { =>
+            c.exec("INSERT INTO t(v) VALUES ('undo')")?
+            fail Boom { why: "inner" }
+        })
+        assert r is .None
+        assert !c.is_autocommit()
+        let ok = c.atomically("gest_undo", { => c.execute("INSERT INTO t(v) VALUES ('kept')", [])? })?
+        assert ok == 1
+        assert !c.is_autocommit()
+        c.commit()?
+        let q = c.query("SELECT v FROM t ORDER BY id", [])?
+        assert q.len() == 2
+        assert q[0][0] == Val.Text("caller")
+        assert q[1][0] == Val.Text("kept")
+    }
+}
+
+test "savepoint names must be identifiers" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let a: Option<()> = try c.savepoint("x; DROP TABLE t")
+        assert a is .None
+        let b: Option<()> = try c.savepoint("")
+        assert b is .None
+        let d: Option<()> = try c.savepoint("1x")
+        assert d is .None
+        assert c.is_autocommit()
+        assert count(c)? == 0
+    }
+}
+
+test "a deferred BEGIN that read first cannot upgrade under WAL" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = fresh("${t.path()}/a.db")?
+        defer Conn.close(move a)
+        let b = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move b)
+        b.exec("BEGIN")?
+        let _ = b.query("SELECT count(*) FROM t", [])?
+        let _ = a.execute("INSERT INTO t(v) VALUES (1)", [])?
+        let t0 = std.sys.Clock.now()
+        let r = try b.execute("INSERT INTO t(v) VALUES (2)", [])
+        let ms = (std.sys.Clock.now() - t0) / 1000000
+        b.rollback()?
+        // SQLITE_BUSY_SNAPSHOT, at once: the reason gest writes with begin_write.
+        assert code_of(r) == 517
+        assert ms < 2000
+    }
+}
+
+test "a writer in another process makes begin_write wait, not fail" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = "${t.path()}/a.db"
+        let c = fresh(db)?
+        defer Conn.close(move c)
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = [db]
+        let child = std.sys.spawn_stdin(cmd)?
+        // The child holds the lock until 500 ms after `go` exists, and the parent makes `go` at
+        // `t0`, so how late the parent sees "locked" cannot shorten the measured wait.
+        let flag = "${t.path()}/go"
+        let script = "BEGIN IMMEDIATE;\nINSERT INTO t(v) VALUES ('child');\n.shell echo locked\n${hold_after(flag, 500)}COMMIT;\n"
+        let seen = feed_and_wait(mut child, script, "locked")
+        let t0 = std.sys.Clock.now()
+        std.sys.Fs.write(flag, []) ?? ()
+        let r: Option<()> = try c.begin_write()
+        let ms = (std.sys.Clock.now() - t0) / 1000000
+        let n = count(c) ?? -1
+        if r is .Some(_) {
+            let _: Option<()> = try c.commit()
+        }
+        let out = std.sys.PipeChild.close(move child)?
+        assert (seen.to_str() ?? "").contains("locked")
+        assert r is .Some(_)
+        assert ms >= 500
+        assert ms < 4900
+        assert n == 1
+        assert out.status == std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "extra::sqlite::execute_fails_on_a_statement_that_returns_rows_as_libsql_does" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("gest-sql")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/x.db")?
+        defer Conn.close(move c)
+        let r = try c.execute("SELECT 1", [])
+        assert r is .Err(e) && e.kind == .ExecuteReturnedRows && e.display() == "Execute returned rows"
+        let empty = try c.execute("SELECT v FROM t", [])
+        assert empty is .Ok(0)
+        assert c.execute("INSERT INTO t (v) VALUES (?1)", [.Int(7)])? == 1
+        let ret = try c.execute("INSERT INTO t (v) VALUES (8) RETURNING id", [])
+        assert ret is .Err(e2) && e2.kind == .ExecuteReturnedRows
+        // The query path still reads rows.
+        assert c.query("SELECT 1", [])?.len() == 1
+    }
+}
+
+// Round 2: the message was cut at 512 bytes, splitting a two-byte char into U+FFFD.
+test "extra::sqlite::a_long_error_message_is_whole" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("gest-sql")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/x.db")?
+        defer Conn.close(move c)
+        let name = std.text.repeat("é", 600)
+        let r = try c.query("SELECT * FROM \"${name}\"", [])
+        assert r is .Err(e) && e.message == "no such table: ${name}"
+    }
+}
+
+// The oracle's libsql 0.9.30 bundles SQLite 3.45.1 with these run-time limits, read with
+// `sqlite3_limit(db, id, -1)` by a Rust program built against the crate. The system library's
+// LENGTH and VARIABLE_NUMBER are higher, so Conn.open lowers them.
+test "extra::sqlite::open_sets_the_limits_of_libsql_bundled_sqlite" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let want: Vec<i32> = [1000000000, 1000000000, 2000, 1000, 500, 250000000, 127, 10, 50000, 32766, 1000, 0]
+        let got: Vec<i32> = []
+        for id in 0..12 {
+            got.push(c.limit(id.to_i32()))
+        }
+        assert got == want
+    }
+}
+
+// The oracle fails `task list` on 32,766 tasks with this text (pinned against oracle/gest-rust:
+// 32,765 tasks list, 32,766 fail with exit 74): its id list needs `?32767`.
+test "extra::sqlite::a_parameter_past_32766_fails_as_in_libsql" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let params: Vec<Val> = []
+        for i in 0..32766 {
+            params.push(Val.Int(i.to_i64()))
+        }
+        let ok = c.query("SELECT ?32766", params.view_of())?
+        assert ok[0][0] == Val.Int(32765)
+        params.push(Val.Int(32766))
+        let r = try c.query("SELECT ?32767", params.view_of())
+        let .Err(e) = r else {
+            assert false
+            return
+        }
+        assert e.code == 1
+        assert e.display() == "SQLite failure: `variable number must be between ?1 and ?32766`"
+    }
+}
+
+// libsql's SQLITE_MAX_LENGTH is 1,000,000,000 bytes; macOS's library allows 2,147,483,645.
+test "extra::sqlite::a_value_longer_than_libsql_allows_is_too_big" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let ok = c.query("SELECT length(zeroblob(1000000000))", [])?
+        assert ok[0][0] == Val.Int(1000000000)
+        let r = try c.query("SELECT length(zeroblob(1000000001))", [])
+        let .Err(e) = r else {
+            assert false
+            return
+        }
+        assert e.code == 18
+        assert e.display() == "SQLite failure: `string or blob too big`"
+    }
+}
+
+// The settings in which libsql's bundled SQLite differs from macOS's library, as libsql has them
+// once `Db::connect` has switched the connection to WAL.
+test "extra::sqlite::open_sets_the_connection_settings_of_libsql" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = Conn.open("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let names: Vec<str> = ["synchronous", "journal_size_limit", "secure_delete", "legacy_alter_table", "cache_size", "checkpoint_fullfsync", "fullfsync", "foreign_keys", "auto_vacuum", "page_size"]
+        let want: Vec<i64> = [2, -1, 0, 0, -2000, 0, 0, 1, 0, 4096]
+        let got: Vec<i64> = []
+        for n in names {
+            let rows = c.query("PRAGMA ${n}", [])?
+            got.push(match rows[0][0] {
+                .Int(v) => v,
+                _ => -99,
+            })
+        }
+        assert got == want
+    }
+}
+
+/// The names in `dir`, sorted.
+priv fn xr_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+test "extra::sqlite::the_last_close_removes_the_wal_and_shm_files_as_libsql_does" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = "${t.path()}/gest.db"
+        let a = fresh(p)?
+        let wrote: Option<i64> = try a.execute("INSERT INTO t (v) VALUES (1)", [])
+        // While a connection is open, WAL mode keeps both files.
+        let open_names: Option<Vec<str>> = try xr_names(t.path())
+        Conn.close(move a)
+        assert wrote.is_some()
+        assert open_names == .Some(["gest.db", "gest.db-shm", "gest.db-wal"])
+        // macOS's system SQLite persists them by default; libsql's bundled SQLite does not.
+        assert xr_names(t.path())? == ["gest.db"]
+        let c = Conn.open(p)?
+        defer Conn.close(move c)
+        assert count(c)? == 1
+    }
+}
+
+test "extra::store::sqlite::a TEXT value reads up to its first NUL byte, as libsql's CStr read does" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.execute("INSERT INTO t (v) VALUES (?1)", [Val.Text("a\u{0}b")])?
+        c.execute("INSERT INTO t (v) VALUES (char(120, 0, 121))", [])?
+        let r = c.query("SELECT v, length(CAST(v AS BLOB)) FROM t ORDER BY id", [])?
+        assert r[0][0] == Val.Text("a") && r[0][1] == Val.Int(3)
+        assert r[1][0] == Val.Text("x") && r[1][1] == Val.Int(3)
+    }
+}
+
+// Not in the Rust suite: `query_each` steps the rows as libsql's `Rows::next` does. It stops when
+// the callback says so, never reads a later row (here one whose text is not UTF-8), and fails
+// with code 20 only when such a row is reached.
+test "extra::sqlite::query_each_reads_rows_one_at_a_time" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.exec("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b'), (3, CAST(X'ff' AS TEXT))")?
+        let seen: Vec<Val> = []
+        c.query_each("SELECT v FROM t ORDER BY id", [], { row =>
+            seen.push(row[0].clone())
+            seen.len() < 2
+        })?
+        assert seen == [Val.Text("a"), Val.Text("b")]
+        let all: u64 = 0
+        let r = try c.query_each("SELECT v FROM t ORDER BY id", [], { _ =>
+            all += 1
+            true
+        })
+        assert all == 2
+        assert r is .Err(e) && e.code == MISMATCH
+        // The statement was finalized: the table can still be dropped.
+        c.exec("DROP TABLE t")?
+    }
+}
+
+// Review mutant M33 (a failed step read as the end of the rows). A step that fails after some
+// rows, here `abs` of the smallest integer on the second row, fails `query_each` with SQLite's
+// error, as libsql's `Rows::next` returns it; the rows before it were seen, and none after.
+test "extra::sqlite::query_each_fails_on_a_step_error_after_some_rows" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.exec("INSERT INTO t (id, v) VALUES (1, 1), (2, -9223372036854775808), (3, 3)")?
+        let seen: Vec<Val> = []
+        let r = try c.query_each("SELECT abs(v) FROM t ORDER BY id", [], { row =>
+            seen.push(row[0].clone())
+            true
+        })
+        assert seen == [Val.Int(1)]
+        assert r is .Err(e) && e.code == 1 && e.message == "integer overflow"
+        // The statement was finalized: the table can still be dropped.
+        c.exec("DROP TABLE t")?
+    }
+}
+
+// WP09 review finding 4 and the WP07 report (b): libsql's `Rows` keeps its statement open, and
+// gest's sync adapters write while it is. With a row read and the statement not done, the
+// connection holds a read transaction, so SQLite calls no busy handler and the write fails at
+// once. After the statement is done, the same write waits the busy timeout. Both SQLites (the
+// system's 3.43.2 and libsql's 3.45.1) act this way; a C probe built against each showed it.
+test "extra::sqlite::an_open_rows_statement_makes_a_blocked_write_fail_at_once" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = "${t.path()}/a.db"
+        let a = fresh(p)?
+        defer Conn.close(move a)
+        a.exec("INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b')")?
+        let holder = Conn.open(p)?
+        defer Conn.close(move holder)
+        holder.begin_write()?
+        a.set_busy_timeout(400)
+        let open_write: Result<i64, SqlError> = .Ok(0)
+        let done_write: Result<i64, SqlError> = .Ok(0)
+        let open_ms: u64 = 0
+        let done_ms: u64 = 0
+        let seen: Vec<Option<Vec<Val>>> = []
+        {
+            let rows = a.rows("SELECT v FROM t ORDER BY id", [])?
+            defer Rows.close(move rows)
+            seen.push(rows.next()?)
+            let t0 = std.sys.Clock.now()
+            open_write = try a.execute("INSERT INTO t (v) VALUES ('x')", [])
+            open_ms = (std.sys.Clock.now() - t0) / 1000000
+            seen.push(rows.next()?)
+            seen.push(rows.next()?)
+            let t1 = std.sys.Clock.now()
+            done_write = try a.execute("INSERT INTO t (v) VALUES ('y')", [])
+            done_ms = (std.sys.Clock.now() - t1) / 1000000
+        }
+        holder.rollback()?
+        assert seen == [.Some([Val.Text("a")]), .Some([Val.Text("b")]), .None]
+        assert open_write is .Err(e) && e.code == 5 && e.display() == "SQLite failure: `database is locked`"
+        assert done_write is .Err(e2) && e2.code == 5
+        // At once with the statement open; the whole busy timeout once it is done.
+        assert open_ms * 4 < done_ms
+        assert done_ms >= 400
+        // With the lock free, a write inside an open statement works.
+        let n: Result<i64, SqlError> = .Ok(0)
+        {
+            let again = a.rows("SELECT v FROM t ORDER BY id", [])?
+            defer Rows.close(move again)
+            let _ = again.next()?
+            n = try a.execute("INSERT INTO t (v) VALUES ('z')", [])
+        }
+        assert n is .Ok(1)
+        assert count(a)? == 3
+    }
+}
+
+// libsql's `Statement::query` steps once before it returns, and keeps that step's error for the
+// first `next`; a later `next` steps again.
+test "extra::sqlite::rows_report_the_first_step_and_its_error_at_the_first_next" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        let none: Option<Vec<Val>> = .Some([])
+        {
+            let empty = c.rows("SELECT v FROM t", [])?
+            defer Rows.close(move empty)
+            none = empty.next()?
+        }
+        assert none == .None
+        let r: Result<Option<Vec<Val>>, SqlError> = .Ok(.None)
+        {
+            let bad = c.rows("SELECT abs(-9223372036854775807 - 1)", [])?
+            defer Rows.close(move bad)
+            r = try bad.next()
+        }
+        assert r is .Err(e) && e.display() == "SQLite failure: `integer overflow`"
+        let refused = match (try c.rows("SELECT 1; SELECT 2", [])) {
+            .Ok(x) => {
+                Rows.close(move x)
+                false
+            },
+            .Err(e) => e.code == 21,
+        }
+        assert refused
+    }
+}
+
+// WP09 review finding 5: libsql's `Row::get` reads every value through
+// `CStr::to_str().unwrap()` (value.rs:237), so TEXT that is not UTF-8 panics. The Debug texts
+// below are rustc 1.95.0's for `str::from_utf8` on the same bytes.
+test "extra::sqlite::text_that_is_not_utf8_panics_with_libsql_s_text" {
+    provide { std.sys.Host, Lite } {
+        let cases: Vec<(Vec<u8>, str)> = [
+            ([0xff, 0x41], "valid_up_to: 0, error_len: Some(1)"),
+            ([0x41, 0xc3], "valid_up_to: 1, error_len: None"),
+            ([0xe2, 0x82], "valid_up_to: 0, error_len: None"),
+            ([0xe2, 0x82, 0x41], "valid_up_to: 0, error_len: Some(2)"),
+            ([0xed, 0xa0, 0x80], "valid_up_to: 0, error_len: Some(1)"),
+            ([0xf0, 0x9f, 0x98], "valid_up_to: 0, error_len: None"),
+            ([0xf0, 0x9f, 0x98, 0x41], "valid_up_to: 0, error_len: Some(3)"),
+            ([0xc0, 0x80], "valid_up_to: 0, error_len: Some(1)"),
+            ([0x61, 0xe0, 0x80], "valid_up_to: 1, error_len: Some(1)"),
+            ([0xf4, 0x90, 0x80, 0x80], "valid_up_to: 0, error_len: Some(1)"),
+            ([0xc3, 0xa9, 0xf5], "valid_up_to: 2, error_len: Some(1)"),
+            ([0xe0, 0xa0], "valid_up_to: 0, error_len: None"),
+        ]
+        for (bytes, want) in cases {
+            assert utf8_error_debug(bytes.view_of()) == .Some("Utf8Error { ${want} }")
+        }
+        let ok: Vec<u8> = [0x61, 0xc3, 0xa9, 0xf0, 0x9f, 0x98, 0x80]
+        assert utf8_error_debug(ok.view_of()) == .None
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = fresh("${t.path()}/a.db")?
+        defer Conn.close(move c)
+        c.exec("INSERT INTO t (id, v) VALUES (1, CAST(x'41c3' AS TEXT))")?
+        let r = try c.query("SELECT v FROM t", [])
+        let .Err(e) = r else {
+            assert false
+            return
+        }
+        assert e.kind == .Panic
+        assert e.message == "called `Result::unwrap()` on an `Err` value: Utf8Error { valid_up_to: 1, error_len: None }"
+        assert e.location == "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsql-0.9.30/src/value.rs:237:40"
+        let se = gest.store.Error.from_sql(e)
+        assert se == gest.store.Error.Panic { location: UTF8_PANIC_LOCATION, payload: "called `Result::unwrap()` on an `Err` value: Utf8Error { valid_up_to: 1, error_len: None }" }
+    }
+}
+
+priv fn xr_chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+// WP09 review finding 6: a command on a read-only gest.db leaves `-shm` read-only. With the
+// database writable again, libsql's SQLite (3.45.1) refuses each write with SQLITE_READONLY; the
+// system library (3.43.2) answers SQLITE_BUSY, which the wrapper reports as libsql does.
+test "extra::sqlite::a_read_only_wal_index_refuses_writes_as_libsql_does" {
+    provide { std.sys.Host, Lite } {
+        let t = std.r#test.TempDir.with_prefix("sq")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = "${t.path()}/gest.db"
+        {
+            let a = fresh(p)?
+            defer Conn.close(move a)
+            a.exec("INSERT INTO t (v) VALUES (1)")?
+        }
+        xr_chmod("0444", p)?
+        let n: i64 = -1
+        {
+            let ro = Conn.open(p)?
+            defer Conn.close(move ro)
+            n = count(ro) ?? -1
+        }
+        xr_chmod("0644", p)?
+        xr_chmod("0644", "${p}-wal") ?? ()
+        let w: Result<i64, SqlError> = .Ok(0)
+        let after: i64 = -1
+        {
+            let c = Conn.open(p)?
+            defer Conn.close(move c)
+            w = try c.execute("INSERT INTO t (v) VALUES (2)", [])
+            after = count(c) ?? -1
+        }
+        xr_chmod("0644", "${p}-shm") ?? ()
+        assert n == 1
+        assert w is .Err(e) && e.code == 8 && e.display() == "SQLite failure: `attempt to write a readonly database`"
+        assert after == 1
+    }
+}

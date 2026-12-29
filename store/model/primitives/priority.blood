@@ -1,0 +1,71 @@
+namespace gest.store.model.primitives.priority
+
+// Port of src/store/model/primitives/priority.rs: the priority of a task.
+
+/// Relative importance assigned to a task. Variants are declared in rank order, so the derived
+/// `Ord` matches Rust's, which orders by the `repr(u8)` discriminant.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Priority {
+    /// Must be addressed immediately; blocks other work. (0)
+    Critical
+    /// Important but not a blocker. (1)
+    High
+    /// Default importance for most work. (2)
+    Medium
+    /// Should be done eventually. (3)
+    Low
+    /// Nice to have; defer if needed. (4)
+    Lowest
+}
+
+/// All priority variants in rank order, from highest to lowest (`Priority::ALL`).
+pub fn Priority.all() -> Vec<Priority> {
+    [.Critical, .High, .Medium, .Low, .Lowest]
+}
+
+/// `Display`; serde writes the same lowercase name.
+pub fn Priority.to_string(p: Priority) -> str {
+    match p {
+        .Critical => "critical",
+        .High => "high",
+        .Low => "low",
+        .Lowest => "lowest",
+        .Medium => "medium",
+    }
+}
+
+/// `u8::from(priority)`: the discriminant, 0 for `Critical` to 4 for `Lowest`.
+pub fn Priority.to_u8(p: Priority) -> u8 {
+    match p {
+        .Critical => 0,
+        .High => 1,
+        .Medium => 2,
+        .Low => 3,
+        .Lowest => 4,
+    }
+}
+
+/// `FromStr`: case-insensitive names.
+pub fn Priority.parse(s: str) -> Priority fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "critical" => .Critical,
+        "high" => .High,
+        "low" => .Low,
+        "lowest" => .Lowest,
+        "medium" => .Medium,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid priority: ${other}" },
+    }
+}
+
+/// `TryFrom<u8>`.
+pub fn Priority.try_from_u8(value: u8) -> Priority fails { gest.store.model.primitives.Invalid } {
+    match value {
+        0 => .Critical,
+        1 => .High,
+        2 => .Medium,
+        3 => .Low,
+        4 => .Lowest,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid priority value: ${other}" },
+    }
+}

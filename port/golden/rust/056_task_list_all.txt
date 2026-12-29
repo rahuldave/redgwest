@@ -1,0 +1,19 @@
+cmd: gest task list --all
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+tasks  12 tasks
+
+○  <id11>        Bad                  ○ open       
+○  <id12>        Batch two            ○ open         #batch           
+○  <id13>  [P2]  Batch one            ○ open       
+○  <id10>        Piped heading title  ○ open       
+○  <id9>        Child task           ○ open       
+○  <id8>        Meta JSON            ○ open       
+○  <id7>        Raw shaped           ○ open       
+○  <id6>        JSON shaped          ○ open       
+◐  <id5>  [P0]  Ship release         ◐ in progress  #release  #urgent
+○  <id4>        Plain human create   ○ open       
+○  <id3>  [P1]  Design the schema    ○ open       
+○  <id2>        Write the parser     ○ open       
+--- stderr ---

@@ -1,0 +1,276 @@
+namespace gest.web
+
+// Web dashboard server (src/web.rs): the error type and its HTML pages, the reload socket path,
+// the route table, and the middleware stack every request goes through. The socket loop that
+// feeds requests in is `gest.web.server`.
+
+/// Errors a web handler returns; each renders as an HTML page.
+@derive(Eq, Show)
+pub enum Error {
+    /// 400, with the message shown on the page.
+    BadRequest { msg: str }
+    /// 500; the detail is logged, never shown.
+    Internal { detail: str }
+    /// 500 from an I/O error; `msg` is Rust's `io::Error` text.
+    Io { msg: str }
+    /// 404.
+    NotFound
+    /// 500 from the file watcher; `msg` is notify's error text.
+    Notify { msg: str }
+}
+
+/// The error's Display text, as `thiserror` writes it.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BadRequest { msg } => msg.clone(),
+        .Internal { detail } => detail.clone(),
+        .Io { msg } => msg.clone(),
+        .NotFound => "not found",
+        .Notify { msg } => msg.clone(),
+    }
+}
+
+/// `From<askama::Error>`: a render failure is internal, with askama's Display text.
+pub fn Error.from_askama(text: str) -> Error {
+    .Internal { detail: text.clone() }
+}
+
+/// `From<serde_json::Error>`: a JSON failure is internal, with serde_json's Display text.
+pub fn Error.from_serde_json(text: str) -> Error {
+    .Internal { detail: text.clone() }
+}
+
+/// `From<store::Error>`: `NotFound` stays not found; every other store error is internal.
+pub fn Error.from_store(e: gest.store.Error) -> Error {
+    match e {
+        .NotFound { .. } => .NotFound,
+        _ => .Internal { detail: e.message() },
+    }
+}
+
+/// `IntoResponse for Error`.
+pub fn Error.into_response(e: Error) -> gest.web.axum.Response needs { gest.logging.Logger, gest.web.nonce.Markers } {
+    match e {
+        .BadRequest { msg } => render_error(400, msg),
+        .Internal { detail } => {
+            gest.logging.error("internal error: ${detail}")
+            render_error(500, "Something went wrong. Please try again.")
+        },
+        .Io { msg } => {
+            gest.logging.error("io error: ${msg}")
+            render_error(500, "Something went wrong. Please try again.")
+        },
+        .NotFound => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.not_found.render_not_found(mut h, gest.web.templates.not_found.Ctx {})
+            gest.web.axum.Response.html(404, h.out)
+        },
+        .Notify { msg } => {
+            gest.logging.error("notify error: ${msg}")
+            render_error(500, "Something went wrong. Please try again.")
+        },
+    }
+}
+
+/// The error page for `status` with `message`. askama cannot fail on these templates, so the
+/// `"<status> — error"` fallback of Rust is never taken.
+pub fn render_error(status: u16, message: str) -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    let h = gest.web.templates.Html {}
+    gest.web.templates.error.render_error(mut h, gest.web.templates.error.Ctx { message: message.clone(), status })
+    gest.web.axum.Response.html(status, h.out)
+}
+
+/// The file name of the reload socket.
+pub const RELOAD_SOCKET_FILE: str = "web.sock"
+
+/// Where the reload socket lives: `<gest_dir>/web.sock` for a project with a `.gest/` directory,
+/// else `<data_dir>/web.sock` (`Path::join`).
+pub fn reload_socket_path(gest_dir: Option<str>, data_dir: str) -> str {
+    match gest_dir {
+        .Some(dir) => gest.config.dirs.join(dir, RELOAD_SOCKET_FILE),
+        .None => gest.config.dirs.join(data_dir, RELOAD_SOCKET_FILE),
+    }
+}
+
+/// The route table of `router()` in Rust, in `.route` order.
+pub fn router() -> gest.web.axum.Router {
+    let r = gest.web.axum.Router {}
+    r.route("GET", "/", gest.web.handlers.DASHBOARD)
+    r.route("GET", "/_dashboard", gest.web.handlers.DASHBOARD_FRAGMENT)
+    r.route("GET", "/artifacts", gest.web.handlers.ARTIFACT_LIST)
+    r.route("POST", "/artifacts", gest.web.handlers.ARTIFACT_CREATE_SUBMIT)
+    r.route("GET", "/artifacts/_list", gest.web.handlers.ARTIFACT_LIST_FRAGMENT)
+    r.route("GET", "/artifacts/new", gest.web.handlers.ARTIFACT_CREATE_FORM)
+    r.route("GET", "/artifacts/{id}", gest.web.handlers.ARTIFACT_DETAIL)
+    r.route("POST", "/artifacts/{id}", gest.web.handlers.ARTIFACT_UPDATE)
+    r.route("GET", "/artifacts/{id}/_detail", gest.web.handlers.ARTIFACT_DETAIL_FRAGMENT)
+    r.route("POST", "/artifacts/{id}/archive", gest.web.handlers.ARTIFACT_ARCHIVE)
+    r.route("GET", "/artifacts/{id}/edit", gest.web.handlers.ARTIFACT_EDIT_FORM)
+    r.route("POST", "/artifacts/{id}/notes", gest.web.handlers.ARTIFACT_NOTE_ADD)
+    r.route("GET", "/avatars/{hash}", gest.web.handlers.AVATAR_GET)
+    r.route("GET", "/events", gest.web.handlers.EVENTS)
+    r.route("GET", "/api/search", gest.web.handlers.API_SEARCH)
+    r.route("POST", "/api/render-markdown", gest.web.handlers.API_RENDER_MARKDOWN)
+    r.route("GET", "/graphs", gest.web.handlers.GRAPH_RELATIONSHIPS)
+    r.route("GET", "/graphs/relationships", gest.web.handlers.GRAPH_RELATIONSHIPS)
+    r.route("GET", "/graphs/phases", gest.web.handlers.GRAPH_PHASES)
+    r.route("GET", "/iterations", gest.web.handlers.ITERATION_LIST)
+    r.route("GET", "/iterations/_list", gest.web.handlers.ITERATION_LIST_FRAGMENT)
+    r.route("GET", "/iterations/{id}", gest.web.handlers.ITERATION_DETAIL)
+    r.route("GET", "/iterations/{id}/board", gest.web.handlers.ITERATION_BOARD)
+    r.route("GET", "/iterations/{id}/_detail", gest.web.handlers.ITERATION_DETAIL_FRAGMENT)
+    r.route("GET", "/iterations/{id}/_board", gest.web.handlers.ITERATION_BOARD_FRAGMENT)
+    r.route("GET", "/search", gest.web.handlers.SEARCH)
+    r.route("GET", "/tasks", gest.web.handlers.TASK_LIST)
+    r.route("POST", "/tasks", gest.web.handlers.TASK_CREATE_SUBMIT)
+    r.route("GET", "/tasks/_board", gest.web.handlers.TASK_BOARD_FRAGMENT)
+    r.route("GET", "/tasks/_list", gest.web.handlers.TASK_LIST_FRAGMENT)
+    r.route("GET", "/tasks/board", gest.web.handlers.TASK_BOARD)
+    r.route("GET", "/tasks/new", gest.web.handlers.TASK_CREATE_FORM)
+    r.route("GET", "/tasks/{id}", gest.web.handlers.TASK_DETAIL)
+    r.route("POST", "/tasks/{id}", gest.web.handlers.TASK_UPDATE)
+    r.route("GET", "/tasks/{id}/_detail", gest.web.handlers.TASK_DETAIL_FRAGMENT)
+    r.route("GET", "/tasks/{id}/edit", gest.web.handlers.TASK_EDIT_FORM)
+    r.route("POST", "/tasks/{id}/notes", gest.web.handlers.NOTE_ADD)
+    r.route("GET", "/static/{*path}", gest.web.handlers.STATIC)
+    r
+}
+
+/// What a request needs from the server: the state, the CSRF key (Rust: the router's state and
+/// the `csrf_layer` closure) and the route table.
+@derive(Eq, Show)
+pub struct App {
+    pub state: gest.web.state.AppState
+    pub key: gest.web.csrf.CsrfKey
+    pub router: gest.web.axum.Router
+}
+
+/// The app for `state` and `key`, with `router()`.
+pub fn App.new(state: gest.web.state.AppState, key: gest.web.csrf.CsrfKey) -> App {
+    App { state: state.clone(), key: key.clone(), router: router() }
+}
+
+/// One request through the whole stack, outermost first: `csrf_layer`, `attach_nonce`,
+/// `add_security_headers`, `log_request`, `export_after_write`, then the route (or the 405
+/// method fallback, or the `not_found` fallback), and last axum's top-level step (`allow`,
+/// `content-length`, empty `HEAD` body).
+pub fn handle(app: App, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    match handle_front(app, request) {
+        .Answered { response } => response.clone(),
+        .Ready { pending } => handle_back(app, pending),
+    }
+}
+
+/// A request that passed the outer layers, stopped where Rust's `export_after_write` awaits the
+/// web write lock (or would go on to the route, for a request that does not write).
+@derive(Eq, Show)
+pub struct Pending {
+    pub request: gest.web.axum.Request
+    pub target: gest.web.axum.Target
+    pub method: str
+    pub allow: Option<str>
+    pub token: str
+    pub set_cookie: Option<str>
+    pub nonce: str
+    pub csp: str
+    pub log: gest.web.request_log.Start
+    /// `export_after_write` takes the web write lock for it.
+    pub writes: bool
+}
+
+/// What the outer layers did with a request.
+@derive(Eq, Show)
+pub enum Front {
+    /// Answered before the write lock (a CSRF rejection).
+    Answered { response: gest.web.axum.Response }
+    /// On to `export_after_write`.
+    Ready { pending: Pending }
+}
+
+/// The outer layers of `handle`, up to the point where `export_after_write` takes the write lock.
+/// Every step before it runs without a wait in Rust; the lock is the first point where a write
+/// can wait (and where tokio drops it when the client goes away).
+pub fn handle_front(app: App, request: gest.web.axum.Request) -> Front needs { std.sys.Clock, std.sys.Random, gest.logging.Logger } {
+    let method = request.method.clone()
+    let target = app.router.resolve(request.method, request.path)
+    let allow: Option<str> = match target {
+        .MethodNotAllowed { allow, .. } => .Some(allow.clone()),
+        _ => .None,
+    }
+    let checked = gest.web.csrf.check(app.key, request)
+    let token = ""
+    let set_cookie: Option<str> = .None
+    match checked {
+        .Reject { response } => {
+            return .Answered { response: gest.web.axum.finish_top_level(response.clone(), method, allow) }
+        },
+        .Pass { token: t, set_cookie: c } => {
+            token = t.clone()
+            set_cookie = c.clone()
+        },
+    }
+    let req = request.clone()
+    let nonce = gest.web.nonce.attach_nonce(mut req).as_str()
+    let csp = gest.web.security_headers.csp_for(req)
+    let log = gest.web.request_log.start(req)
+    let writes = gest.web.sync_export.is_write(req)
+    .Ready { pending: Pending { request: req, target, method, allow, token, set_cookie, nonce, csp, log, writes } }
+}
+
+/// The rest of `handle`: `export_after_write` (the lock, import, route, export), then the outer
+/// layers' response halves.
+pub fn handle_back(app: App, p: Pending) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    let response = gest.web.sync_export.export_after_write(app, p.request, p.target)
+    if !response.panic_at.is_empty() {
+        // The request task panicked: no layer finishes.
+        return response
+    }
+    gest.web.request_log.finish(p.log, response.status)
+    gest.web.security_headers.apply(mut response, p.csp)
+    let response2 = gest.web.nonce.rewrite_html_body(move response, p.nonce)
+    let response3 = gest.web.csrf.finish(move response2, p.token, p.set_cookie)
+    gest.web.axum.finish_top_level(move response3, p.method, p.allow)
+}
+
+/// What Rust's default panic hook writes on stderr when a request task panics at `location`
+/// with `payload`: the text of a main-thread panic for the tokio worker thread, with the
+/// `RUST_BACKTRACE` note only on the process's first panic.
+pub fn worker_panic_text(location: str, payload: str, first: bool) -> str needs { std.sys.Env } {
+    let text = gest.io.panic_text(location, payload).replace("\nthread 'main' (", "\nthread 'tokio-rt-worker' (")
+    let note = "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    if !first && text.ends_with(note) {
+        return text[0..text.len() - note.len()].clone()
+    }
+    text
+}
+
+/// What `csrf_layer` answers when reading a mutating request's body fails (bad chunked framing,
+/// or the connection ended inside it): the error line and a plain 500, before any other layer.
+pub fn body_error_response(app: App, request: gest.web.axum.Request) -> gest.web.axum.Response needs { gest.logging.Logger } {
+    let allow: Option<str> = match app.router.resolve(request.method, request.path) {
+        .MethodNotAllowed { allow, .. } => .Some(allow.clone()),
+        _ => .None,
+    }
+    gest.logging.error("csrf_layer: failed to buffer request body: error reading a body from connection")
+    gest.web.axum.finish_top_level(gest.web.axum.Response.text(500, "internal error"), request.method, allow)
+}
+
+/// The innermost step: the route's handler, axum's 405 fallback (an empty body), or the router
+/// fallback, `handlers::not_found`.
+pub fn route(app: App, request: gest.web.axum.Request, target: gest.web.axum.Target) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers }
+{
+    match target {
+        .Handler { handler, params, .. } => {
+            let req = request.clone()
+            req.params = params.clone()
+            gest.web.handlers.call(handler, app.state, req)
+        },
+        .MethodNotAllowed { .. } => gest.web.axum.Response.status_only(405),
+        .Fallback => gest.web.handlers.not_found(),
+    }
+}

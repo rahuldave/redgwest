@@ -1,0 +1,5490 @@
+{
+ "src/actions/meta.rs": {
+  "module": "actions::meta",
+  "lines": 220,
+  "code_lines": 220,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store::meta",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::field_list",
+   "ui::components::molecules::success_message",
+   "ui::components::views::meta_get",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/actions/note.rs": {
+  "module": "actions::note",
+  "lines": 280,
+  "code_lines": 280,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "cli::limit",
+   "cli::prompt",
+   "io::editor",
+   "io::git",
+   "io::pager",
+   "store::model::note",
+   "store::model::primitives::author_type",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::note",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::field_list",
+   "ui::components::molecules::success_message",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/actions/tag.rs": {
+  "module": "actions::tag",
+  "lines": 105,
+  "code_lines": 105,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/actions/transition.rs": {
+  "module": "actions::transition",
+  "lines": 131,
+  "code_lines": 131,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/actions.rs": {
+  "module": "actions",
+  "lines": 326,
+  "code_lines": 326,
+  "test_lines": 0,
+  "crate_deps": [
+   "actions::transition",
+   "store",
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::task"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/archive.rs": {
+  "module": "cli::commands::artifact::archive",
+  "lines": 72,
+  "code_lines": 72,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/create.rs": {
+  "module": "cli::commands::artifact::create",
+  "lines": 314,
+  "code_lines": 314,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::helpers",
+   "cli::meta_args",
+   "cli::tag_arg",
+   "io::editor",
+   "store",
+   "store::model::artifact",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/delete.rs": {
+  "module": "cli::commands::artifact::delete",
+  "lines": 96,
+  "code_lines": 96,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::entity::delete",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "store::sync::digest",
+   "store::sync::paths",
+   "store::sync::tombstone",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/list.rs": {
+  "module": "cli::commands::artifact::list",
+  "lines": 107,
+  "code_lines": 107,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::model::artifact",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::tag",
+   "ui::components::views::artifact_list",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/meta/get.rs": {
+  "module": "cli::commands::artifact::meta::get",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/meta/set.rs": {
+  "module": "cli::commands::artifact::meta::set",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/meta/unset.rs": {
+  "module": "cli::commands::artifact::meta::unset",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/meta.rs": {
+  "module": "cli::commands::artifact::meta",
+  "lines": 62,
+  "code_lines": 62,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "cli::commands::artifact::meta::get",
+   "cli::commands::artifact::meta::set",
+   "cli::commands::artifact::meta::unset",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note/add.rs": {
+  "module": "cli::commands::artifact::note::add",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note/delete.rs": {
+  "module": "cli::commands::artifact::note::delete",
+  "lines": 34,
+  "code_lines": 34,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note/list.rs": {
+  "module": "cli::commands::artifact::note::list",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "cli::limit",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note/show.rs": {
+  "module": "cli::commands::artifact::note::show",
+  "lines": 31,
+  "code_lines": 31,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note/update.rs": {
+  "module": "cli::commands::artifact::note::update",
+  "lines": 34,
+  "code_lines": 34,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/note.rs": {
+  "module": "cli::commands::artifact::note",
+  "lines": 56,
+  "code_lines": 56,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::artifact::note::add",
+   "cli::commands::artifact::note::delete",
+   "cli::commands::artifact::note::list",
+   "cli::commands::artifact::note::show",
+   "cli::commands::artifact::note::update"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/show.rs": {
+  "module": "cli::commands::artifact::show",
+  "lines": 72,
+  "code_lines": 72,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "io::pager",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::note",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "ui::components::views::artifact_detail",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/tag.rs": {
+  "module": "cli::commands::artifact::tag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/untag.rs": {
+  "module": "cli::commands::artifact::untag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact/update.rs": {
+  "module": "cli::commands::artifact::update",
+  "lines": 130,
+  "code_lines": 130,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::meta_args",
+   "cli::tag_arg",
+   "io::editor",
+   "store::model::artifact",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/artifact.rs": {
+  "module": "cli::commands::artifact",
+  "lines": 81,
+  "code_lines": 81,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::artifact::archive",
+   "cli::commands::artifact::create",
+   "cli::commands::artifact::delete",
+   "cli::commands::artifact::list",
+   "cli::commands::artifact::meta",
+   "cli::commands::artifact::note",
+   "cli::commands::artifact::show",
+   "cli::commands::artifact::tag",
+   "cli::commands::artifact::untag",
+   "cli::commands::artifact::update"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/config/get.rs": {
+  "module": "cli::commands::config::get",
+  "lines": 73,
+  "code_lines": 73,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "toml"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/config/set.rs": {
+  "module": "cli::commands::config::set",
+  "lines": 160,
+  "code_lines": 160,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "config",
+   "config::env",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "dir_spec",
+   "toml"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/config/show.rs": {
+  "module": "cli::commands::config::show",
+  "lines": 62,
+  "code_lines": 62,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "config",
+   "config::loader",
+   "ui::components::molecules::field_list",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "toml"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/config.rs": {
+  "module": "cli::commands::config",
+  "lines": 48,
+  "code_lines": 48,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::config::get",
+   "cli::commands::config::set",
+   "cli::commands::config::show"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/generate/completions.rs": {
+  "module": "cli::commands::generate::completions",
+  "lines": 35,
+  "code_lines": 35,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "clap_complete"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/generate/man_pages.rs": {
+  "module": "cli::commands::generate::man_pages",
+  "lines": 47,
+  "code_lines": 47,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "clap_mangen"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/generate.rs": {
+  "module": "cli::commands::generate",
+  "lines": 44,
+  "code_lines": 44,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::generate::completions",
+   "cli::commands::generate::man_pages"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/helpers.rs": {
+  "module": "cli::commands::helpers",
+  "lines": 78,
+  "code_lines": 28,
+  "test_lines": 50,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/commands/init.rs": {
+  "module": "cli::commands::init",
+  "lines": 61,
+  "code_lines": 61,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::project",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/add.rs": {
+  "module": "cli::commands::iteration::add",
+  "lines": 164,
+  "code_lines": 164,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/advance.rs": {
+  "module": "cli::commands::iteration::advance",
+  "lines": 141,
+  "code_lines": 141,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/cancel.rs": {
+  "module": "cli::commands::iteration::cancel",
+  "lines": 45,
+  "code_lines": 45,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::transition",
+   "cli",
+   "store::model::primitives::iteration_status",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/complete.rs": {
+  "module": "cli::commands::iteration::complete",
+  "lines": 45,
+  "code_lines": 45,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::transition",
+   "cli",
+   "store::model::primitives::iteration_status",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/create.rs": {
+  "module": "cli::commands::iteration::create",
+  "lines": 108,
+  "code_lines": 108,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "cli::meta_args",
+   "cli::tag_arg",
+   "store::model::iteration",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/delete.rs": {
+  "module": "cli::commands::iteration::delete",
+  "lines": 102,
+  "code_lines": 102,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::entity::delete",
+   "store::repo::iteration",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "store::sync::digest",
+   "store::sync::paths",
+   "store::sync::tombstone",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/graph.rs": {
+  "module": "cli::commands::iteration::graph",
+  "lines": 95,
+  "code_lines": 95,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "ui::components",
+   "ui::components::atoms::id",
+   "ui::components::views::iteration_graph",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/link.rs": {
+  "module": "cli::commands::iteration::link",
+  "lines": 146,
+  "code_lines": 146,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::relationship_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/list.rs": {
+  "module": "cli::commands::iteration::list",
+  "lines": 119,
+  "code_lines": 119,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::model::iteration",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status",
+   "store::repo",
+   "store::repo::iteration",
+   "ui::components::views::iteration_list",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/meta/get.rs": {
+  "module": "cli::commands::iteration::meta::get",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/meta/set.rs": {
+  "module": "cli::commands::iteration::meta::set",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/meta/unset.rs": {
+  "module": "cli::commands::iteration::meta::unset",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/meta.rs": {
+  "module": "cli::commands::iteration::meta",
+  "lines": 62,
+  "code_lines": 62,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "cli::commands::iteration::meta::get",
+   "cli::commands::iteration::meta::set",
+   "cli::commands::iteration::meta::unset",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/next.rs": {
+  "module": "cli::commands::iteration::next",
+  "lines": 195,
+  "code_lines": 195,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status",
+   "store::model::task",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::field_list",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/remove.rs": {
+  "module": "cli::commands::iteration::remove",
+  "lines": 62,
+  "code_lines": 62,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/reopen.rs": {
+  "module": "cli::commands::iteration::reopen",
+  "lines": 45,
+  "code_lines": 45,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::transition",
+   "cli",
+   "store::model::primitives::iteration_status",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/show.rs": {
+  "module": "cli::commands::iteration::show",
+  "lines": 79,
+  "code_lines": 79,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "io::pager",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "ui::components",
+   "ui::components::views::iteration_detail",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/status.rs": {
+  "module": "cli::commands::iteration::status",
+  "lines": 77,
+  "code_lines": 77,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "ui::components::molecules::field_list",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/tag.rs": {
+  "module": "cli::commands::iteration::tag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/unlink.rs": {
+  "module": "cli::commands::iteration::unlink",
+  "lines": 165,
+  "code_lines": 165,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "libsql",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/untag.rs": {
+  "module": "cli::commands::iteration::untag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration/update.rs": {
+  "module": "cli::commands::iteration::update",
+  "lines": 94,
+  "code_lines": 94,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "cli",
+   "cli::meta_args",
+   "store::model::iteration",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/iteration.rs": {
+  "module": "cli::commands::iteration",
+  "lines": 117,
+  "code_lines": 117,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::iteration::add",
+   "cli::commands::iteration::advance",
+   "cli::commands::iteration::cancel",
+   "cli::commands::iteration::complete",
+   "cli::commands::iteration::create",
+   "cli::commands::iteration::delete",
+   "cli::commands::iteration::graph",
+   "cli::commands::iteration::link",
+   "cli::commands::iteration::list",
+   "cli::commands::iteration::meta",
+   "cli::commands::iteration::next",
+   "cli::commands::iteration::remove",
+   "cli::commands::iteration::reopen",
+   "cli::commands::iteration::show",
+   "cli::commands::iteration::status",
+   "cli::commands::iteration::tag",
+   "cli::commands::iteration::unlink",
+   "cli::commands::iteration::untag",
+   "cli::commands::iteration::update"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/migrate/discover.rs": {
+  "module": "cli::commands::migrate::discover",
+  "lines": 194,
+  "code_lines": 129,
+  "test_lines": 65,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "dir_spec",
+   "sha2"
+  ],
+  "ext_test": [
+   "tempfile"
+  ]
+ },
+ "src/cli/commands/migrate/v0_4.rs": {
+  "module": "cli::commands::migrate::v0_4",
+  "lines": 1482,
+  "code_lines": 871,
+  "test_lines": 611,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::note",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::task",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::author",
+   "store::repo::iteration",
+   "store::repo::note",
+   "store::repo::project",
+   "store::repo::relationship",
+   "store::repo::tag",
+   "store::repo::task"
+  ],
+  "crate_test_deps": [
+   "store"
+  ],
+  "ext": [
+   "libsql",
+   "log",
+   "serde",
+   "serde_json",
+   "toml"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/cli/commands/migrate.rs": {
+  "module": "cli::commands::migrate",
+  "lines": 56,
+  "code_lines": 56,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::migrate::discover",
+   "cli::commands::migrate::v0_4"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/archive.rs": {
+  "module": "cli::commands::project::archive",
+  "lines": 86,
+  "code_lines": 86,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store::repo",
+   "store::repo::project",
+   "store::repo::resolve",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/attach.rs": {
+  "module": "cli::commands::project::attach",
+  "lines": 52,
+  "code_lines": 52,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::project",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/delete.rs": {
+  "module": "cli::commands::project::delete",
+  "lines": 92,
+  "code_lines": 92,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store::repo",
+   "store::repo::project",
+   "store::repo::resolve",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/detach.rs": {
+  "module": "cli::commands::project::detach",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::project",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/list.rs": {
+  "module": "cli::commands::project::list",
+  "lines": 81,
+  "code_lines": 81,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::repo",
+   "store::repo::project",
+   "ui::components::atoms::id",
+   "ui::components::views::project_list",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project/unarchive.rs": {
+  "module": "cli::commands::project::unarchive",
+  "lines": 64,
+  "code_lines": 64,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::repo",
+   "store::repo::project",
+   "store::repo::resolve",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/project.rs": {
+  "module": "cli::commands::project",
+  "lines": 94,
+  "code_lines": 94,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::project::archive",
+   "cli::commands::project::attach",
+   "cli::commands::project::delete",
+   "cli::commands::project::detach",
+   "cli::commands::project::list",
+   "cli::commands::project::unarchive",
+   "store::repo",
+   "store::repo::project",
+   "ui::components::views::project_show"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/purge.rs": {
+  "module": "cli::commands::purge",
+  "lines": 306,
+  "code_lines": 306,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::entity::delete",
+   "store::repo::project",
+   "store::repo::purge",
+   "store::repo::relationship",
+   "store::repo::transaction",
+   "store::sync::tombstone",
+   "ui::components::molecules::success_message",
+   "ui::components::molecules::summary"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "clap",
+   "libsql",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/search.rs": {
+  "module": "cli::commands::search",
+  "lines": 93,
+  "code_lines": 93,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::search",
+   "store::repo::task",
+   "store::search_query",
+   "ui::components::views::search_results"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/self_update.rs": {
+  "module": "cli::commands::self_update",
+  "lines": 126,
+  "code_lines": 96,
+  "test_lines": 30,
+  "crate_deps": [
+   "",
+   "cli",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "self_update",
+   "tokio"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/serve.rs": {
+  "module": "cli::commands::serve",
+  "lines": 182,
+  "code_lines": 182,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "config",
+   "config::env",
+   "ui::components::molecules::success_message",
+   "web",
+   "web::csrf"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "dir_spec",
+   "log",
+   "open",
+   "toml"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/tag/add.rs": {
+  "module": "cli::commands::tag::add",
+  "lines": 58,
+  "code_lines": 58,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::tag_arg",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/tag/list.rs": {
+  "module": "cli::commands::tag::list",
+  "lines": 95,
+  "code_lines": 95,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::tag",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/tag/remove.rs": {
+  "module": "cli::commands::tag::remove",
+  "lines": 69,
+  "code_lines": 69,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::tag_arg",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/tag.rs": {
+  "module": "cli::commands::tag",
+  "lines": 61,
+  "code_lines": 61,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::tag::add",
+   "cli::commands::tag::list",
+   "cli::commands::tag::remove"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/block.rs": {
+  "module": "cli::commands::task::block",
+  "lines": 76,
+  "code_lines": 76,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::relationship_type",
+   "store::repo",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/cancel.rs": {
+  "module": "cli::commands::task::cancel",
+  "lines": 45,
+  "code_lines": 45,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::transition",
+   "cli",
+   "store::model::primitives",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/claim.rs": {
+  "module": "cli::commands::task::claim",
+  "lines": 106,
+  "code_lines": 106,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "io::git",
+   "store::model",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::resolve",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/complete.rs": {
+  "module": "cli::commands::task::complete",
+  "lines": 45,
+  "code_lines": 45,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::transition",
+   "cli",
+   "store::model::primitives",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/create.rs": {
+  "module": "cli::commands::task::create",
+  "lines": 471,
+  "code_lines": 438,
+  "test_lines": 33,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands",
+   "cli::commands::helpers",
+   "cli::meta_args",
+   "cli::tag_arg",
+   "io::editor",
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::task",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::iteration",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/commands/task/delete.rs": {
+  "module": "cli::commands::task::delete",
+  "lines": 136,
+  "code_lines": 136,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::prompt",
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::entity::delete",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::task",
+   "store::repo::transaction",
+   "store::sync::digest",
+   "store::sync::paths",
+   "store::sync::tombstone",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "clap",
+   "libsql",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/link.rs": {
+  "module": "cli::commands::task::link",
+  "lines": 88,
+  "code_lines": 88,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::relationship_type",
+   "store::repo",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/list.rs": {
+  "module": "cli::commands::task::list",
+  "lines": 115,
+  "code_lines": 115,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::limit",
+   "io::pager",
+   "store::model",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::tag",
+   "store::repo::task",
+   "ui::components",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/meta/get.rs": {
+  "module": "cli::commands::task::meta::get",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/meta/set.rs": {
+  "module": "cli::commands::task::meta::set",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/meta/unset.rs": {
+  "module": "cli::commands::task::meta::unset",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/meta.rs": {
+  "module": "cli::commands::task::meta",
+  "lines": 65,
+  "code_lines": 65,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::meta",
+   "cli",
+   "cli::commands::task::meta::get",
+   "cli::commands::task::meta::set",
+   "cli::commands::task::meta::unset",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note/add.rs": {
+  "module": "cli::commands::task::note::add",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note/delete.rs": {
+  "module": "cli::commands::task::note::delete",
+  "lines": 34,
+  "code_lines": 34,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note/list.rs": {
+  "module": "cli::commands::task::note::list",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "cli::limit",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note/show.rs": {
+  "module": "cli::commands::task::note::show",
+  "lines": 31,
+  "code_lines": 31,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note/update.rs": {
+  "module": "cli::commands::task::note::update",
+  "lines": 34,
+  "code_lines": 34,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::note",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/note.rs": {
+  "module": "cli::commands::task::note",
+  "lines": 56,
+  "code_lines": 56,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::task::note::add",
+   "cli::commands::task::note::delete",
+   "cli::commands::task::note::list",
+   "cli::commands::task::note::show",
+   "cli::commands::task::note::update"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/priority.rs": {
+  "module": "cli::commands::task::priority",
+  "lines": 98,
+  "code_lines": 39,
+  "test_lines": 59,
+  "crate_deps": [
+   "store::model::primitives::priority"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/commands/task/show.rs": {
+  "module": "cli::commands::task::show",
+  "lines": 68,
+  "code_lines": 68,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::task",
+   "ui::components",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/tag.rs": {
+  "module": "cli::commands::task::tag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/unlink.rs": {
+  "module": "cli::commands::task::unlink",
+  "lines": 128,
+  "code_lines": 128,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::relationship_type",
+   "store::repo",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/untag.rs": {
+  "module": "cli::commands::task::untag",
+  "lines": 32,
+  "code_lines": 32,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "actions",
+   "actions::tag",
+   "cli",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task/update.rs": {
+  "module": "cli::commands::task::update",
+  "lines": 157,
+  "code_lines": 157,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands",
+   "cli::meta_args",
+   "cli::tag_arg",
+   "store::model",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::task",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message",
+   "ui::envelope",
+   "ui::json"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/task.rs": {
+  "module": "cli::commands::task",
+  "lines": 102,
+  "code_lines": 102,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "cli::commands::task::block",
+   "cli::commands::task::cancel",
+   "cli::commands::task::claim",
+   "cli::commands::task::complete",
+   "cli::commands::task::create",
+   "cli::commands::task::delete",
+   "cli::commands::task::link",
+   "cli::commands::task::list",
+   "cli::commands::task::meta",
+   "cli::commands::task::note",
+   "cli::commands::task::show",
+   "cli::commands::task::tag",
+   "cli::commands::task::unlink",
+   "cli::commands::task::untag",
+   "cli::commands::task::update"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/undo.rs": {
+  "module": "cli::commands::undo",
+  "lines": 64,
+  "code_lines": 64,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "store",
+   "store::repo",
+   "store::repo::transaction",
+   "ui::components::molecules::success_message"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands/version.rs": {
+  "module": "cli::commands::version",
+  "lines": 75,
+  "code_lines": 75,
+  "test_lines": 0,
+  "crate_deps": [
+   "",
+   "cli",
+   "ui::components::molecules::banner",
+   "ui::components::molecules::update_notice"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "self_update",
+   "semver",
+   "tokio"
+  ],
+  "ext_test": []
+ },
+ "src/cli/commands.rs": {
+  "module": "cli::commands",
+  "lines": 18,
+  "code_lines": 18,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/cli/limit.rs": {
+  "module": "cli::limit",
+  "lines": 85,
+  "code_lines": 27,
+  "test_lines": 58,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "clap"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/meta_args.rs": {
+  "module": "cli::meta_args",
+  "lines": 129,
+  "code_lines": 63,
+  "test_lines": 66,
+  "crate_deps": [
+   "cli",
+   "store::meta"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/prompt.rs": {
+  "module": "cli::prompt",
+  "lines": 51,
+  "code_lines": 36,
+  "test_lines": 15,
+  "crate_deps": [
+   "cli",
+   "ui::components::molecules::confirm_prompt"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/cli/tag_arg.rs": {
+  "module": "cli::tag_arg",
+  "lines": 104,
+  "code_lines": 42,
+  "test_lines": 62,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/cli/web_notify.rs": {
+  "module": "cli::web_notify",
+  "lines": 118,
+  "code_lines": 53,
+  "test_lines": 65,
+  "crate_deps": [
+   "web"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "tokio"
+  ],
+  "ext_test": [
+   "tempfile"
+  ]
+ },
+ "src/cli.rs": {
+  "module": "cli",
+  "lines": 634,
+  "code_lines": 383,
+  "test_lines": 251,
+  "crate_deps": [
+   "",
+   "cli::commands::artifact",
+   "cli::commands::config",
+   "cli::commands::generate",
+   "cli::commands::init",
+   "cli::commands::iteration",
+   "cli::commands::migrate",
+   "cli::commands::project",
+   "cli::commands::purge",
+   "cli::commands::search",
+   "cli::commands::self_update",
+   "cli::commands::serve",
+   "cli::commands::tag",
+   "cli::commands::task",
+   "cli::commands::undo",
+   "cli::commands::version",
+   "cli::web_notify",
+   "config",
+   "store",
+   "store::model::primitives::id",
+   "store::repo::transaction",
+   "ui::components::molecules::banner",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "getset",
+   "log",
+   "serde_json",
+   "thiserror",
+   "toml",
+   "yansi"
+  ],
+  "ext_test": [
+   "tokio"
+  ]
+ },
+ "src/config/colors.rs": {
+  "module": "config::colors",
+  "lines": 991,
+  "code_lines": 367,
+  "test_lines": 624,
+  "crate_deps": [
+   "config::loader",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "serde",
+   "yansi"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "toml"
+  ]
+ },
+ "src/config/database.rs": {
+  "module": "config::database",
+  "lines": 184,
+  "code_lines": 76,
+  "test_lines": 108,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/config/env.rs": {
+  "module": "config::env",
+  "lines": 24,
+  "code_lines": 24,
+  "test_lines": 0,
+  "crate_deps": [
+   "logging"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "typed_env"
+  ],
+  "ext_test": []
+ },
+ "src/config/loader.rs": {
+  "module": "config::loader",
+  "lines": 588,
+  "code_lines": 254,
+  "test_lines": 334,
+  "crate_deps": [
+   "config",
+   "config::env"
+  ],
+  "crate_test_deps": [
+   "config::pager",
+   "logging"
+  ],
+  "ext": [
+   "dir_spec",
+   "log",
+   "toml",
+   "typed_env"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "temp_env",
+   "tempfile"
+  ]
+ },
+ "src/config/log.rs": {
+  "module": "config::log",
+  "lines": 73,
+  "code_lines": 30,
+  "test_lines": 43,
+  "crate_deps": [
+   "config::env",
+   "logging"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "temp_env"
+  ]
+ },
+ "src/config/pager.rs": {
+  "module": "config::pager",
+  "lines": 162,
+  "code_lines": 54,
+  "test_lines": 108,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "toml"
+  ]
+ },
+ "src/config/serve.rs": {
+  "module": "config::serve",
+  "lines": 167,
+  "code_lines": 62,
+  "test_lines": 105,
+  "crate_deps": [
+   "logging"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "toml"
+  ]
+ },
+ "src/config/storage.rs": {
+  "module": "config::storage",
+  "lines": 302,
+  "code_lines": 150,
+  "test_lines": 152,
+  "crate_deps": [
+   "config",
+   "config::env"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "dir_spec",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "temp_env"
+  ]
+ },
+ "src/config.rs": {
+  "module": "config",
+  "lines": 71,
+  "code_lines": 71,
+  "test_lines": 0,
+  "crate_deps": [
+   "config::colors",
+   "config::database",
+   "config::loader",
+   "config::log",
+   "config::pager",
+   "config::serve",
+   "config::storage"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "log",
+   "serde",
+   "thiserror",
+   "toml"
+  ],
+  "ext_test": []
+ },
+ "src/io/editor.rs": {
+  "module": "io::editor",
+  "lines": 171,
+  "code_lines": 88,
+  "test_lines": 83,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "shell_words",
+   "tempfile",
+   "thiserror"
+  ],
+  "ext_test": [
+   "temp_env"
+  ]
+ },
+ "src/io/git.rs": {
+  "module": "io::git",
+  "lines": 87,
+  "code_lines": 74,
+  "test_lines": 13,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/io/pager.rs": {
+  "module": "io::pager",
+  "lines": 297,
+  "code_lines": 177,
+  "test_lines": 120,
+  "crate_deps": [
+   ""
+  ],
+  "crate_test_deps": [
+   "config",
+   "store"
+  ],
+  "ext": [
+   "log",
+   "shell_words",
+   "terminal_size"
+  ],
+  "ext_test": [
+   "temp_env",
+   "tokio"
+  ]
+ },
+ "src/io.rs": {
+  "module": "io",
+  "lines": 5,
+  "code_lines": 5,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/logging.rs": {
+  "module": "logging",
+  "lines": 284,
+  "code_lines": 149,
+  "test_lines": 135,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "serde",
+   "typed_env",
+   "yansi"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "toml"
+  ]
+ },
+ "src/main.rs": {
+  "module": "",
+  "lines": 211,
+  "code_lines": 211,
+  "test_lines": 0,
+  "crate_deps": [
+   "cli",
+   "cli::commands::version",
+   "config",
+   "config::loader",
+   "logging",
+   "store",
+   "store::model::primitives::id",
+   "store::repo::project",
+   "store::sync",
+   "ui",
+   "ui::components::molecules::error_message",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "getset",
+   "log",
+   "tokio"
+  ],
+  "ext_test": []
+ },
+ "src/store/avatar_cache.rs": {
+  "module": "store::avatar_cache",
+  "lines": 308,
+  "code_lines": 221,
+  "test_lines": 87,
+  "crate_deps": [
+   "store"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "mime",
+   "reqwest"
+  ],
+  "ext_test": [
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/meta.rs": {
+  "module": "store::meta",
+  "lines": 447,
+  "code_lines": 226,
+  "test_lines": 221,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/migration/m00001_create_projects.rs": {
+  "module": "store::migration::m00001_create_projects",
+  "lines": 17,
+  "code_lines": 17,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00002_create_project_workspaces.rs": {
+  "module": "store::migration::m00002_create_project_workspaces",
+  "lines": 21,
+  "code_lines": 21,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00003_create_authors.rs": {
+  "module": "store::migration::m00003_create_authors",
+  "lines": 20,
+  "code_lines": 20,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00004_create_tasks.rs": {
+  "module": "store::migration::m00004_create_tasks",
+  "lines": 26,
+  "code_lines": 26,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00005_create_artifacts.rs": {
+  "module": "store::migration::m00005_create_artifacts",
+  "lines": 22,
+  "code_lines": 22,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00006_create_iterations.rs": {
+  "module": "store::migration::m00006_create_iterations",
+  "lines": 24,
+  "code_lines": 24,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00007_create_tags.rs": {
+  "module": "store::migration::m00007_create_tags",
+  "lines": 17,
+  "code_lines": 17,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00008_create_entity_tags.rs": {
+  "module": "store::migration::m00008_create_entity_tags",
+  "lines": 19,
+  "code_lines": 19,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00009_create_notes.rs": {
+  "module": "store::migration::m00009_create_notes",
+  "lines": 21,
+  "code_lines": 21,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00010_create_relationships.rs": {
+  "module": "store::migration::m00010_create_relationships",
+  "lines": 25,
+  "code_lines": 25,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00011_create_iteration_tasks.rs": {
+  "module": "store::migration::m00011_create_iteration_tasks",
+  "lines": 19,
+  "code_lines": 19,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00012_create_transactions.rs": {
+  "module": "store::migration::m00012_create_transactions",
+  "lines": 20,
+  "code_lines": 20,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00013_create_transaction_events.rs": {
+  "module": "store::migration::m00013_create_transaction_events",
+  "lines": 24,
+  "code_lines": 24,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00014_create_sync_digests.rs": {
+  "module": "store::migration::m00014_create_sync_digests",
+  "lines": 19,
+  "code_lines": 19,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration/m00015_add_projects_archived_at.rs": {
+  "module": "store::migration::m00015_add_projects_archived_at",
+  "lines": 10,
+  "code_lines": 10,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::migration"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/migration.rs": {
+  "module": "store::migration",
+  "lines": 139,
+  "code_lines": 102,
+  "test_lines": 37,
+  "crate_deps": [
+   "store::migration::m00001_create_projects",
+   "store::migration::m00002_create_project_workspaces",
+   "store::migration::m00003_create_authors",
+   "store::migration::m00004_create_tasks",
+   "store::migration::m00005_create_artifacts",
+   "store::migration::m00006_create_iterations",
+   "store::migration::m00007_create_tags",
+   "store::migration::m00008_create_entity_tags",
+   "store::migration::m00009_create_notes",
+   "store::migration::m00010_create_relationships",
+   "store::migration::m00011_create_iteration_tasks",
+   "store::migration::m00012_create_transactions",
+   "store::migration::m00013_create_transaction_events",
+   "store::migration::m00014_create_sync_digests",
+   "store::migration::m00015_add_projects_archived_at"
+  ],
+  "crate_test_deps": [
+   "store"
+  ],
+  "ext": [
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "tokio"
+  ]
+ },
+ "src/store/model/artifact.rs": {
+  "module": "store::model::artifact",
+  "lines": 133,
+  "code_lines": 133,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/store/model/author.rs": {
+  "module": "store::model::author",
+  "lines": 144,
+  "code_lines": 105,
+  "test_lines": 39,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::author_type",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/iteration.rs": {
+  "module": "store::model::iteration",
+  "lines": 145,
+  "code_lines": 145,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/store/model/note.rs": {
+  "module": "store::model::note",
+  "lines": 95,
+  "code_lines": 95,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": []
+ },
+ "src/store/model/primitives/author_type.rs": {
+  "module": "store::model::primitives::author_type",
+  "lines": 77,
+  "code_lines": 42,
+  "test_lines": 35,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/entity_type.rs": {
+  "module": "store::model::primitives::entity_type",
+  "lines": 84,
+  "code_lines": 44,
+  "test_lines": 40,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/id.rs": {
+  "module": "store::model::primitives::id",
+  "lines": 418,
+  "code_lines": 226,
+  "test_lines": 192,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql",
+   "rand",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/iteration_status.rs": {
+  "module": "store::model::primitives::iteration_status",
+  "lines": 101,
+  "code_lines": 57,
+  "test_lines": 44,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/priority.rs": {
+  "module": "store::model::primitives::priority",
+  "lines": 214,
+  "code_lines": 85,
+  "test_lines": 129,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/relationship_type.rs": {
+  "module": "store::model::primitives::relationship_type",
+  "lines": 135,
+  "code_lines": 69,
+  "test_lines": 66,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives/task_status.rs": {
+  "module": "store::model::primitives::task_status",
+  "lines": 114,
+  "code_lines": 60,
+  "test_lines": 54,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/primitives.rs": {
+  "module": "store::model::primitives",
+  "lines": 24,
+  "code_lines": 24,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status",
+   "store::model::primitives::priority",
+   "store::model::primitives::relationship_type",
+   "store::model::primitives::task_status"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/model/project.rs": {
+  "module": "store::model::project",
+  "lines": 147,
+  "code_lines": 127,
+  "test_lines": 20,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/project_workspace.rs": {
+  "module": "store::model::project_workspace",
+  "lines": 111,
+  "code_lines": 91,
+  "test_lines": 20,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/relationship.rs": {
+  "module": "store::model::relationship",
+  "lines": 81,
+  "code_lines": 81,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": []
+ },
+ "src/store/model/tag.rs": {
+  "module": "store::model::tag",
+  "lines": 94,
+  "code_lines": 77,
+  "test_lines": 17,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/model/task.rs": {
+  "module": "store::model::task",
+  "lines": 169,
+  "code_lines": 169,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/store/model/transaction.rs": {
+  "module": "store::model::transaction",
+  "lines": 156,
+  "code_lines": 156,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "getset",
+   "libsql",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": []
+ },
+ "src/store/model.rs": {
+  "module": "store::model",
+  "lines": 28,
+  "code_lines": 28,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::model::author",
+   "store::model::project",
+   "store::model::project_workspace",
+   "store::model::tag"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/repo/artifact.rs": {
+  "module": "store::repo::artifact",
+  "lines": 734,
+  "code_lines": 358,
+  "test_lines": 376,
+  "crate_deps": [
+   "store",
+   "store::model::artifact",
+   "store::model::primitives::id",
+   "ui::components::atoms::id"
+  ],
+  "crate_test_deps": [
+   "store::repo::transaction",
+   "ui::components"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "serde_json",
+   "tokio"
+  ]
+ },
+ "src/store/repo/author.rs": {
+  "module": "store::repo::author",
+  "lines": 269,
+  "code_lines": 144,
+  "test_lines": 125,
+  "crate_deps": [
+   "store",
+   "store::model::author",
+   "store::model::primitives::author_type",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/entity/delete.rs": {
+  "module": "store::repo::entity::delete",
+  "lines": 1990,
+  "code_lines": 1191,
+  "test_lines": 799,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::transaction"
+  ],
+  "crate_test_deps": [
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::note",
+   "store::model::primitives::relationship_type",
+   "store::model::project",
+   "store::model::task",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::tag"
+  ],
+  "ext": [
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/entity.rs": {
+  "module": "store::repo::entity",
+  "lines": 4,
+  "code_lines": 4,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/repo/iteration.rs": {
+  "module": "store::repo::iteration",
+  "lines": 1698,
+  "code_lines": 933,
+  "test_lines": 765,
+  "crate_deps": [
+   "store",
+   "store::model::iteration",
+   "store::model::primitives::id",
+   "store::model::primitives::iteration_status",
+   "store::repo::transaction",
+   "ui::components::atoms::id"
+  ],
+  "crate_test_deps": [
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::relationship_type",
+   "store::model::project",
+   "store::repo::relationship",
+   "ui::components"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/note.rs": {
+  "module": "store::repo::note",
+  "lines": 574,
+  "code_lines": 248,
+  "test_lines": 326,
+  "crate_deps": [
+   "store",
+   "store::model::note",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [
+   "store::model::project",
+   "ui::components"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/project.rs": {
+  "module": "store::repo::project",
+  "lines": 1279,
+  "code_lines": 619,
+  "test_lines": 660,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::project",
+   "store::model::project_workspace",
+   "store::repo::entity",
+   "store::repo::entity::delete",
+   "store::repo::resolve",
+   "store::sync::paths",
+   "store::sync::tombstone"
+  ],
+  "crate_test_deps": [
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::note",
+   "store::model::primitives::relationship_type",
+   "store::model::task",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "store::sync"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde",
+   "yaml_serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/purge.rs": {
+  "module": "store::repo::purge",
+  "lines": 1353,
+  "code_lines": 513,
+  "test_lines": 840,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths"
+  ],
+  "crate_test_deps": [
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::iteration_status",
+   "store::model::primitives::relationship_type",
+   "store::model::project",
+   "store::model::task",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::relationship"
+  ],
+  "ext": [
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/relationship.rs": {
+  "module": "store::repo::relationship",
+  "lines": 774,
+  "code_lines": 314,
+  "test_lines": 460,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship"
+  ],
+  "crate_test_deps": [
+   "store::model::project"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/resolve.rs": {
+  "module": "store::repo::resolve",
+  "lines": 861,
+  "code_lines": 398,
+  "test_lines": 463,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [
+   "store::model::project"
+  ],
+  "ext": [
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/search.rs": {
+  "module": "store::repo::search",
+  "lines": 780,
+  "code_lines": 432,
+  "test_lines": 348,
+  "crate_deps": [
+   "store",
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::primitives::id",
+   "store::search_query"
+  ],
+  "crate_test_deps": [
+   "store::model::project"
+  ],
+  "ext": [
+   "libsql",
+   "log"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/tag.rs": {
+  "module": "store::repo::tag",
+  "lines": 692,
+  "code_lines": 498,
+  "test_lines": 194,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::tag",
+   "store::repo::transaction"
+  ],
+  "crate_test_deps": [
+   "store::model::project"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/task.rs": {
+  "module": "store::repo::task",
+  "lines": 1274,
+  "code_lines": 501,
+  "test_lines": 773,
+  "crate_deps": [
+   "store",
+   "store::model::primitives",
+   "store::model::primitives::id",
+   "store::model::task",
+   "store::repo::iteration",
+   "store::repo::transaction",
+   "ui::components::atoms::id"
+  ],
+  "crate_test_deps": [
+   "store::model::project",
+   "ui::components"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo/transaction.rs": {
+  "module": "store::repo::transaction",
+  "lines": 1662,
+  "code_lines": 688,
+  "test_lines": 974,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::model::transaction",
+   "store::repo::resolve"
+  ],
+  "crate_test_deps": [
+   "store::model::primitives::entity_type",
+   "store::model::project",
+   "store::repo::iteration",
+   "store::repo::tag"
+  ],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/repo.rs": {
+  "module": "store::repo",
+  "lines": 19,
+  "code_lines": 19,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/search_query.rs": {
+  "module": "store::search_query",
+  "lines": 262,
+  "code_lines": 109,
+  "test_lines": 153,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/sync/digest.rs": {
+  "module": "store::sync::digest",
+  "lines": 147,
+  "code_lines": 113,
+  "test_lines": 34,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "sha2"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/sync/entities/artifact.rs": {
+  "module": "store::sync::entities::artifact",
+  "lines": 685,
+  "code_lines": 527,
+  "test_lines": 158,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::digest",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json",
+   "yaml_serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/author.rs": {
+  "module": "store::sync::entities::author",
+  "lines": 287,
+  "code_lines": 162,
+  "test_lines": 125,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::author_type",
+   "store::model::primitives::id",
+   "store::sync",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/event.rs": {
+  "module": "store::sync::entities::event",
+  "lines": 343,
+  "code_lines": 205,
+  "test_lines": 138,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/iteration.rs": {
+  "module": "store::sync::entities::iteration",
+  "lines": 644,
+  "code_lines": 496,
+  "test_lines": 148,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/project.rs": {
+  "module": "store::sync::entities::project",
+  "lines": 286,
+  "code_lines": 167,
+  "test_lines": 119,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio",
+   "yaml_serde"
+  ]
+ },
+ "src/store/sync/entities/relationship.rs": {
+  "module": "store::sync::entities::relationship",
+  "lines": 264,
+  "code_lines": 152,
+  "test_lines": 112,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/tag.rs": {
+  "module": "store::sync::entities::tag",
+  "lines": 218,
+  "code_lines": 107,
+  "test_lines": 111,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities/task.rs": {
+  "module": "store::sync::entities::task",
+  "lines": 629,
+  "code_lines": 434,
+  "test_lines": 195,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::sync::paths",
+   "store::sync::yaml"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/store/sync/entities.rs": {
+  "module": "store::sync::entities",
+  "lines": 19,
+  "code_lines": 19,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/store/sync/orchestrator.rs": {
+  "module": "store::sync::orchestrator",
+  "lines": 60,
+  "code_lines": 60,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::entities",
+   "store::sync::entities::artifact",
+   "store::sync::entities::author",
+   "store::sync::entities::event",
+   "store::sync::entities::iteration",
+   "store::sync::entities::project",
+   "store::sync::entities::relationship",
+   "store::sync::entities::tag",
+   "store::sync::entities::task"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql"
+  ],
+  "ext_test": []
+ },
+ "src/store/sync/paths.rs": {
+  "module": "store::sync::paths",
+  "lines": 356,
+  "code_lines": 246,
+  "test_lines": 110,
+  "crate_deps": [
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/store/sync/tombstone.rs": {
+  "module": "store::sync::tombstone",
+  "lines": 397,
+  "code_lines": 207,
+  "test_lines": 190,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::paths"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "yaml_serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile"
+  ]
+ },
+ "src/store/sync/yaml.rs": {
+  "module": "store::sync::yaml",
+  "lines": 375,
+  "code_lines": 232,
+  "test_lines": 143,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::digest",
+   "store::sync::paths"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql",
+   "serde",
+   "yaml_serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile"
+  ]
+ },
+ "src/store/sync.rs": {
+  "module": "store::sync",
+  "lines": 63,
+  "code_lines": 63,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::id",
+   "store::sync::orchestrator"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "libsql"
+  ],
+  "ext_test": []
+ },
+ "src/store.rs": {
+  "module": "store",
+  "lines": 457,
+  "code_lines": 287,
+  "test_lines": 170,
+  "crate_deps": [
+   "config",
+   "store::migration",
+   "store::model::primitives::id",
+   "store::sync"
+  ],
+  "crate_test_deps": [
+   "store::model",
+   "store::model::project"
+  ],
+  "ext": [
+   "libsql",
+   "log",
+   "serde_json",
+   "thiserror",
+   "tokio",
+   "yaml_serde"
+  ],
+  "ext_test": [
+   "tempfile",
+   "toml"
+  ]
+ },
+ "src/ui/components/atoms/badge.rs": {
+  "module": "ui::components::atoms::badge",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/column.rs": {
+  "module": "ui::components::atoms::column",
+  "lines": 140,
+  "code_lines": 105,
+  "test_lines": 35,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/icon.rs": {
+  "module": "ui::components::atoms::icon",
+  "lines": 124,
+  "code_lines": 93,
+  "test_lines": 31,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/id.rs": {
+  "module": "ui::components::atoms::id",
+  "lines": 379,
+  "code_lines": 177,
+  "test_lines": 202,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/label.rs": {
+  "module": "ui::components::atoms::label",
+  "lines": 90,
+  "code_lines": 59,
+  "test_lines": 31,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/separator.rs": {
+  "module": "ui::components::atoms::separator",
+  "lines": 119,
+  "code_lines": 119,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components::molecules::row"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/tag.rs": {
+  "module": "ui::components::atoms::tag",
+  "lines": 71,
+  "code_lines": 45,
+  "test_lines": 26,
+  "crate_deps": [],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/title.rs": {
+  "module": "ui::components::atoms::title",
+  "lines": 146,
+  "code_lines": 105,
+  "test_lines": 41,
+  "crate_deps": [
+   "ui::components::molecules::row"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms/value.rs": {
+  "module": "ui::components::atoms::value",
+  "lines": 38,
+  "code_lines": 38,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/atoms.rs": {
+  "module": "ui::components::atoms",
+  "lines": 23,
+  "code_lines": 21,
+  "test_lines": 2,
+  "crate_deps": [
+   "ui::components::atoms::badge",
+   "ui::components::atoms::column",
+   "ui::components::atoms::icon",
+   "ui::components::atoms::id",
+   "ui::components::atoms::label",
+   "ui::components::atoms::separator",
+   "ui::components::atoms::tag",
+   "ui::components::atoms::title",
+   "ui::components::atoms::value"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/banner.rs": {
+  "module": "ui::components::molecules::banner",
+  "lines": 302,
+  "code_lines": 155,
+  "test_lines": 147,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/ui/components/molecules/confirm_prompt.rs": {
+  "module": "ui::components::molecules::confirm_prompt",
+  "lines": 182,
+  "code_lines": 182,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "crossterm",
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/empty_list.rs": {
+  "module": "ui::components::molecules::empty_list",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/error_message.rs": {
+  "module": "ui::components::molecules::error_message",
+  "lines": 40,
+  "code_lines": 40,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/field_list.rs": {
+  "module": "ui::components::molecules::field_list",
+  "lines": 160,
+  "code_lines": 106,
+  "test_lines": 54,
+  "crate_deps": [
+   "ui",
+   "ui::components::atoms::label",
+   "ui::components::atoms::value",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/grid.rs": {
+  "module": "ui::components::molecules::grid",
+  "lines": 166,
+  "code_lines": 114,
+  "test_lines": 52,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::column",
+   "ui::components::molecules::row"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/grouped_list.rs": {
+  "module": "ui::components::molecules::grouped_list",
+  "lines": 70,
+  "code_lines": 70,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/indicators.rs": {
+  "module": "ui::components::molecules::indicators",
+  "lines": 129,
+  "code_lines": 96,
+  "test_lines": 33,
+  "crate_deps": [
+   "ui::components::atoms",
+   "ui::components::atoms::icon",
+   "ui::components::atoms::id",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/phase_header.rs": {
+  "module": "ui::components::molecules::phase_header",
+  "lines": 69,
+  "code_lines": 50,
+  "test_lines": 19,
+  "crate_deps": [
+   "ui::components::atoms::icon",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/row.rs": {
+  "module": "ui::components::molecules::row",
+  "lines": 322,
+  "code_lines": 240,
+  "test_lines": 82,
+  "crate_deps": [
+   "ui::components::atoms",
+   "ui::components::atoms::column"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "terminal_size",
+   "unicode_width"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/ui/components/molecules/status_badge.rs": {
+  "module": "ui::components::molecules::status_badge",
+  "lines": 134,
+  "code_lines": 86,
+  "test_lines": 48,
+  "crate_deps": [
+   "ui::components::atoms::icon",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/success_message.rs": {
+  "module": "ui::components::molecules::success_message",
+  "lines": 200,
+  "code_lines": 118,
+  "test_lines": 82,
+  "crate_deps": [
+   "ui::components::atoms::id",
+   "ui::components::molecules::field_list",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/summary.rs": {
+  "module": "ui::components::molecules::summary",
+  "lines": 366,
+  "code_lines": 242,
+  "test_lines": 124,
+  "crate_deps": [
+   "ui::components::molecules::success_message",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui::components::molecules::row"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/task_row.rs": {
+  "module": "ui::components::molecules::task_row",
+  "lines": 216,
+  "code_lines": 180,
+  "test_lines": 36,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::badge",
+   "ui::components::atoms::icon",
+   "ui::components::atoms::id",
+   "ui::components::atoms::title",
+   "ui::components::molecules::indicators",
+   "ui::components::molecules::row",
+   "ui::components::molecules::status_badge",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules/update_notice.rs": {
+  "module": "ui::components::molecules::update_notice",
+  "lines": 83,
+  "code_lines": 52,
+  "test_lines": 31,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/molecules.rs": {
+  "module": "ui::components::molecules",
+  "lines": 33,
+  "code_lines": 33,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components::molecules::banner",
+   "ui::components::molecules::confirm_prompt",
+   "ui::components::molecules::empty_list",
+   "ui::components::molecules::error_message",
+   "ui::components::molecules::field_list",
+   "ui::components::molecules::grid",
+   "ui::components::molecules::grouped_list",
+   "ui::components::molecules::indicators",
+   "ui::components::molecules::phase_header",
+   "ui::components::molecules::row",
+   "ui::components::molecules::status_badge",
+   "ui::components::molecules::success_message",
+   "ui::components::molecules::summary",
+   "ui::components::molecules::task_row",
+   "ui::components::molecules::update_notice"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views/artifact_detail.rs": {
+  "module": "ui::components::views::artifact_detail",
+  "lines": 316,
+  "code_lines": 213,
+  "test_lines": 103,
+  "crate_deps": [
+   "ui",
+   "ui::components::atoms",
+   "ui::components::atoms::id",
+   "ui::components::atoms::label",
+   "ui::components::atoms::separator",
+   "ui::components::atoms::tag",
+   "ui::components::atoms::value",
+   "ui::components::molecules::row",
+   "ui::markdown",
+   "ui::markdown::render",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views/artifact_list.rs": {
+  "module": "ui::components::views::artifact_list",
+  "lines": 98,
+  "code_lines": 98,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::badge",
+   "ui::components::atoms::column",
+   "ui::components::atoms::id",
+   "ui::components::atoms::tag",
+   "ui::components::atoms::title",
+   "ui::components::molecules::empty_list",
+   "ui::components::molecules::grid",
+   "ui::components::molecules::grouped_list",
+   "ui::components::molecules::row",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views/iteration_detail.rs": {
+  "module": "ui::components::views::iteration_detail",
+  "lines": 261,
+  "code_lines": 145,
+  "test_lines": 116,
+  "crate_deps": [
+   "ui::components::atoms",
+   "ui::components::atoms::id",
+   "ui::components::atoms::label",
+   "ui::components::atoms::value",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui"
+  ],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/iteration_graph.rs": {
+  "module": "ui::components::views::iteration_graph",
+  "lines": 195,
+  "code_lines": 195,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components::molecules",
+   "ui::components::molecules::task_row",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/iteration_list.rs": {
+  "module": "ui::components::views::iteration_list",
+  "lines": 71,
+  "code_lines": 71,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::column",
+   "ui::components::atoms::id",
+   "ui::components::atoms::title",
+   "ui::components::molecules::empty_list",
+   "ui::components::molecules::grid",
+   "ui::components::molecules::grouped_list",
+   "ui::components::molecules::row",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views/meta_get.rs": {
+  "module": "ui::components::views::meta_get",
+  "lines": 35,
+  "code_lines": 35,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/project_list.rs": {
+  "module": "ui::components::views::project_list",
+  "lines": 81,
+  "code_lines": 81,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::badge",
+   "ui::components::atoms::column",
+   "ui::components::atoms::id",
+   "ui::components::atoms::title",
+   "ui::components::molecules::empty_list",
+   "ui::components::molecules::grid",
+   "ui::components::molecules::grouped_list",
+   "ui::components::molecules::row",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views/project_show.rs": {
+  "module": "ui::components::views::project_show",
+  "lines": 48,
+  "code_lines": 48,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui",
+   "ui::components::atoms::id",
+   "ui::components::molecules::field_list",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/search_result.rs": {
+  "module": "ui::components::views::search_result",
+  "lines": 224,
+  "code_lines": 224,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components::atoms",
+   "ui::components::atoms::badge",
+   "ui::components::atoms::id",
+   "ui::components::atoms::separator",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/search_results.rs": {
+  "module": "ui::components::views::search_results",
+  "lines": 210,
+  "code_lines": 210,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "ui::components::atoms::separator",
+   "ui::components::molecules::empty_list",
+   "ui::components::views::search_result",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/task_detail.rs": {
+  "module": "ui::components::views::task_detail",
+  "lines": 476,
+  "code_lines": 306,
+  "test_lines": 170,
+  "crate_deps": [
+   "ui",
+   "ui::components::atoms::id",
+   "ui::components::atoms::label",
+   "ui::components::atoms::separator",
+   "ui::components::atoms::tag",
+   "ui::components::atoms::value",
+   "ui::components::molecules::row",
+   "ui::components::molecules::status_badge",
+   "ui::markdown",
+   "ui::markdown::render",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/components/views/task_list.rs": {
+  "module": "ui::components::views::task_list",
+  "lines": 129,
+  "code_lines": 129,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components",
+   "ui::components::atoms::badge",
+   "ui::components::atoms::column",
+   "ui::components::atoms::icon",
+   "ui::components::atoms::id",
+   "ui::components::atoms::tag",
+   "ui::components::atoms::title",
+   "ui::components::molecules::empty_list",
+   "ui::components::molecules::grid",
+   "ui::components::molecules::grouped_list",
+   "ui::components::molecules::indicators",
+   "ui::components::molecules::row",
+   "ui::components::molecules::status_badge",
+   "ui::style"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components/views.rs": {
+  "module": "ui::components::views",
+  "lines": 26,
+  "code_lines": 26,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::components::views::artifact_detail",
+   "ui::components::views::artifact_list",
+   "ui::components::views::iteration_detail",
+   "ui::components::views::iteration_graph",
+   "ui::components::views::iteration_list",
+   "ui::components::views::meta_get",
+   "ui::components::views::project_list",
+   "ui::components::views::project_show",
+   "ui::components::views::search_results",
+   "ui::components::views::task_detail",
+   "ui::components::views::task_list"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/components.rs": {
+  "module": "ui::components",
+  "lines": 19,
+  "code_lines": 17,
+  "test_lines": 2,
+  "crate_deps": [
+   "ui::components::atoms::id",
+   "ui::components::molecules::banner",
+   "ui::components::molecules::confirm_prompt",
+   "ui::components::molecules::error_message",
+   "ui::components::molecules::field_list",
+   "ui::components::molecules::success_message",
+   "ui::components::molecules::summary",
+   "ui::components::molecules::update_notice",
+   "ui::components::views",
+   "ui::components::views::artifact_detail",
+   "ui::components::views::artifact_list",
+   "ui::components::views::iteration_detail",
+   "ui::components::views::iteration_graph",
+   "ui::components::views::iteration_list",
+   "ui::components::views::meta_get",
+   "ui::components::views::project_list",
+   "ui::components::views::project_show",
+   "ui::components::views::search_results"
+  ],
+  "crate_test_deps": [
+   "ui::components::atoms"
+  ],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/envelope.rs": {
+  "module": "ui::envelope",
+  "lines": 398,
+  "code_lines": 215,
+  "test_lines": 183,
+  "crate_deps": [
+   "store",
+   "store::model::note",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship",
+   "store::repo",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::tag"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "serde_json"
+  ]
+ },
+ "src/ui/json.rs": {
+  "module": "ui::json",
+  "lines": 340,
+  "code_lines": 281,
+  "test_lines": 59,
+  "crate_deps": [
+   "cli",
+   "ui::envelope"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "clap",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/ui/markdown/block.rs": {
+  "module": "ui::markdown::block",
+  "lines": 65,
+  "code_lines": 65,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "pulldown_cmark"
+  ],
+  "ext_test": []
+ },
+ "src/ui/markdown/parse.rs": {
+  "module": "ui::markdown::parse",
+  "lines": 324,
+  "code_lines": 324,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::markdown::block"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "pulldown_cmark"
+  ],
+  "ext_test": []
+ },
+ "src/ui/markdown/render.rs": {
+  "module": "ui::markdown::render",
+  "lines": 604,
+  "code_lines": 320,
+  "test_lines": 284,
+  "crate_deps": [
+   "ui::markdown::block",
+   "ui::style"
+  ],
+  "crate_test_deps": [
+   "ui",
+   "ui::markdown::parse"
+  ],
+  "ext": [
+   "pulldown_cmark",
+   "unicode_width",
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui/markdown.rs": {
+  "module": "ui::markdown",
+  "lines": 23,
+  "code_lines": 23,
+  "test_lines": 0,
+  "crate_deps": [
+   "ui::markdown::parse",
+   "ui::markdown::render"
+  ],
+  "crate_test_deps": [],
+  "ext": [],
+  "ext_test": []
+ },
+ "src/ui/style.rs": {
+  "module": "ui::style",
+  "lines": 1258,
+  "code_lines": 1194,
+  "test_lines": 64,
+  "crate_deps": [
+   "config",
+   "config::colors"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "log",
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/ui.rs": {
+  "module": "ui",
+  "lines": 110,
+  "code_lines": 34,
+  "test_lines": 76,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "yansi"
+  ],
+  "ext_test": []
+ },
+ "src/web/assets.rs": {
+  "module": "web::assets",
+  "lines": 77,
+  "code_lines": 56,
+  "test_lines": 21,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "rust_embed"
+  ],
+  "ext_test": [
+   "tokio"
+  ]
+ },
+ "src/web/csrf.rs": {
+  "module": "web::csrf",
+  "lines": 917,
+  "code_lines": 582,
+  "test_lines": 335,
+  "crate_deps": [
+   "web::nonce"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "form_urlencoded",
+   "hmac",
+   "log",
+   "rand",
+   "sha2",
+   "subtle"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio",
+   "tower"
+  ]
+ },
+ "src/web/forms.rs": {
+  "module": "web::forms",
+  "lines": 280,
+  "code_lines": 280,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship",
+   "store::model::transaction",
+   "store::repo",
+   "store::repo::relationship",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "web::state"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "form_urlencoded",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": []
+ },
+ "src/web/gravatar.rs": {
+  "module": "web::gravatar",
+  "lines": 94,
+  "code_lines": 30,
+  "test_lines": 64,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "md5"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/web/handlers/api.rs": {
+  "module": "web::handlers::api",
+  "lines": 37,
+  "code_lines": 37,
+  "test_lines": 0,
+  "crate_deps": [
+   "web::markdown"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "serde"
+  ],
+  "ext_test": []
+ },
+ "src/web/handlers/artifact.rs": {
+  "module": "web::handlers::artifact",
+  "lines": 1080,
+  "code_lines": 671,
+  "test_lines": 409,
+  "crate_deps": [
+   "store",
+   "store::model::artifact",
+   "store::model::note",
+   "store::model::primitives::entity_type",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::transaction",
+   "web",
+   "web::forms",
+   "web::markdown",
+   "web::state",
+   "web::timeline"
+  ],
+  "crate_test_deps": [
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::project"
+  ],
+  "ext": [
+   "askama",
+   "axum",
+   "form_urlencoded",
+   "libsql",
+   "log",
+   "serde",
+   "serde_json"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/handlers/avatar.rs": {
+  "module": "web::handlers::avatar",
+  "lines": 217,
+  "code_lines": 73,
+  "test_lines": 144,
+  "crate_deps": [
+   "store::avatar_cache",
+   "web",
+   "web::state"
+  ],
+  "crate_test_deps": [
+   "store",
+   "store::model::project"
+  ],
+  "ext": [
+   "axum"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tokio"
+  ]
+ },
+ "src/web/handlers/dashboard.rs": {
+  "module": "web::handlers::dashboard",
+  "lines": 322,
+  "code_lines": 215,
+  "test_lines": 107,
+  "crate_deps": [
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::model::primitives",
+   "store::model::primitives::iteration_status",
+   "store::repo",
+   "store::repo::artifact",
+   "store::repo::iteration",
+   "store::repo::task",
+   "web",
+   "web::state"
+  ],
+  "crate_test_deps": [
+   "store",
+   "store::model::project"
+  ],
+  "ext": [
+   "askama",
+   "axum"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/handlers/graph.rs": {
+  "module": "web::handlers::graph",
+  "lines": 1103,
+  "code_lines": 845,
+  "test_lines": 258,
+  "crate_deps": [
+   "store",
+   "store::model",
+   "store::model::iteration",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship",
+   "store::repo",
+   "store::repo::iteration",
+   "web",
+   "web::state"
+  ],
+  "crate_test_deps": [
+   "store::model::primitives",
+   "store::model::project",
+   "store::repo::relationship",
+   "store::repo::task"
+  ],
+  "ext": [
+   "askama",
+   "axum",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/handlers/iteration.rs": {
+  "module": "web::handlers::iteration",
+  "lines": 860,
+  "code_lines": 578,
+  "test_lines": 282,
+  "crate_deps": [
+   "store::model::iteration",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::iteration_status",
+   "store::repo",
+   "store::repo::iteration",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "web",
+   "web::markdown",
+   "web::state",
+   "web::timeline"
+  ],
+  "crate_test_deps": [
+   "store",
+   "store::model::note",
+   "store::model::primitives::id",
+   "store::model::project",
+   "store::repo::note",
+   "store::repo::transaction"
+  ],
+  "ext": [
+   "askama",
+   "axum",
+   "libsql",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/handlers/search.rs": {
+  "module": "web::handlers::search",
+  "lines": 167,
+  "code_lines": 167,
+  "test_lines": 0,
+  "crate_deps": [
+   "store::model",
+   "store::model::artifact",
+   "store::model::iteration",
+   "store::repo",
+   "store::repo::search",
+   "store::search_query",
+   "web",
+   "web::state"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "askama",
+   "axum",
+   "log",
+   "serde"
+  ],
+  "ext_test": []
+ },
+ "src/web/handlers/task.rs": {
+  "module": "web::handlers::task",
+  "lines": 2094,
+  "code_lines": 1106,
+  "test_lines": 988,
+  "crate_deps": [
+   "store::model",
+   "store::model::note",
+   "store::model::primitives",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::model::primitives::priority",
+   "store::model::primitives::relationship_type",
+   "store::model::relationship",
+   "store::repo",
+   "store::repo::note",
+   "store::repo::relationship",
+   "store::repo::resolve",
+   "store::repo::tag",
+   "store::repo::task",
+   "store::repo::transaction",
+   "web",
+   "web::forms",
+   "web::markdown",
+   "web::state",
+   "web::timeline"
+  ],
+  "crate_test_deps": [
+   "store",
+   "store::model::primitives::author_type",
+   "store::model::project",
+   "store::repo::author",
+   "web::csrf",
+   "web::nonce"
+  ],
+  "ext": [
+   "askama",
+   "axum",
+   "form_urlencoded",
+   "libsql",
+   "log",
+   "serde"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/handlers.rs": {
+  "module": "web::handlers",
+  "lines": 41,
+  "code_lines": 41,
+  "test_lines": 0,
+  "crate_deps": [
+   "web",
+   "web::handlers::api",
+   "web::handlers::artifact",
+   "web::handlers::avatar",
+   "web::handlers::dashboard",
+   "web::handlers::graph",
+   "web::handlers::iteration",
+   "web::handlers::search",
+   "web::handlers::task"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum"
+  ],
+  "ext_test": []
+ },
+ "src/web/markdown.rs": {
+  "module": "web::markdown",
+  "lines": 89,
+  "code_lines": 29,
+  "test_lines": 60,
+  "crate_deps": [],
+  "crate_test_deps": [
+   "web",
+   "web::nonce",
+   "web::security_headers"
+  ],
+  "ext": [
+   "pulldown_cmark"
+  ],
+  "ext_test": [
+   "axum",
+   "tokio",
+   "tower"
+  ]
+ },
+ "src/web/nonce.rs": {
+  "module": "web::nonce",
+  "lines": 348,
+  "code_lines": 204,
+  "test_lines": 144,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "log",
+   "rand"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tokio"
+  ]
+ },
+ "src/web/reload_ipc.rs": {
+  "module": "web::reload_ipc",
+  "lines": 208,
+  "code_lines": 208,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "log",
+   "tempfile",
+   "tokio"
+  ],
+  "ext_test": []
+ },
+ "src/web/request_log.rs": {
+  "module": "web::request_log",
+  "lines": 52,
+  "code_lines": 52,
+  "test_lines": 0,
+  "crate_deps": [],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/web/security_headers.rs": {
+  "module": "web::security_headers",
+  "lines": 191,
+  "code_lines": 110,
+  "test_lines": 81,
+  "crate_deps": [
+   "web::nonce"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/web/sse.rs": {
+  "module": "web::sse",
+  "lines": 29,
+  "code_lines": 29,
+  "test_lines": 0,
+  "crate_deps": [
+   "web::state"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "tokio_stream"
+  ],
+  "ext_test": []
+ },
+ "src/web/state.rs": {
+  "module": "web::state",
+  "lines": 86,
+  "code_lines": 86,
+  "test_lines": 0,
+  "crate_deps": [
+   "store",
+   "store::avatar_cache",
+   "store::model::primitives::id"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "getset",
+   "tokio"
+  ],
+  "ext_test": []
+ },
+ "src/web/sync_export.rs": {
+  "module": "web::sync_export",
+  "lines": 60,
+  "code_lines": 60,
+  "test_lines": 0,
+  "crate_deps": [
+   "web::state"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "axum",
+   "log"
+  ],
+  "ext_test": []
+ },
+ "src/web/timeline.rs": {
+  "module": "web::timeline",
+  "lines": 358,
+  "code_lines": 283,
+  "test_lines": 75,
+  "crate_deps": [
+   "store::model::note",
+   "store::model::primitives::author_type",
+   "store::model::primitives::entity_type",
+   "store::model::primitives::id",
+   "store::repo",
+   "store::repo::author",
+   "store::repo::note",
+   "store::repo::transaction",
+   "web::gravatar",
+   "web::markdown"
+  ],
+  "crate_test_deps": [],
+  "ext": [
+   "chrono",
+   "libsql"
+  ],
+  "ext_test": [
+   "pretty_assertions"
+  ]
+ },
+ "src/web.rs": {
+  "module": "web",
+  "lines": 1040,
+  "code_lines": 415,
+  "test_lines": 625,
+  "crate_deps": [
+   "io::git",
+   "store",
+   "store::avatar_cache",
+   "store::model::primitives::author_type",
+   "store::model::primitives::id",
+   "store::repo::author",
+   "store::sync",
+   "web::assets",
+   "web::csrf",
+   "web::handlers",
+   "web::handlers::api",
+   "web::handlers::artifact",
+   "web::handlers::avatar",
+   "web::handlers::dashboard",
+   "web::handlers::graph",
+   "web::handlers::iteration",
+   "web::handlers::search",
+   "web::handlers::task",
+   "web::nonce",
+   "web::reload_ipc",
+   "web::request_log",
+   "web::security_headers",
+   "web::sse",
+   "web::state",
+   "web::sync_export"
+  ],
+  "crate_test_deps": [
+   "store::model::primitives::entity_type",
+   "store::model::project",
+   "store::model::task",
+   "store::repo::tag",
+   "store::repo::task"
+  ],
+  "ext": [
+   "askama",
+   "axum",
+   "log",
+   "notify",
+   "serde_json",
+   "thiserror",
+   "tokio"
+  ],
+  "ext_test": [
+   "pretty_assertions",
+   "tempfile",
+   "tower"
+  ]
+ }
+}

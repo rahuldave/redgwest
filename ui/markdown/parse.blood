@@ -1,0 +1,219 @@
+namespace gest.ui.markdown.parse
+
+// Port of src/ui/markdown/parse.rs: pulldown-cmark events (all extensions on) to the block IR.
+// Tables and images keep only their text; raw HTML, math, footnote references and task-list
+// markers are dropped.
+//
+// Rust's `Frame` enum becomes a struct with a `kind` tag, so a frame's lists grow in place.
+
+@derive(Copy, Eq, Show)
+pub enum FrameKind {
+    BlockQuote
+    CodeBlock
+    Emphasis
+    Heading
+    Link
+    List
+    Paragraph
+    Root
+    Strong
+}
+
+/// An open structure on the parse stack. Each kind uses only some fields: `blocks` (root,
+/// block quote), `inlines` (heading, paragraph, emphasis, strong, and a link's text), `content`
+/// and `lang` (code block), `current`, `items` and `ordered` (list), `kind_bq` (block quote),
+/// `level` (heading), `url` (link).
+pub struct Frame {
+    pub kind: FrameKind
+    pub blocks: Vec<gest.ui.markdown.block.Block> = []
+    pub inlines: Vec<gest.ui.markdown.block.Inline> = []
+    pub content: str = ""
+    pub lang: Option<str> = .None
+    /// The list item being filled (Rust's `current: Option<..>`, here `has_current` and
+    /// `current`); it moves to `items` at the next item or the list end.
+    pub has_current: bool = false
+    pub current: Vec<gest.ui.markdown.block.Block> = []
+    pub items: Vec<Vec<gest.ui.markdown.block.Block>> = []
+    pub ordered: bool = false
+    pub kind_bq: Option<gest.pulldown_cmark.BlockQuoteKind> = .None
+    pub level: u8 = 0
+    pub url: str = ""
+}
+
+priv fn frame(kind: FrameKind) -> Frame {
+    Frame { kind }
+}
+
+/// Parse `input` into its top-level blocks.
+pub fn parse(input: str) -> Vec<gest.ui.markdown.block.Block> {
+    let stack: Vec<Frame> = [frame(.Root)]
+    for ev in gest.pulldown_cmark.parse_events(input) {
+        let event = ev.clone()
+        match event {
+            .Start { tag: .Heading { level, .. } } => stack.push(Frame { kind: .Heading, level }),
+            .End { tag: .Heading { .. } } => {
+                // Rust: `if let Some(Frame::Heading {..}) = stack.pop()` pops whatever is on top.
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .Heading {
+                        push_block(mut stack, .Heading { inlines: f.inlines, level: f.level })
+                    }
+                }
+            },
+            .Start { tag: .Paragraph } => stack.push(frame(.Paragraph)),
+            .End { tag: .Paragraph } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .Paragraph {
+                        push_block(mut stack, .Paragraph { inlines: f.inlines })
+                    }
+                }
+            },
+            .Start { tag: .BlockQuote { kind } } => stack.push(Frame { kind: .BlockQuote, kind_bq: kind }),
+            .End { tag: .BlockQuote { .. } } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .BlockQuote {
+                        push_block(mut stack, .BlockQuote { blocks: f.blocks, kind: f.kind_bq })
+                    }
+                }
+            },
+            .Start { tag: .CodeBlock { kind } } => {
+                let lang: Option<str> = match kind {
+                    .Fenced { info } if !info.is_empty() => .Some(info),
+                    _ => .None,
+                }
+                stack.push(Frame { kind: .CodeBlock, lang })
+            },
+            .End { tag: .CodeBlock } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .CodeBlock {
+                        let content = f.content
+                        let c = if content.ends_with("\n") { content[..content.len() - 1].clone() } else { content }
+                        push_block(mut stack, .CodeBlock { content: c, lang: f.lang })
+                    }
+                }
+            },
+            .Start { tag: .List { start } } => stack.push(Frame { kind: .List, ordered: start is .Some(_) }),
+            .End { tag: .List { .. } } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .List {
+                        let items = f.items
+                        if f.has_current {
+                            items.push(f.current)
+                        }
+                        push_block(mut stack, .List { items, ordered: f.ordered })
+                    }
+                }
+            },
+            .Start { tag: .Item } => {
+                let n = stack.len()
+                if stack[n - 1].kind == .List {
+                    if stack[n - 1].has_current {
+                        let p = stack[n - 1].current.clone()
+                        stack[n - 1].items.push(p)
+                    }
+                    stack[n - 1].has_current = true
+                    stack[n - 1].current = []
+                }
+            },
+            .Start { tag: .Emphasis } => stack.push(frame(.Emphasis)),
+            .End { tag: .Emphasis } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .Emphasis {
+                        push_inline(mut stack, .Emphasis { children: f.inlines })
+                    }
+                }
+            },
+            .Start { tag: .Strong } => stack.push(frame(.Strong)),
+            .End { tag: .Strong } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .Strong {
+                        push_inline(mut stack, .Strong { children: f.inlines })
+                    }
+                }
+            },
+            .Start { tag: .Link { dest_url, .. } } => stack.push(Frame { kind: .Link, url: dest_url }),
+            .End { tag: .Link } => {
+                if stack.try_pop() is .Some(f) {
+                    if f.kind == .Link {
+                        push_inline(mut stack, .Link { text: f.inlines, url: f.url })
+                    }
+                }
+            },
+            .Text { text } => {
+                let n = stack.len()
+                if n > 0 && stack[n - 1].kind == .CodeBlock {
+                    stack[n - 1].content.push(text)
+                } else {
+                    push_inline(mut stack, .Text { text })
+                }
+            },
+            .Code { text } => push_inline(mut stack, .Code { text }),
+            .SoftBreak => push_inline(mut stack, .Text { text: " " }),
+            .HardBreak => push_inline(mut stack, .Text { text: "\n" }),
+            .Rule => push_block(mut stack, .Rule),
+            _ => {},
+        }
+    }
+    match stack.try_pop() {
+        .Some(f) if f.kind == .Root => f.blocks,
+        _ => [],
+    }
+}
+
+/// Push `block` into the innermost frame that holds blocks: the root, a block quote or the
+/// current list item.
+priv fn push_block(mut stack: Vec<Frame>, move block: gest.ui.markdown.block.Block) {
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        let kind = stack[k].kind
+        if kind == .Root || kind == .BlockQuote {
+            stack[k].blocks.push(block)
+            return
+        }
+        if kind == .List && stack[k].has_current {
+            stack[k].current.push(block)
+            return
+        }
+    }
+}
+
+/// Append `inline` to the last block when it is a paragraph, else start a paragraph.
+priv fn append_to_paragraph(mut blocks: Vec<gest.ui.markdown.block.Block>, move inline: gest.ui.markdown.block.Inline) {
+    let n = blocks.len()
+    if n > 0 && blocks[n - 1] is .Paragraph { .. } {
+        // Take the paragraph out and put it back, so its inlines grow without a copy.
+        if blocks.try_pop() is .Some(last) {
+            match move last {
+                .Paragraph { inlines } => {
+                    inlines.push(inline)
+                    blocks.push(.Paragraph { inlines })
+                },
+                other => blocks.push(other),
+            }
+        }
+    } else {
+        blocks.push(.Paragraph { inlines: [inline] })
+    }
+}
+
+/// Push `inline` into the innermost frame that holds inlines. A tight list item gets no
+/// paragraph events, so its text goes into a paragraph made on demand.
+priv fn push_inline(mut stack: Vec<Frame>, move inline: gest.ui.markdown.block.Inline) {
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        let kind = stack[k].kind
+        if kind == .Heading || kind == .Paragraph || kind == .Emphasis || kind == .Strong || kind == .Link {
+            stack[k].inlines.push(inline)
+            return
+        }
+        if kind == .List && stack[k].has_current {
+            append_to_paragraph(mut stack[k].current, inline)
+            return
+        }
+        if kind == .Root || kind == .BlockQuote {
+            append_to_paragraph(mut stack[k].blocks, inline)
+            return
+        }
+    }
+}

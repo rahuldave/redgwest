@@ -1,0 +1,12 @@
+namespace gest.cmdline.commands.task.untag
+
+// Port of src/cli/commands/task/untag.rs: `gest task untag <id> <label>` detaches a tag from a
+// task. The arguments are declared in cli/app.blood (`cmd_task_untag`).
+
+/// Detach `label` from the task `id` names, through the shared untag action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let label = args.one("label") ?? ""
+    gest.actions.tag.untag(context, .Task, id, label, gest.ui.json_output.Flags.from_level(args))?
+}

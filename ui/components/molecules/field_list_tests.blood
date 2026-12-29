@@ -1,0 +1,67 @@
+namespace gest.ui.components.molecules.field_list
+
+// Port of the tests in src/ui/components/molecules/field_list.rs (rendered with `to_string()`
+// under the switch the Rust harness leaves on).
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { c.to_string() }
+}
+
+/// Rust's `output.chars().filter(|c| !c.is_ascii_control()).collect()`.
+priv fn drop_ascii_controls(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x20 && b != 0x7F {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "gest::ui::components::molecules::field_list::tests::fmt::it_aligns_labels_across_fields" {
+    let component = Component.new().field("title", "probe-schema-v2").field("source", "probe-schema-v2.md")
+    let output = render(component)
+    let lines = output.lines()
+    assert lines.len() == 2
+    assert output.contains("title")
+    assert output.contains("source")
+    assert output.contains("probe-schema-v2")
+    assert output.contains("probe-schema-v2.md")
+}
+
+test "gest::ui::components::molecules::field_list::tests::fmt::it_pads_shorter_labels_to_match_longest" {
+    let component = Component.new().field("id", "abc123").field("data dir", ".gest/")
+    let output = render(component)
+    let lines = output.lines()
+    assert lines.len() == 2
+    // Strip ANSI to check structure
+    let plain = drop_ascii_controls(output).replace("[0m", "").replace("[1m", "")
+    assert plain.contains("id        ")
+}
+
+test "gest::ui::components::molecules::field_list::tests::fmt::it_renders_nothing_when_empty" {
+    assert render(Component.new()) == ""
+}
+
+test "gest::ui::components::molecules::field_list::tests::fmt::it_renders_styled_field_values_without_theme_styling" {
+    let output = render(Component.new().styled_field("status", "open"))
+    assert output.contains("status")
+    assert output.contains("open")
+}
+
+// Not in the Rust suite: the exact plain layout, bytes-based padding, and the styles.
+test "extra::field_list::layout_and_styles" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let c = Component.new().field("id", "abc").field("data dir", ".gest/")
+        assert c.to_string() == "  id        abc\n  data dir  .gest/"
+        assert Component.new().field("\u{E9}", "x").field("ab", "y").to_string() == "  \u{E9}  x\n  ab  y"
+    }
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let theme = gest.ui.style.global()
+        let m = theme.muted().prefix()
+        let v = theme.config_value().prefix()
+        assert Component.new().field("a", "b").to_string() == "  ${m}a\x1b[0m  ${v}b\x1b[0m"
+        assert Component.new().styled_field("a", "RAW").to_string() == "  ${m}a\x1b[0m  RAW"
+    }
+}

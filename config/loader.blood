@@ -1,0 +1,451 @@
+namespace gest.config.loader
+
+// Port of src/config/loader.rs: finding, reading and merging the layered config files and `GEST_`
+// environment variables into `gest.config.Settings`.
+//
+// Rust reads the process's current directory (`env::current_dir`). Each function here that does
+// has an `_in(cwd)` form that takes the directory instead, which tests use; the plain form passes
+// the real current directory.
+
+/// The process's current directory, or `""` when it cannot be read (`unwrap_or_default`).
+pub fn current_dir() -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(".") ?? ""
+}
+
+/// Whether `path` names a regular file, following links (`Path::is_file`).
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st {
+        .Some(s) => s.kind == .File,
+        .None => false,
+    }
+}
+
+/// `Path::ancestors` of `dir`, from the root down to `dir` (the order the loader walks).
+pub fn ancestors_root_first(dir: str) -> Vec<str> {
+    let up: Vec<str> = [dir.clone()]
+    let cur = dir.clone()
+    loop {
+        let trimmed: str = if cur.len() > 1 && cur.ends_with("/") { cur[0..cur.len() - 1].clone() } else { cur.clone() }
+        if trimmed == "/" || trimmed.is_empty() {
+            break
+        }
+        let .Some(slash) = last_slash(trimmed) else { break }
+        let parent: str = if slash == 0 { "/" } else { trimmed[0..slash].clone() }
+        up.push(parent.clone())
+        cur = parent
+    }
+    let out: Vec<str> = []
+    let i = up.len()
+    while i > 0 {
+        i -= 1
+        out.push(up[i].clone())
+    }
+    out
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The two config file names checked in each directory, in load order.
+priv fn candidates(dir: str) -> Vec<str> {
+    [gest.config.dirs.join(dir, ".config/gest.toml"), gest.config.dirs.join(dir, ".gest.toml")]
+}
+
+/// Return the active global config file path, if one exists on disk: the path from `$GEST_CONFIG`
+/// or the XDG default, or `None` when no file is there or the path cannot be resolved.
+pub fn active_global_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path: Option<str> = try global_config_path()
+    let .Some(p) = path else { return .None }
+    if is_file(p) { .Some(p) } else { .None }
+}
+
+/// Return the active per-directory config file paths in load order, walking from filesystem root
+/// down to `$CWD`. Only files that exist on disk are included.
+pub fn active_project_config_paths() -> Vec<str> needs { std.sys.Fs } {
+    active_project_config_paths_in(current_dir())
+}
+
+/// `active_project_config_paths` with `cwd` as the current directory.
+pub fn active_project_config_paths_in(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for dir in ancestors_root_first(cwd) {
+        for candidate in candidates(dir) {
+            if is_file(candidate) {
+                paths.push(candidate.clone())
+            }
+        }
+    }
+    paths
+}
+
+/// Load and merge configuration from all sources.
+///
+/// Resolution order (each layer overrides the previous):
+///
+/// 1. Global config: `$GEST_CONFIG` or `$XDG_CONFIG_HOME/gest/config.toml`
+/// 2. Per-directory configs walking from filesystem root to `$CWD`, checking `.config/gest.toml`
+///    and `.gest.toml` at each level.
+/// 3. Environment variables prefixed with `GEST_` (e.g. `GEST_STORAGE__DATA_DIR`).
+///
+/// Fails when a file cannot be read, holds invalid TOML or does not match the settings, or when
+/// the XDG config directory cannot be resolved. Warnings from the `[colors]` table are printed to
+/// stderr as Rust's deserializer prints them. Fails with `gest.io.Panic` where Rust panics: when
+/// any environment variable, `GEST_` or not, has a key or value that is not UTF-8.
+pub fn load() -> gest.config.Settings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, gest.logging.Logger } fails { gest.config.Error, gest.io.Panic } {
+    load_in(current_dir())?
+}
+
+/// `load` with `cwd` as the current directory.
+pub fn load_in(cwd: str) -> gest.config.Settings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, gest.logging.Logger } fails { gest.config.Error, gest.io.Panic } {
+    let warnings: Vec<str> = []
+    let result = load_collecting(cwd, mut warnings)?
+    for w in warnings {
+        // `eprintln!`: a stderr whose reader is gone panics.
+        gest.cmdline.eprintln(w)?
+    }
+    match result {
+        .Ok(s) => s,
+        .Err(e) => fail gest.config.Error.Parse { msg: e.message() },
+    }
+}
+
+/// `load_in` without printing: the `[colors]` warnings, each a line without its newline, go to
+/// `warnings`, which `load_in` then prints even when loading fails. A failure to deserialize the
+/// merged settings is the `Err` of the result.
+pub fn load_collecting(cwd: str, mut warnings: Vec<str>) -> Result<gest.config.Settings, gest.config.serde.DeError> needs { std.sys.Env, std.sys.Fs, gest.logging.Logger } fails { gest.config.Error, gest.io.Panic } {
+    let merged = gest.config.serde.table()
+
+    let global = global_config_path()?
+    if read_toml(global)? is .Some(t) {
+        gest.logging.debug("config: merged global ${global}")
+        merged = merge_tables(move merged, move t)
+    }
+
+    for dir in ancestors_root_first(cwd) {
+        for candidate in candidates(dir) {
+            if read_toml(candidate)? is .Some(t) {
+                gest.logging.debug("config: merged ${candidate}")
+                merged = merge_tables(move merged, move t)
+            }
+        }
+    }
+
+    merged = merge_env(move merged)?
+
+    try gest.config.Settings.from_value(merged, mut warnings)
+}
+
+/// Resolve the path to the global config file, preferring `$GEST_CONFIG` over the XDG default.
+/// The path may not exist. Fails with `XDGDirNotFound` when `$GEST_CONFIG` is unset and the XDG
+/// config directory cannot be resolved.
+pub fn global_config_path() -> str needs { std.sys.Env } fails { gest.config.Error } {
+    let env: Option<str> = try gest.config.env.GEST_CONFIG.path()
+    if env is .Some(p) {
+        return p
+    }
+    let .Some(home) = gest.config.dirs.config_home() else { fail gest.config.Error.XDGDirNotFound { what: "config" } }
+    gest.config.dirs.join(home, "gest/config.toml")
+}
+
+/// The prefix of the variables merged into the config.
+priv const PREFIX: str = "GEST_"
+
+/// Merge environment variables prefixed with `GEST_` into the config table.
+///
+/// `__` separates nesting levels and key segments are lowercased with Rust's `str::to_lowercase`
+/// so `İ` becomes `i` + U+0307 and matches no key. For example,
+/// `GEST_STORAGE__DATA_DIR=foo` becomes `[storage] data_dir = "foo"`. `GEST_CONFIG` itself is
+/// skipped.
+///
+/// A value is inserted as a string when the settings accept a string at that key, and otherwise as
+/// a bool, an integer or a float when it parses as one, so `GEST_STORAGE__SYNC=false` sets the bool
+/// `storage.sync`. A bool accepts the words that `typed_env` accepts, such as `true`, `1`, `yes` and
+/// `on`. A value that fits no type is inserted as a string, so loading reports the bad value. A
+/// variable that names a table, such as `GEST_PAGER` for `[pager]`, or that nests under a key that
+/// is not a table, such as `GEST_STORAGE__SYNC__X`, is not a config key and is skipped.
+///
+/// Fails with `gest.io.Panic` where Rust's `env::vars()` panics: on the first variable, `GEST_` or
+/// not, whose key or value is not UTF-8.
+pub fn merge_env(move base: toml.Value) -> toml.Value needs { std.sys.Env, gest.logging.Logger } fails { gest.io.Panic } {
+    if gest.io.vars_panic() is .Some(p) {
+        fail p
+    }
+    let defaults = gest.config.serde.sorted(gest.config.Settings.default().to_value())
+
+    for (key, value) in std.sys.Env.vars() {
+        if !key.starts_with(PREFIX) || key == gest.config.env.GEST_CONFIG.name() {
+            continue
+        }
+        let rest: str = key[PREFIX.len()..key.len()].clone()
+        let path: Vec<str> = []
+        for seg in rest.split("__") {
+            path.push(gest.rust_str.to_lowercase(seg))
+        }
+
+        if lookup(defaults, path) is .Some(d) {
+            if gest.config.serde.is_table(d) {
+                gest.logging.debug("config: ${key} names a config table, not a value; skipped")
+                continue
+            }
+        }
+
+        let parents: Vec<str> = path.slice(0, path.len() - 1)
+        let nests_under_value = for depth in 1..(parents.len() + 1) {
+            let prefix: Vec<str> = parents.slice(0, depth)
+            if !fits(prefix, gest.config.serde.table()) {
+                break true
+            }
+            if lookup_table(base, prefix) is .Some(found) {
+                if !gest.config.serde.is_table(found) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if nests_under_value {
+            gest.logging.debug("config: ${key} nests under a key that is not a table; skipped")
+            continue
+        }
+
+        gest.logging.trace("config: env override ${key}")
+        let typed = typed_env_value(path, value)
+        base = set_path(move base, parents, path[path.len() - 1], move typed)
+    }
+    base
+}
+
+/// `t` with `value` at `parents` + `leaf`, creating the parent tables that are missing.
+priv fn set_path(move t: toml.Value, parents: Vec<str>, leaf: str, move value: toml.Value) -> toml.Value {
+    if parents.is_empty() {
+        return gest.config.serde.insert(move t, leaf, move value)
+    }
+    let head = parents[0].clone()
+    let rest: Vec<str> = parents.slice(1, parents.len())
+    let (without, existing) = gest.config.serde.remove(move t, head)
+    let child = existing ?? gest.config.serde.table()
+    let updated = set_path(move child, rest, leaf, move value)
+    gest.config.serde.insert(move without, head, move updated)
+}
+
+/// Return the value at `path` inside `value`, if every segment exists.
+pub fn lookup(value: toml.Value, path: Vec<str>) -> Option<toml.Value> {
+    let cur = value.clone()
+    for seg in path {
+        if !gest.config.serde.is_table(cur) {
+            return .None
+        }
+        let .Some(next) = gest.config.serde.get(cur, seg) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+/// Return the value at the non-empty `path` inside `table`, if every segment exists.
+pub fn lookup_table(table: toml.Value, path: Vec<str>) -> Option<toml.Value> {
+    if path.is_empty() {
+        return .None
+    }
+    let .Some(first) = gest.config.serde.get(table, path[0]) else { return .None }
+    lookup(first, path.slice(1, path.len()))
+}
+
+/// Give a `GEST_*` value the type that the settings expect at `path`: a string when a string fits,
+/// else the first of bool, integer or float that the text parses as and that fits, else the
+/// string, so deserialization reports the mismatch.
+pub fn typed_env_value(path: Vec<str>, raw: str) -> toml.Value {
+    let string = gest.config.serde.string(raw)
+    if fits(path, string) {
+        return string
+    }
+    let candidates: Vec<toml.Value> = []
+    let b: Option<bool> = try gest.config.env.parse_bool("GEST_", raw)
+    if b is .Some(x) {
+        candidates.push(toml.Value.Bool { v: x })
+    }
+    if parse_i64(raw) is .Some(n) {
+        candidates.push(toml.Value.Int { v: n })
+    }
+    if parse_f64(raw) is .Some(x) {
+        candidates.push(toml.Value.Float { v: x })
+    }
+    for c in candidates {
+        if fits(path, c) {
+            return c.clone()
+        }
+    }
+    string
+}
+
+/// Rust's `str::parse::<i64>`: one optional `+` or `-`, then one or more ASCII digits, in range.
+pub fn parse_i64(s: str) -> Option<i64> {
+    let n = s.len()
+    let i: u64 = 0
+    let negative = false
+    if n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        negative = s.byte(0) == '-'
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    // Accumulate toward the sign, so that i64's minimum does not overflow.
+    let v: i64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_i64()
+        if negative {
+            if v < (std.i64.MIN + d) / 10 {
+                return .None
+            }
+            v = v * 10 - d
+        } else {
+            if v > (std.i64.MAX - d) / 10 {
+                return .None
+            }
+            v = v * 10 + d
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Rust's `str::parse::<f64>`: one optional sign, then `inf`, `infinity` or `nan` in any ASCII
+/// case, or decimal digits with an optional `.` (at least one digit in all) and an optional
+/// exponent `e`/`E`, sign and one or more digits. No white space, `_` or radix prefix. A value
+/// too large is infinite, as in Rust.
+pub fn parse_f64(s: str) -> Option<f64> {
+    let n = s.len()
+    let i: u64 = 0
+    let negative = false
+    if n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        negative = s.byte(0) == '-'
+        i = 1
+    }
+    let rest: str = s[i..n].clone()
+    let lower = std.text.ascii_lower_str(rest)
+    if lower == "inf" || lower == "infinity" {
+        return .Some(if negative { -std.f64.INFINITY } else { std.f64.INFINITY })
+    }
+    if lower == "nan" {
+        let nan = std.f64.from_bits(0x7FF8000000000000)
+        return .Some(if negative { -nan } else { nan })
+    }
+    let digits: u64 = 0
+    while i < n && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+        digits += 1
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+            exp_digits += 1
+        }
+        if exp_digits == 0 {
+            return .None
+        }
+    }
+    if i != n {
+        return .None
+    }
+    let r: Option<f64> = try std.num.parse_f64(s)
+    r
+}
+
+/// Whether the settings deserialize from a table holding only `value` at `path`. Warnings are not
+/// printed during the probe; the real load prints them once.
+pub fn fits(path: Vec<str>, value: toml.Value) -> bool {
+    let nested = value.clone()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        nested = toml.Value.Table { entries: [toml.Entry { key: path[i].clone(), value: nested }] }
+    }
+    let warnings: Vec<str> = []
+    let r: Option<gest.config.Settings> = try gest.config.Settings.from_value(nested, mut warnings)
+    r is .Some(_)
+}
+
+/// Recursively merge `overlay` into `base`. Nested tables are merged; all other values are
+/// overwritten.
+/// `base` stays in sorted key order (each table here comes from `gest.config.serde.sorted`): a
+/// replaced member keeps its place, and new members are sorted in once at the end, so the merge
+/// takes O(n log n) time, not a copy of the table per member.
+pub fn merge_tables(move base: toml.Value, move overlay: toml.Value) -> toml.Value {
+    let .Table { entries } = overlay else { return base }
+    let out: Vec<toml.Entry> = match move base {
+        .Table { entries: b } => b,
+        other => return other,
+    }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..out.len() {
+        at.insert(out[i].key.clone(), i)
+    }
+    let appended = false
+    for e in entries {
+        if at.lookup(e.key) is .Some(i) {
+            if gest.config.serde.is_table(e.value) && gest.config.serde.is_table(out[i].value) {
+                out[i].value = merge_tables(out[i].value.clone(), e.value.clone())
+            } else {
+                out[i].value = e.value.clone()
+            }
+        } else {
+            at.insert(e.key.clone(), out.len())
+            out.push(e.clone())
+            appended = true
+        }
+    }
+    if appended {
+        return gest.config.serde.from_entries(move out)
+    }
+    toml.Value.Table { entries: out }
+}
+
+/// Read and parse a TOML file into a table. Returns `None` if the file does not exist; fails when
+/// the file cannot be read or is invalid TOML.
+pub fn read_toml(path: str) -> Option<toml.Value> needs { std.sys.Fs } fails { gest.config.Error } {
+    if !is_file(path) {
+        return .None
+    }
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => b,
+        .Err(e) => fail gest.config.Error.Read { msg: gest.io.io_error_message(e) },
+    }
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    let .Some(content) = text else { fail gest.config.Error.Read { msg: gest.io.INVALID_UTF8_MESSAGE } }
+    let table = match (try gest.config.serde.parse(content)) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.config.Error.Parse { msg: e.message },
+    }
+    .Some(table)
+}

@@ -1,0 +1,73 @@
+namespace gest.store.model.project
+
+// Port of src/store/model/project.rs: the `projects` table, each repository or directory root
+// that gest tracks.
+
+/// A project represents a tracked repository or directory root. Each project is uniquely
+/// identified by its `root` path and is assigned a stable `Id` at creation time.
+@derive(Eq, Show)
+pub struct Model {
+    /// When the project was soft-archived, or `None` if it is active.
+    pub archived_at: Option<gest.chrono.DateTime>
+    /// When the project was first registered.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier shared with collaborators via synced `.gest/project.yaml`.
+    pub id: gest.store.model.primitives.id.Id
+    /// Absolute path to the local checkout root.
+    pub root: str
+    /// When the project record was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// Reconstruct a project from a synced `.gest/project.yaml` file: the id and timestamps come from
+/// the synced file, while `root` is the local checkout path. No checks.
+pub fn Model.from_synced_parts(
+    id: gest.store.model.primitives.id.Id,
+    root: str,
+    archived_at: Option<gest.chrono.DateTime>,
+    created_at: gest.chrono.DateTime,
+    updated_at: gest.chrono.DateTime,
+) -> Model {
+    Model { archived_at, created_at, id: id.clone(), root: root.clone(), updated_at }
+}
+
+/// Create a new project with a fresh `Id` and timestamps set to now, active and not yet saved.
+pub fn Model.new(root: str) -> Model needs { std.sys.Random, std.sys.Clock } {
+    let now = gest.chrono.DateTime.now()
+    Model {
+        archived_at: .None,
+        created_at: now,
+        id: gest.store.model.primitives.id.Id.new(),
+        root: root.clone(),
+        updated_at: now,
+    }
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `root`, `archived_at`, `created_at`, `updated_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let root = gest.store.text_at(row, 1)?
+    let archived_at = gest.store.opt_text_at(row, 2)
+    let created_at = gest.store.text_at(row, 3)?
+    let updated_at = gest.store.text_at(row, 4)?
+
+    let id = gest.store.parse_id(id)?
+    let archived_at = gest.store.parse_opt_time(archived_at)?
+    let created_at = gest.store.parse_time(created_at)?
+    let updated_at = gest.store.parse_time(updated_at)?
+
+    Model { archived_at, created_at, id, root, updated_at }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("archived_at", gest.store.json_opt_time(m.archived_at)),
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("root", gest.store.json_str(m.root)),
+        gest.store.json_entry("updated_at", gest.store.json_time(m.updated_at)),
+    ])
+}

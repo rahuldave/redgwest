@@ -1,0 +1,102 @@
+namespace gest.cmdline.web_notify
+
+// Port of the tests in src/cli/web_notify.rs. The temp dirs sit under /tmp: a Unix socket path
+// must fit in 104 bytes on macOS, and $TMPDIR there is long.
+//
+// Rust waits for the listener's `accept` in a task with a one second timeout. The port has no
+// second task here, so after the notifier ran the test connects a sentinel of its own that has
+// written one byte, then accepts once. The notifier's connection, queued first, shows as end of
+// stream; or, on macOS, `std.sys.Unix.accept` fails with `Invalid` (EINVAL) for a queued
+// connection whose peer has already closed, which only the notifier's can be. When the notifier
+// did not connect, the accept returns the sentinel, whose byte shows it. Neither case blocks.
+
+/// Accept one connection on `listener` and tell whether it is the notifier's (already closed)
+/// rather than the sentinel at `path` (open, one byte waiting).
+priv fn notifier_connected(listener: std.os.Fd, path: str) -> bool needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let sentinel = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move sentinel)
+    std.sys.Net.send(sentinel, std.bytes.of_str("S"))?
+    let accepted = match (try std.sys.Unix.accept(listener)) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if e.kind == .Invalid {
+                return true
+            }
+            fail e
+        },
+    }
+    defer std.sys.Net.close_quiet(move accepted)
+    let buf = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(accepted, mut buf, 16)?
+    got == 0
+}
+
+test "gest::cli::web_notify::tests::notify_web_reload::it_returns_ok_when_no_socket_is_present" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gwn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let start = std.time.Timer.start()
+        notify_web_reload(.None, tmp.path())
+        let elapsed = start.elapsed_ms()
+        assert elapsed < 500
+        // Nothing was created: the notifier only connects.
+        assert !std.sys.Fs.exists("${tmp.path()}/web.sock")?
+    }
+}
+
+test "gest::cli::web_notify::tests::notify_web_reload::it_triggers_an_accept_on_a_listening_socket" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gwn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let socket_path = reload_socket_path(.None, tmp.path())
+        let listener = std.sys.Unix.listen(socket_path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        notify_web_reload(.None, tmp.path())
+        assert notifier_connected(listener, socket_path)?
+    }
+}
+
+test "gest::cli::web_notify::tests::notify_web_reload::it_uses_gest_dir_when_provided" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gwn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gest_dir = "${tmp.path()}/.gest"
+        std.sys.Fs.make_dir_all(gest_dir)?
+        let socket_path = reload_socket_path(.Some(gest_dir.clone()), tmp.path())
+        let listener = std.sys.Unix.listen(socket_path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        notify_web_reload(.Some(gest_dir), tmp.path())
+        assert notifier_connected(listener, socket_path)?
+    }
+}
+
+// Beyond the Rust suite.
+
+test "extra::web_notify::socket_path_prefers_the_gest_dir" {
+    assert reload_socket_path(.Some("/p/.gest"), "/d") == "/p/.gest/web.sock"
+    assert reload_socket_path(.None, "/d") == "/d/web.sock"
+}
+
+test "extra::web_notify::the_data_dir_socket_is_not_used_when_a_gest_dir_is_given" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gwn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // A server listening in the data dir is not told when the project has a .gest dir.
+        let socket_path = reload_socket_path(.None, tmp.path())
+        let listener = std.sys.Unix.listen(socket_path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        notify_web_reload(.Some("${tmp.path()}/.gest"), tmp.path())
+        assert !notifier_connected(listener, socket_path)?
+    }
+}
+
+test "extra::web_notify::a_stale_socket_file_is_silent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gwn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // A regular file where the socket should be: connect fails, nothing is reported.
+        std.sys.write_text("${tmp.path()}/web.sock", "")?
+        notify_web_reload(.None, tmp.path())
+        assert std.sys.Fs.exists("${tmp.path()}/web.sock")?
+    }
+}

@@ -1,0 +1,161 @@
+namespace gest.web.handlers.graph
+
+// Port of the tests in src/web/handlers/graph.rs.
+
+priv fn new_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: gest.store.model.primitives.task_status.TaskStatus) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone(), status: .Some(status) })?
+}
+
+test "gest::web::handlers::graph::tests::it_builds_a_project_relationship_graph_from_iterations_tasks_and_links" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-graph")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Graph iteration" })?
+            let parent = new_task(conn, pid, "Parent task", .Open)?
+            let child = new_task(conn, pid, "Child task", .Open)?
+            gest.store.repo.iteration.add_task(conn, iter.id, child.id, 2)?
+            let _ = gest.store.repo.relationship.create(conn, .ChildOf, .Task, child.id, .Task, parent.id)?
+            let data = load_graph_data(gest.web.state.AppState.new(store, pid), false)?
+            let graph = build_mermaid(data.iterations, data.tasks, data.iteration_tasks, data.relationships, "TB", true)
+            assert graph.contains("Graph iteration")
+            assert graph.contains("Parent task")
+            assert graph.contains("Child task")
+            assert graph.contains("-- \"phase 2\" -->")
+            assert graph.contains("-- \"parent of\" -->")
+        }
+    }
+}
+
+test "gest::web::handlers::graph::tests::it_excludes_terminal_tasks_until_all_is_requested" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-graph")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Graph iteration" })?
+            let done = new_task(conn, pid, "Done task", .Done)?
+            gest.store.repo.iteration.add_task(conn, iter.id, done.id, 1)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let active_only = load_graph_data(state, false)?
+            let with_all = load_graph_data(state, true)?
+            assert active_only.tasks.len() == 0
+            assert with_all.tasks.len() == 1
+        }
+    }
+}
+
+test "gest::web::handlers::graph::tests::it_keeps_empty_iteration_sections_like_the_python_exporter" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-graph")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let empty_iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Empty iteration" })?
+            let task_iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Task iteration" })?
+            let task = new_task(conn, pid, "Graph task", .Open)?
+            gest.store.repo.iteration.add_task(conn, task_iter.id, task.id, 1)?
+            let data = load_graph_data(gest.web.state.AppState.new(store, pid), false)?
+            let sections = build_phase_sections(data, "TB")
+            assert sections.len() == 2
+            assert sections[0].iteration_id == empty_iter.id.to_string()
+            assert sections[0].phases.len() == 0
+            assert sections[1].iteration_id == task_iter.id.to_string()
+            assert sections[1].phases.len() == 1
+        }
+    }
+}
+
+priv fn node(id: str) -> TaskNode {
+    TaskNode { id: id.clone(), priority: .None, status: "open", title: id.clone() }
+}
+
+test "gest::web::handlers::graph::tests::it_keeps_a_task_linked_only_from_an_artifact_out_of_other_phase_graphs" {
+    let data = GraphData {
+        iteration_tasks: [
+            IterationTaskEdge { iteration_id: "iter", phase: 1, task_id: "taskphaseone" },
+            IterationTaskEdge { iteration_id: "iter", phase: 2, task_id: "taskphasetwo" },
+        ],
+        iterations: [],
+        relationships: [
+            RelationshipEdge { rel_type: .RelatesTo, source_id: "artifactx", source_type: .Artifact, target_id: "taskphasetwo", target_type: .Task },
+            RelationshipEdge { rel_type: .RelatesTo, source_id: "taskphasetwo", source_type: .Task, target_id: "iter", target_type: .Iteration },
+        ],
+        tasks: [node("taskphaseone"), node("taskphasetwo")],
+    }
+    let phase_one = related_phase_graph(data, "iter", 1, "TB")
+    assert phase_one.task_count == 1
+    assert !phase_one.mermaid.contains("taskphasetwo")
+    let phase_two = related_phase_graph(data, "iter", 2, "TB")
+    assert phase_two.task_count == 1
+    assert phase_two.mermaid.contains("taskphasetwo")
+    // A task linked to a phase task is still drawn in that phase.
+    let linked = data.clone()
+    linked.relationships.push(RelationshipEdge { rel_type: .Blocks, source_id: "taskphaseone", source_type: .Task, target_id: "taskphasetwo", target_type: .Task })
+    let linked_one = related_phase_graph(linked, "iter", 1, "TB")
+    assert linked_one.task_count == 2
+    assert linked_one.mermaid.contains("taskphasetwo")
+}
+
+test "gest::web::handlers::graph::tests::it_sanitizes_graph_options" {
+    assert parse_direction(.Some("LR")) == "LR"
+    assert parse_direction(.Some("sideways")) == "TB"
+    assert parse_include_all(.Some("1"))
+    assert !parse_include_all(.Some("0"))
+}
+
+// --- extra -------------------------------------------------------------------------------------
+
+test "extra::web::graph::options_match_case_and_text_exactly" {
+    assert parse_direction(.Some("lr")) == "TB"
+    assert parse_direction(.Some("TD")) == "TD"
+    assert parse_direction(.Some("TB")) == "TB"
+    assert parse_direction(.None) == "TB"
+    assert parse_bool(.Some("yes"))
+    assert parse_bool(.Some("all"))
+    assert parse_bool(.Some("true"))
+    assert !parse_bool(.Some("TRUE"))
+    assert !parse_bool(.Some(""))
+    assert !parse_bool(.None)
+}
+
+test "extra::web::graph::labels_wrap_four_words_and_escape_quotes_backslashes_and_newlines" {
+    assert wrapped_title("one two three four") == "one two three four"
+    assert wrapped_title("  a b  c d e ") == "a b c d<br/>e"
+    assert wrapped_title("a\u{3000}b c d e f g h i") == "a b c d<br/>e f g h<br/>i"
+    assert escape_label("say \"hi\"\\\nnow") == "say \\\"hi\\\"\\\\ now"
+    assert label(["", "x", "", "y\"z"]) == "x | y\\\"z"
+    assert node_id("T", "abcdefghijklmnop") == "T_abcdefghijkl"
+    assert mermaid_class_for_status("completed") == "done"
+    assert mermaid_class_for_status("in_progress") == "open"
+    assert mermaid_class_for_status("in-progress") == "progress"
+}
+
+test "extra::web::graph::relationships_are_drawn_from_the_parent_or_blocker" {
+    let edge = RelationshipEdge { rel_type: .ChildOf, source_id: "c", source_type: .Task, target_id: "p", target_type: .Task }
+    assert relationship_display(edge) == ("p", "c", "parent of")
+    let blocked = RelationshipEdge { rel_type: .BlockedBy, source_id: "b", source_type: .Task, target_id: "x", target_type: .Task }
+    assert relationship_display(blocked) == ("x", "b", "blocks")
+    let rel = RelationshipEdge { rel_type: .RelatesTo, source_id: "a", source_type: .Task, target_id: "b", target_type: .Task }
+    assert relationship_display(rel) == ("a", "b", "relates to")
+    // Edges to a task outside the drawn set are skipped; iterations chain only when stacked.
+    let tasks: Vec<TaskNode> = [node("a")]
+    let no_edges: Vec<IterationTaskEdge> = []
+    let no_rels: Vec<RelationshipEdge> = []
+    let rels: Vec<RelationshipEdge> = [rel.clone()]
+    let its: Vec<IterationNode> = [IterationNode { id: "i1", status: "active", title: "One" }, IterationNode { id: "i2", status: "completed", title: "Two" }]
+    let stacked = build_mermaid(its, tasks, no_edges, rels, "LR", true)
+    assert stacked.starts_with("flowchart LR\n")
+    assert stacked.contains("  I_i1 -. \"next iteration\" .-> I_i2")
+    assert !stacked.contains("relates to")
+    let flat = build_mermaid(its, tasks, no_edges, no_rels, "LR", false)
+    assert !flat.contains("next iteration")
+    assert flat.contains("  class I_i2 iteration;")
+}

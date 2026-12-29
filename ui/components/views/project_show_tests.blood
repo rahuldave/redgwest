@@ -1,0 +1,16 @@
+namespace gest.ui.components.views.project_show
+
+// Extra tests: Rust has no unit tests for project_show or meta_get.
+
+test "extra::project_show_and_meta_get::plain_and_styled" {
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        gest.ui.components.views.project_show.Component.new("oltuvyut", "/r").to_string()
+    }
+    assert out == "  id    oltuvyut\n  root  /r"
+    let v = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let want = gest.ui.yansi.paint("x", gest.ui.style.global().meta_value())
+        assert gest.ui.components.views.meta_get.Component.new("x").to_string() == want
+        gest.ui.components.views.meta_get.Component.new("").to_string()
+    }
+    assert v.contains("\x1b[")
+}

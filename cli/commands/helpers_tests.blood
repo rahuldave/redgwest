@@ -1,0 +1,44 @@
+namespace gest.cmdline.commands.helpers
+
+// Port of the tests in src/cli/commands/helpers.rs.
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_extracts_heading_from_markdown" {
+    assert extract_heading("# Fix the bug\n\ndetails here") == .Some("Fix the bug")
+}
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_extracts_heading_after_blank_lines" {
+    assert extract_heading("\n\n\n# Delayed heading\n\nbody") == .Some("Delayed heading")
+}
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_returns_none_for_empty_input" {
+    assert extract_heading("") == .None
+}
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_returns_none_when_no_heading" {
+    assert extract_heading("just some text\nno heading here") == .None
+}
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_skips_empty_headings" {
+    assert extract_heading("# \n# Real heading") == .Some("Real heading")
+}
+
+test "gest::cli::commands::helpers::tests::extract_heading_fn::it_ignores_deeper_heading_levels" {
+    assert extract_heading("## not this\n### or this\n# yes this") == .Some("yes this")
+}
+
+// Beyond the Rust suite: the edges of `str::lines` and `str::trim`.
+
+test "extra::helpers::indented_headings_and_crlf_lines_count" {
+    assert extract_heading("text\r\n   # Indented  \r\nmore") == .Some("Indented")
+    // A tab or a non-breaking space after `#` is not the `# ` prefix.
+    assert extract_heading("#\tTab\n#\u{a0}Nbsp") == .None
+    // A lone `#` trims to `#`, which lacks the space.
+    assert extract_heading("#\n#   \n") == .None
+    // Unicode whitespace around the heading text is trimmed.
+    assert extract_heading("# \u{2003}Em space\u{3000}") == .Some("Em space")
+}
+
+test "extra::helpers::the_first_nonempty_heading_wins" {
+    assert extract_heading("# one\n# two") == .Some("one")
+    assert extract_heading("#  \n## x\n#  two  ") == .Some("two")
+}

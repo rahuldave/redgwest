@@ -1,0 +1,5 @@
+namespace gest.ui.components.molecules
+
+// Port of src/ui/components/molecules.rs. Molecule UI components, composed from atoms. Rust re-
+// exports each `Component` under its name (`Grid`, `Row`, ...); Blood has no re-exports, so
+// callers name the defining namespace.

@@ -1,0 +1,154 @@
+namespace gest.web.nonce
+
+// Per-request CSP nonce middleware (src/web/nonce.rs).
+//
+// The nonce layer generates a random nonce for every request, stores it in the request (Rust: the
+// request extensions) so the security-headers layer can read it, and replaces every copy of the
+// placeholder in an HTML response body with the real value.
+//
+// Rust keeps the two rewrite placeholders in process-wide `LazyLock`s. Blood has no global state,
+// so the placeholders come from the `Markers` service: `gest serve` makes both once at startup with
+// `random_marker` and wires `Markers.Fixed`, and every template and layer reads them through it.
+
+/// Length in bytes of the random nonce before base64 encoding.
+pub const NONCE_BYTE_LEN: u64 = 16
+
+/// The per-process rewrite placeholders (Rust: the `NONCE_PLACEHOLDER` and
+/// `CSRF_TOKEN_PLACEHOLDER` statics).
+pub shareable service gest.web.nonce.Markers {
+    /// The nonce placeholder, `__CSP_NONCE_` and 32 random hex digits and `__`.
+    fn nonce() -> str;
+    /// The CSRF token placeholder, `__CSRF_TOKEN_` and 32 random hex digits and `__`.
+    fn csrf() -> str;
+}
+
+/// The placeholders, made once for the life of the process.
+pub layer Markers.Fixed(nonce_marker: str, csrf_marker: str): Markers {
+    fn nonce() -> str {
+        nonce_marker.clone()
+    }
+    fn csrf() -> str {
+        csrf_marker.clone()
+    }
+}
+
+/// The placeholder that templates write in place of the real nonce.
+///
+/// Rust: `pub fn nonce_placeholder() -> &'static str`, the same for the life of the process.
+pub fn nonce_placeholder() -> str needs { Markers } {
+    Markers.nonce()
+}
+
+/// Build a rewrite placeholder: `prefix`, then 16 random bytes as hex, then `__`.
+///
+/// Rust: `pub(crate) fn random_marker(prefix: &str) -> String`.
+pub fn random_marker(prefix: str) -> str needs { std.sys.Random } {
+    let bytes = random_bytes(16)
+    let out = prefix.clone()
+    for b in bytes {
+        out.push(hex2(b))
+    }
+    out.push("__")
+    out
+}
+
+/// `format!("{byte:02x}")`.
+pub fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    "${digits[hi..hi + 1].clone()}${digits[lo..lo + 1].clone()}"
+}
+
+/// `n` bytes from the operating system's random source. Rust's `rand::rng()` panics when the
+/// source fails; the port traps in the same case.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try std.sys.Random.bytes(n)
+    let .Some(bytes) = got else {
+        assert false
+        return []
+    }
+    if bytes.len() != n {
+        assert false
+    }
+    bytes
+}
+
+/// Per-request CSP nonce (Rust: `CspNonce(String)` in the request extensions).
+@derive(Eq, Show)
+pub struct CspNonce {
+    priv value: str
+}
+
+/// Generate a fresh random nonce: 16 random bytes in unpadded URL-safe base64, 22 characters.
+pub fn CspNonce.generate() -> CspNonce needs { std.sys.Random } {
+    CspNonce { value: base64_encode(random_bytes(NONCE_BYTE_LEN)) }
+}
+
+/// The nonce value as rendered into the CSP header and HTML tags.
+pub fn CspNonce.as_str(n: CspNonce) -> str {
+    n.value.clone()
+}
+
+/// The request half of `attach_nonce`: a new nonce, stored in the request.
+///
+/// Rust's `attach_nonce(request, next)` generates the nonce, inserts it in the extensions, runs
+/// `next`, then calls `rewrite_html_body`; the caller runs the inner layers between this call and
+/// `rewrite_html_body`.
+pub fn attach_nonce(mut request: gest.web.axum.Request) -> CspNonce needs { std.sys.Random } {
+    let nonce = CspNonce.generate()
+    request.nonce = .Some(nonce.as_str())
+    nonce
+}
+
+/// Replace every copy of the nonce placeholder in a UTF-8 `text/html` body with `nonce`.
+///
+/// Non-HTML responses and non-UTF-8 HTML bodies pass through unchanged. A UTF-8 HTML body always
+/// loses its `Content-Length`, even when nothing was replaced. Rust answers 500 `internal error`
+/// when the body cannot be buffered; a port body is always in memory, so that case cannot arise.
+pub fn rewrite_html_body(move response: gest.web.axum.Response, nonce: str) -> gest.web.axum.Response needs { Markers } {
+    if !response.is_html() {
+        return response
+    }
+    let .Some(body_str) = response.body_text() else {
+        return response
+    }
+    let rewritten = body_str.replace(nonce_placeholder(), nonce)
+    // Body length changed, drop the stale Content-Length so the framework recomputes it.
+    response.headers.remove("content-length")
+    response.set_body_text(rewritten)
+    response
+}
+
+/// Base64-encode bytes without padding using the URL-safe alphabet.
+pub fn base64_encode(input: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let full = input.len() / 3 * 3
+    let i: u64 = 0
+    while i < full {
+        let n = (input[i].to_u32() << 16) | (input[i + 1].to_u32() << 8) | input[i + 2].to_u32()
+        push_sextet(mut out, alphabet, n >> 18)
+        push_sextet(mut out, alphabet, n >> 12)
+        push_sextet(mut out, alphabet, n >> 6)
+        push_sextet(mut out, alphabet, n)
+        i += 3
+    }
+    let rem = input.len() - full
+    if rem == 1 {
+        let n = input[full].to_u32() << 16
+        push_sextet(mut out, alphabet, n >> 18)
+        push_sextet(mut out, alphabet, n >> 12)
+    } else if rem == 2 {
+        let n = (input[full].to_u32() << 16) | (input[full + 1].to_u32() << 8)
+        push_sextet(mut out, alphabet, n >> 18)
+        push_sextet(mut out, alphabet, n >> 12)
+        push_sextet(mut out, alphabet, n >> 6)
+    }
+    out
+}
+
+priv fn push_sextet(mut out: str, alphabet: str, n: u32) {
+    let k = (n & 63).to_u64()
+    out.push(alphabet[k..k + 1].clone())
+}

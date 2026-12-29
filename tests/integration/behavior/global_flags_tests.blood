@@ -1,0 +1,139 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_global_flags.rs. `CARGO_PKG_VERSION` is 0.6.0.
+
+test "integration::behavior::when_global_flags::it_prints_help_with_long_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["--help"])?
+        assert r.code == 0
+        assert r.stdout.contains("Usage:")
+        for sub in ["artifact", "config", "generate", "init", "iteration", "project", "search", "tag", "task", "undo"] {
+            let out = g.run([sub.clone(), "--help"])?
+            assert out.code == 0
+            assert out.stdout.contains("Usage:")
+        }
+    }
+}
+
+test "integration::behavior::when_global_flags::it_prints_version_with_long_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["--version"])?
+        assert r.code == 0
+        assert r.stdout.contains("0.6.0")
+    }
+}
+
+test "integration::behavior::when_global_flags::it_prints_version_with_short_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["-V"])?
+        assert r.code == 0
+        assert r.stdout.contains("0.6.0")
+    }
+}
+
+test "integration::behavior::when_global_flags::it_rejects_unknown_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["--definitely-not-a-flag"])?
+        assert r.code != 0
+        let lower = r.stderr.lower()
+        assert lower.contains("unexpected") || lower.contains("unknown")
+    }
+}
+
+test "integration::behavior::when_global_flags::it_advertises_no_pager_in_top_level_help" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["--help"])?
+        assert r.code == 0
+        assert r.stdout.contains("--no-pager")
+    }
+}
+
+test "integration::behavior::when_global_flags::it_accepts_no_pager_before_subcommand" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["--no-pager", "--version"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_global_flags::it_accepts_no_pager_after_subcommand" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["version", "--no-pager"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_global_flags::it_rejects_unknown_subcommand" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["definitely-not-a-subcommand"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_global_flags::it_runs_with_typed_and_table_named_gest_variables_set" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        for kv in ["GEST_STORAGE__SYNC=false", "GEST_STORAGE__SYNC=yes", "GEST_SERVE__PORT=8123", "GEST_PAGER=less"] {
+            let r = wp10_run_env(g, g.temp_dir_path(), [kv.clone()], ["task", "list"])?
+            assert r.code == 0
+        }
+    }
+}
+
+test "integration::behavior::when_global_flags::it_warns_once_about_an_unknown_palette_key_from_the_environment" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = wp10_run_env(g, g.temp_dir_path(), ["GEST_COLORS__PALETTE__BOGUS=red"], ["task", "list"])?
+        assert r.code == 0
+        assert r.stderr.split("unknown palette key").len() == 2
+    }
+}
+
+test "integration::behavior::when_global_flags::it_prints_one_version_line_that_starts_with_the_name_and_version" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        for flag in ["--version", "-V"] {
+            let r = g.run([flag.clone()])?
+            assert r.code == 0
+            assert r.stdout == "gest 0.6.0 (rahuldave)\n"
+        }
+    }
+}
+
+test "integration::behavior::when_global_flags::it_prints_the_version_line_even_when_the_config_is_broken" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        wp10_write("${g.temp_dir_path()}/gest.toml", "garbage[[")?
+        let r = g.run(["--version"])?
+        assert r.code == 0
+        assert r.stdout.starts_with("gest 0.6.0 (rahuldave)")
+    }
+}

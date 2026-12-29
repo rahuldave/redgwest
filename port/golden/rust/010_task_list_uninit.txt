@@ -1,0 +1,6 @@
+cmd: gest task list
+cwd: <ROOT>/other
+exit: 78
+--- stdout ---
+--- stderr ---
+ERROR not a gest project (run `gest init` to initialize)

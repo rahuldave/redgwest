@@ -1,0 +1,229 @@
+namespace gest.web.timeline
+
+// Unified activity timeline for entity detail pages (src/web/timeline.rs): notes and semantic
+// transaction events, merged and sorted by time.
+
+/// A semantic event ready for display.
+@derive(Eq, Show)
+pub struct EventDisplay {
+    pub author_gravatar: Option<str>
+    pub author_is_agent: bool
+    pub author_name: Option<str>
+    pub created_at: gest.chrono.DateTime
+    pub created_at_display: str
+    pub display_text: str
+    pub id_short: str
+}
+
+/// A note ready for display, its body rendered to HTML.
+@derive(Eq, Show)
+pub struct NoteItem {
+    pub author_gravatar: Option<str>
+    pub author_is_agent: bool
+    pub author_name: Option<str>
+    pub body_html: str
+    pub created_at: gest.chrono.DateTime
+    pub created_at_display: str
+    pub id_short: str
+}
+
+/// One entry of the timeline.
+@derive(Eq, Show)
+pub enum TimelineItem {
+    Event { e: EventDisplay }
+    Note { n: NoteItem }
+}
+
+pub fn TimelineItem.as_event(item: TimelineItem) -> Option<EventDisplay> {
+    match item {
+        .Event { e } => .Some(e.clone()),
+        .Note { .. } => .None,
+    }
+}
+
+pub fn TimelineItem.as_note(item: TimelineItem) -> Option<NoteItem> {
+    match item {
+        .Note { n } => .Some(n.clone()),
+        .Event { .. } => .None,
+    }
+}
+
+priv fn TimelineItem.sort_key(item: TimelineItem) -> gest.chrono.DateTime {
+    match item {
+        .Event { e } => e.created_at,
+        .Note { n } => n.created_at,
+    }
+}
+
+/// The timeline of one entity: its notes (as `note::for_entity` returns them, newest first), then
+/// its semantic events (oldest first), stably sorted by creation time, so items with equal times
+/// keep that order. A store failure is returned as its text.
+pub fn build_timeline(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+) -> Vec<TimelineItem>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.forms.Failed }
+{
+    let notes = match (try gest.store.repo.note.for_entity(conn, entity_type, entity_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.web.forms.Failed { msg: e.message() },
+    }
+    let events = match (try gest.store.repo.transaction.semantic_events_for_row(conn, entity_table(entity_type), entity_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.web.forms.Failed { msg: e.message() },
+    }
+    let items: Vec<TimelineItem> = []
+    for n in notes {
+        items.push(.Note { n: build_note_item(conn, n) })
+    }
+    for e in events {
+        items.push(.Event { e: build_event_display(conn, e) })
+    }
+    stable_sort_by_time(move items)
+}
+
+/// `sort_by_key` (a stable merge sort) by `created_at`.
+pub fn stable_sort_by_time(move items: Vec<TimelineItem>) -> Vec<TimelineItem> {
+    let out: Vec<TimelineItem> = []
+    for it in items {
+        let key = it.sort_key()
+        let at = out.len()
+        while at > 0 && key.compare(out[at - 1].sort_key()) == .Less {
+            at -= 1
+        }
+        let _ = try out.insert(at, it.clone())
+    }
+    out
+}
+
+/// The sentence for one event: `<who> <action>`, `someone` when the author is unknown.
+pub fn render_event_text(event: gest.store.repo.transaction.SemanticEvent, author_name: Option<str>) -> str {
+    let who = author_name ?? "someone"
+    let t = event.semantic_type.clone()
+    let action = if t == "archived" {
+        "archived this"
+    } else if t == "cancelled" {
+        "cancelled this"
+    } else if t == "completed" {
+        "completed this"
+    } else if t == "created" {
+        "created this"
+    } else if t == "phase-change" {
+        match (event.old_value.clone(), event.new_value.clone()) {
+            (.Some(old), .Some(new)) => "moved from phase ${old} to phase ${new}",
+            (.None, .Some(new)) => "moved to phase ${new}",
+            _ => "changed phase",
+        }
+    } else if t == "priority-change" {
+        match (event.old_value.clone(), event.new_value.clone()) {
+            (.Some(old), .Some(new)) => "changed priority from P${old} to P${new}",
+            (.None, .Some(new)) => "set priority to P${new}",
+            (.Some(old), .None) => "cleared priority (was P${old})",
+            _ => "changed priority",
+        }
+    } else if t == "status-change" {
+        match (event.old_value.clone(), event.new_value.clone()) {
+            (.Some(old), .Some(new)) => "changed status from ${old} to ${new}",
+            (.None, .Some(new)) => "set status to ${new}",
+            _ => "changed status",
+        }
+    } else {
+        "performed ${t}"
+    }
+    "${who} ${action}"
+}
+
+/// `created_at.format("%Y-%m-%d %H:%M UTC")`.
+pub fn format_display(t: gest.chrono.DateTime) -> str {
+    let days = floor_div(t.secs, 86_400)
+    let rem = t.secs - days * 86_400
+    let (y, m, d) = gest.chrono.civil_from_days(days)
+    let hh = rem / 3600
+    let mm = rem % 3600 / 60
+    "${year4(y)}-${pad2(m)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)} UTC"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// chrono's `%Y`: at least four digits, a sign for years outside 0..=9999.
+priv fn year4(y: i64) -> str {
+    if y > 9999 {
+        return "+${y}"
+    }
+    if y < 0 {
+        let a = 0 - y
+        let s = "${a}"
+        while s.len() < 4 {
+            s = "0${s}"
+        }
+        return "-${s}"
+    }
+    let s = "${y}"
+    while s.len() < 4 {
+        s = "0${s}"
+    }
+    s
+}
+
+priv fn build_event_display(conn: gest.store.sqlite.Conn, event: gest.store.repo.transaction.SemanticEvent) -> EventDisplay
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+{
+    let (author_name, author_gravatar, author_is_agent) = resolve_author(conn, event.author_id.clone())
+    let display_text = render_event_text(event, author_name.clone())
+    EventDisplay {
+        author_gravatar,
+        author_is_agent,
+        author_name,
+        created_at: event.created_at,
+        created_at_display: format_display(event.created_at),
+        display_text,
+        id_short: event.id.short().clone(),
+    }
+}
+
+priv fn build_note_item(conn: gest.store.sqlite.Conn, note: gest.store.model.note.Model) -> NoteItem
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+{
+    let (author_name, author_gravatar, author_is_agent) = resolve_author(conn, note.author_id.clone())
+    NoteItem {
+        author_gravatar,
+        author_is_agent,
+        author_name,
+        body_html: gest.web.markdown.render_markdown_to_html(note.body),
+        created_at: note.created_at,
+        created_at_display: format_display(note.created_at),
+        id_short: note.id.short().clone(),
+    }
+}
+
+/// The table name of an entity type.
+pub fn entity_table(entity_type: gest.store.model.primitives.entity_type.EntityType) -> str {
+    match entity_type {
+        .Artifact => "artifacts",
+        .Iteration => "iterations",
+        .Task => "tasks",
+    }
+}
+
+/// `(name, avatar URL, is_agent)` of an author; `(None, None, false)` when there is no author id,
+/// it names no author, or the lookup fails.
+priv fn resolve_author(conn: gest.store.sqlite.Conn, author_id: Option<gest.store.model.primitives.id.Id>) -> (Option<str>, Option<str>, bool)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+{
+    let .Some(aid) = author_id else {
+        return (.None, .None, false)
+    }
+    match (try gest.store.repo.author.find_by_id(conn, aid)) {
+        .Ok(.Some(author)) => (.Some(author.name.clone()), gest.web.gravatar.url(author.email.clone()), author.author_type == .Agent),
+        _ => (.None, .None, false),
+    }
+}

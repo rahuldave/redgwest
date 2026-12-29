@@ -1,0 +1,14 @@
+cmd: gest project list --all --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "archived_at": "<TS1:T.6Z>",
+    "created_at": "<TS2:T.6Z>",
+    "id": "<ID1>",
+    "root": "<ROOT>/proj",
+    "updated_at": "<TS1:T.6Z>"
+  }
+]
+--- stderr ---

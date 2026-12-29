@@ -1,0 +1,19 @@
+namespace gest.web.gravatar
+
+// Avatar URLs for authors (src/web/gravatar.rs). The dashboard never links to gravatar.com: the
+// URL points at the local `/avatars/{hash}` route, which serves the image from the avatar cache.
+
+/// The local avatar path for `email`: `/avatars/` and the lowercase hex MD5 of the trimmed,
+/// lowercased address; `None` without an email.
+pub fn url(email: Option<str>) -> Option<str> {
+    let .Some(e) = email else {
+        return .None
+    }
+    let normalized = gest.rust_str.to_lowercase(gest.cmdline.style.trim(e))
+    let digest = std.crypto.md5(std.bytes.of_str(normalized).view_of())
+    let hash = ""
+    for b in digest {
+        hash.push(gest.web.nonce.hex2(b))
+    }
+    .Some("/avatars/${hash}")
+}

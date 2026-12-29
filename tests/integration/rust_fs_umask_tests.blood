@@ -1,0 +1,40 @@
+namespace gest_itest
+
+// WP03 review finding 2 (rust_fs.blood): `fs::write` creates files with mode 0o666 and
+// `create_dir_all` makes directories with 0o777, both masked by the umask. Under umask 022 a
+// mode of 0o644 cannot be told from 0o666 & !umask, so the port and the oracle each make a
+// project under umask 002 and 000 and the modes of every file and directory in `.gest/` (but
+// SQLite's own files) must be the same.
+
+/// `mode path` for every entry of `root/proj/.gest`, ids masked, sorted.
+priv fn umask_modes(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    xr_sh("cd \"$$1/proj\" && find .gest ! -name 'gest.db*' -exec stat -f '%Lp %N' {} + | sed -E 's/[k-z]{32}/ID/g' | sort", [root.clone()])?
+}
+
+@timeout(secs: 300)
+test "extra::rust_fs::sidecar_modes_follow_umask_002_and_000_as_in_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gum")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        for mask in ["002", "000"] {
+            let modes: Vec<str> = []
+            for (name, bin) in [("a${mask}", ours.clone()), ("b${mask}", theirs.clone())] {
+                let root = xr_fresh(t.path(), name)?
+                let pre = "umask ${mask};"
+                assert xr_run(bin, root, ["init", "--local"], pre)?.code == 0
+                let id = xr_run(bin, root, ["task", "create", "T", "-q"], pre)?.stdout.trim()
+                assert xr_run(bin, root, ["task", "note", "add", id, "-b", "n", "-q"], pre)?.code == 0
+                assert xr_run(bin, root, ["artifact", "create", "A", "-b", "b", "-q"], pre)?.code == 0
+                modes.push(umask_modes(root)?)
+            }
+            let want_file = if mask == "002" { "664 " } else { "666 " }
+            assert modes[1].contains("\n${want_file}.gest/task/ID.yaml\n")
+            assert modes[0] == modes[1]
+        }
+    }
+}

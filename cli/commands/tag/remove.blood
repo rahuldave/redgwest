@@ -1,0 +1,55 @@
+namespace gest.cmdline.commands.tag.remove
+
+// Port of src/cli/commands/tag/remove.rs: `gest tag remove <id> <tags>...` detaches tags from
+// any entity. A label the entity does not carry is reported as `not tagged` and is no error. The
+// arguments are declared in cli/app.blood (`cmd_tag_remove`).
+
+/// Resolve the entity across all types and detach each label in one recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("tag remove: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let (entity_type, id) = gest.cmdline.commands.task.create.lift(try gest.store.repo.resolve.resolve_entity(conn, args.one("id") ?? ""))?
+
+    let labels = gest.cmdline.tag_arg.normalize_tags(args.many("tags"))
+    let (removed, absent) = gest.cmdline.commands.task.create.lift(try detach_all(conn, project_id, entity_type, id, labels))?
+
+    let short_id = id.short().clone()
+    let kind = entity_type.to_string()
+    output.print_delete({ =>
+        let message = if removed.is_empty() {
+            gest.ui.components.molecules.success_message.Component.new("${kind} was not tagged").id(short_id.clone())
+        } else {
+            gest.ui.components.molecules.success_message.Component.new("untagged ${kind}")
+                .id(short_id.clone())
+                .field("tags", std.text.join(removed, ", "))
+        }
+        if !absent.is_empty() {
+            message = message.field("not tagged", std.text.join(absent, ", "))
+        }
+        message.to_string()
+    })?
+}
+
+priv fn detach_all(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    id: gest.store.model.primitives.id.Id,
+    labels: Vec<str>,
+) -> (Vec<str>, Vec<str>) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_type.to_string()} untag")?
+    let removed: Vec<str> = []
+    let absent: Vec<str> = []
+    for label in labels {
+        if gest.store.repo.tag.detach_recorded(conn, tx.id, entity_type, id, label)? {
+            removed.push(label.clone())
+        } else {
+            absent.push(label.clone())
+        }
+    }
+    (removed, absent)
+}

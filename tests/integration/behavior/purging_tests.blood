@@ -1,0 +1,150 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_purging.rs. `count_rows` is `wp10_count_rows`.
+
+test "integration::behavior::when_purging::it_purges_terminal_tasks_with_yes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_task("Done task")?
+        g.complete_task(id)?
+        let before = wp10_count_rows(g, "tasks")?
+        assert g.run(["purge", "--tasks", "--yes"])?.code == 0
+        assert wp10_count_rows(g, "tasks")? < before
+    }
+}
+
+test "integration::behavior::when_purging::it_purges_terminal_iterations_with_yes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Sprint 1")?
+        g.complete_iteration(id)?
+        let before = wp10_count_rows(g, "iterations")?
+        assert g.run(["purge", "--iterations", "--yes"])?.code == 0
+        assert wp10_count_rows(g, "iterations")? < before
+    }
+}
+
+test "integration::behavior::when_purging::it_purges_archived_artifacts_with_yes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let short_id = g.create_artifact("Old spec", "body text")?
+        assert g.run(["artifact", "archive", short_id])?.code == 0
+        let before = wp10_count_rows(g, "artifacts")?
+        assert g.run(["purge", "--artifacts", "--yes"])?.code == 0
+        assert wp10_count_rows(g, "artifacts")? < before
+    }
+}
+
+test "integration::behavior::when_purging::it_shows_nothing_to_purge_when_store_is_clean" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["purge", "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("Nothing to purge")
+    }
+}
+
+test "integration::behavior::when_purging::it_dry_run_has_zero_side_effects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_task("Done task for dry-run")?
+        g.complete_task(id)?
+        let before = wp10_count_rows(g, "tasks")?
+        let r = g.run(["purge", "--tasks", "--dry-run"])?
+        assert r.code == 0
+        assert wp10_count_rows(g, "tasks")? == before
+        assert strip_ansi(r.stdout).contains("tasks:")
+    }
+}
+
+test "integration::behavior::when_purging::it_defaults_to_all_selectors_when_no_flags" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_task("Cancelled task")?
+        g.cancel_task(id)?
+        let r = g.run(["purge", "--dry-run"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("tasks:")
+    }
+}
+
+test "integration::behavior::when_purging::it_purges_combined_selectors" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("Done combined")?
+        g.complete_task(task_id)?
+        let iter_id = g.create_iteration("Sprint combined")?
+        g.complete_iteration(iter_id)?
+        let tasks_before = wp10_count_rows(g, "tasks")?
+        let iters_before = wp10_count_rows(g, "iterations")?
+        assert g.run(["purge", "--tasks", "--iterations", "--yes"])?.code == 0
+        assert wp10_count_rows(g, "tasks")? < tasks_before
+        assert wp10_count_rows(g, "iterations")? < iters_before
+    }
+}
+
+test "integration::behavior::when_purging::it_undo_restores_purged_tasks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_task("Undo me")?
+        g.complete_task(id)?
+        let before = wp10_count_rows(g, "tasks")?
+        let _ = g.run(["purge", "--tasks", "--yes"])?
+        assert wp10_count_rows(g, "tasks")? < before
+        assert g.run(["undo"])?.code == 0
+        assert wp10_count_rows(g, "tasks")? == before
+    }
+}
+
+test "integration::behavior::when_purging::it_shows_purge_summary_in_dry_run" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let t1 = g.create_task("Done 1")?
+        g.complete_task(t1)?
+        let t2 = g.create_task("Cancelled 1")?
+        g.cancel_task(t2)?
+        let r = g.run(["purge", "--tasks", "--dry-run"])?
+        assert r.code == 0
+        let out = strip_ansi(r.stdout)
+        assert out.contains("Purge summary")
+        assert out.contains("tasks: 2")
+        assert out.contains("1 done")
+        assert out.contains("1 cancelled")
+    }
+}
+
+test "integration::behavior::when_purging::it_prints_summary_success_and_undo_hint_on_commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_task("Done for summary")?
+        g.complete_task(id)?
+        let r = g.run(["purge", "--tasks", "--yes"])?
+        assert r.code == 0
+        let out = strip_ansi(r.stdout)
+        assert out.contains("Purge summary")
+        assert out.contains("tasks: 1")
+        assert out.contains("Purged")
+        assert out.contains("total")
+        assert out.contains("gest undo")
+    }
+}

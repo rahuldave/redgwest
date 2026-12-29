@@ -1,0 +1,132 @@
+namespace gest.web.templates.iterations.list_content
+
+/// Generated from templates/iterations/list_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_list_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.iteration.IterationListData) {
+    h.raw(r#"<h1 class="section-heading">Iterations</h1>
+<div class="summary">
+  <a href="/iterations?status=all""#)
+    if ctx.current_status == "all" {
+        h.raw(r#" style="color:var(--silver);font-weight:500""#)
+    }
+    h.raw(r#">All ("#)
+    h.text("${ctx.active_count + ctx.completed_count + ctx.cancelled_count}")
+    h.raw(r#")</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=active""#)
+    if ctx.current_status == "active" {
+        h.raw(r#" style="color:var(--silver);font-weight:500""#)
+    }
+    h.raw(r#">Active ("#)
+    h.text("${ctx.active_count}")
+    h.raw(r#")</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=completed""#)
+    if ctx.current_status == "completed" {
+        h.raw(r#" style="color:var(--silver);font-weight:500""#)
+    }
+    h.raw(r#">Completed ("#)
+    h.text("${ctx.completed_count}")
+    h.raw(r#")</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=cancelled""#)
+    if ctx.current_status == "cancelled" {
+        h.raw(r#" style="color:var(--silver);font-weight:500""#)
+    }
+    h.raw(r#">Cancelled ("#)
+    h.text("${ctx.cancelled_count}")
+    h.raw(r#")</a>
+</div>
+
+"#)
+    if ctx.rows.is_empty() {
+        h.raw(r#"
+<p class="empty">No iterations found.</p>
+"#)
+    } else {
+        h.raw(r#"
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest iteration list</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:90px">ID</th>
+          <th style="width:auto">Title</th>
+          <th style="width:90px">Status</th>
+          <th style="width:70px">Tasks</th>
+          <th style="width:70px">Phases</th>
+          <th style="width:auto">Tags</th>
+        </tr>
+      </thead>
+      <tbody>
+        "#)
+        for row in ctx.rows {
+            h.raw(r#"
+        <tr"#)
+            if row.iteration.status.is_terminal() {
+                h.raw(r#" class="c-dim""#)
+            }
+            h.raw(r#">
+          <td>
+            <a href="/iterations/"#)
+            h.text("${row.iteration.id.to_string()}")
+            h.raw(r#"">
+              <span class="id-prefix">"#)
+            h.text("${row.iteration.id.short()}")
+            h.raw(r#"</span>
+            </a>
+          </td>
+          <td>"#)
+            h.text("${row.iteration.title}")
+            h.raw(r#"</td>
+          <td>
+            "#)
+            if row.iteration.status.to_string() == "active" {
+                h.raw(r#"
+              <span class="status-in-progress">active</span>
+            "#)
+            } else if row.iteration.status.to_string() == "cancelled" {
+                h.raw(r#"
+              <span class="status-cancelled">cancelled</span>
+            "#)
+            } else if row.iteration.status.to_string() == "completed" {
+                h.raw(r#"
+              <span class="status-done">completed</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>"#)
+            h.text("${row.task_count}")
+            h.raw(r#"</td>
+          <td>"#)
+            h.text("${row.phase_count}")
+            h.raw(r#"</td>
+          <td>
+            "#)
+            for tag in row.tags {
+                h.raw(r#"
+              <a href="/search?q=tag:"#)
+                h.text("${tag}")
+                h.raw(r#"" class="tag">#"#)
+                h.text("${tag}")
+                h.raw(r#"</a>"#)
+                h.text(" ")
+                h.raw(r#"
+            "#)
+            }
+            h.raw(r#"
+          </td>
+        </tr>
+        "#)
+        }
+        h.raw(r#"
+      </tbody>
+    </table>
+  </div>
+</div>
+"#)
+    }
+}

@@ -1,0 +1,146 @@
+namespace gest.io.pager
+
+// Port of src/io/pager.rs: pipe long command output through a pager (`less -R` by default) when
+// stdout is a terminal and the output is taller than the screen.
+
+/// The pager used when neither the config nor the environment names one.
+pub const DEFAULT_PAGER: str = "less -R"
+
+/// Write `content` to stdout, through a pager when the policy allows it.
+///
+/// The pager runs when stdout is a terminal, `--no-pager` is not set, `[pager] enabled` is true,
+/// and the content has more lines than the terminal has rows minus one (or the size is unknown).
+/// It is `resolve_pager`'s command, split with shell quoting rules. An empty or unparsable
+/// command, or one that cannot be started, prints the content directly (with a warning for the
+/// latter two). Writing to the pager ignores errors (the user may quit it early); waiting for it
+/// fails with `Error::Io` (Rust's `io::Error`, which the command's `?` turns into
+/// `cli::Error::Io`). Printing directly panics on a closed stdout, as Rust's `print!` does.
+pub fn page(content: str, context: gest.AppContext) needs { std.sys.Host, gest.ui.Terminal, gest.logging.Logger } fails { gest.cmdline.Error, gest.io.Panic } {
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let line_count = gest.ui.markdown.render.rust_lines(content).len()
+    let terminal_rows: Option<u16> = match gest.ui.Terminal.size() {
+        .Some(s) => .Some(s.rows),
+        .None => .None,
+    }
+    let policy_allows = should_page(line_count, context.no_pager, context.settings.pager.enabled, is_tty, terminal_rows)
+
+    if !policy_allows {
+        gest.logging.debug("pager: bypassed (policy)")
+        gest.cmdline.print(content)?
+        return
+    }
+
+    let pager_cmd = resolve_pager(context.settings.pager.command())
+    if pager_cmd.is_empty() {
+        gest.logging.debug("pager: bypassed (empty pager command)")
+        gest.cmdline.print(content)?
+        return
+    }
+
+    let split: Option<Vec<str>> = try gest.io.editor.split_words(pager_cmd)
+    let .Some(parts) = split else {
+        gest.logging.warn("pager: bypassed (invalid pager command: ${pager_cmd})")
+        gest.cmdline.print(content)?
+        return
+    }
+    if parts.is_empty() {
+        gest.cmdline.print(content)?
+        return
+    }
+
+    gest.logging.debug("pager: spawning ${pager_cmd}")
+    let child = match (try spawn(parts)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            gest.logging.warn("pager: spawn failed for ${pager_cmd}: ${gest.io.io_error_message(e)}")
+            gest.cmdline.print(content)?
+            return
+        },
+    }
+    // Ignore broken-pipe errors (user quit the pager early).
+    let _ = try child.write_all(std.bytes.of_str(content).view_of())
+    child.close_stdin()
+    match (try std.sys.PipeChild.close_exit(move child)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_io(e),
+    }
+}
+
+/// `Command::new(program).args(args).stdin(Stdio::piped()).spawn()`: the program is looked up on
+/// the Env service's `PATH`, the child gets the Env service's environment, inherits stdout and
+/// stderr, stays in gest's process group (so the terminal's job control reaches it) and starts
+/// with `SIGPIPE` at its default action, as a Rust child does. A file the kernel refuses with
+/// `ENOEXEC` runs through `/bin/sh`, as macOS libc does.
+priv fn spawn(parts: Vec<str>) -> std.sys.PipeChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let first = true
+    for w in parts {
+        argv.push(gest.io.bytes(if first { gest.io.find_program(w) } else { w.clone() }))
+        first = false
+    }
+    let env = match (try gest.io.child_env()) {
+        .Ok(m) => m,
+        .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "" },
+    }
+    let cmd = std.sys.RawCommand.new(argv.clone())
+    cmd.env = .Some(env.clone())
+    match (try std.sys.spawn_stdin_raw(cmd, spawn_options())) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if !gest.io.shell_fallback(e) {
+                fail e
+            }
+            let sh = std.sys.RawCommand.new(gest.io.shell_argv(argv))
+            sh.env = .Some(env)
+            std.sys.spawn_stdin_raw(sh, spawn_options())?
+        },
+    }
+}
+
+/// The pager's stdio: a pipe for stdin, the terminal for stdout and stderr.
+pub fn spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+}
+
+/// The pager command: the config's `[pager] command` when set and non-empty, else `$GEST_PAGER`,
+/// else `$PAGER` (each when set and non-empty), else `less -R`.
+pub fn resolve_pager(config_command: Option<str>) -> str needs { std.sys.Env } {
+    if config_command is .Some(command) {
+        if !command.is_empty() {
+            return command.clone()
+        }
+    }
+    if std.sys.Env.var("GEST_PAGER") is .Some(value) {
+        if !value.is_empty() {
+            return value
+        }
+    }
+    if std.sys.Env.var("PAGER") is .Some(value) {
+        if !value.is_empty() {
+            return value
+        }
+    }
+    DEFAULT_PAGER
+}
+
+/// Whether to page: stdout is a terminal, `--no-pager` is off, the pager is enabled, and the
+/// content has more than `rows - 1` lines (saturating), or the terminal size is unknown.
+pub fn should_page(line_count: u64, no_pager: bool, enabled: bool, is_tty: bool, terminal_rows: Option<u16>) -> bool {
+    if !is_tty {
+        return false
+    }
+    if no_pager {
+        return false
+    }
+    if !enabled {
+        return false
+    }
+    match terminal_rows {
+        .Some(rows) => {
+            let r = rows.to_u64()
+            let limit = if r == 0 { 0 } else { r - 1 }
+            line_count > limit
+        },
+        .None => true,
+    }
+}

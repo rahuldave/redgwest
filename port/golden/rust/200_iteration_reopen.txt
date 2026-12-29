@@ -1,0 +1,8 @@
+cmd: gest iteration reopen <id35>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  reopened iteration  <id35>
+
+  title  Sprint two
+--- stderr ---

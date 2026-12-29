@@ -1,0 +1,216 @@
+namespace gest.config.dirs
+
+// Port of the `dir_spec` 0.5.3 crate functions gest uses (src/xdg.rs, src/macos.rs, src/unix.rs).
+// An XDG variable counts only when it holds an absolute path; otherwise the platform default under
+// the home directory is used:
+//
+// | Function | Linux | macOS |
+// |---|---|---|
+// | `config_home` | `~/.config` | `~/Library/Application Support` |
+// | `data_home` | `~/.local/share` | `~/Library/Application Support` |
+// | `cache_home` | `~/.cache` | `~/Library/Caches` |
+// | `state_home` | `~/.local/state` | `~/Library/Application Support` |
+//
+// The home directory is `std::env::home_dir`: `$HOME` when it is set and not empty, else the
+// current user's entry in the password database (`getpwuid_r(getuid())`).
+
+/// The C shim in c/gest_sys.c.
+pub extern service Sys {
+    fn exec_path(mut out: [u8]) -> i64 = "gs_exec_path";
+    fn home_dir(mut out: [u8]) -> i64 = "gs_home_dir";
+    fn open_std_fds() -> i32 = "gs_open_std_fds";
+    fn stdin_from(path: [u8]) -> i32 = "gs_stdin_from";
+    fn stdin_restore(saved: i32) -> i32 = "gs_stdin_restore";
+    fn temp_dir(mut out: [u8]) -> i64 = "gs_temp_dir";
+    fn thread_id() -> u64 = "gs_thread_id";
+}
+
+/// The user's home directory (`std::env::home_dir`): `$HOME` when it is set and not empty, else
+/// the password database's home directory for the current user, or `None` when neither exists.
+///
+/// The password database is read through the `PasswdEnv` layer, which a root wires over its
+/// `std.sys.Env` together with the `Sys` shim; without that layer there is no fallback.
+pub fn home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            return .Some(h)
+        }
+    }
+    std.sys.Env.var(PASSWD_HOME)
+}
+
+/// The name under which `PasswdEnv` answers the password database's home directory. A name that
+/// starts with `=` is no valid environment variable, so no real variable can shadow it, and it is
+/// never listed by `vars`.
+pub const PASSWD_HOME: str = "=gest.passwd_home"
+
+/// The name under which `PasswdEnv` answers `confstr(_CS_DARWIN_USER_TEMP_DIR)`, Rust's
+/// `env::temp_dir` fallback on macOS when `TMPDIR` is unset. Unanswered on other systems and when
+/// confstr fails. See `gest.io.temp_dir`.
+pub const DARWIN_USER_TEMP_DIR: str = "=gest.darwin_user_temp_dir"
+
+/// The name under which `PasswdEnv` answers `_NSGetExecutablePath` as it stands (symlinks and
+/// `..` kept), Rust's `env::current_exe` on macOS. Unanswered on other systems, when the call
+/// fails, and when the path is not UTF-8. See `gest.cmdline.commands.self_update.current_exe`.
+pub const EXEC_PATH: str = "=gest.exec_path"
+
+/// The name under which `PasswdEnv` answers the OS id of the calling thread in decimal, which
+/// Rust's panic message prints. See `gest.io.panic_text`.
+pub const THREAD_ID: str = "=gest.thread_id"
+
+/// `std.sys.Env` with the process facts that only the `Sys` shim can read: the password
+/// database's home directory under `PASSWD_HOME`, the macOS per-user temp directory under
+/// `DARWIN_USER_TEMP_DIR` and the thread id under `THREAD_ID`. Every other call goes to the
+/// enclosing environment. Wire it at a root:
+/// `provide { gest.config.dirs.Sys } { provide { std.sys.Env = gest.config.dirs.PasswdEnv } { .. } }`.
+pub layer PasswdEnv: std.sys.Env needs { std.sys.Env, Sys } {
+    fn var(name: str) -> Option<str> {
+        if name == PASSWD_HOME {
+            passwd_home()
+        } else if name == DARWIN_USER_TEMP_DIR {
+            darwin_user_temp_dir()
+        } else if name == EXEC_PATH {
+            exec_path()
+        } else if name == THREAD_ID {
+            .Some("${Sys.thread_id()}")
+        } else {
+            std.sys.Env.var(name)
+        }
+    }
+    ..
+}
+
+/// `confstr(_CS_DARWIN_USER_TEMP_DIR)` through the shim, or `None` when it fails, on a system
+/// other than macOS, or when the text is not UTF-8.
+pub fn darwin_user_temp_dir() -> Option<str> needs { Sys } {
+    let buf = Vec.zeroed_u8(256)
+    let n = Sys.temp_dir(mut buf)
+    if n < 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    if len > buf.len() {
+        buf = Vec.zeroed_u8(len)
+        if Sys.temp_dir(mut buf) != n {
+            return .None
+        }
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..len])
+    text
+}
+
+/// `_NSGetExecutablePath` through the shim, or `None` when it fails, on a system other than
+/// macOS, or when the path is not UTF-8.
+pub fn exec_path() -> Option<str> needs { Sys } {
+    let buf = Vec.zeroed_u8(1024)
+    let n = Sys.exec_path(mut buf)
+    if n < 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    if len > buf.len() {
+        buf = Vec.zeroed_u8(len)
+        if Sys.exec_path(mut buf) != n {
+            return .None
+        }
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..len])
+    text
+}
+
+/// The current user's home directory from the password database, `getpwuid_r(getuid())` (Rust's
+/// `home_dir` fallback), or `None` when there is no entry or it is not UTF-8.
+pub fn passwd_home() -> Option<str> needs { Sys } {
+    let buf = Vec.zeroed_u8(256)
+    let n = Sys.home_dir(mut buf)
+    if n < 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    if len > buf.len() {
+        buf = Vec.zeroed_u8(len)
+        if Sys.home_dir(mut buf) != n {
+            return .None
+        }
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..len])
+    text
+}
+
+/// Whether `p` is an absolute path (`Path::is_absolute` on Unix).
+pub fn is_absolute(p: str) -> bool {
+    p.starts_with("/")
+}
+
+/// `base.join(child)` (`PathBuf::join` on Unix): `child` when it is absolute, else the two joined
+/// with one `/`.
+pub fn join(base: str, child: str) -> str {
+    if is_absolute(child) || base.is_empty() {
+        return child.clone()
+    }
+    if base.ends_with("/") { "${base}${child}" } else { "${base}/${child}" }
+}
+
+/// `dir_spec::xdg::resolve_path`: the variable `key` when it holds an absolute path.
+pub fn resolve_path(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(key) else { return .None }
+    if is_absolute(v) { .Some(v) } else { .None }
+}
+
+/// `dir_spec::xdg::resolve_path_with_fallback`: the variable `key` when it holds an absolute
+/// path, else `default` under the home directory.
+pub fn resolve_with_fallback(key: str, default: str) -> Option<str> needs { std.sys.Env } {
+    if resolve_path(key) is .Some(p) {
+        return .Some(p)
+    }
+    let .Some(h) = home() else { return .None }
+    .Some(join(h, default))
+}
+
+/// The macOS `Library/Application Support` directory name.
+priv const APP_SUPPORT: str = "Library/Application Support"
+
+/// Whether dir_spec's `macos` module applies; every other Unix uses its `unix` module.
+pub fn macos() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// The user's configuration directory.
+pub fn config_home() -> Option<str> needs { std.sys.Env } {
+    config_home_on(macos())
+}
+
+/// `config_home` as dir_spec's `macos` module (`mac`) or `unix` module computes it.
+pub fn config_home_on(mac: bool) -> Option<str> needs { std.sys.Env } {
+    resolve_with_fallback("XDG_CONFIG_HOME", if mac { APP_SUPPORT } else { ".config" })
+}
+
+/// The user's data directory.
+pub fn data_home() -> Option<str> needs { std.sys.Env } {
+    data_home_on(macos())
+}
+
+/// `data_home` as dir_spec's `macos` module (`mac`) or `unix` module computes it.
+pub fn data_home_on(mac: bool) -> Option<str> needs { std.sys.Env } {
+    resolve_with_fallback("XDG_DATA_HOME", if mac { APP_SUPPORT } else { ".local/share" })
+}
+
+/// The user's cache directory.
+pub fn cache_home() -> Option<str> needs { std.sys.Env } {
+    cache_home_on(macos())
+}
+
+/// `cache_home` as dir_spec's `macos` module (`mac`) or `unix` module computes it.
+pub fn cache_home_on(mac: bool) -> Option<str> needs { std.sys.Env } {
+    resolve_with_fallback("XDG_CACHE_HOME", if mac { "Library/Caches" } else { ".cache" })
+}
+
+/// The user's state directory.
+pub fn state_home() -> Option<str> needs { std.sys.Env } {
+    state_home_on(macos())
+}
+
+/// `state_home` as dir_spec's `macos` module (`mac`) or `unix` module computes it.
+pub fn state_home_on(mac: bool) -> Option<str> needs { std.sys.Env } {
+    resolve_with_fallback("XDG_STATE_HOME", if mac { APP_SUPPORT } else { ".local/state" })
+}

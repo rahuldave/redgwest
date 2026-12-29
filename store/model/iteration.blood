@@ -1,0 +1,114 @@
+namespace gest.store.model.iteration
+
+// Port of src/store/model/iteration.rs: the `iterations` table, time-boxed groups of tasks within
+// a project. `Model` is one row. `New`, `Patch` and `Filter` carry the input of a create, an
+// update and a list.
+
+/// A time-boxed collection of tasks within a project.
+@derive(Eq, Show)
+pub struct Model {
+    /// When the iteration entered a terminal status, or `None` while still active.
+    pub completed_at: Option<gest.chrono.DateTime>
+    /// When the iteration was first created.
+    pub created_at: gest.chrono.DateTime
+    /// Longer-form description of the iteration's goals.
+    pub description: str
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Free-form JSON object for user-defined metadata.
+    pub metadata: gest.serde_json.Value
+    /// Project this iteration belongs to.
+    pub project_id: gest.store.model.primitives.id.Id
+    /// Current lifecycle status.
+    pub status: gest.store.model.primitives.iteration_status.IterationStatus
+    /// Short human-readable title.
+    pub title: str
+    /// When the iteration was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `project_id`, `title`, `status`, `description`, `metadata`,
+/// `completed_at`, `created_at`, `updated_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let project_id = gest.store.text_at(row, 1)?
+    let title = gest.store.text_at(row, 2)?
+    let status = gest.store.text_at(row, 3)?
+    let description = gest.store.text_at(row, 4)?
+    let metadata = gest.store.text_at(row, 5)?
+    let completed_at = gest.store.opt_text_at(row, 6)
+    let created_at = gest.store.text_at(row, 7)?
+    let updated_at = gest.store.text_at(row, 8)?
+
+    let completed_at = gest.store.parse_opt_time(completed_at)?
+    let created_at = gest.store.parse_time(created_at)?
+    let id = gest.store.parse_id(id)?
+    let metadata = gest.store.parse_json(metadata)?
+    let project_id = gest.store.parse_id(project_id)?
+    let status = match (try gest.store.model.primitives.iteration_status.IterationStatus.parse(status)) {
+        .Ok(s) => s,
+        .Err(e) => fail gest.store.Error.invalid(e),
+    }
+    let updated_at = gest.store.parse_time(updated_at)?
+
+    Model { completed_at, created_at, description, id, metadata, project_id, status, title, updated_at }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("completed_at", gest.store.json_opt_time(m.completed_at)),
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("description", gest.store.json_str(m.description)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("metadata", m.metadata.clone()),
+        gest.store.json_entry("project_id", gest.store.json_str(m.project_id.to_string())),
+        gest.store.json_entry("status", gest.store.json_str(m.status.to_string())),
+        gest.store.json_entry("title", gest.store.json_str(m.title)),
+        gest.store.json_entry("updated_at", gest.store.json_time(m.updated_at)),
+    ])
+}
+
+/// Parameters for creating a new iteration.
+@derive(Eq, Show)
+pub struct New {
+    /// Longer-form description of the iteration's goals.
+    pub description: str = ""
+    /// Optional user-defined metadata merged into the new row.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// Short human-readable title.
+    pub title: str = ""
+}
+
+/// Optional fields for updating an existing iteration.
+@derive(Eq, Show)
+pub struct Patch {
+    /// Replacement description.
+    pub description: Option<str> = .None
+    /// Replacement metadata object; overwrites the stored value when set.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// New lifecycle status; transitions to terminal states also set `completed_at`.
+    pub status: Option<gest.store.model.primitives.iteration_status.IterationStatus> = .None
+    /// Replacement title.
+    pub title: Option<str> = .None
+}
+
+/// Criteria for filtering iterations.
+@derive(Eq, Show)
+pub struct Filter {
+    /// Include iterations in every status, even terminal ones.
+    pub all: bool = false
+    /// Restrict to iterations that still contain at least one open task.
+    pub has_available: bool = false
+    /// Restrict to iterations in this status.
+    pub status: Option<gest.store.model.primitives.iteration_status.IterationStatus> = .None
+    /// Restrict to iterations carrying this tag label.
+    pub tag: Option<str> = .None
+}
+
+/// A filter that includes iterations in every status, including terminal ones.
+pub fn Filter.all() -> Filter {
+    Filter { all: true }
+}

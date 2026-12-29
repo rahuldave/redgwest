@@ -1,0 +1,12 @@
+namespace gest.store.migration.m00004_create_tasks
+
+// Port of src/store/migration/m00004_create_tasks.rs: `tasks` table representing work items tracked within a project.
+// The SQL text is copied byte for byte, whitespace included, because SQLite stores it in
+// `sqlite_master` and a database must stay interchangeable with the Rust binary.
+
+/// Creates the `tasks` table along with indexes on project and status.
+pub const MIGRATION: gest.store.migration.Migration = gest.store.migration.Migration {
+    name: "create_tasks",
+    sql: "\n    CREATE TABLE tasks (\n      id          TEXT PRIMARY KEY,\n      project_id  TEXT NOT NULL REFERENCES projects(id),\n      title       TEXT NOT NULL,\n      priority    INTEGER,\n      status      TEXT NOT NULL DEFAULT 'open',\n      description TEXT NOT NULL DEFAULT '',\n      assigned_to TEXT REFERENCES authors(id),\n      metadata    TEXT NOT NULL DEFAULT '{}',\n      resolved_at TEXT,\n      created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),\n      updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))\n    );\n    CREATE INDEX idx_tasks_project_id ON tasks (project_id);\n    CREATE INDEX idx_tasks_status ON tasks (project_id, status);\n  ",
+    version: 4,
+}

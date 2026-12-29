@@ -1,0 +1,34 @@
+cmd: gest task note list <id2> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "author_id": "<ID17>",
+    "body": "Third note",
+    "created_at": "<TS1:T.6Z>",
+    "entity_id": "<ID2>",
+    "entity_type": "task",
+    "id": "<ID22>",
+    "updated_at": "<TS1:T.6Z>"
+  },
+  {
+    "author_id": "<ID23>",
+    "body": "Second note",
+    "created_at": "<TS2:T.6Z>",
+    "entity_id": "<ID2>",
+    "entity_type": "task",
+    "id": "<ID21>",
+    "updated_at": "<TS2:T.6Z>"
+  },
+  {
+    "author_id": "<ID17>",
+    "body": "First note on the parser",
+    "created_at": "<TS3:T.6Z>",
+    "entity_id": "<ID2>",
+    "entity_type": "task",
+    "id": "<ID20>",
+    "updated_at": "<TS3:T.6Z>"
+  }
+]
+--- stderr ---

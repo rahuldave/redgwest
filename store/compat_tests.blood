@@ -1,0 +1,227 @@
+namespace gest.store
+
+// Beyond the Rust suite: the database stays interchangeable with the Rust binary in both
+// directions. The oracle (oracle/gest-rust) runs with a fixed environment whose HOME, XDG_* and
+// GEST_CONFIG all point inside a temp dir, the same layout `gest.testing.env` gives the port.
+
+/// The oracle's environment for a sandbox at `root`, as `KEY=VALUE` strings.
+priv fn oracle_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin",
+        "HOME=${root}/home",
+        "XDG_CONFIG_HOME=${root}/xdg/config",
+        "XDG_DATA_HOME=${root}/xdg/data",
+        "XDG_STATE_HOME=${root}/xdg/state",
+        "XDG_CACHE_HOME=${root}/xdg/cache",
+        "TMPDIR=${root}/tmp",
+        "GEST_CONFIG=${root}/xdg/config/gest/config.toml",
+        "NO_COLOR=1",
+    ]
+}
+
+/// Runs the oracle in `cwd` with the sandbox environment and returns its stdout.
+priv fn oracle(root: str, cwd: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("oracle/gest-rust")?)
+    let all: Vec<str> = ["--no-color", "--no-pager"]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(oracle_env(root))
+    cmd.timeout_ns = 60000000000
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// Runs `/usr/bin/sqlite3 db sql` (a new connection, as port/scripts/schema_dump.sh reads it).
+priv fn sqlite3(db: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = [db.clone(), sql.clone()]
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// The `.schema` block of port/storage/schema.sql: the lines after the header comment, up to the
+/// first blank line.
+priv fn reference_schema() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.bytes.Bytes.from_vec(std.sys.Fs.read("port/storage/schema.sql")?).to_str()?
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        if line.is_empty() {
+            break
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// The `## global store` block of port/storage/pragmas.txt.
+priv fn reference_pragmas() -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.bytes.Bytes.from_vec(std.sys.Fs.read("port/storage/pragmas.txt")?).to_str()?
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for line in text.split("\n") {
+        if line.starts_with("## global store") {
+            inside = true
+            continue
+        }
+        if inside && line.is_empty() {
+            break
+        }
+        if inside {
+            let parts = gest.store.search_query.split_whitespace(line)
+            out.push((parts[0].clone(), parts[1].clone()))
+        }
+    }
+    out
+}
+
+/// The oracle's JSON for one task, without the fields its commands add beside the model
+/// (`notes`, `relationships`, `tags`), which belong to later work packages.
+priv fn model_part(move v: gest.serde_json.Value) -> gest.serde_json.Value {
+    let out = v
+    if out is .Object { .. } {
+        let entries: Vec<gest.serde_json.Entry> = match std.mem.replace(mut out, gest.serde_json.Value.Null) {
+            .Object { entries } => entries,
+            _ => [],
+        }
+        let _ = gest.serde_json.map_remove(mut entries, "notes")
+        let _ = gest.serde_json.map_remove(mut entries, "relationships")
+        let _ = gest.serde_json.map_remove(mut entries, "tags")
+        out = gest.serde_json.Value.Object { entries }
+    }
+    out
+}
+
+test "a fresh port database has the oracle's schema and pragmas" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-compat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let store = open(gest.config.Settings.default())?
+            assert store.path() == "${tmp.path()}/xdg/data/gest/gest.db"
+
+            let reference = reference_schema()?
+            assert reference.contains("CREATE TABLE sync_digests") && reference.len() > 4000
+            assert sqlite3(store.path(), ".schema")? == reference
+            let pragmas = reference_pragmas()?
+            assert pragmas.len() == 10
+            for p in pragmas {
+                let got = sqlite3(store.path(), "PRAGMA ${p.0};")?
+                assert std.text.trim(got) == p.1
+            }
+        }
+    }
+}
+
+test "the oracle reads and writes a database the port created" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let .Some(_) = gest.testing.oracle()? else {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-compat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        provide { std.sys.Env.Fixed(gest.testing.env(root)?) } {
+            let store = open(gest.config.Settings.default())?
+            let conn = store.connect()?
+            defer gest.store.sqlite.Conn.close(move conn)
+
+            // A project and a task written the way the Rust repo layer writes them.
+            let project = gest.store.model.project.Model.new(project_dir)
+            let _ = conn.execute("INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)", [
+                project.id.to_value(), .Text(project.root.clone()),
+                .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339()),
+            ])?
+            let task_id = gest.store.model.primitives.id.Id.new()
+            let now = gest.chrono.DateTime.now()
+            let _ = conn.execute(
+                "INSERT INTO tasks (id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, ?8, ?8)",
+                [task_id.to_value(), project.id.to_value(), .Text("Made by the port \u{e9}\"<"), .Int(1),
+                 .Text(gest.store.model.primitives.task_status.TaskStatus.InProgress.to_string()), .Text("line 1\nline 2"),
+                 .Text("{\"k\":[1,2.5,{\"z\":null}]}"), .Text(now.to_rfc3339())],
+            )?
+            let rows = conn.query("SELECT id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at FROM tasks", [])?
+            let task = gest.store.model.task.Model.try_from(rows[0])?
+
+            let listed = gest.serde_json.from_str(oracle(root, project_dir, ["task", "list", "--json"])?)?
+            let .Array { items } = listed else {
+                assert false
+                return
+            }
+            assert items.len() == 1
+            assert model_part(items[0].clone()) == task.to_json()
+
+            // The oracle migrates nothing and can write.
+            let created = gest.serde_json.from_str(oracle(root, project_dir, ["task", "create", "By the oracle", "--json"])?)?
+            let n = conn.query("SELECT count(*) FROM _migrations", [])?
+            assert i64_at(n[0], 0)? == 15
+            let back = conn.query("SELECT id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at FROM tasks WHERE title = 'By the oracle'", [])?
+            assert back.len() == 1
+            let theirs = gest.store.model.task.Model.try_from(back[0])?
+            assert model_part(created) == theirs.to_json()
+        }
+    }
+}
+
+test "an oracle database opens, migrates as a no-op and reads through the port" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let .Some(_) = gest.testing.oracle()? else {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-compat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let _ = oracle(root, project_dir, ["init"])?
+        let created = gest.serde_json.from_str(oracle(root, project_dir, ["task", "create", "Oracle task", "-d", "two\nlines", "-p", "3", "--json"])?)?
+        let id: str = match created.get("id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let _ = oracle(root, project_dir, ["task", "update", id.clone(), "--status", "done"])?
+        let shown = gest.serde_json.from_str(oracle(root, project_dir, ["task", "show", id, "--json"])?)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let before = sqlite3(db, "SELECT version, name, applied_at FROM _migrations ORDER BY version")?
+        let schema_before = sqlite3(db, ".schema")?
+
+        provide { std.sys.Env.Fixed(gest.testing.env(root)?) } {
+            let store = open(gest.config.Settings.default())?
+            assert store.path() == db
+            let conn = store.connect()?
+            defer gest.store.sqlite.Conn.close(move conn)
+
+            let rows = conn.query("SELECT id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at FROM tasks", [])?
+            assert rows.len() == 1
+            let task = gest.store.model.task.Model.try_from(rows[0])?
+            assert task.status == .Done
+            assert task.resolved_at.is_some()
+            assert task.description == "two\nlines"
+            assert model_part(shown) == task.to_json()
+
+            let projects = conn.query("SELECT id, root, archived_at, created_at, updated_at FROM projects", [])?
+            let project = gest.store.model.project.Model.try_from(projects[0])?
+            assert project.root == project_dir
+            assert project.id == task.project_id
+
+            let txs = conn.query("SELECT id, project_id, author_id, command, undone_at, created_at FROM transactions ORDER BY created_at", [])?
+            assert txs.len() >= 2
+            let tx = gest.store.model.transaction.Model.try_from(txs[0])?
+            assert tx.command == "task create"
+            let events = conn.query("SELECT id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at FROM transaction_events", [])?
+            for e in events {
+                let ev = gest.store.model.transaction.Event.try_from(e)?
+                assert ev.table_name == "tasks" || ev.table_name == "tags" || ev.table_name == "entity_tags"
+            }
+        }
+        assert sqlite3(db, "SELECT version, name, applied_at FROM _migrations ORDER BY version")? == before
+        assert sqlite3(db, ".schema")? == schema_before
+    }
+}

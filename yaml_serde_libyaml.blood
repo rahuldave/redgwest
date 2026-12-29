@@ -1,0 +1,2147 @@
+namespace gest.yaml_serde.libyaml
+
+// Port of the YAML reader, scanner and parser of `libyaml-rs` 0.3.0 (`reader.rs`, `scanner.rs`,
+// `parser.rs`), the libyaml translation that `yaml_serde` 0.10.7 parses with.
+//
+// `yaml_serde::from_str` hands libyaml the bytes of a `&str` with the encoding set to UTF-8, so
+// the reader never looks for a byte order mark and never meets malformed UTF-8. It still decodes
+// the input in 16384-byte chunks, the size of libyaml's raw buffer, and rejects control characters
+// chunk by chunk, so a bad character in a later chunk fails only when the scanner reaches that
+// chunk. `Parser.next` returns one event at a time, as `yaml_parser_parse` does; the first error
+// stops the parser.
+//
+// Strings are byte buffers here as in libyaml. Tags and tag directives are C strings in libyaml
+// (`strlen`, `strcmp`, `CStr::from_ptr`), so a `%00` escape cuts them short; `cstr` does that.
+
+const RAW_BUFFER_SIZE: u64 = 16384
+
+const MAX_NUMBER_LENGTH: u64 = 9
+
+/// `yaml_mark_t`: a byte index, a line and a column, all counted from 0.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub index: u64
+    pub line: u64
+    pub column: u64
+}
+
+pub fn zero_mark() -> Mark {
+    Mark { index: 0, line: 0, column: 0 }
+}
+
+/// `libyaml::Mark`'s `Display`: `line L column C` (counted from 1), or `position N` at 0:0.
+pub fn Mark.display(m: Mark) -> str {
+    if m.line != 0 || m.column != 0 {
+        "line ${m.line + 1} column ${m.column + 1}"
+    } else {
+        "position ${m.index}"
+    }
+}
+
+/// A libyaml reader, scanner or parser error (`libyaml::error::Error`).
+@derive(Eq, Show)
+pub struct YamlError {
+    pub problem: str
+    pub problem_offset: u64
+    pub problem_mark: Mark
+    pub context: Option<str>
+    pub context_mark: Mark
+}
+
+/// `Display for libyaml::error::Error`.
+pub fn YamlError.display(e: YamlError) -> str {
+    let out = e.problem.clone()
+    let pm = e.problem_mark
+    if pm.line != 0 || pm.column != 0 {
+        out.push(" at ${pm.display()}")
+    } else if e.problem_offset != 0 {
+        out.push(" at position ${e.problem_offset}")
+    }
+    if e.context is .Some(c) {
+        out.push(", ${c}")
+        let cm = e.context_mark
+        if (cm.line != 0 || cm.column != 0) && (cm.line != pm.line || cm.column != pm.column) {
+            out.push(" at ${cm.display()}")
+        }
+    }
+    out
+}
+
+/// The mark libyaml reports for this error (`Error::mark`).
+pub fn YamlError.mark(e: YamlError) -> Mark {
+    e.problem_mark
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScalarStyle {
+    Plain
+    SingleQuoted
+    DoubleQuoted
+    Literal
+    Folded
+}
+
+@derive(Copy, Eq, Show)
+priv enum TK {
+    StreamStart
+    StreamEnd
+    VersionDirective
+    TagDirective
+    DocumentStart
+    DocumentEnd
+    BlockSequenceStart
+    BlockMappingStart
+    BlockEnd
+    FlowSequenceStart
+    FlowSequenceEnd
+    FlowMappingStart
+    FlowMappingEnd
+    BlockEntry
+    FlowEntry
+    Key
+    Value
+    Alias
+    Anchor
+    Tag
+    Scalar
+}
+
+/// `yaml_token_t`. `value` holds a scalar's bytes, an anchor or alias name, a tag suffix or a
+/// tag directive's prefix; `handle` a tag's or tag directive's handle.
+priv struct Token {
+    kind: TK
+    start: Mark
+    end: Mark
+    value: str = ""
+    handle: str = ""
+    style: ScalarStyle = .Plain
+    major: i64 = 0
+    minor: i64 = 0
+    /// A tag suffix or tag directive prefix whose `%` escapes are not UTF-8.
+    bad: bool = false
+}
+
+priv fn tok(kind: TK, start: Mark, end: Mark) -> Token {
+    Token { kind, start, end }
+}
+
+@derive(Copy)
+priv struct SimpleKey {
+    possible: bool
+    required: bool
+    token_number: u64
+    mark: Mark
+}
+
+@derive(Copy, Eq, Show)
+priv enum PS {
+    StreamStart
+    ImplicitDocumentStart
+    DocumentStart
+    DocumentContent
+    DocumentEnd
+    BlockNode
+    BlockNodeOrIndentlessSequence
+    FlowNode
+    BlockSequenceFirstEntry
+    BlockSequenceEntry
+    IndentlessSequenceEntry
+    BlockMappingFirstKey
+    BlockMappingKey
+    BlockMappingValue
+    FlowSequenceFirstEntry
+    FlowSequenceEntry
+    FlowSequenceEntryMappingKey
+    FlowSequenceEntryMappingValue
+    FlowSequenceEntryMappingEnd
+    FlowMappingFirstKey
+    FlowMappingKey
+    FlowMappingValue
+    FlowMappingEmptyValue
+    End
+}
+
+priv struct TagDirective {
+    handle: str
+    prefix: str
+    bad: bool
+}
+
+/// The kinds of `yaml_event_t`.
+@derive(Copy, Eq, Show)
+pub enum EvKind {
+    StreamStart
+    StreamEnd
+    DocumentStart
+    DocumentEnd
+    Alias
+    Scalar
+    SequenceStart
+    SequenceEnd
+    MappingStart
+    MappingEnd
+}
+
+/// One parser event. `anchor` is the anchor of a node or the name an alias refers to; `tag` the
+/// resolved tag; `value` and `style` a scalar's text and style.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EvKind
+    pub start: Mark
+    pub end: Mark
+    pub anchor: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub value: str = ""
+    pub style: ScalarStyle = .Plain
+    /// The tag's bytes are not UTF-8 (`str::from_utf8` fails on them in yaml_serde).
+    pub tag_bad_utf8: bool = false
+}
+
+/// `yaml_parser_t` with its input set to a string.
+pub struct Parser {
+    input: str
+    n: u64
+    // Reader: `pos` is the scanner's read position, `unread` the decoded characters ahead of it
+    // (the NUL that ends the input counts as one). The raw buffer is the input range
+    // `[raw_pos, raw_last)`, refilled from `raw_last` in chunks of `RAW_BUFFER_SIZE`.
+    pos: u64 = 0
+    unread: u64 = 0
+    raw_start: u64 = 0
+    raw_pos: u64 = 0
+    raw_last: u64 = 0
+    eof: bool = false
+    mark: Mark
+    // Scanner.
+    stream_start_produced: bool = false
+    stream_end_produced: bool = false
+    flow_level: i64 = 0
+    tokens: Vec<Token> = []
+    head: u64 = 0
+    tokens_parsed: u64 = 0
+    token_available: bool = false
+    indent: i64 = 0
+    indents: Vec<i64> = []
+    simple_key_allowed: bool = false
+    simple_keys: Vec<SimpleKey> = []
+    not_simple_keys: u64 = 0
+    // Parser.
+    state: PS = .StreamStart
+    states: Vec<PS> = []
+    marks: Vec<Mark> = []
+    tag_directives: Vec<TagDirective> = []
+    uri_bad: bool = false
+}
+
+/// `Parser::new` in yaml_serde: `yaml_parser_initialize`, UTF-8, input from `text`.
+pub fn Parser.new(text: str) -> Parser {
+    Parser { input: text.clone(), n: text.len(), mark: zero_mark() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+
+priv fn reader_error(problem: str, offset: u64) -> YamlError {
+    YamlError { problem: problem.clone(), problem_offset: offset, problem_mark: zero_mark(), context: .None, context_mark: zero_mark() }
+}
+
+priv fn scanner_error(p: Parser, context: str, context_mark: Mark, problem: str) -> YamlError {
+    let ctx: Option<str> = if context.is_empty() { .None } else { .Some(context.clone()) }
+    YamlError { problem: problem.clone(), problem_offset: 0, problem_mark: p.mark, context: ctx, context_mark }
+}
+
+priv fn parser_error(problem: str, problem_mark: Mark) -> YamlError {
+    YamlError { problem: problem.clone(), problem_offset: 0, problem_mark, context: .None, context_mark: zero_mark() }
+}
+
+priv fn parser_error_context(context: str, context_mark: Mark, problem: str, problem_mark: Mark) -> YamlError {
+    YamlError { problem: problem.clone(), problem_offset: 0, problem_mark, context: .Some(context.clone()), context_mark }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte tests on the input (the `buffer` macros). Past the end the buffer holds NUL.
+
+priv fn Parser.at(p: Parser, k: u64) -> u8 {
+    let i = p.pos + k
+    if i < p.n { p.input.byte(i) } else { 0 }
+}
+
+priv fn Parser.check(p: Parser, c: u8) -> bool {
+    p.at(0) == c
+}
+
+priv fn Parser.is_break_at(p: Parser, k: u64) -> bool {
+    let b = p.at(k)
+    b == '\r' || b == '\n' || (b == 0xC2 && p.at(k + 1) == 0x85) || (b == 0xE2 && p.at(k + 1) == 0x80 && (p.at(k + 2) == 0xA8 || p.at(k + 2) == 0xA9))
+}
+
+priv fn Parser.is_break(p: Parser) -> bool {
+    p.is_break_at(0)
+}
+
+priv fn Parser.is_z_at(p: Parser, k: u64) -> bool {
+    p.at(k) == 0
+}
+
+priv fn Parser.is_breakz_at(p: Parser, k: u64) -> bool {
+    p.is_break_at(k) || p.is_z_at(k)
+}
+
+priv fn Parser.is_breakz(p: Parser) -> bool {
+    p.is_breakz_at(0)
+}
+
+priv fn Parser.is_blank_at(p: Parser, k: u64) -> bool {
+    let b = p.at(k)
+    b == ' ' || b == '\t'
+}
+
+priv fn Parser.is_blank(p: Parser) -> bool {
+    p.is_blank_at(0)
+}
+
+priv fn Parser.is_blankz_at(p: Parser, k: u64) -> bool {
+    p.is_blank_at(k) || p.is_breakz_at(k)
+}
+
+priv fn Parser.is_blankz(p: Parser) -> bool {
+    p.is_blankz_at(0)
+}
+
+priv fn Parser.is_alpha(p: Parser) -> bool {
+    let b = p.at(0)
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '-'
+}
+
+priv fn Parser.is_digit(p: Parser) -> bool {
+    let b = p.at(0)
+    b >= '0' && b <= '9'
+}
+
+priv fn Parser.is_hex_at(p: Parser, k: u64) -> bool {
+    let b = p.at(k)
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+priv fn Parser.as_hex_at(p: Parser, k: u64) -> u32 {
+    let b = p.at(k)
+    if b >= 'A' && b <= 'F' {
+        (b - 'A' + 10).to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10).to_u32()
+    } else {
+        (b - '0').to_u32()
+    }
+}
+
+priv fn Parser.is_bom(p: Parser) -> bool {
+    p.at(0) == 0xEF && p.at(1) == 0xBB && p.at(2) == 0xBF
+}
+
+priv fn Parser.is_crlf(p: Parser) -> bool {
+    p.at(0) == '\r' && p.at(1) == '\n'
+}
+
+priv fn width_of(b: u8) -> u64 {
+    if (b & 0x80) == 0 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn Parser.width(p: Parser) -> u64 {
+    width_of(p.at(0))
+}
+
+/// The bytes of `s` up to its first NUL, as a C string reads them.
+pub fn cstr(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return s[0..i].clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reader (`reader.rs`, UTF-8 input)
+
+/// `yaml_parser_update_raw_buffer` with `yaml_string_read_handler`.
+priv fn Parser.update_raw_buffer(mut p: Parser) {
+    if p.raw_start == p.raw_pos && p.raw_last - p.raw_start == RAW_BUFFER_SIZE {
+        return
+    }
+    if p.eof {
+        return
+    }
+    p.raw_start = p.raw_pos
+    let space = RAW_BUFFER_SIZE - (p.raw_last - p.raw_pos)
+    let left = p.n - p.raw_last
+    let size_read = if left < space { left } else { space }
+    p.raw_last += size_read
+    if size_read == 0 {
+        p.eof = true
+    }
+}
+
+/// `yaml_parser_update_buffer`: decode the raw buffer until `length` characters are ahead.
+priv fn Parser.update_buffer(mut p: Parser, length: u64) fails { YamlError } {
+    if p.eof && p.raw_pos == p.raw_last {
+        return
+    }
+    if p.unread >= length {
+        return
+    }
+    let first = true
+    while p.unread < length {
+        if !first || p.raw_pos == p.raw_last {
+            p.update_raw_buffer()
+        }
+        first = false
+        while p.raw_pos != p.raw_last {
+            let octet = p.input.byte(p.raw_pos)
+            let width = width_of(octet)
+            let raw_unread = p.raw_last - p.raw_pos
+            if width > raw_unread {
+                // An incomplete sequence at the end of a chunk waits for the next one.
+                break
+            }
+            let value: u32 = if (octet & 0x80) == 0 {
+                (octet & 0x7F).to_u32()
+            } else if (octet & 0xE0) == 0xC0 {
+                (octet & 0x1F).to_u32()
+            } else if (octet & 0xF0) == 0xE0 {
+                (octet & 0x0F).to_u32()
+            } else {
+                (octet & 0x07).to_u32()
+            }
+            let k: u64 = 1
+            while k < width {
+                value = (value << 6) + (p.input.byte(p.raw_pos + k) & 0x3F).to_u32()
+                k += 1
+            }
+            let allowed = value == 0x9 || value == 0xA || value == 0xD || (value >= 0x20 && value <= 0x7E) || value == 0x85 || (value >= 0xA0 && value <= 0xD7FF) || (value >= 0xE000 && value <= 0xFFFD) || (value >= 0x10000 && value <= 0x10FFFF)
+            if !allowed {
+                fail reader_error("control characters are not allowed", p.raw_pos)
+            }
+            p.raw_pos += width
+            p.unread += 1
+        }
+        if p.eof {
+            p.unread += 1
+            return
+        }
+    }
+}
+
+priv fn Parser.cache(mut p: Parser, length: u64) fails { YamlError } {
+    if p.unread < length {
+        p.update_buffer(length)?
+    }
+}
+
+priv fn Parser.skip(mut p: Parser) {
+    let w = p.width()
+    p.mark.index += w
+    p.mark.column += 1
+    if p.unread > 0 {
+        p.unread -= 1
+    }
+    p.pos += w
+}
+
+priv fn Parser.skip_line(mut p: Parser) {
+    if p.is_crlf() {
+        p.mark.index += 2
+        p.mark.column = 0
+        p.mark.line += 1
+        p.unread = if p.unread >= 2 { p.unread - 2 } else { 0 }
+        p.pos += 2
+    } else if p.is_break() {
+        let w = p.width()
+        p.mark.index += w
+        p.mark.column = 0
+        p.mark.line += 1
+        if p.unread > 0 {
+            p.unread -= 1
+        }
+        p.pos += w
+    }
+}
+
+/// `READ`: copy one character into `s`.
+priv fn Parser.read(mut p: Parser, mut s: std.bytes.Bytes) {
+    let w = p.width()
+    let end = if p.pos + w <= p.n { w } else { p.n - p.pos }
+    s.push_str_range(p.input, p.pos, end)
+    p.pos += w
+    p.mark.index += w
+    p.mark.column += 1
+    if p.unread > 0 {
+        p.unread -= 1
+    }
+}
+
+/// `READ_LINE`: copy one line break into `s`, CR LF and CR as LF, LS and PS as themselves.
+priv fn Parser.read_line(mut p: Parser, mut s: std.bytes.Bytes) {
+    if p.at(0) == '\r' && p.at(1) == '\n' {
+        s.push_byte('\n')
+        p.pos += 2
+        p.mark.index += 2
+        p.mark.column = 0
+        p.mark.line += 1
+        p.unread = if p.unread >= 2 { p.unread - 2 } else { 0 }
+    } else if p.at(0) == '\r' || p.at(0) == '\n' {
+        s.push_byte('\n')
+        p.pos += 1
+        p.mark.index += 1
+        p.mark.column = 0
+        p.mark.line += 1
+        if p.unread > 0 {
+            p.unread -= 1
+        }
+    } else if p.at(0) == 0xC2 && p.at(1) == 0x85 {
+        s.push_byte('\n')
+        p.pos += 2
+        p.mark.index += 2
+        p.mark.column = 0
+        p.mark.line += 1
+        if p.unread > 0 {
+            p.unread -= 1
+        }
+    } else if p.at(0) == 0xE2 && p.at(1) == 0x80 && (p.at(2) == 0xA8 || p.at(2) == 0xA9) {
+        s.push_byte(p.at(0))
+        s.push_byte(p.at(1))
+        s.push_byte(p.at(2))
+        p.pos += 3
+        p.mark.index += 3
+        p.mark.column = 0
+        p.mark.line += 1
+        if p.unread > 0 {
+            p.unread -= 1
+        }
+    }
+}
+
+priv fn text_of(b: std.bytes.Bytes) -> str {
+    let r: Option<str> = try b.to_str()
+    r ?? ""
+}
+
+priv fn first_byte(b: std.bytes.Bytes) -> u8 {
+    if b.is_empty() { 0 } else { b.byte(0) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scanner (`scanner.rs`)
+
+/// The token at the head of the queue (`PEEK_TOKEN`), scanning more when needed.
+priv fn Parser.peek_token(mut p: Parser) -> Token fails { YamlError } {
+    if !p.token_available {
+        p.fetch_more_tokens()?
+    }
+    p.tokens[p.head].clone()
+}
+
+/// `SKIP_TOKEN`.
+priv fn Parser.skip_token(mut p: Parser) {
+    p.token_available = false
+    p.tokens_parsed += 1
+    p.stream_end_produced = p.tokens[p.head].kind == .StreamEnd
+    p.head += 1
+    if p.head == p.tokens.len() {
+        p.tokens.clear()
+        p.head = 0
+    }
+}
+
+priv fn Parser.enqueue(mut p: Parser, move t: Token) {
+    p.tokens.push(t)
+}
+
+priv fn Parser.queue_insert(mut p: Parser, index: u64, move t: Token) {
+    let at = p.head + index
+    if at >= p.tokens.len() {
+        p.tokens.push(t)
+    } else {
+        p.tokens.insert(at, t) ?? ()
+    }
+}
+
+priv fn Parser.fetch_more_tokens(mut p: Parser) fails { YamlError } {
+    loop {
+        let need_more = false
+        if p.head == p.tokens.len() {
+            need_more = true
+        } else {
+            p.stale_simple_keys()?
+            let i = p.not_simple_keys
+            while i < p.simple_keys.len() {
+                let sk = p.simple_keys[i]
+                if sk.possible && sk.token_number == p.tokens_parsed {
+                    need_more = true
+                    break
+                }
+                i += 1
+            }
+        }
+        if !need_more {
+            break
+        }
+        p.fetch_next_token()?
+    }
+    p.token_available = true
+}
+
+priv fn Parser.fetch_next_token(mut p: Parser) fails { YamlError } {
+    p.cache(1)?
+    if !p.stream_start_produced {
+        p.fetch_stream_start()
+        return
+    }
+    p.scan_to_next_token()?
+    p.stale_simple_keys()?
+    p.unroll_indent(p.mark.column.to_i64())
+    p.cache(4)?
+    if p.is_z_at(0) {
+        p.fetch_stream_end()?
+        return
+    }
+    let col0 = p.mark.column == 0
+    if col0 && p.check('%') {
+        p.fetch_directive()?
+        return
+    }
+    if col0 && p.at(0) == '-' && p.at(1) == '-' && p.at(2) == '-' && p.is_blankz_at(3) {
+        p.fetch_document_indicator(.DocumentStart)?
+        return
+    }
+    if col0 && p.at(0) == '.' && p.at(1) == '.' && p.at(2) == '.' && p.is_blankz_at(3) {
+        p.fetch_document_indicator(.DocumentEnd)?
+        return
+    }
+    let c = p.at(0)
+    if c == '[' {
+        p.fetch_flow_collection_start(.FlowSequenceStart)?
+        return
+    }
+    if c == '{' {
+        p.fetch_flow_collection_start(.FlowMappingStart)?
+        return
+    }
+    if c == ']' {
+        p.fetch_flow_collection_end(.FlowSequenceEnd)?
+        return
+    }
+    if c == '}' {
+        p.fetch_flow_collection_end(.FlowMappingEnd)?
+        return
+    }
+    if c == ',' {
+        p.fetch_flow_entry()?
+        return
+    }
+    if c == '-' && p.is_blankz_at(1) {
+        p.fetch_block_entry()?
+        return
+    }
+    if c == '?' && (p.flow_level != 0 || p.is_blankz_at(1)) {
+        p.fetch_key()?
+        return
+    }
+    if c == ':' && (p.flow_level != 0 || p.is_blankz_at(1)) {
+        p.fetch_value()?
+        return
+    }
+    if c == '*' {
+        p.fetch_anchor(.Alias)?
+        return
+    }
+    if c == '&' {
+        p.fetch_anchor(.Anchor)?
+        return
+    }
+    if c == '!' {
+        p.fetch_tag()?
+        return
+    }
+    if c == '|' && p.flow_level == 0 {
+        p.fetch_block_scalar(true)?
+        return
+    }
+    if c == '>' && p.flow_level == 0 {
+        p.fetch_block_scalar(false)?
+        return
+    }
+    if c == '\'' {
+        p.fetch_flow_scalar(true)?
+        return
+    }
+    if c == '"' {
+        p.fetch_flow_scalar(false)?
+        return
+    }
+    let indicator = p.is_blankz() || c == '-' || c == '?' || c == ':' || c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '#' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`'
+    if !indicator || (c == '-' && !p.is_blank_at(1)) || (p.flow_level == 0 && (c == '?' || c == ':') && !p.is_blankz_at(1)) {
+        p.fetch_plain_scalar()?
+        return
+    }
+    fail scanner_error(p, "while scanning for the next token", p.mark, "found character that cannot start any token")
+}
+
+priv fn Parser.stale_simple_keys(mut p: Parser) fails { YamlError } {
+    let i = p.not_simple_keys
+    while i < p.simple_keys.len() {
+        let sk = p.simple_keys[i]
+        if sk.possible && (sk.mark.line < p.mark.line || sk.mark.index + 1024 < p.mark.index) {
+            if sk.required {
+                fail scanner_error(p, "while scanning a simple key", sk.mark, "could not find expected ':'")
+            }
+            p.simple_keys[i].possible = false
+            if p.not_simple_keys == i {
+                p.not_simple_keys += 1
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn Parser.save_simple_key(mut p: Parser) fails { YamlError } {
+    let required = p.flow_level == 0 && p.indent == p.mark.column.to_i64()
+    if p.simple_key_allowed {
+        let sk = SimpleKey { possible: true, required, token_number: p.tokens_parsed + (p.tokens.len() - p.head), mark: p.mark }
+        p.remove_simple_key()?
+        let top = p.simple_keys.len() - 1
+        p.simple_keys[top] = sk
+        if p.not_simple_keys == p.simple_keys.len() {
+            p.not_simple_keys -= 1
+        }
+    }
+}
+
+priv fn Parser.remove_simple_key(mut p: Parser) fails { YamlError } {
+    let top = p.simple_keys.len() - 1
+    let sk = p.simple_keys[top]
+    if sk.possible && sk.required {
+        fail scanner_error(p, "while scanning a simple key", sk.mark, "could not find expected ':'")
+    }
+    p.simple_keys[top].possible = false
+}
+
+priv fn Parser.increase_flow_level(mut p: Parser) {
+    p.simple_keys.push(SimpleKey { possible: false, required: false, token_number: 0, mark: zero_mark() })
+    p.flow_level += 1
+}
+
+priv fn Parser.decrease_flow_level(mut p: Parser) {
+    if p.flow_level != 0 {
+        p.flow_level -= 1
+        if p.not_simple_keys == p.simple_keys.len() {
+            p.not_simple_keys -= 1
+        }
+        let _ = p.simple_keys.try_pop()
+    }
+}
+
+priv fn Parser.roll_indent(mut p: Parser, column: i64, number: i64, kind: TK, mark: Mark) {
+    if p.flow_level != 0 {
+        return
+    }
+    if p.indent < column {
+        p.indents.push(p.indent)
+        p.indent = column
+        let t = tok(kind, mark, mark)
+        if number == -1 {
+            p.enqueue(t)
+        } else {
+            p.queue_insert(number.to_u64() - p.tokens_parsed, t)
+        }
+    }
+}
+
+priv fn Parser.unroll_indent(mut p: Parser, column: i64) {
+    if p.flow_level != 0 {
+        return
+    }
+    while p.indent > column {
+        p.enqueue(tok(.BlockEnd, p.mark, p.mark))
+        let popped: Option<i64> = p.indents.try_pop()
+        p.indent = popped ?? -1
+    }
+}
+
+priv fn Parser.fetch_stream_start(mut p: Parser) {
+    p.indent = -1
+    p.simple_keys.push(SimpleKey { possible: false, required: false, token_number: 0, mark: zero_mark() })
+    p.not_simple_keys = 1
+    p.simple_key_allowed = true
+    p.stream_start_produced = true
+    p.enqueue(tok(.StreamStart, p.mark, p.mark))
+}
+
+priv fn Parser.fetch_stream_end(mut p: Parser) fails { YamlError } {
+    if p.mark.column != 0 {
+        p.mark.column = 0
+        p.mark.line += 1
+    }
+    p.unroll_indent(-1)
+    p.remove_simple_key()?
+    p.simple_key_allowed = false
+    p.enqueue(tok(.StreamEnd, p.mark, p.mark))
+}
+
+priv fn Parser.fetch_directive(mut p: Parser) fails { YamlError } {
+    p.unroll_indent(-1)
+    p.remove_simple_key()?
+    p.simple_key_allowed = false
+    let t = p.scan_directive()?
+    p.enqueue(t)
+}
+
+priv fn Parser.fetch_document_indicator(mut p: Parser, kind: TK) fails { YamlError } {
+    p.unroll_indent(-1)
+    p.remove_simple_key()?
+    p.simple_key_allowed = false
+    let start = p.mark
+    p.skip()
+    p.skip()
+    p.skip()
+    p.enqueue(tok(kind, start, p.mark))
+}
+
+priv fn Parser.fetch_flow_collection_start(mut p: Parser, kind: TK) fails { YamlError } {
+    p.save_simple_key()?
+    p.increase_flow_level()
+    p.simple_key_allowed = true
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(kind, start, p.mark))
+}
+
+priv fn Parser.fetch_flow_collection_end(mut p: Parser, kind: TK) fails { YamlError } {
+    p.remove_simple_key()?
+    p.decrease_flow_level()
+    p.simple_key_allowed = false
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(kind, start, p.mark))
+}
+
+priv fn Parser.fetch_flow_entry(mut p: Parser) fails { YamlError } {
+    p.remove_simple_key()?
+    p.simple_key_allowed = true
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(.FlowEntry, start, p.mark))
+}
+
+priv fn Parser.fetch_block_entry(mut p: Parser) fails { YamlError } {
+    if p.flow_level == 0 {
+        if !p.simple_key_allowed {
+            fail scanner_error(p, "", p.mark, "block sequence entries are not allowed in this context")
+        }
+        p.roll_indent(p.mark.column.to_i64(), -1, .BlockSequenceStart, p.mark)
+    }
+    p.remove_simple_key()?
+    p.simple_key_allowed = true
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(.BlockEntry, start, p.mark))
+}
+
+priv fn Parser.fetch_key(mut p: Parser) fails { YamlError } {
+    if p.flow_level == 0 {
+        if !p.simple_key_allowed {
+            fail scanner_error(p, "", p.mark, "mapping keys are not allowed in this context")
+        }
+        p.roll_indent(p.mark.column.to_i64(), -1, .BlockMappingStart, p.mark)
+    }
+    p.remove_simple_key()?
+    p.simple_key_allowed = p.flow_level == 0
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(.Key, start, p.mark))
+}
+
+priv fn Parser.fetch_value(mut p: Parser) fails { YamlError } {
+    let top = p.simple_keys.len() - 1
+    let sk = p.simple_keys[top]
+    if sk.possible {
+        p.queue_insert(sk.token_number - p.tokens_parsed, tok(.Key, sk.mark, sk.mark))
+        p.roll_indent(sk.mark.column.to_i64(), sk.token_number.to_i64(), .BlockMappingStart, sk.mark)
+        p.simple_keys[top].possible = false
+        p.simple_key_allowed = false
+    } else {
+        if p.flow_level == 0 {
+            if !p.simple_key_allowed {
+                fail scanner_error(p, "", p.mark, "mapping values are not allowed in this context")
+            }
+            p.roll_indent(p.mark.column.to_i64(), -1, .BlockMappingStart, p.mark)
+        }
+        p.simple_key_allowed = p.flow_level == 0
+    }
+    let start = p.mark
+    p.skip()
+    p.enqueue(tok(.Value, start, p.mark))
+}
+
+priv fn Parser.fetch_anchor(mut p: Parser, kind: TK) fails { YamlError } {
+    p.save_simple_key()?
+    p.simple_key_allowed = false
+    let t = p.scan_anchor(kind)?
+    p.enqueue(t)
+}
+
+priv fn Parser.fetch_tag(mut p: Parser) fails { YamlError } {
+    p.save_simple_key()?
+    p.simple_key_allowed = false
+    let t = p.scan_tag()?
+    p.enqueue(t)
+}
+
+priv fn Parser.fetch_block_scalar(mut p: Parser, literal: bool) fails { YamlError } {
+    p.remove_simple_key()?
+    p.simple_key_allowed = true
+    let t = p.scan_block_scalar(literal)?
+    p.enqueue(t)
+}
+
+priv fn Parser.fetch_flow_scalar(mut p: Parser, single: bool) fails { YamlError } {
+    p.save_simple_key()?
+    p.simple_key_allowed = false
+    let t = p.scan_flow_scalar(single)?
+    p.enqueue(t)
+}
+
+priv fn Parser.fetch_plain_scalar(mut p: Parser) fails { YamlError } {
+    p.save_simple_key()?
+    p.simple_key_allowed = false
+    let t = p.scan_plain_scalar()?
+    p.enqueue(t)
+}
+
+priv fn Parser.scan_to_next_token(mut p: Parser) fails { YamlError } {
+    loop {
+        p.cache(1)?
+        if p.mark.column == 0 && p.is_bom() {
+            p.skip()
+        }
+        p.cache(1)?
+        while p.check(' ') || ((p.flow_level != 0 || !p.simple_key_allowed) && p.check('\t')) {
+            p.skip()
+            p.cache(1)?
+        }
+        if p.check('#') {
+            while !p.is_breakz() {
+                p.skip()
+                p.cache(1)?
+            }
+        }
+        if !p.is_break() {
+            break
+        }
+        p.cache(2)?
+        p.skip_line()
+        if p.flow_level == 0 {
+            p.simple_key_allowed = true
+        }
+    }
+}
+
+priv fn Parser.scan_directive(mut p: Parser) -> Token fails { YamlError } {
+    let start = p.mark
+    p.skip()
+    let name = p.scan_directive_name(start)?
+    let t: Token = if name == "YAML" {
+        let (major, minor) = p.scan_version_directive_value(start)?
+        let v = tok(.VersionDirective, start, p.mark)
+        v.major = major
+        v.minor = minor
+        v
+    } else if name == "TAG" {
+        let (handle, prefix) = p.scan_tag_directive_value(start)?
+        let v = tok(.TagDirective, start, p.mark)
+        v.handle = handle
+        v.value = prefix
+        v.bad = p.uri_bad
+        v
+    } else {
+        fail scanner_error(p, "while scanning a directive", start, "found unknown directive name")
+    }
+    p.cache(1)?
+    while p.is_blank() {
+        p.skip()
+        p.cache(1)?
+    }
+    if p.check('#') {
+        while !p.is_breakz() {
+            p.skip()
+            p.cache(1)?
+        }
+    }
+    if !p.is_breakz() {
+        fail scanner_error(p, "while scanning a directive", start, "did not find expected comment or line break")
+    }
+    if p.is_break() {
+        p.cache(2)?
+        p.skip_line()
+    }
+    t
+}
+
+priv fn Parser.scan_directive_name(mut p: Parser, start: Mark) -> str fails { YamlError } {
+    let s = std.bytes.Bytes.new()
+    p.cache(1)?
+    while p.is_alpha() {
+        p.read(mut s)
+        p.cache(1)?
+    }
+    if s.is_empty() {
+        fail scanner_error(p, "while scanning a directive", start, "could not find expected directive name")
+    }
+    if !p.is_blankz() {
+        fail scanner_error(p, "while scanning a directive", start, "found unexpected non-alphabetical character")
+    }
+    cstr(text_of(s))
+}
+
+priv fn Parser.scan_version_directive_value(mut p: Parser, start: Mark) -> (i64, i64) fails { YamlError } {
+    p.cache(1)?
+    while p.is_blank() {
+        p.skip()
+        p.cache(1)?
+    }
+    let major = p.scan_version_directive_number(start)?
+    if !p.check('.') {
+        fail scanner_error(p, "while scanning a %YAML directive", start, "did not find expected digit or '.' character")
+    }
+    p.skip()
+    let minor = p.scan_version_directive_number(start)?
+    (major, minor)
+}
+
+priv fn Parser.scan_version_directive_number(mut p: Parser, start: Mark) -> i64 fails { YamlError } {
+    let value: i64 = 0
+    let length: u64 = 0
+    p.cache(1)?
+    while p.is_digit() {
+        length += 1
+        if length > MAX_NUMBER_LENGTH {
+            fail scanner_error(p, "while scanning a %YAML directive", start, "found extremely long version number")
+        }
+        value = value * 10 + (p.at(0) - '0').to_i64()
+        p.skip()
+        p.cache(1)?
+    }
+    if length == 0 {
+        fail scanner_error(p, "while scanning a %YAML directive", start, "did not find expected version number")
+    }
+    value
+}
+
+priv fn Parser.scan_tag_directive_value(mut p: Parser, start: Mark) -> (str, str) fails { YamlError } {
+    p.cache(1)?
+    loop {
+        if p.is_blank() {
+            p.skip()
+            p.cache(1)?
+            continue
+        }
+        let handle = p.scan_tag_handle(true, start)?
+        p.cache(1)?
+        if !p.is_blank() {
+            fail scanner_error(p, "while scanning a %TAG directive", start, "did not find expected whitespace")
+        }
+        while p.is_blank() {
+            p.skip()
+            p.cache(1)?
+        }
+        let prefix = p.scan_tag_uri(true, true, "", start)?
+        p.cache(1)?
+        if !p.is_blankz() {
+            fail scanner_error(p, "while scanning a %TAG directive", start, "did not find expected whitespace or line break")
+        }
+        return (handle, prefix)
+    }
+    ("", "")
+}
+
+priv fn Parser.scan_anchor(mut p: Parser, kind: TK) -> Token fails { YamlError } {
+    let length: u64 = 0
+    let s = std.bytes.Bytes.new()
+    let start = p.mark
+    p.skip()
+    p.cache(1)?
+    while p.is_alpha() {
+        p.read(mut s)
+        p.cache(1)?
+        length += 1
+    }
+    let end = p.mark
+    let c = p.at(0)
+    if length == 0 || !(p.is_blankz() || c == '?' || c == ':' || c == ',' || c == ']' || c == '}' || c == '%' || c == '@' || c == '`') {
+        let ctx = if kind == .Anchor { "while scanning an anchor" } else { "while scanning an alias" }
+        fail scanner_error(p, ctx, start, "did not find expected alphabetic or numeric character")
+    }
+    let t = tok(kind, start, end)
+    t.value = text_of(s)
+    t
+}
+
+priv fn Parser.scan_tag(mut p: Parser) -> Token fails { YamlError } {
+    let start = p.mark
+    p.cache(2)?
+    let handle: str = ""
+    let suffix: str = ""
+    if p.at(1) == '<' {
+        handle = ""
+        p.skip()
+        p.skip()
+        suffix = p.scan_tag_uri(true, false, "", start)?
+        if !p.check('>') {
+            fail scanner_error(p, "while scanning a tag", start, "did not find the expected '>'")
+        }
+        p.skip()
+    } else {
+        handle = p.scan_tag_handle(false, start)?
+        let hc = cstr(handle)
+        if hc.len() > 1 && hc.byte(0) == '!' && hc.byte(hc.len() - 1) == '!' {
+            suffix = p.scan_tag_uri(false, false, "", start)?
+        } else {
+            suffix = p.scan_tag_uri(false, false, handle, start)?
+            handle = "!"
+            if cstr(suffix).is_empty() {
+                let tmp = handle.clone()
+                handle = suffix.clone()
+                suffix = tmp
+            }
+        }
+    }
+    p.cache(1)?
+    if !p.is_blankz() {
+        if p.flow_level == 0 || !p.check(',') {
+            fail scanner_error(p, "while scanning a tag", start, "did not find expected whitespace or line break")
+        }
+    }
+    let t = tok(.Tag, start, p.mark)
+    t.handle = handle
+    t.value = suffix
+    t.bad = p.uri_bad
+    t
+}
+
+priv fn Parser.scan_tag_handle(mut p: Parser, directive: bool, start: Mark) -> str fails { YamlError } {
+    let s = std.bytes.Bytes.new()
+    p.cache(1)?
+    if !p.check('!') {
+        let ctx = if directive { "while scanning a tag directive" } else { "while scanning a tag" }
+        fail scanner_error(p, ctx, start, "did not find expected '!'")
+    }
+    p.read(mut s)
+    p.cache(1)?
+    while p.is_alpha() {
+        p.read(mut s)
+        p.cache(1)?
+    }
+    if p.check('!') {
+        p.read(mut s)
+    } else if directive && !(s.len() == 1 && s.byte(0) == '!') {
+        fail scanner_error(p, "while parsing a tag directive", start, "did not find expected '!'")
+    }
+    text_of(s)
+}
+
+/// `yaml_parser_scan_tag_uri`. `head` is a handle whose text after its first byte starts the URI.
+priv fn Parser.scan_tag_uri(mut p: Parser, uri_char: bool, directive: bool, head: str, start: Mark) -> str fails { YamlError } {
+    let h = cstr(head)
+    let length = h.len()
+    let s = std.bytes.Bytes.new()
+    p.uri_bad = false
+    if length > 1 {
+        s.push_str_range(h, 1, length - 1)
+    }
+    p.cache(1)?
+    loop {
+        let c = p.at(0)
+        let ok = p.is_alpha() || c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == '.' || c == '%' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' || (uri_char && (c == ',' || c == '[' || c == ']'))
+        if !ok {
+            break
+        }
+        if c == '%' {
+            p.scan_uri_escapes(directive, start, mut s)?
+        } else {
+            p.read(mut s)
+        }
+        length += 1
+        p.cache(1)?
+    }
+    if length == 0 {
+        let ctx = if directive { "while parsing a %TAG directive" } else { "while parsing a tag" }
+        fail scanner_error(p, ctx, start, "did not find expected tag URI")
+    }
+    // `%` escapes can spell bytes that are not UTF-8 (an overlong form, a surrogate). libyaml
+    // keeps them; a `str` cannot, so the text keeps replacement characters and `uri_bad` says so.
+    let r: Option<str> = try s.to_str()
+    if r is .Some(t) {
+        return t
+    }
+    p.uri_bad = true
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(s.view_of())
+    std.bytes.Bytes.into_str_lossy(v)
+}
+
+priv fn Parser.scan_uri_escapes(mut p: Parser, directive: bool, start: Mark, mut s: std.bytes.Bytes) fails { YamlError } {
+    let width: i64 = 0
+    let ctx = if directive { "while parsing a %TAG directive" } else { "while parsing a tag" }
+    loop {
+        p.cache(3)?
+        if !(p.check('%') && p.is_hex_at(1) && p.is_hex_at(2)) {
+            fail scanner_error(p, ctx, start, "did not find URI escaped octet")
+        }
+        let octet: u8 = ((p.as_hex_at(1) << 4) + p.as_hex_at(2)).to_u8()
+        if width == 0 {
+            width = width_of(octet).to_i64()
+            if width == 0 {
+                fail scanner_error(p, ctx, start, "found an incorrect leading UTF-8 octet")
+            }
+        } else if (octet & 0xC0) != 0x80 {
+            fail scanner_error(p, ctx, start, "found an incorrect trailing UTF-8 octet")
+        }
+        s.push_byte(octet)
+        p.skip()
+        p.skip()
+        p.skip()
+        width -= 1
+        if width == 0 {
+            break
+        }
+    }
+}
+
+priv fn Parser.scan_block_scalar(mut p: Parser, literal: bool) -> Token fails { YamlError } {
+    let s = std.bytes.Bytes.new()
+    let leading_break = std.bytes.Bytes.new()
+    let trailing_breaks = std.bytes.Bytes.new()
+    let chomping: i64 = 0
+    let increment: i64 = 0
+    let indent: i64 = 0
+    let leading_blank = false
+    let start = p.mark
+    p.skip()
+    p.cache(1)?
+    if p.check('+') || p.check('-') {
+        chomping = if p.check('+') { 1 } else { -1 }
+        p.skip()
+        p.cache(1)?
+        if p.is_digit() {
+            if p.check('0') {
+                fail scanner_error(p, "while scanning a block scalar", start, "found an indentation indicator equal to 0")
+            }
+            increment = (p.at(0) - '0').to_i64()
+            p.skip()
+        }
+    } else if p.is_digit() {
+        if p.check('0') {
+            fail scanner_error(p, "while scanning a block scalar", start, "found an indentation indicator equal to 0")
+        }
+        increment = (p.at(0) - '0').to_i64()
+        p.skip()
+        p.cache(1)?
+        if p.check('+') || p.check('-') {
+            chomping = if p.check('+') { 1 } else { -1 }
+            p.skip()
+        }
+    }
+    p.cache(1)?
+    while p.is_blank() {
+        p.skip()
+        p.cache(1)?
+    }
+    if p.check('#') {
+        while !p.is_breakz() {
+            p.skip()
+            p.cache(1)?
+        }
+    }
+    if !p.is_breakz() {
+        fail scanner_error(p, "while scanning a block scalar", start, "did not find expected comment or line break")
+    }
+    if p.is_break() {
+        p.cache(2)?
+        p.skip_line()
+    }
+    let end = p.mark
+    if increment != 0 {
+        indent = if p.indent >= 0 { p.indent + increment } else { increment }
+    }
+    let r = p.scan_block_scalar_breaks(indent, mut trailing_breaks, start)?
+    indent = r.indent
+    end = r.end
+    p.cache(1)?
+    while p.mark.column.to_i64() == indent && !p.is_z_at(0) {
+        let trailing_blank = p.is_blank()
+        if !literal && first_byte(leading_break) == '\n' && !leading_blank && !trailing_blank {
+            if trailing_breaks.is_empty() {
+                s.push_byte(' ')
+            }
+            leading_break.clear()
+        } else {
+            s.push_bytes(leading_break.view_of())
+            leading_break.clear()
+        }
+        s.push_bytes(trailing_breaks.view_of())
+        trailing_breaks.clear()
+        leading_blank = p.is_blank()
+        while !p.is_breakz() {
+            p.read(mut s)
+            p.cache(1)?
+        }
+        p.cache(2)?
+        p.read_line(mut leading_break)
+        let r2 = p.scan_block_scalar_breaks(indent, mut trailing_breaks, start)?
+        indent = r2.indent
+        end = r2.end
+    }
+    if chomping != -1 {
+        s.push_bytes(leading_break.view_of())
+    }
+    if chomping == 1 {
+        s.push_bytes(trailing_breaks.view_of())
+    }
+    let t = tok(.Scalar, start, end)
+    t.value = text_of(s)
+    t.style = if literal { .Literal } else { .Folded }
+    t
+}
+
+@derive(Copy)
+priv struct Breaks {
+    indent: i64
+    end: Mark
+}
+
+priv fn Parser.scan_block_scalar_breaks(mut p: Parser, indent0: i64, mut breaks: std.bytes.Bytes, start: Mark) -> Breaks fails { YamlError } {
+    let indent = indent0
+    let max_indent: i64 = 0
+    let end = p.mark
+    loop {
+        p.cache(1)?
+        while (indent == 0 || p.mark.column.to_i64() < indent) && p.check(' ') {
+            p.skip()
+            p.cache(1)?
+        }
+        if p.mark.column.to_i64() > max_indent {
+            max_indent = p.mark.column.to_i64()
+        }
+        if (indent == 0 || p.mark.column.to_i64() < indent) && p.check('\t') {
+            fail scanner_error(p, "while scanning a block scalar", start, "found a tab character where an indentation space is expected")
+        }
+        if !p.is_break() {
+            break
+        }
+        p.cache(2)?
+        p.read_line(mut breaks)
+        end = p.mark
+    }
+    if indent == 0 {
+        indent = max_indent
+        if indent < p.indent + 1 {
+            indent = p.indent + 1
+        }
+        if indent < 1 {
+            indent = 1
+        }
+    }
+    Breaks { indent, end }
+}
+
+priv fn Parser.scan_flow_scalar(mut p: Parser, single: bool) -> Token fails { YamlError } {
+    let s = std.bytes.Bytes.new()
+    let leading_break = std.bytes.Bytes.new()
+    let trailing_breaks = std.bytes.Bytes.new()
+    let whitespaces = std.bytes.Bytes.new()
+    let start = p.mark
+    let quote: u8 = if single { '\'' } else { '"' }
+    p.skip()
+    loop {
+        p.cache(4)?
+        if p.mark.column == 0 && ((p.at(0) == '-' && p.at(1) == '-' && p.at(2) == '-') || (p.at(0) == '.' && p.at(1) == '.' && p.at(2) == '.')) && p.is_blankz_at(3) {
+            fail scanner_error(p, "while scanning a quoted scalar", start, "found unexpected document indicator")
+        }
+        if p.is_z_at(0) {
+            fail scanner_error(p, "while scanning a quoted scalar", start, "found unexpected end of stream")
+        }
+        p.cache(2)?
+        let leading_blanks = false
+        while !p.is_blankz() {
+            if single && p.at(0) == '\'' && p.at(1) == '\'' {
+                s.push_byte('\'')
+                p.skip()
+                p.skip()
+            } else {
+                if p.check(quote) {
+                    break
+                }
+                if !single && p.check('\\') && p.is_break_at(1) {
+                    p.cache(3)?
+                    p.skip()
+                    p.skip_line()
+                    leading_blanks = true
+                    break
+                } else if !single && p.check('\\') {
+                    let code_length: u64 = 0
+                    let e = p.at(1)
+                    if e == '0' {
+                        s.push_byte(0)
+                    } else if e == 'a' {
+                        s.push_byte(0x07)
+                    } else if e == 'b' {
+                        s.push_byte(0x08)
+                    } else if e == 't' || e == '\t' {
+                        s.push_byte('\t')
+                    } else if e == 'n' {
+                        s.push_byte('\n')
+                    } else if e == 'v' {
+                        s.push_byte(0x0B)
+                    } else if e == 'f' {
+                        s.push_byte(0x0C)
+                    } else if e == 'r' {
+                        s.push_byte('\r')
+                    } else if e == 'e' {
+                        s.push_byte(0x1B)
+                    } else if e == ' ' {
+                        s.push_byte(' ')
+                    } else if e == '"' {
+                        s.push_byte('"')
+                    } else if e == '/' {
+                        s.push_byte('/')
+                    } else if e == '\\' {
+                        s.push_byte('\\')
+                    } else if e == 'N' {
+                        s.push_byte(0xC2)
+                        s.push_byte(0x85)
+                    } else if e == '_' {
+                        s.push_byte(0xC2)
+                        s.push_byte(0xA0)
+                    } else if e == 'L' {
+                        s.push_byte(0xE2)
+                        s.push_byte(0x80)
+                        s.push_byte(0xA8)
+                    } else if e == 'P' {
+                        s.push_byte(0xE2)
+                        s.push_byte(0x80)
+                        s.push_byte(0xA9)
+                    } else if e == 'x' {
+                        code_length = 2
+                    } else if e == 'u' {
+                        code_length = 4
+                    } else if e == 'U' {
+                        code_length = 8
+                    } else {
+                        fail scanner_error(p, "while parsing a quoted scalar", start, "found unknown escape character")
+                    }
+                    p.skip()
+                    p.skip()
+                    if code_length != 0 {
+                        p.cache(code_length)?
+                        let value: u32 = 0
+                        let k: u64 = 0
+                        while k < code_length {
+                            if !p.is_hex_at(k) {
+                                fail scanner_error(p, "while parsing a quoted scalar", start, "did not find expected hexadecimal number")
+                            }
+                            value = (value << 4) + p.as_hex_at(k)
+                            k += 1
+                        }
+                        if (value >= 0xD800 && value <= 0xDFFF) || value > 0x10FFFF {
+                            fail scanner_error(p, "while parsing a quoted scalar", start, "found invalid Unicode character escape code")
+                        }
+                        push_code_point(mut s, value)
+                        let j: u64 = 0
+                        while j < code_length {
+                            p.skip()
+                            j += 1
+                        }
+                    }
+                } else {
+                    p.read(mut s)
+                }
+            }
+            p.cache(2)?
+        }
+        p.cache(1)?
+        if p.check(quote) {
+            break
+        }
+        p.cache(1)?
+        while p.is_blank() || p.is_break() {
+            if p.is_blank() {
+                if !leading_blanks {
+                    p.read(mut whitespaces)
+                } else {
+                    p.skip()
+                }
+            } else {
+                p.cache(2)?
+                if !leading_blanks {
+                    whitespaces.clear()
+                    p.read_line(mut leading_break)
+                    leading_blanks = true
+                } else {
+                    p.read_line(mut trailing_breaks)
+                }
+            }
+            p.cache(1)?
+        }
+        if leading_blanks {
+            if first_byte(leading_break) == '\n' {
+                if trailing_breaks.is_empty() {
+                    s.push_byte(' ')
+                } else {
+                    s.push_bytes(trailing_breaks.view_of())
+                    trailing_breaks.clear()
+                }
+                leading_break.clear()
+            } else {
+                s.push_bytes(leading_break.view_of())
+                s.push_bytes(trailing_breaks.view_of())
+                leading_break.clear()
+                trailing_breaks.clear()
+            }
+        } else {
+            s.push_bytes(whitespaces.view_of())
+            whitespaces.clear()
+        }
+    }
+    p.skip()
+    let t = tok(.Scalar, start, p.mark)
+    t.value = text_of(s)
+    t.style = if single { .SingleQuoted } else { .DoubleQuoted }
+    t
+}
+
+/// The UTF-8 bytes of a code point, as libyaml writes an escape.
+priv fn push_code_point(mut s: std.bytes.Bytes, value: u32) {
+    if value <= 0x7F {
+        s.push_byte(value.to_u8())
+    } else if value <= 0x7FF {
+        s.push_byte((0xC0 + (value >> 6)).to_u8())
+        s.push_byte((0x80 + (value & 0x3F)).to_u8())
+    } else if value <= 0xFFFF {
+        s.push_byte((0xE0 + (value >> 12)).to_u8())
+        s.push_byte((0x80 + ((value >> 6) & 0x3F)).to_u8())
+        s.push_byte((0x80 + (value & 0x3F)).to_u8())
+    } else {
+        s.push_byte((0xF0 + (value >> 18)).to_u8())
+        s.push_byte((0x80 + ((value >> 12) & 0x3F)).to_u8())
+        s.push_byte((0x80 + ((value >> 6) & 0x3F)).to_u8())
+        s.push_byte((0x80 + (value & 0x3F)).to_u8())
+    }
+}
+
+priv fn Parser.scan_plain_scalar(mut p: Parser) -> Token fails { YamlError } {
+    let s = std.bytes.Bytes.new()
+    let leading_break = std.bytes.Bytes.new()
+    let trailing_breaks = std.bytes.Bytes.new()
+    let whitespaces = std.bytes.Bytes.new()
+    let leading_blanks = false
+    let indent = p.indent + 1
+    let end = p.mark
+    let start = end
+    loop {
+        p.cache(4)?
+        if p.mark.column == 0 && ((p.at(0) == '-' && p.at(1) == '-' && p.at(2) == '-') || (p.at(0) == '.' && p.at(1) == '.' && p.at(2) == '.')) && p.is_blankz_at(3) {
+            break
+        }
+        if p.check('#') {
+            break
+        }
+        while !p.is_blankz() {
+            if p.flow_level != 0 && p.check(':') {
+                let n1 = p.at(1)
+                if n1 == ',' || n1 == '?' || n1 == '[' || n1 == ']' || n1 == '{' || n1 == '}' {
+                    fail scanner_error(p, "while scanning a plain scalar", start, "found unexpected ':'")
+                }
+            }
+            let c = p.at(0)
+            if (c == ':' && p.is_blankz_at(1)) || (p.flow_level != 0 && (c == ',' || c == '[' || c == ']' || c == '{' || c == '}')) {
+                break
+            }
+            if leading_blanks || !whitespaces.is_empty() {
+                if leading_blanks {
+                    if first_byte(leading_break) == '\n' {
+                        if trailing_breaks.is_empty() {
+                            s.push_byte(' ')
+                        } else {
+                            s.push_bytes(trailing_breaks.view_of())
+                            trailing_breaks.clear()
+                        }
+                        leading_break.clear()
+                    } else {
+                        s.push_bytes(leading_break.view_of())
+                        s.push_bytes(trailing_breaks.view_of())
+                        leading_break.clear()
+                        trailing_breaks.clear()
+                    }
+                    leading_blanks = false
+                } else {
+                    s.push_bytes(whitespaces.view_of())
+                    whitespaces.clear()
+                }
+            }
+            p.read(mut s)
+            end = p.mark
+            p.cache(2)?
+        }
+        if !(p.is_blank() || p.is_break()) {
+            break
+        }
+        p.cache(1)?
+        while p.is_blank() || p.is_break() {
+            if p.is_blank() {
+                if leading_blanks && p.mark.column.to_i64() < indent && p.check('\t') {
+                    fail scanner_error(p, "while scanning a plain scalar", start, "found a tab character that violates indentation")
+                } else if !leading_blanks {
+                    p.read(mut whitespaces)
+                } else {
+                    p.skip()
+                }
+            } else {
+                p.cache(2)?
+                if !leading_blanks {
+                    whitespaces.clear()
+                    p.read_line(mut leading_break)
+                    leading_blanks = true
+                } else {
+                    p.read_line(mut trailing_breaks)
+                }
+            }
+            p.cache(1)?
+        }
+        if p.flow_level == 0 && p.mark.column.to_i64() < indent {
+            break
+        }
+    }
+    let t = tok(.Scalar, start, end)
+    t.value = text_of(s)
+    t.style = .Plain
+    if leading_blanks {
+        p.simple_key_allowed = true
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parser (`parser.rs`)
+
+/// `yaml_parser_parse`: the next event. After the stream end it keeps returning `StreamEnd`.
+pub fn Parser.next(mut p: Parser) -> Event fails { YamlError } {
+    if p.stream_end_produced || p.state == .End {
+        return Event { kind: .StreamEnd, start: p.mark, end: p.mark }
+    }
+    match p.state {
+        .StreamStart => p.parse_stream_start()?,
+        .ImplicitDocumentStart => p.parse_document_start(true)?,
+        .DocumentStart => p.parse_document_start(false)?,
+        .DocumentContent => p.parse_document_content()?,
+        .DocumentEnd => p.parse_document_end()?,
+        .BlockNode => p.parse_node(true, false)?,
+        .BlockNodeOrIndentlessSequence => p.parse_node(true, true)?,
+        .FlowNode => p.parse_node(false, false)?,
+        .BlockSequenceFirstEntry => p.parse_block_sequence_entry(true)?,
+        .BlockSequenceEntry => p.parse_block_sequence_entry(false)?,
+        .IndentlessSequenceEntry => p.parse_indentless_sequence_entry()?,
+        .BlockMappingFirstKey => p.parse_block_mapping_key(true)?,
+        .BlockMappingKey => p.parse_block_mapping_key(false)?,
+        .BlockMappingValue => p.parse_block_mapping_value()?,
+        .FlowSequenceFirstEntry => p.parse_flow_sequence_entry(true)?,
+        .FlowSequenceEntry => p.parse_flow_sequence_entry(false)?,
+        .FlowSequenceEntryMappingKey => p.parse_flow_sequence_entry_mapping_key()?,
+        .FlowSequenceEntryMappingValue => p.parse_flow_sequence_entry_mapping_value()?,
+        .FlowSequenceEntryMappingEnd => p.parse_flow_sequence_entry_mapping_end()?,
+        .FlowMappingFirstKey => p.parse_flow_mapping_key(true)?,
+        .FlowMappingKey => p.parse_flow_mapping_key(false)?,
+        .FlowMappingValue => p.parse_flow_mapping_value(false)?,
+        .FlowMappingEmptyValue => p.parse_flow_mapping_value(true)?,
+        .End => Event { kind: .StreamEnd, start: p.mark, end: p.mark },
+    }
+}
+
+priv fn ev(kind: EvKind, start: Mark, end: Mark) -> Event {
+    Event { kind, start, end }
+}
+
+priv fn Parser.pop_state(mut p: Parser) -> PS {
+    let s: Option<PS> = p.states.try_pop()
+    s ?? .End
+}
+
+priv fn Parser.pop_mark(mut p: Parser) -> Mark {
+    let m: Option<Mark> = p.marks.try_pop()
+    m ?? zero_mark()
+}
+
+priv fn Parser.parse_stream_start(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind != .StreamStart {
+        fail parser_error("did not find expected <stream-start>", t.start)
+    }
+    p.state = .ImplicitDocumentStart
+    p.skip_token()
+    ev(.StreamStart, t.start, t.start)
+}
+
+priv fn Parser.parse_document_start(mut p: Parser, implicit: bool) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if !implicit {
+        while t.kind == .DocumentEnd {
+            p.skip_token()
+            t = p.peek_token()?
+        }
+    }
+    if implicit && t.kind != .VersionDirective && t.kind != .TagDirective && t.kind != .DocumentStart && t.kind != .StreamEnd {
+        p.process_directives()?
+        p.states.push(.DocumentEnd)
+        p.state = .BlockNode
+        return ev(.DocumentStart, t.start, t.start)
+    }
+    if t.kind != .StreamEnd {
+        let start = t.start
+        p.process_directives()?
+        let t2 = p.peek_token()?
+        if t2.kind != .DocumentStart {
+            fail parser_error("did not find expected <document start>", t2.start)
+        }
+        p.states.push(.DocumentEnd)
+        p.state = .DocumentContent
+        p.skip_token()
+        return ev(.DocumentStart, start, t2.end)
+    }
+    p.state = .End
+    p.skip_token()
+    ev(.StreamEnd, t.start, t.end)
+}
+
+priv fn Parser.parse_document_content(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind == .VersionDirective || t.kind == .TagDirective || t.kind == .DocumentStart || t.kind == .DocumentEnd || t.kind == .StreamEnd {
+        p.state = p.pop_state()
+        return empty_scalar(t.start)
+    }
+    p.parse_node(true, false)?
+}
+
+priv fn Parser.parse_document_end(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    let start = t.start
+    let end = t.start
+    if t.kind == .DocumentEnd {
+        end = t.end
+        p.skip_token()
+    }
+    p.tag_directives.clear()
+    p.state = .DocumentStart
+    ev(.DocumentEnd, start, end)
+}
+
+priv fn Parser.parse_node(mut p: Parser, block: bool, indentless_sequence: bool) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind == .Alias {
+        p.state = p.pop_state()
+        let e = ev(.Alias, t.start, t.end)
+        e.anchor = .Some(t.value.clone())
+        p.skip_token()
+        return e
+    }
+    let anchor: Option<str> = .None
+    let tag_handle: Option<str> = .None
+    let tag_bad = false
+    let tag_suffix: str = ""
+    let tag_mark = zero_mark()
+    let start = t.start
+    let end = t.start
+    if t.kind == .Anchor {
+        anchor = .Some(t.value.clone())
+        start = t.start
+        end = t.end
+        p.skip_token()
+        t = p.peek_token()?
+        if t.kind == .Tag {
+            tag_handle = .Some(t.handle.clone())
+            tag_bad = t.bad
+            tag_suffix = t.value.clone()
+            tag_mark = t.start
+            end = t.end
+            p.skip_token()
+            t = p.peek_token()?
+        }
+    } else if t.kind == .Tag {
+        tag_handle = .Some(t.handle.clone())
+        tag_bad = t.bad
+        tag_suffix = t.value.clone()
+        tag_mark = t.start
+        start = tag_mark
+        end = t.end
+        p.skip_token()
+        t = p.peek_token()?
+        if t.kind == .Anchor {
+            anchor = .Some(t.value.clone())
+            end = t.end
+            p.skip_token()
+            t = p.peek_token()?
+        }
+    }
+    let tag: Option<str> = .None
+    if tag_handle is .Some(h) {
+        let hc = cstr(h)
+        if hc.is_empty() {
+            tag = .Some(cstr(tag_suffix))
+        } else {
+            for d in p.tag_directives {
+                if d.handle == hc {
+                    tag = .Some("${d.prefix}${cstr(tag_suffix)}")
+                    tag_bad = tag_bad || d.bad
+                    break
+                }
+            }
+            if tag.is_none() {
+                fail parser_error_context("while parsing a node", start, "found undefined tag handle", tag_mark)
+            }
+        }
+    }
+    let implicit = match tag {
+        .Some(x) => x.is_empty(),
+        .None => true,
+    }
+    if indentless_sequence && t.kind == .BlockEntry {
+        end = t.end
+        p.state = .IndentlessSequenceEntry
+        let e = ev(.SequenceStart, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        return e
+    }
+    if t.kind == .Scalar {
+        end = t.end
+        p.state = p.pop_state()
+        let e = ev(.Scalar, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        e.value = t.value.clone()
+        e.style = t.style
+        p.skip_token()
+        return e
+    }
+    if t.kind == .FlowSequenceStart {
+        end = t.end
+        p.state = .FlowSequenceFirstEntry
+        let e = ev(.SequenceStart, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        return e
+    }
+    if t.kind == .FlowMappingStart {
+        end = t.end
+        p.state = .FlowMappingFirstKey
+        let e = ev(.MappingStart, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        return e
+    }
+    if block && t.kind == .BlockSequenceStart {
+        end = t.end
+        p.state = .BlockSequenceFirstEntry
+        let e = ev(.SequenceStart, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        return e
+    }
+    if block && t.kind == .BlockMappingStart {
+        end = t.end
+        p.state = .BlockMappingFirstKey
+        let e = ev(.MappingStart, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        return e
+    }
+    if anchor.is_some() || tag.is_some() {
+        p.state = p.pop_state()
+        let e = ev(.Scalar, start, end)
+        e.anchor = anchor
+        e.tag = tag
+        e.tag_bad_utf8 = tag_bad
+        e.value = ""
+        e.style = .Plain
+        return e
+    }
+    let ctx = if block { "while parsing a block node" } else { "while parsing a flow node" }
+    let _ = implicit
+    fail parser_error_context(ctx, start, "did not find expected node content", t.start)
+}
+
+priv fn Parser.parse_block_sequence_entry(mut p: Parser, first: bool) -> Event fails { YamlError } {
+    if first {
+        let t0 = p.peek_token()?
+        p.marks.push(t0.start)
+        p.skip_token()
+    }
+    let t = p.peek_token()?
+    if t.kind == .BlockEntry {
+        let mark = t.end
+        p.skip_token()
+        let t2 = p.peek_token()?
+        if t2.kind != .BlockEntry && t2.kind != .BlockEnd {
+            p.states.push(.BlockSequenceEntry)
+            return p.parse_node(true, false)?
+        }
+        p.state = .BlockSequenceEntry
+        return empty_scalar(mark)
+    }
+    if t.kind == .BlockEnd {
+        p.state = p.pop_state()
+        let _ = p.pop_mark()
+        p.skip_token()
+        return ev(.SequenceEnd, t.start, t.end)
+    }
+    let m = p.pop_mark()
+    fail parser_error_context("while parsing a block collection", m, "did not find expected '-' indicator", t.start)
+}
+
+priv fn Parser.parse_indentless_sequence_entry(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind == .BlockEntry {
+        let mark = t.end
+        p.skip_token()
+        let t2 = p.peek_token()?
+        if t2.kind != .BlockEntry && t2.kind != .Key && t2.kind != .Value && t2.kind != .BlockEnd {
+            p.states.push(.IndentlessSequenceEntry)
+            return p.parse_node(true, false)?
+        }
+        p.state = .IndentlessSequenceEntry
+        return empty_scalar(mark)
+    }
+    p.state = p.pop_state()
+    ev(.SequenceEnd, t.start, t.start)
+}
+
+priv fn Parser.parse_block_mapping_key(mut p: Parser, first: bool) -> Event fails { YamlError } {
+    if first {
+        let t0 = p.peek_token()?
+        p.marks.push(t0.start)
+        p.skip_token()
+    }
+    let t = p.peek_token()?
+    if t.kind == .Key {
+        let mark = t.end
+        p.skip_token()
+        let t2 = p.peek_token()?
+        if t2.kind != .Key && t2.kind != .Value && t2.kind != .BlockEnd {
+            p.states.push(.BlockMappingValue)
+            return p.parse_node(true, true)?
+        }
+        p.state = .BlockMappingValue
+        return empty_scalar(mark)
+    }
+    if t.kind == .BlockEnd {
+        p.state = p.pop_state()
+        let _ = p.pop_mark()
+        p.skip_token()
+        return ev(.MappingEnd, t.start, t.end)
+    }
+    let m = p.pop_mark()
+    fail parser_error_context("while parsing a block mapping", m, "did not find expected key", t.start)
+}
+
+priv fn Parser.parse_block_mapping_value(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind == .Value {
+        let mark = t.end
+        p.skip_token()
+        let t2 = p.peek_token()?
+        if t2.kind != .Key && t2.kind != .Value && t2.kind != .BlockEnd {
+            p.states.push(.BlockMappingKey)
+            return p.parse_node(true, true)?
+        }
+        p.state = .BlockMappingKey
+        return empty_scalar(mark)
+    }
+    p.state = .BlockMappingKey
+    empty_scalar(t.start)
+}
+
+priv fn Parser.parse_flow_sequence_entry(mut p: Parser, first: bool) -> Event fails { YamlError } {
+    if first {
+        let t0 = p.peek_token()?
+        p.marks.push(t0.start)
+        p.skip_token()
+    }
+    let t = p.peek_token()?
+    if t.kind != .FlowSequenceEnd {
+        if !first {
+            if t.kind == .FlowEntry {
+                p.skip_token()
+                t = p.peek_token()?
+            } else {
+                let m = p.pop_mark()
+                fail parser_error_context("while parsing a flow sequence", m, "did not find expected ',' or ']'", t.start)
+            }
+        }
+        if t.kind == .Key {
+            p.state = .FlowSequenceEntryMappingKey
+            let e = ev(.MappingStart, t.start, t.end)
+            p.skip_token()
+            return e
+        } else if t.kind != .FlowSequenceEnd {
+            p.states.push(.FlowSequenceEntry)
+            return p.parse_node(false, false)?
+        }
+    }
+    p.state = p.pop_state()
+    let _ = p.pop_mark()
+    p.skip_token()
+    ev(.SequenceEnd, t.start, t.end)
+}
+
+priv fn Parser.parse_flow_sequence_entry_mapping_key(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind != .Value && t.kind != .FlowEntry && t.kind != .FlowSequenceEnd {
+        p.states.push(.FlowSequenceEntryMappingValue)
+        return p.parse_node(false, false)?
+    }
+    let mark = t.end
+    p.skip_token()
+    p.state = .FlowSequenceEntryMappingValue
+    empty_scalar(mark)
+}
+
+priv fn Parser.parse_flow_sequence_entry_mapping_value(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if t.kind == .Value {
+        p.skip_token()
+        t = p.peek_token()?
+        if t.kind != .FlowEntry && t.kind != .FlowSequenceEnd {
+            p.states.push(.FlowSequenceEntryMappingEnd)
+            return p.parse_node(false, false)?
+        }
+    }
+    p.state = .FlowSequenceEntryMappingEnd
+    empty_scalar(t.start)
+}
+
+priv fn Parser.parse_flow_sequence_entry_mapping_end(mut p: Parser) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    p.state = .FlowSequenceEntry
+    ev(.MappingEnd, t.start, t.start)
+}
+
+priv fn Parser.parse_flow_mapping_key(mut p: Parser, first: bool) -> Event fails { YamlError } {
+    if first {
+        let t0 = p.peek_token()?
+        p.marks.push(t0.start)
+        p.skip_token()
+    }
+    let t = p.peek_token()?
+    if t.kind != .FlowMappingEnd {
+        if !first {
+            if t.kind == .FlowEntry {
+                p.skip_token()
+                t = p.peek_token()?
+            } else {
+                let m = p.pop_mark()
+                fail parser_error_context("while parsing a flow mapping", m, "did not find expected ',' or '}'", t.start)
+            }
+        }
+        if t.kind == .Key {
+            p.skip_token()
+            t = p.peek_token()?
+            if t.kind != .Value && t.kind != .FlowEntry && t.kind != .FlowMappingEnd {
+                p.states.push(.FlowMappingValue)
+                return p.parse_node(false, false)?
+            }
+            p.state = .FlowMappingValue
+            return empty_scalar(t.start)
+        } else if t.kind != .FlowMappingEnd {
+            p.states.push(.FlowMappingEmptyValue)
+            return p.parse_node(false, false)?
+        }
+    }
+    p.state = p.pop_state()
+    let _ = p.pop_mark()
+    p.skip_token()
+    ev(.MappingEnd, t.start, t.end)
+}
+
+priv fn Parser.parse_flow_mapping_value(mut p: Parser, empty: bool) -> Event fails { YamlError } {
+    let t = p.peek_token()?
+    if empty {
+        p.state = .FlowMappingKey
+        return empty_scalar(t.start)
+    }
+    if t.kind == .Value {
+        p.skip_token()
+        t = p.peek_token()?
+        if t.kind != .FlowEntry && t.kind != .FlowMappingEnd {
+            p.states.push(.FlowMappingKey)
+            return p.parse_node(false, false)?
+        }
+    }
+    p.state = .FlowMappingKey
+    empty_scalar(t.start)
+}
+
+priv fn empty_scalar(mark: Mark) -> Event {
+    let e = ev(.Scalar, mark, mark)
+    e.value = ""
+    e.style = .Plain
+    e
+}
+
+priv fn Parser.process_directives(mut p: Parser) fails { YamlError } {
+    let have_version = false
+    let t = p.peek_token()?
+    while t.kind == .VersionDirective || t.kind == .TagDirective {
+        if t.kind == .VersionDirective {
+            if have_version {
+                fail parser_error("found duplicate %YAML directive", t.start)
+            }
+            if t.major != 1 || (t.minor != 1 && t.minor != 2) {
+                fail parser_error("found incompatible YAML document", t.start)
+            }
+            have_version = true
+        } else {
+            p.append_tag_directive(t.handle, t.value, t.bad, false, t.start)?
+        }
+        p.skip_token()
+        t = p.peek_token()?
+    }
+    p.append_tag_directive("!", "!", false, true, t.start)?
+    p.append_tag_directive("!!", "tag:yaml.org,2002:", false, true, t.start)?
+}
+
+priv fn Parser.append_tag_directive(mut p: Parser, handle: str, prefix: str, bad: bool, allow_duplicates: bool, mark: Mark) fails { YamlError } {
+    let h = cstr(handle)
+    for d in p.tag_directives {
+        if d.handle == h {
+            if allow_duplicates {
+                return
+            }
+            fail parser_error("found duplicate %TAG directive", mark)
+        }
+    }
+    p.tag_directives.push(TagDirective { handle: h, prefix: cstr(prefix), bad })
+}

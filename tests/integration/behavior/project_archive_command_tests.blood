@@ -1,0 +1,96 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_project_archive_command.rs.
+
+test "integration::behavior::when_project_archive_command::it_archives_a_project_with_yes_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/archivable")?
+        let id = wp10_project_id_by_root_suffix(g, "archivable")?
+        let r = g.run(["project", "archive", id, "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("archived project")
+    }
+}
+
+test "integration::behavior::when_project_archive_command::it_hides_archived_project_from_default_list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/to-hide")?
+        let id = wp10_project_id_by_root_suffix(g, "to-hide")?
+        let _ = g.step(["project", "archive", id, "--yes"], "project archive")?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        assert wp10_items(wp10_json(r.stdout)?).len() == 1
+    }
+}
+
+test "integration::behavior::when_project_archive_command::it_detaches_workspaces_on_archive" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/ws-project")?
+        let id = wp10_project_id_by_root_suffix(g, "ws-project")?
+        let ws = "${g.temp_dir_path()}/my-workspace"
+        std.sys.Fs.make_dir_all(ws)?
+        // Rust runs the binary with GEST_PROJECT_DIR pointing into the workspace.
+        let attach = wp10_run_env(g, ws, ["GEST_PROJECT_DIR=${ws}/.gest"], ["project", "attach", id.clone()])?
+        assert attach.code == 0
+        let r = g.run(["project", "archive", id, "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("workspaces detached")
+    }
+}
+
+test "integration::behavior::when_project_archive_command::it_prompts_without_yes_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/prompt-test")?
+        let id = wp10_project_id_by_root_suffix(g, "prompt-test")?
+        let r = g.run(["project", "archive", id])?
+        assert r.code == 0
+        assert !strip_ansi(r.stdout).contains("archived project")
+        let list = g.run(["project", "list", "--json"])?
+        assert wp10_items(wp10_json(list.stdout)?).len() == 2
+    }
+}
+
+test "integration::behavior::when_project_archive_command::it_unarchives_a_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/to-unarchive")?
+        let id = wp10_project_id_by_root_suffix(g, "to-unarchive")?
+        let _ = g.step(["project", "archive", id.clone(), "--yes"], "project archive")?
+        let list = g.run(["project", "list", "--json"])?
+        assert wp10_items(wp10_json(list.stdout)?).len() == 1
+        let r = g.run(["project", "unarchive", id])?
+        assert r.code == 0
+        let plain = strip_ansi(r.stdout)
+        assert plain.contains("unarchived project")
+        assert plain.contains("Workspace paths are not automatically restored")
+    }
+}
+
+test "integration::behavior::when_project_archive_command::it_restores_project_to_default_list_after_unarchive" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/restore-test")?
+        let id = wp10_project_id_by_root_suffix(g, "restore-test")?
+        let _ = g.step(["project", "archive", id.clone(), "--yes"], "project archive")?
+        let _ = g.step(["project", "unarchive", id], "project unarchive")?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        assert wp10_items(wp10_json(r.stdout)?).len() == 2
+    }
+}

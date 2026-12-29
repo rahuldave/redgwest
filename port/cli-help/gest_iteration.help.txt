@@ -1,0 +1,31 @@
+Manage iterations
+
+Usage: gest iteration [OPTIONS] <COMMAND>
+
+Commands:
+  add       Add a task to an iteration
+  advance   Validate active phase and advance to the next phase
+  cancel    Cancel an iteration
+  complete  Complete an iteration
+  create    Create a new iteration [alias: new]
+  delete    Delete an iteration and drop its task memberships
+  graph     Show phased task dependency graph
+  link      Link an iteration to another entity
+  list      List iterations [alias: ls]
+  meta      Get or set custom metadata
+  next      Return the next available task in an iteration
+  remove    Remove a task from an iteration [alias: rm]
+  reopen    Reopen a completed or cancelled iteration
+  show      Show an iteration [alias: view]
+  status    Show iteration progress summary
+  tag       Add a tag to an iteration
+  unlink    Remove a relationship between an iteration and another entity
+  untag     Remove a tag from an iteration
+  update    Update an iteration [alias: edit]
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

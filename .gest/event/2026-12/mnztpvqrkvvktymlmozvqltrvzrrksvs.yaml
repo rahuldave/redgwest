@@ -1,0 +1,8 @@
+id: mnztpvqrkvvktymlmozvqltrvzrrksvs
+table_name: tasks
+row_id: twvkxlvrxoxzotozsstnoxootlmrllzy
+event_type: modified
+semantic_type: completed
+old_value: open
+new_value: done
+created_at: 2026-12-29T01:15:27.466515Z

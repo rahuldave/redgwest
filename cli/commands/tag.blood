@@ -1,0 +1,11 @@
+namespace gest.cmdline.commands.tag
+
+// Port of src/cli/commands/tag.rs: the `gest tag` group. With no subcommand it lists every tag,
+// as `tag list` with no flags does (`list::Command::default()`). `Command::requires_project` is
+// `gest.cmdline.requires_project` in cli.blood; cli.blood `dispatch` logs `tag: entry`.
+
+/// `gest tag`: list all tags, with every flag off.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let _ = m
+    gest.cmdline.commands.tag.list.run(context, false, false, false, gest.cmdline.limit.LimitArgs {}, gest.ui.json_output.Flags.default())?
+}

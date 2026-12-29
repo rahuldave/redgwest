@@ -1,0 +1,58 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_workflows.rs.
+
+test "integration::behavior::when_workflows::it_attaches_project_lists_and_detaches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/workspace-a")?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        let arr = wp10_items(wp10_json(r.stdout)?)
+        assert arr.len() == 2
+        for entry in arr {
+            assert wp10_get(entry, "id").is_str()
+            assert wp10_get(entry, "root").is_str()
+        }
+    }
+}
+
+test "integration::behavior::when_workflows::it_creates_artifact_links_task_completes_and_undoes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Journey spec", "driving the workflow")?
+        let task_id = g.create_task("Implement the spec")?
+        g.link_task(task_id, artifact_id, "artifact", "relates-to")?
+        g.complete_task(task_id)?
+        let show = g.run(["task", "show", task_id])?
+        assert show.code == 0
+        assert show.stdout.contains("done")
+        let fresh = g.create_task("Undoable follow-up")?
+        assert g.run(["undo"])?.code == 0
+        assert g.run(["task", "show", fresh])?.code != 0
+    }
+}
+
+test "integration::behavior::when_workflows::it_creates_iteration_adds_tasks_advances_and_nexts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration_with_phases("Lifecycle sprint", [["phase one task"], ["phase two task a", "phase two task b"]])?
+        let next = g.run(["iteration", "next", iter_id.clone()])?
+        assert next.code == 0
+        assert next.stdout.contains("phase one task")
+        let claim = g.run(["iteration", "next", iter_id.clone(), "--claim", "--agent", "behavior-test", "-q"])?
+        assert claim.code == 0
+        g.complete_task(claim.stdout.trim())?
+        let status = g.run(["iteration", "status", iter_id, "--json"])?
+        assert status.code == 0
+        let v = wp10_json(status.stdout)?
+        assert wp10_get(v, "done").as_u64() == .Some(1)
+        assert wp10_get(v, "open").as_u64() == .Some(2)
+    }
+}

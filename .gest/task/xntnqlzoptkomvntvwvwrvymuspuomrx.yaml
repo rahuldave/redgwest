@@ -1,0 +1,8 @@
+id: xntnqlzoptkomvntvwvwrvymuspuomrx
+title: web avatar cache must use gest.io.temp_dir()
+status: done
+description: src/web/state.rs:49 temp_dir()/gest-avatar-cache; port with gest.io.temp_dir() (confstr).
+metadata: {}
+created_at: 2026-12-28T09:50:32.467149Z
+updated_at: 2026-12-29T01:15:27.537117Z
+resolved_at: 2026-12-29T01:15:27.537117Z

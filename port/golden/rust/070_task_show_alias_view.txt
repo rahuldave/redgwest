@@ -1,0 +1,12 @@
+cmd: gest task view <id5>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id5>
+
+  title     Ship release
+  status    ◐ in progress
+  priority  P0
+  tags      #release  #urgent
+
+--- stderr ---

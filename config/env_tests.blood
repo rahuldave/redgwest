@@ -1,0 +1,43 @@
+namespace gest.config.env
+
+// Not in the Rust suite: typed_env's bool words, its empty-value rule and the error text.
+
+test "extra::env::parse_bool::it_reads_every_typed_env_word" {
+    for w in ["true", "1", "yes", "y", "on", "enabled", "TRUE", "On", " yes ", "Enabled"] {
+        assert parse_bool("V", w)?
+    }
+    for w in ["false", "0", "no", "n", "off", "disabled", "OFF", "No", "\tfalse\n", "DISABLED"] {
+        assert !parse_bool("V", w)?
+    }
+}
+
+test "extra::env::parse_bool::it_reads_an_empty_value_as_false" {
+    assert !parse_bool("V", "")?
+    assert !parse_bool("V", "   ")?
+}
+
+test "extra::env::parse_bool::it_rejects_other_words" {
+    for w in ["2", "nah", "truee", "o", "offf", "+1"] {
+        let r = try parse_bool("GEST_X", w)
+        assert r.is_err()
+    }
+    let r = try parse_bool("GEST_X", " maybe ")
+    let msg = match r {
+        .Err(e) => e.message(),
+        .Ok(_) => "",
+    }
+    assert msg == "Cannot parse environment variable GEST_X (value = \"maybe\") as bool"
+}
+
+test "extra::env::envar::it_reads_bools_and_paths_from_the_env_service" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GEST_STORAGE__SYNC", ""), ("GEST_CONFIG", "")])?) } {
+        assert !GEST_STORAGE__SYNC.bool()?
+        assert GEST_CONFIG.path()? == ""
+        let r = try GEST_LOG__LEVEL.level()
+        let unset = match r {
+            .Err(e) => e.message(),
+            .Ok(_) => "",
+        }
+        assert unset == "Environment variable GEST_LOG__LEVEL is not set"
+    }
+}

@@ -1,0 +1,9 @@
+cmd: gest iteration add <id33> --batch
+cwd: <ROOT>/proj
+stdin: \{\"task\":\"<id5>\"\,\"phase\":3\}
+exit: 0
+--- stdout ---
+  ✓  batch added tasks to iteration
+
+  count  1
+--- stderr ---

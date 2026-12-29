@@ -1,0 +1,219 @@
+namespace gest.store.sync.entities.task
+
+// Port of the tests in src/store/sync/entities/task.rs.
+
+priv fn insert_task(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'open', ?4, ?4)",
+        [.Text(id.to_string()), .Text(project_id.to_string()), .Text(title.clone()), .Text("2026-04-08T00:00:00Z")],
+    )?
+    id
+}
+
+priv fn attach_tag(conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id, label: str) needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let tag_id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(conn, "INSERT INTO tags (id, label) VALUES (?1, ?2)", [.Text(tag_id.to_string()), .Text(label.clone())])?
+    gest.store.sync.entities.execute(conn, "INSERT INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('task', ?1, ?2)", [.Text(task_id.to_string()), .Text(tag_id.to_string())])?
+}
+
+test "gest::store::sync::entities::task::tests::read_all::it_hard_deletes_for_a_tombstoned_task_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "to delete")?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.task_path(gest_dir, task_id)
+        let content = gest.store.sync.entities.testing.read(path)?
+        gest.store.sync.entities.testing.write(path, "deleted_at: 2026-04-08T12:00:00Z\n${content}")?
+        read_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM tasks WHERE id = ?1", [.Text(task_id.to_string())])?.is_empty()
+    }
+}
+
+test "gest::store::sync::entities::task::tests::read_all::it_roundtrips_task_and_tags_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "roundtrip")?
+        attach_tag(conn, task_id, "x")?
+        write_all(conn, pid, gest_dir)?
+        // Wipe SQLite state for tasks/tags.
+        gest.store.sync.entities.execute(conn, "DELETE FROM entity_tags", [])?
+        gest.store.sync.entities.execute(conn, "DELETE FROM tasks", [])?
+        gest.store.sync.entities.execute(conn, "DELETE FROM tags", [])?
+        // Tags must exist before tasks (orchestrator handles this in production).
+        let tag_id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.execute(conn, "INSERT INTO tags (id, label) VALUES (?1, ?2)", [.Text(tag_id.to_string()), .Text("x")])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT title FROM tasks WHERE id = ?1", [.Text(task_id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "roundtrip"
+        let tags = gest.store.sync.entities.testing.rows(conn, "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = ?1", [.Text(task_id.to_string())])?
+        assert gest.store.text_at(tags[0], 0)? == "x"
+    }
+}
+
+test "gest::store::sync::entities::task::tests::write_all::it_writes_a_task_yaml_file_with_embedded_tags" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "demo task")?
+        attach_tag(conn, task_id, "bug")?
+        attach_tag(conn, task_id, "p0")?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.task_path(gest_dir, task_id)
+        assert gest.store.sync.entities.testing.exists(path)
+        let raw = gest.store.sync.entities.testing.read(path)?
+        assert raw.contains("title: demo task")
+        assert raw.contains("tags:")
+        assert raw.contains("- bug")
+        assert raw.contains("- p0")
+    }
+}
+
+test "gest::store::sync::entities::task::tests::write_all::it_writes_each_task_note_to_its_own_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "with notes")?
+        let note_id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.execute(
+            conn,
+            "INSERT INTO notes (id, entity_id, entity_type, body, created_at, updated_at) VALUES (?1, ?2, 'task', ?3, ?4, ?4)",
+            [.Text(note_id.to_string()), .Text(task_id.to_string()), .Text("first note"), .Text("2026-04-08T00:00:00Z")],
+        )?
+        write_all(conn, pid, gest_dir)?
+        let note_path = gest.store.sync.paths.task_note_path(gest_dir, note_id)
+        assert gest.store.sync.entities.testing.exists(note_path)
+        let raw = gest.store.sync.entities.testing.read(note_path)?
+        assert raw.contains("body: first note")
+        assert raw.contains("entity_id: ${task_id.to_string()}")
+    }
+}
+
+test "extra::sync::task::export bytes for every optional field" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Fix: the bug")?
+        attach_tag(conn, task_id, "zeta")?
+        attach_tag(conn, task_id, "alpha")?
+        let author = gest.store.sync.entities.zero_id()
+        gest.store.sync.entities.execute(conn, "INSERT INTO authors (id, name, author_type, created_at) VALUES (?1, 'a', 'human', '2026-04-08T00:00:00Z')", [.Text(author.to_string())])?
+        gest.store.sync.entities.execute(
+            conn,
+            "UPDATE tasks SET description = ?2, metadata = ?3, priority = 1, assigned_to = ?4, resolved_at = '2026-04-09T01:02:03.250+00:00', status = 'done' WHERE id = ?1",
+            [.Text(task_id.to_string()), .Text("line one\nline two\n"), .Text("{\"owner\":\"alice\",\"review\":{\"done\":true},\"size\":3,\"z\":null}"), .Text(author.to_string())],
+        )?
+        write_all(conn, pid, gest_dir)?
+        let want = "id: ${task_id.to_string()}\ntitle: 'Fix: the bug'\nstatus: done\npriority: 1\nassigned_to: ${author.to_string()}\ndescription: |\n  line one\n  line two\ntags:\n- alpha\n- zeta\nmetadata:\n  owner: alice\n  review:\n    done: true\n  size: 3\n  z: null\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\nresolved_at: 2026-04-09T01:02:03.250Z\n"
+        assert gest.store.sync.entities.testing.read(gest.store.sync.paths.task_path(gest_dir, task_id))? == want
+    }
+}
+
+test "extra::sync::task::export drops an out-of-range priority and invalid metadata" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "t")?
+        gest.store.sync.entities.execute(conn, "UPDATE tasks SET priority = 256, metadata = 'not json' WHERE id = ?1", [.Text(task_id.to_string())])?
+        write_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.read(gest.store.sync.paths.task_path(gest_dir, task_id))? == "id: ${task_id.to_string()}\ntitle: t\nstatus: open\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n"
+        gest.store.sync.entities.execute(conn, "UPDATE tasks SET priority = -1, metadata = '{}' WHERE id = ?1", [.Text(task_id.to_string())])?
+        write_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.read(gest.store.sync.paths.task_path(gest_dir, task_id))? == "id: ${task_id.to_string()}\ntitle: t\nstatus: open\nmetadata: {}\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n"
+    }
+}
+
+test "extra::sync::task::import fills defaults and writes metadata json" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+        std.sys.Fs.make_dir_all("${gest_dir}/task/notes")?
+        gest.store.sync.entities.testing.write("${gest_dir}/task/${id}.yaml", "id: ${id}\ntitle: '007'\nstatus: open\npriority: ~\ntags: [new-tag]\nmetadata:\n  b: [1, 'x', 2.5]\n  a: ~\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08 01:00:00 UTC\n")?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT title, description, metadata, priority, updated_at FROM tasks WHERE id = ?1", [.Text(id.clone())])?
+        assert gest.store.text_at(rows[0], 0)? == "007"
+        assert gest.store.text_at(rows[0], 1)? == ""
+        assert gest.store.text_at(rows[0], 2)? == "{\"a\":null,\"b\":[1,\"x\",2.5]}"
+        assert rows[0][3] == .Null
+        assert gest.store.text_at(rows[0], 4)? == "2026-04-08T01:00:00+00:00"
+        // The missing tag definition was created.
+        let tags = gest.store.sync.entities.testing.rows(conn, "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = ?1", [.Text(id.clone())])?
+        assert gest.store.text_at(tags[0], 0)? == "new-tag"
+        // Without metadata the column receives the JSON text `null`.
+        gest.store.sync.entities.testing.write("${gest_dir}/task/${id}.yaml", "id: ${id}\ntitle: t\nstatus: open\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n")?
+        read_all(conn, pid, gest_dir)?
+        let rows2 = gest.store.sync.entities.testing.rows(conn, "SELECT metadata FROM tasks WHERE id = ?1", [.Text(id.clone())])?
+        assert gest.store.text_at(rows2[0], 0)? == "null"
+        // A priority beyond u8 fails the import with serde's error.
+        gest.store.sync.entities.testing.write("${gest_dir}/task/${id}.yaml", "id: ${id}\ntitle: t\nstatus: open\npriority: 300\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n")?
+        let r: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r) == .Some(gest.store.Error.Yaml { msg: "priority: invalid value: integer `300`, expected u8 at line 4 column 11" })
+    }
+}
+
+test "extra::sync::task::export prunes orphans but keeps tombstones and notes dir" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let keep = insert_task(conn, pid, "keep")?
+        std.sys.Fs.make_dir_all("${gest_dir}/task/notes")?
+        std.sys.Fs.make_dir_all("${gest_dir}/task/sub")?
+        let orphan = "${gest_dir}/task/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml"
+        let tomb = "${gest_dir}/task/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.yaml"
+        let nested = "${gest_dir}/task/sub/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yaml"
+        let note_orphan = "${gest_dir}/task/notes/wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww.yaml"
+        gest.store.sync.entities.testing.write(orphan, "id: z\n")?
+        gest.store.sync.entities.testing.write(tomb, "deleted_at: 2026-01-01T00:00:00Z\n")?
+        gest.store.sync.entities.testing.write(nested, "id: x\n")?
+        gest.store.sync.entities.testing.write(note_orphan, "id: w\n")?
+        write_all(conn, pid, gest_dir)?
+        assert !gest.store.sync.entities.testing.exists(orphan)
+        assert gest.store.sync.entities.testing.exists(tomb)
+        // Only direct children of task/ are pruned.
+        assert gest.store.sync.entities.testing.exists(nested)
+        assert !gest.store.sync.entities.testing.exists(note_orphan)
+        assert gest.store.sync.entities.testing.exists(gest.store.sync.paths.task_path(gest_dir, keep))
+    }
+}
+
+// A malformed `id` makes Rust's `Id::from` panic (exit 101). The port passes the panic up as
+// `gest.store.Error.Panic`, which the sync import does not log as a warning: it reaches main.
+test "extra::sync::task::a_malformed_id_is_a_panic_not_a_yaml_error" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-sync-panic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/task.yaml"
+        let body = "title: t\nstatus: open\ndescription: ''\nmetadata: {}\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n"
+        std.sys.Fs.write(path, std.bytes.of_str("id: badid\n${body}"))?
+        let r: Result<Option<TaskFile>, gest.store.Error> = try read_file(path)
+        assert r.err() == .Some(gest.store.Error.Panic { location: "src/store/model/primitives/id.rs:214:34", payload: "invalid Id: Id must be exactly 32 characters, got 5" })
+        // A missing field after the bad id does not hide the panic: serde reads `id` first.
+        std.sys.Fs.write(path, std.bytes.of_str("id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkA\n"))?
+        let r2: Result<Option<TaskFile>, gest.store.Error> = try read_file(path)
+        assert r2.err() == .Some(gest.store.Error.Panic { location: "src/store/model/primitives/id.rs:214:34", payload: "invalid Id: Id must contain only characters k-z, found 'A'" })
+        // A serde error before the id stays a YAML error.
+        std.sys.Fs.write(path, std.bytes.of_str("title: [\nid: badid\n"))?
+        let r3: Result<Option<TaskFile>, gest.store.Error> = try read_file(path)
+        assert r3.err() is .Some(.Yaml { .. })
+    }
+}

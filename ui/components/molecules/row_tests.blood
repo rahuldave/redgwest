@@ -1,0 +1,117 @@
+namespace gest.ui.components.molecules.row
+
+// Port of the tests in src/ui/components/molecules/row.rs.
+
+test "gest::ui::components::molecules::row::tests::display_width_fn::it_counts_ascii_width" {
+    assert display_width("hello") == 5
+}
+
+test "gest::ui::components::molecules::row::tests::display_width_fn::it_returns_zero_for_empty" {
+    assert display_width("") == 0
+}
+
+test "gest::ui::components::molecules::row::tests::display_width_fn::it_strips_ansi_from_width" {
+    assert display_width("\x1b[31mred\x1b[0m") == 3
+}
+
+test "gest::ui::components::molecules::row::tests::row::it_distributes_flex_proportionally" {
+    provide { gest.ui.Terminal.None } {
+        let row = Component.new()
+            .max_width(40)
+            .spacing(2)
+            .col(gest.ui.components.atoms.column.Component.natural("ab"))
+            .col(gest.ui.components.atoms.column.Component.flex(1, "x"))
+            .col(gest.ui.components.atoms.column.Component.flex(2, "y"))
+        let resolved = row.resolve_widths()
+        assert resolved[0].0 == 2 // natural: content width
+        let flex1 = resolved[1].0
+        let flex2 = resolved[2].0
+        // flex(2) should get ~2x flex(1)
+        assert flex2 >= flex1
+    }
+}
+
+test "gest::ui::components::molecules::row::tests::row::it_pads_fixed_columns" {
+    provide { gest.ui.Terminal.None } {
+        let row = Component.new()
+            .max_width(80)
+            .col(gest.ui.components.atoms.column.Component.fixed(10, "hi"))
+            .col(gest.ui.components.atoms.column.Component.natural("world"))
+        let output = row.to_string()
+        // "hi" should be padded to 10 chars
+        assert output.starts_with("hi        ")
+    }
+}
+
+test "gest::ui::components::molecules::row::tests::row::it_renders_empty" {
+    provide { gest.ui.Terminal.None } {
+        let row = Component.new().max_width(80)
+        assert row.to_string() == ""
+    }
+}
+
+test "gest::ui::components::molecules::row::tests::row::it_renders_natural_columns" {
+    provide { gest.ui.Terminal.None } {
+        let row = Component.new()
+            .max_width(80)
+            .col(gest.ui.components.atoms.column.Component.natural("a"))
+            .col(gest.ui.components.atoms.column.Component.natural("b"))
+            .col(gest.ui.components.atoms.column.Component.natural("c"))
+        assert row.to_string() == "a  b  c"
+    }
+}
+
+// Not in the Rust suite: exact flex arithmetic (integer division of what is left after the
+// spacing, fixed and natural cells), saturation when fixed cells overflow, the terminal width
+// fallback of 80, and padding of the last cell.
+test "extra::row::flex_arithmetic_and_terminal_fallback" {
+    provide { gest.ui.Terminal.None } {
+        let row = Component.new()
+            .max_width(40)
+            .col(gest.ui.components.atoms.column.Component.natural("ab"))
+            .col(gest.ui.components.atoms.column.Component.flex(1, "x"))
+            .col(gest.ui.components.atoms.column.Component.flex(2, "y"))
+        let resolved = row.resolve_widths()
+        // 40 - 2*2 spacing - 2 natural = 34; 34*1/3 = 11, 34*2/3 = 22.
+        assert resolved[1].0 == 11
+        assert resolved[2].0 == 22
+        assert row.to_string() == "ab  x            y                     "
+        let over = Component.new()
+            .max_width(5)
+            .col(gest.ui.components.atoms.column.Component.fixed(10, "a"))
+            .col(gest.ui.components.atoms.column.Component.flex(1, "b"))
+        assert over.resolve_widths()[1].0 == 0
+        assert over.to_string() == "a           b"
+        // No max width: the terminal width (80 with no terminal) is the budget.
+        let wide = Component.new().col(gest.ui.components.atoms.column.Component.flex(1, "z"))
+        assert wide.resolve_widths()[0].0 == 80
+        assert terminal_width() == 80
+        let spaced = Component.new()
+            .spacing(0)
+            .col(gest.ui.components.atoms.column.Component.natural("a"))
+            .col(gest.ui.components.atoms.column.Component.fixed(3, "b"))
+        assert spaced.to_string() == "ab  "
+    }
+    provide { gest.ui.Terminal.Fixed(100, 30) } {
+        assert terminal_width() == 100
+        let wide = Component.new().col(gest.ui.components.atoms.column.Component.flex(1, "z"))
+        assert wide.resolve_widths()[0].0 == 100
+    }
+}
+
+test "extra::row::strip_ansi_cases" {
+    assert strip_ansi("\x1b[1;38;2;1;2;3mab\x1b[0m") == "ab"
+    assert strip_ansi("\x1b]8;;https://x\x07link\x1b]8;;\x07") == "link"
+    assert strip_ansi("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\") == "link"
+    // An OSC ended by a bare ESC: the ESC is taken, the next character stays.
+    assert strip_ansi("\x1b]8;;u\x1bXrest") == "Xrest"
+    // A lone ESC is dropped and the next character kept.
+    assert strip_ansi("a\x1bZb") == "aZb"
+    assert strip_ansi("a\x1b") == "a"
+    // An unterminated CSI swallows the rest.
+    assert strip_ansi("a\x1b[12;") == "a"
+    assert strip_ansi("\u{4E2D}\x1b[2m\u{6587}\x1b[0m") == "\u{4E2D}\u{6587}"
+    assert display_width("\u{4E2D}\x1b[2m\u{6587}\x1b[0m") == 4
+    // Display width of controls left after stripping: unicode-width counts each as 1.
+    assert display_width("a\x07b") == 3
+}

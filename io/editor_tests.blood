@@ -1,0 +1,305 @@
+namespace gest.io.editor
+
+// Port of the tests in src/io/editor.rs. `temp_env::with_vars` becomes a fixed sandbox
+// environment (gest.testing.env, with TMPDIR inside the temp dir) plus an Env.Overlay patch.
+
+test "gest::io::editor::tests::edit_text_with_suffix::it_creates_temp_file_with_suffix" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "true")?.unset("VISUAL")), gest.logging.Logger.Off } {
+                let content = edit_text_with_suffix("markdown content", ".md")?
+                assert content == "markdown content"
+            }
+        }
+    }
+}
+
+test "gest::io::editor::tests::edit_text_with_suffix::it_returns_empty_for_empty_initial" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "true")?.unset("VISUAL")), gest.logging.Logger.Off } {
+                let content = edit_text_with_suffix("", ".rs")?
+                assert content == ""
+            }
+        }
+    }
+}
+
+test "gest::io::editor::tests::open_editor::it_errors_on_nonzero_exit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/note.txt"
+        std.sys.Fs.write(path, [])?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "false")?.unset("VISUAL")), gest.logging.Logger.Off } {
+                let result = try open_editor(path)
+                assert result.is_err()
+                let failed = match result {
+                    .Err(.EditorFailed { .. }) => true,
+                    _ => false,
+                }
+                assert failed
+            }
+        }
+    }
+}
+
+test "gest::io::editor::tests::open_editor::it_succeeds_with_true_editor" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/note.txt"
+        std.sys.Fs.write(path, [])?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "true")?.unset("VISUAL")), gest.logging.Logger.Off } {
+                let result = try open_editor(path)
+                assert result.is_ok()
+            }
+        }
+    }
+}
+
+test "gest::io::editor::tests::resolve_editor::it_falls_back_to_vi" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("EDITOR").unset("VISUAL")) } {
+            assert resolve_editor() == "vi"
+        }
+    }
+}
+
+test "gest::io::editor::tests::resolve_editor::it_falls_back_to_visual" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("EDITOR").set("VISUAL", "code")?) } {
+            assert resolve_editor() == "code"
+        }
+    }
+}
+
+test "gest::io::editor::tests::resolve_editor::it_prefers_editor_over_visual" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "nano")?.set("VISUAL", "code")?) } {
+            assert resolve_editor() == "nano"
+        }
+    }
+}
+
+// Not in the Rust suite: the shell_words::split rules the editor command goes through.
+test "extra::editor::split_words::it_follows_shell_words_split" {
+    assert split_words("code --wait")? == ["code", "--wait"]
+    assert split_words("'a b' \"c\\\"d\" e\\ f # comment")? == ["a b", "c\"d", "e f"]
+    assert split_words("  ")? == []
+    let r = try split_words("'open")
+    assert r.is_err()
+}
+
+// Not in the Rust suite: `Command::status` gives the editor the terminal. A fake editor copies its
+// stdin into the file; fd 0 of the test process points at a file for the duration of the call.
+test "extra::editor::open_editor::it_inherits_stdin" {
+    provide { std.sys.Host, gest.config.dirs.Sys } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let script = "${t.path()}/fake-editor"
+        std.sys.Fs.write(script, std.bytes.of_str("#!/bin/sh\ncat > \"$$1\"\n"))?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", script.clone()]
+        assert std.sys.Process.run_status(chmod)?.status == std.sys.Exit.Code { code: 0 }
+        let input = "${t.path()}/terminal-input"
+        std.sys.Fs.write(input, std.bytes.of_str("typed at the terminal\n"))?
+        let path = "${t.path()}/note.txt"
+        std.sys.Fs.write(path, [])?
+        let saved = gest.config.dirs.Sys.stdin_from(std.bytes.of_str(input))
+        assert saved >= 0
+        let result = provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", script)?.unset("VISUAL")), gest.logging.Logger.Off } {
+                try open_editor(path)
+            }
+        }
+        assert gest.config.dirs.Sys.stdin_restore(saved) == 0
+        assert result.is_ok()
+        assert std.sys.Fs.read_text(path)? == "typed at the terminal\n"
+        assert spawn_options() == std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    }
+}
+
+test "extra::editor::resolve_editor::an_empty_editor_gives_vi_not_visual" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("EDITOR", ""), ("VISUAL", "code")])?) } {
+        assert resolve_editor() == "vi"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VISUAL", "")])?) } {
+        assert resolve_editor() == "vi"
+    }
+}
+
+test "extra::editor::open_editor::it_reports_an_empty_command_and_a_bad_quote" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "  # only a comment")?), gest.logging.Logger.Off } {
+                let r = try open_editor("${t.path()}/x")
+                assert r.err() == .Some(Error.EditorNotFound)
+            }
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "'vim")?), gest.logging.Logger.Off } {
+                let r = try open_editor("${t.path()}/x")
+                assert r.err() == .Some(Error.Io { msg: "bad editor command: missing closing quote" })
+            }
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("EDITOR", "sh -c 'exit 3' sh")?), gest.logging.Logger.Off } {
+                let r = try open_editor("${t.path()}/x")
+                assert r.err() == .Some(Error.EditorFailed { editor: "sh -c 'exit 3' sh", status: "3" })
+            }
+        }
+    }
+}
+
+// Round 2: the editor child gets the environment's raw bytes, as Rust's `Command` passes the
+// process environment on; the port used to send U+FFFD in place of bytes that are not UTF-8.
+test "extra::editor::open_editor::it_passes_raw_environment_bytes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let ed = "${t.path()}/ed.sh"
+        std.sys.Fs.write(ed, std.bytes.of_str("#!/bin/sh\nprintf %s \"$$ZZ\" > \"$$1\"\n"))?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["755", ed.clone()]
+        let _ = std.sys.Process.run(ch)?
+        let path = "${t.path()}/note.txt"
+        std.sys.Fs.write(path, [])?
+        let raw = std.bytes.Bytes.new()
+        raw.push_byte(0xFF)
+        raw.push_str("é")
+        raw.push_byte(0xFE)
+        let env = gest.testing.env(t.path())?.set("EDITOR", ed)?.set_bytes(std.bytes.of_str("ZZ").view_of(), raw.view_of())?
+        provide { std.sys.Env.Fixed(move env), gest.logging.Logger.Off } {
+            open_editor(path)?
+        }
+        let got = std.sys.Fs.read(path)?
+        assert got == std.bytes.Bytes.into_vec(raw)
+    }
+}
+
+// The temp file lives in `std::env::temp_dir()`; an empty TMPDIR means the current directory.
+test "extra::editor::edit_text_with_suffix::it_uses_the_rust_temp_dir" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let ed = "${t.path()}/ed.sh"
+        let log = "${t.path()}/arg.txt"
+        std.sys.Fs.write(ed, std.bytes.of_str("#!/bin/sh\nprintf %s \"$$1\" > '${log}'\n"))?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["755", ed.clone()]
+        let _ = std.sys.Process.run(ch)?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", ed)?), gest.logging.Logger.Off } {
+            let _ = edit_text_with_suffix("x", ".md")?
+        }
+        let arg = std.sys.Fs.read_text(log)?
+        assert arg.starts_with("${t.path()}/tmp/.tmp")
+        assert arg.ends_with(".md")
+        assert arg.len() == "${t.path()}/tmp/.tmpXXXXXX.md".len()
+    }
+}
+
+/// Writes an executable `#!/bin/sh` script with `body` at `path`.
+priv fn xr_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\n${body}"))?
+    let ch = std.sys.command("/bin/chmod")
+    ch.args = ["755", path.clone()]
+    let _ = std.sys.Process.run(ch)?
+}
+
+// gest ignores SIGPIPE (main.blood), and Rust's `Command` gives the child the default action back,
+// so a pipeline inside the editor ends with SIGPIPE (status 141) instead of an EPIPE write error.
+test "extra::editor::open_editor::it_restores_sigpipe_in_the_editor_as_rust_does" {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let ed = "${t.path()}/ed.sh"
+        xr_script(ed, "( yes 2>/dev/null; echo $$? > \"$$1\" ) | head -c 1 > /dev/null\n")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", ed)?), gest.logging.Logger.Off } {
+            let got = edit_text_with_suffix("x", ".md")?
+            assert got == "141\n"
+        }
+    }
+}
+
+// `tempfile` makes the file with O_EXCL and mode 0600; `fs::write` then truncates it in place, so
+// the editor sees a 0600 file holding the initial text, and an empty initial text writes nothing.
+test "extra::editor::edit_text_with_suffix::the_temp_file_is_made_as_tempfile_makes_it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let ed = "${t.path()}/ed.sh"
+        let log = "${t.path()}/log.txt"
+        xr_script(ed, "stat -f '%Lp %z' \"$$1\" >> '${log}'\nls -a \"$$(dirname \"$$1\")\" | grep -c tmp >> '${log}'\n")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", ed)?), gest.logging.Logger.Off } {
+            assert edit_text_with_suffix("abc", ".md")? == "abc"
+            assert edit_text_with_suffix("", ".md")? == ""
+        }
+        assert std.sys.Fs.read_text(log)? == "600 3\n1\n600 0\n1\n"
+        // Both temp files are gone.
+        assert std.sys.Fs.list("${t.path()}/tmp")?.len() == 0
+    }
+}
+
+// A temp dir that does not exist fails as the `tempfile` crate fails: the io error, then
+// ` at path "<the file>"`.
+test "extra::editor::edit_text_with_suffix::a_missing_temp_dir_gives_the_tempfile_error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let gone = "${t.path()}/gone"
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", "true")?.set("TMPDIR", gone)?), gest.logging.Logger.Off } {
+            let r: Result<str, Error> = try edit_text_with_suffix("x", ".md")
+            let .Err(.Io { msg }) = r else {
+                assert false
+                return
+            }
+            let head = "No such file or directory (os error 2) at path \"${gone}/.tmp"
+            assert msg.starts_with(head)
+            assert msg.ends_with(".md\"")
+            assert msg.len() == head.len() + "XXXXXX.md\"".len()
+        }
+    }
+}
+
+// Review mutant M26 (O_EXCL dropped). `tempfile` opens its file with O_CREAT | O_EXCL, so a
+// path that exists already, as a file or as a symlink, is refused and left as it was; the
+// editor never gets a file that someone else made or points elsewhere.
+test "extra::editor::create_temp_file::an_existing_path_or_symlink_is_refused" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-editor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let taken = "${t.path()}/.tmptaken.md"
+        std.sys.write_text(taken, "keep me")?
+        let r: Result<(), Error> = try create_temp_file(taken)
+        assert r.err() == .Some(Error.Io { msg: "File exists (os error 17) at path \"${taken}\"" })
+        assert std.sys.Fs.read_text(taken)? == "keep me"
+        // A symlink to a file that does not exist yet: O_EXCL does not follow it.
+        let target = "${t.path()}/target"
+        let link = "${t.path()}/.tmplink.md"
+        let cmd = std.sys.command("/bin/ln")
+        cmd.args = ["-s", target.clone(), link.clone()]
+        assert std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+        let s: Result<(), Error> = try create_temp_file(link)
+        assert s.err() == .Some(Error.Io { msg: "File exists (os error 17) at path \"${link}\"" })
+        assert !std.sys.Fs.exists(target)?
+        // A fresh path is made, empty.
+        let fresh = "${t.path()}/.tmpfresh.md"
+        create_temp_file(fresh)?
+        assert std.sys.Fs.read_text(fresh)? == ""
+    }
+}

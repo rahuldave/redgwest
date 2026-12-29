@@ -1,0 +1,1346 @@
+sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/tasks
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+HTTP/1.1 200 OK
+content-type: text/html; charset=utf-8
+content-security-policy: default-src 'self'; script-src 'self' 'nonce-<NONCE:22>' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+permissions-policy: accelerometer=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), interest-cohort=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()
+referrer-policy: no-referrer
+x-content-type-options: nosniff
+x-frame-options: DENY
+set-cookie: gest_csrf=<CSRF:43.11.43>; Path=/; Max-Age=86400; SameSite=Strict; HttpOnly
+content-length: 31695
+date: <HTTPDATE>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="<CSRF:43>">
+  <title>tasks -- gest</title>
+  <style nonce="<NONCE:22>">
+    /* -- reset ---------------------------------------------------------- */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* -- palette -------------------------------------------------------- */
+    :root {
+      /* core neutrals */
+      --obsidian:    #0D0E12;
+      --dusk:        #141519;
+      --border:      #30323A;
+      --border-text: #797E90;
+      --dim:         #777E92;
+      --pewter:      #7C8294;
+      --silver:      #C4C8D4;
+
+      /* brand */
+      --azure:       #4EA8E0;
+      --azure-dark:  #3278B0;
+      --azure-light: #7CC4F0;
+
+      /* accents */
+      --amber:       #CC9820;
+      --jade:        #36BE78;
+      --ember:       #D05830;
+      --rose:        #C44878;
+      --error:       #D03838;
+
+      /* font stack */
+      --font-mono: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'SF Mono', 'Menlo', 'Courier New', monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+
+    /* -- root font size ------------------------------------------------- */
+    html { font-size: 100%; }
+
+    /* -- base ----------------------------------------------------------- */
+    body {
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      line-height: 1.7;
+      background: var(--dusk);
+      color: var(--silver);
+      min-height: 100vh;
+    }
+
+    a { color: var(--azure); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* -- layout --------------------------------------------------------- */
+    .shell {
+      max-width: 1024px;
+      margin: 0 auto;
+      padding: 24px 20px;
+    }
+
+    /* -- nav ------------------------------------------------------------ */
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+      padding-bottom: 0;
+    }
+
+    .nav-brand {
+      font-size: 1.0625rem;
+      font-weight: 700;
+      color: var(--azure);
+      letter-spacing: .04em;
+      margin-right: 16px;
+      padding: 8px 0;
+    }
+
+    .nav a {
+      padding: 8px 14px;
+      font-size: 0.875rem;
+      color: var(--pewter);
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+      letter-spacing: .02em;
+    }
+
+    .nav a:hover { color: var(--silver); text-decoration: none; }
+    .nav a.active { color: var(--silver); border-bottom-color: var(--azure); font-weight: 500; }
+
+    /* -- terminal card -------------------------------------------------- */
+    .term {
+      background: var(--obsidian);
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #1C1E26;
+      margin-bottom: 16px;
+    }
+
+    .term-bar {
+      background: var(--dusk);
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      border-bottom: 1px solid #1C1E26;
+    }
+
+    .term-title {
+      font-size: 0.8125rem;
+      color: var(--border-text);
+      font-family: var(--font-mono);
+      margin: 0 auto;
+      letter-spacing: .05em;
+    }
+
+    .term-body {
+      padding: 16px 20px 22px;
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      line-height: 1.85;
+      color: var(--silver);
+      overflow-x: auto;
+    }
+
+    /* -- color utilities ------------------------------------------------ */
+    .c-azure      { color: var(--azure); }
+    .c-azure-lt   { color: var(--azure-light); }
+    .c-azure-dk   { color: var(--azure-dark); }
+    .c-amber      { color: var(--amber); }
+    .c-jade       { color: var(--jade); }
+    .c-ember      { color: var(--ember); }
+    .c-rose       { color: var(--rose); }
+    .c-error      { color: var(--error); }
+    .c-silver     { color: var(--silver); }
+    .c-pewter     { color: var(--pewter); }
+    .c-dim        { color: var(--dim); }
+    .c-border     { color: var(--border-text); }
+    .bold         { font-weight: 700; }
+    .italic       { font-style: italic; }
+
+    /* -- status badges -------------------------------------------------- */
+    .status-open        { color: var(--silver); }
+    .status-in-progress { color: var(--amber); }
+    .status-done        { color: var(--jade); }
+    .status-cancelled   { color: var(--dim); }
+    .status-blocked     { color: var(--error); font-weight: 700; }
+    .status-blocking    { color: var(--amber); font-weight: 700; }
+
+    /* -- tables --------------------------------------------------------- */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 1rem;
+    }
+
+    th {
+      text-align: left;
+      color: var(--pewter);
+      font-weight: 500;
+      font-size: 0.875rem;
+      padding: 6px 12px 6px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    td {
+      padding: 6px 12px 6px 0;
+      vertical-align: middle;
+      border-bottom: 1px solid #1C1E26;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .list-table { table-layout: fixed; }
+    .list-table td { overflow-wrap: break-word; word-break: break-word; }
+
+    /* -- separator ------------------------------------------------------ */
+    .rule {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 16px 0;
+    }
+
+    /* -- section heading ------------------------------------------------ */
+    .section-heading {
+      font-size: 1.0625rem;
+      font-weight: 700;
+      color: var(--azure);
+      margin-top: 0;
+      margin-bottom: 12px;
+      line-height: 1.7;
+    }
+
+    /* -- summary line --------------------------------------------------- */
+    .summary {
+      font-size: 0.875rem;
+      color: var(--pewter);
+      margin-bottom: 16px;
+    }
+
+    /* -- id display ----------------------------------------------------- */
+    .id-prefix { color: var(--azure); font-weight: 700; }
+    .id-rest   { color: var(--pewter); }
+
+    /* -- tags ----------------------------------------------------------- */
+    .tag { color: var(--azure); font-style: italic; }
+
+    /* -- priority badge ------------------------------------------------- */
+    .priority { color: var(--pewter); }
+
+    /* -- markdown rendered content -------------------------------------- */
+    .md-content h1,
+    .md-content h2,
+    .md-content h3,
+    .md-content h4,
+    .md-content h5,
+    .md-content h6 {
+      color: var(--azure);
+      font-weight: 700;
+      margin: 16px 0 8px;
+    }
+
+    .md-content p { margin: 8px 0; }
+    .md-content a { color: var(--azure); text-decoration: underline; }
+    .md-content code { color: var(--ember); }
+
+    .md-content pre {
+      background: #0A0B0E;
+      border-left: 2px solid var(--azure-dark);
+      padding: 10px 20px;
+      margin: 8px 20px;
+      overflow-x: auto;
+    }
+
+    .md-content pre code { color: var(--silver); }
+
+    .md-content blockquote {
+      background: #0A0B0E;
+      border-left: 2px solid var(--dim);
+      padding: 8px 20px;
+      margin: 8px 20px;
+      color: var(--pewter);
+      font-style: italic;
+    }
+
+    .md-content ul,
+    .md-content ol {
+      margin: 8px 0 8px 24px;
+    }
+
+    .md-content table {
+      margin: 8px 0;
+    }
+
+    .md-content table th {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .md-content table td {
+      border-bottom: 1px solid #1C1E26;
+    }
+
+    .md-content input[type="checkbox"] {
+      margin-right: 6px;
+    }
+
+    /* -- search form ---------------------------------------------------- */
+    .search-input {
+      background: var(--obsidian);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--silver);
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      padding: 8px 12px;
+      width: 100%;
+      max-width: 400px;
+    }
+
+    .search-input:focus-visible {
+      border-color: var(--azure);
+      outline: 2px solid var(--azure);
+      outline-offset: -1px;
+    }
+
+    .search-input::placeholder {
+      color: var(--dim);
+    }
+
+    /* -- kanban board --------------------------------------------------- */
+    .kanban {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+
+    .kanban-col {
+      background: var(--obsidian);
+      border: 1px solid #1C1E26;
+      border-radius: 8px;
+      padding: 12px;
+      min-height: 200px;
+    }
+
+    .kanban-col-header {
+      font-size: 0.8125rem;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #1C1E26;
+    }
+
+    .kanban-card {
+      background: var(--dusk);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-size: 0.875rem;
+    }
+
+    .kanban-card:last-child { margin-bottom: 0; }
+
+    .kanban-card-title {
+      color: var(--silver);
+      margin-bottom: 4px;
+    }
+
+    .kanban-card-meta {
+      font-size: 0.8125rem;
+      color: var(--dim);
+    }
+
+    /* -- dashboard cards ------------------------------------------------ */
+    .dash-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .dash-card {
+      background: var(--obsidian);
+      border: 1px solid #1C1E26;
+      border-radius: 8px;
+      padding: 20px;
+      text-decoration: none;
+      transition: border-color 0.15s;
+    }
+
+    .dash-card:hover {
+      border-color: var(--azure-dark);
+      text-decoration: none;
+    }
+
+    .dash-card-count {
+      font-size: 2rem;
+      font-weight: 700;
+      color: var(--azure);
+      margin-bottom: 4px;
+    }
+
+    .dash-card-label {
+      font-size: 0.875rem;
+      color: var(--pewter);
+      letter-spacing: .04em;
+    }
+
+    /* -- graph pages ---------------------------------------------------- */
+    .graph-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      align-items: baseline;
+      margin-bottom: 16px;
+      color: var(--pewter);
+      font-size: 0.875rem;
+    }
+
+    .graph-nav a.active {
+      color: var(--silver);
+      font-weight: 700;
+    }
+
+    .graph-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 16px;
+    }
+
+    .graph-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      align-items: center;
+      margin: 0 0 16px;
+      color: var(--pewter);
+      font-size: 0.875rem;
+    }
+
+    .graph-legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .graph-swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 2px;
+      display: inline-block;
+      border: 1px solid #6b7280;
+    }
+
+    .graph-swatch.iteration { background: #17324d; border-color: #67b7dc; }
+    .graph-swatch.open { background: #2f2f2f; border-color: #d6d6d6; }
+    .graph-swatch.progress { background: #463814; border-color: #f2c94c; }
+    .graph-swatch.done { background: #20382f; border-color: #7bd88f; }
+    .graph-swatch.cancelled { background: #3d2525; border-color: #eb5757; }
+
+    .graph-line {
+      width: 20px;
+      height: 0;
+      display: inline-block;
+      border-top: 2px solid var(--pewter);
+    }
+
+    .graph-line.dashed {
+      border-top-style: dashed;
+    }
+
+    .graph-frame {
+      background: var(--obsidian);
+      border: 1px solid #1C1E26;
+      border-radius: 8px;
+      overflow: auto;
+      padding: 16px;
+      min-height: 70vh;
+      margin-bottom: 16px;
+    }
+
+    .graph-frame.graph-compact {
+      min-height: 0;
+    }
+
+    .graph-frame .mermaid {
+      min-width: 680px;
+    }
+
+    .graph-stack {
+      border-left: 2px dashed var(--border);
+      margin-left: 10px;
+      padding-left: 24px;
+    }
+
+    .graph-section {
+      position: relative;
+      margin-bottom: 24px;
+    }
+
+    .graph-section::before {
+      content: "";
+      position: absolute;
+      left: -31px;
+      top: 11px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--azure);
+      box-shadow: 0 0 0 4px var(--dusk);
+    }
+
+    .graph-phase {
+      margin: 10px 0 16px;
+    }
+
+    .graph-phase-title {
+      color: var(--pewter);
+      font-size: 0.875rem;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    /* -- empty state ---------------------------------------------------- */
+    .empty {
+      color: var(--dim);
+      font-style: italic;
+      padding: 24px 0;
+    }
+
+    /* -- forms ---------------------------------------------------------- */
+    .form-group {
+      margin-bottom: 16px;
+    }
+
+    .form-group label {
+      display: block;
+      font-size: 0.875rem;
+      color: var(--pewter);
+      margin-bottom: 4px;
+      letter-spacing: .02em;
+    }
+
+    .form-input,
+    .form-textarea,
+    .form-select {
+      background: var(--obsidian);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--silver);
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      padding: 8px 12px;
+      width: 100%;
+    }
+
+    .form-input:focus-visible,
+    .form-textarea:focus-visible,
+    .form-select:focus-visible {
+      border-color: var(--azure);
+      outline: 2px solid var(--azure);
+      outline-offset: -1px;
+    }
+
+    .form-input::placeholder,
+    .form-textarea::placeholder {
+      color: var(--dim);
+    }
+
+    .form-textarea {
+      resize: vertical;
+      min-height: 120px;
+      line-height: 1.7;
+    }
+
+    .form-select {
+      cursor: pointer;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%237C8294' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 12px center;
+      padding-right: 32px;
+    }
+
+    .form-error {
+      color: var(--error);
+      font-size: 0.875rem;
+      margin-top: 4px;
+    }
+
+    .form-input.input-error,
+    .form-textarea.input-error,
+    .form-select.input-error {
+      border-color: var(--error);
+    }
+
+    .form-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 20px;
+    }
+
+    .btn {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      padding: 8px 16px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--obsidian);
+      color: var(--silver);
+      cursor: pointer;
+      text-decoration: none;
+      letter-spacing: .02em;
+    }
+
+    .btn:hover {
+      border-color: var(--azure-dark);
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: var(--azure-dark);
+      border-color: var(--azure-dark);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: var(--azure);
+      border-color: var(--azure);
+    }
+
+    .btn-danger {
+      color: var(--error);
+      border-color: var(--error);
+    }
+
+    .btn-danger:hover {
+      background: var(--error);
+      color: #fff;
+    }
+
+    /* -- relationships modal -------------------------------------------- */
+    .rel-modal {
+      display: none;
+      background: var(--obsidian);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-top: 8px;
+    }
+
+    .rel-modal.open { display: block; }
+
+    .rel-types {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .rel-type-btn {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      padding: 4px 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--pewter);
+      cursor: pointer;
+    }
+
+    .rel-type-btn:hover { border-color: var(--azure-dark); color: var(--silver); }
+    .rel-type-btn.active { border-color: var(--azure); color: var(--azure); background: rgba(78,168,224,0.1); }
+
+    .rel-search { margin-bottom: 12px; }
+
+    .rel-results {
+      max-height: 160px;
+      overflow-y: auto;
+      margin-bottom: 12px;
+    }
+
+    .rel-result-item {
+      padding: 6px 10px;
+      font-size: 0.875rem;
+      cursor: pointer;
+      border-radius: 4px;
+      color: var(--silver);
+    }
+
+    .rel-result-item:hover { background: var(--dusk); }
+    .rel-result-item .c-dim { margin-right: 6px; }
+
+    .rel-pending { margin-top: 8px; }
+
+    .rel-pending-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 0;
+      font-size: 0.875rem;
+    }
+
+    .rel-pending-item .rel-remove {
+      color: var(--error);
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+    }
+
+    .rel-pending-item .rel-remove:hover { text-decoration: underline; }
+
+    /* -- markdown preview ----------------------------------------------- */
+    .md-preview-container {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .md-preview-container label { margin-right: auto; }
+
+    .md-preview-toggle { margin-bottom: 5px; }
+
+    .md-preview-container .form-textarea,
+    .md-preview-container .md-preview {
+      width: 100%;
+    }
+
+    .md-preview {
+      display: none;
+      background: var(--obsidian);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px 16px;
+      min-height: 120px;
+      font-size: 1rem;
+    }
+
+    .md-preview.active { display: block; }
+
+    /* -- note cards ------------------------------------------------------ */
+    .note-card {
+      background: var(--obsidian);
+      border: 1px solid #1C1E26;
+      border-radius: 10px;
+      padding: 16px 20px;
+      margin-bottom: 12px;
+    }
+
+    .event-card {
+      background: transparent;
+      border: 1px solid #1C1E26;
+      border-style: dashed;
+      padding: 12px 20px;
+    }
+
+    .event-card .note-header {
+      margin-bottom: 0;
+    }
+
+    .note-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .note-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .note-meta {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 0.875rem;
+    }
+
+    .note-agent-badge {
+      font-size: 0.75rem;
+      color: var(--amber);
+      border: 1px solid var(--amber);
+      border-radius: 4px;
+      padding: 1px 6px;
+      letter-spacing: .04em;
+    }
+
+    .note-body {
+      padding-left: 42px;
+    }
+
+    /* -- visually hidden (accessible to screen readers) ----------------- */
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* -- skip navigation ------------------------------------------------ */
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: auto;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      z-index: 1000;
+      background: var(--azure);
+      color: #fff;
+      font-size: 1rem;
+      font-weight: 700;
+      padding: 8px 16px;
+      border-radius: 0 0 6px 0;
+      text-decoration: none;
+    }
+
+    .skip-link:focus {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: auto;
+      height: auto;
+      overflow: visible;
+    }
+
+    /* -- focus-visible -------------------------------------------------- */
+    .btn:focus-visible,
+    .nav a:focus-visible,
+    .dash-card:focus-visible,
+    .rel-type-btn:focus-visible,
+    .rel-result-item:focus-visible,
+    .rel-remove:focus-visible,
+    .kanban-card a:focus-visible {
+      outline: 2px solid var(--azure);
+      outline-offset: 2px;
+    }
+  </style>
+  
+</head>
+<body data-live-reload>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="shell">
+    <header>
+      <nav class="nav">
+        <span class="nav-brand">gest</span>
+        <a href="/" >dashboard</a>
+        <a href="/tasks?status=open" class="active">tasks</a>
+        <a href="/artifacts" >artifacts</a>
+        <a href="/iterations?status=active" >iterations</a>
+        <a href="/graphs" >graphs</a>
+        <a href="/search" >search</a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      
+<h1 class="section-heading">Tasks</h1>
+<div class="summary">
+  11 tasks
+  &middot;
+  <a href="/tasks/board">kanban board</a>
+  &middot;
+  <a href="/tasks/new">+ new</a>
+</div>
+
+<div class="summary" style="margin-bottom: 12px;">
+  
+    <strong>All (11)</strong>
+  
+  &middot;
+  
+    <a href="/tasks?status=open" class="status-open">Open (8)</a>
+  
+  &middot;
+  
+    <a href="/tasks?status=in-progress" class="status-in-progress">In Progress (3)</a>
+  
+  &middot;
+  
+    <a href="/tasks?status=done" class="status-done">Done (0)</a>
+  
+  &middot;
+  
+    <a href="/tasks?status=cancelled" class="status-cancelled">Cancelled (0)</a>
+  
+</div>
+
+
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest task list --status all</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:30px"></th>
+          <th style="width:90px">ID</th>
+          <th style="width:60px">Pri</th>
+          <th style="width:auto">Title</th>
+          <th style="width:100px">Info</th>
+          <th style="width:auto">Tags</th>
+          <th style="width:100px">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID38>">
+              <span class="id-prefix"><id38></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Phase two
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-in-progress">&#9680;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID37>">
+              <span class="id-prefix"><id37></span>
+            </a>
+          </td>
+          <td>
+            
+              <span class="priority">[P1]</span>
+            
+          </td>
+          <td>
+            
+              Phase one B
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+              <a href="/search?q=tag:green" class="tag">#green</a> 
+            
+              <a href="/search?q=tag:red" class="tag">#red</a> 
+            
+          </td>
+          <td>
+            
+              <span class="status-in-progress">in-progress</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID36>">
+              <span class="id-prefix"><id36></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Phase one A
+            
+          </td>
+          <td>
+            
+            
+              <span class="status-blocking">blocking</span>
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID11>">
+              <span class="id-prefix"><id11></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Bad
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID12>">
+              <span class="id-prefix"><id12></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Batch two
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+              <a href="/search?q=tag:batch" class="tag">#batch</a> 
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID13>">
+              <span class="id-prefix"><id13></span>
+            </a>
+          </td>
+          <td>
+            
+              <span class="priority">[P2]</span>
+            
+          </td>
+          <td>
+            
+              Batch one
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID7>">
+              <span class="id-prefix"><id7></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Raw shaped
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID6>">
+              <span class="id-prefix"><id6></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              JSON shaped
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-in-progress">&#9680;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID5>">
+              <span class="id-prefix"><id5></span>
+            </a>
+          </td>
+          <td>
+            
+              <span class="priority">[P0]</span>
+            
+          </td>
+          <td>
+            
+              Ship release
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+              <a href="/search?q=tag:release" class="tag">#release</a> 
+            
+              <a href="/search?q=tag:urgent" class="tag">#urgent</a> 
+            
+          </td>
+          <td>
+            
+              <span class="status-in-progress">in-progress</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-open">&#9675;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID4>">
+              <span class="id-prefix"><id4></span>
+            </a>
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              Plain human create
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+          </td>
+          <td>
+            
+              <span class="status-open">open</span>
+            
+          </td>
+        </tr>
+        
+        <tr>
+          <td>
+            
+              <span class="status-in-progress">&#9680;</span>
+            
+          </td>
+          <td>
+            <a href="/tasks/<ID2>">
+              <span class="id-prefix"><id2></span>
+            </a>
+          </td>
+          <td>
+            
+              <span class="priority">[P2]</span>
+            
+          </td>
+          <td>
+            
+              Write the parser v2
+            
+          </td>
+          <td>
+            
+            
+          </td>
+          <td>
+            
+              <a href="/search?q=tag:parser" class="tag">#parser</a> 
+            
+          </td>
+          <td>
+            
+              <span class="status-in-progress">in-progress</span>
+            
+          </td>
+        </tr>
+        
+      </tbody>
+    </table>
+  </div>
+</div>
+
+
+    </main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script src="/static/forms.js"></script>
+  <script src="/static/live.js"></script>
+  <script nonce="<NONCE:22>">
+    // -- Mermaid initialization --
+    (function() {
+      if (typeof mermaid === 'undefined') return;
+      mermaid.initialize({ startOnLoad: false, theme: 'dark', maxTextSize: 200000, maxEdges: 5000 });
+
+      // Convert pulldown-cmark fenced blocks (pre>code.language-mermaid) into
+      // div.mermaid elements that the library can process, then render them.
+      window.__renderMermaid = function(root) {
+        var codes = (root || document).querySelectorAll('.md-content pre code.language-mermaid');
+        var nodes = [];
+        codes.forEach(function(code) {
+          var pre = code.parentElement;
+          var div = document.createElement('div');
+          div.className = 'mermaid';
+          div.textContent = code.textContent;
+          pre.parentElement.replaceChild(div, pre);
+          nodes.push(div);
+        });
+        (root || document).querySelectorAll('.mermaid[data-gest-graph]').forEach(function(node) {
+          if (!node.hasAttribute('data-processed')) nodes.push(node);
+        });
+        if (nodes.length === 0) return;
+        mermaid.run({ nodes: nodes });
+      };
+      window.__renderMermaid();
+    })();
+
+    // -- Navigating selects (e.g. kanban column caps) --
+    // The value of each option is a full URL; changing the select navigates
+    // there. Delegated from document so newly-rendered selects (after an SSE
+    // fragment swap) work without re-binding.
+    document.addEventListener('change', function(e) {
+      var el = e.target;
+      if (el && el.tagName === 'SELECT' && el.hasAttribute('data-nav-select')) {
+        var href = el.value;
+        if (href.charAt(0) === '/' && href.charAt(1) !== '/') {
+          window.location.href = href;
+        }
+      }
+    });
+  </script>
+</body>
+</html>
+<no newline at end>
+--- stderr ---

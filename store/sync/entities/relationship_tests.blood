@@ -1,0 +1,75 @@
+namespace gest.store.sync.entities.relationship
+
+// Port of the tests in src/store/sync/entities/relationship.rs.
+
+priv fn insert_task(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, 't', 'open', ?3, ?3)",
+        [.Text(id.to_string()), .Text(project_id.to_string()), .Text("2026-04-08T00:00:00Z")],
+    )?
+    id
+}
+
+priv fn insert_rel(conn: gest.store.sqlite.Conn, a: gest.store.model.primitives.id.Id, b: gest.store.model.primitives.id.Id) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let rel_id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, 'blocks', ?2, 'task', ?3, 'task')",
+        [.Text(rel_id.to_string()), .Text(a.to_string()), .Text(b.to_string())],
+    )?
+    rel_id
+}
+
+test "gest::store::sync::entities::relationship::tests::read_all::it_roundtrips_a_relationship_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = insert_task(conn, pid)?
+        let b = insert_task(conn, pid)?
+        let rel_id = insert_rel(conn, a, b)?
+        write_all(conn, pid, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM relationships", [])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT rel_type FROM relationships WHERE id = ?1", [.Text(rel_id.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 0)? == "blocks"
+    }
+}
+
+test "gest::store::sync::entities::relationship::tests::write_all::it_writes_one_yaml_file_per_relationship" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = insert_task(conn, pid)?
+        let b = insert_task(conn, pid)?
+        let rel_id = insert_rel(conn, a, b)?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.relationship_path(gest_dir, rel_id)
+        assert gest.store.sync.entities.testing.exists(path)
+        let raw = gest.store.sync.entities.testing.read(path)?
+        assert raw.contains("rel_type: blocks")
+    }
+}
+
+test "extra::sync::relationship::export bytes and the project filter" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = insert_task(conn, pid)?
+        let b = insert_task(conn, pid)?
+        let rel_id = insert_rel(conn, a, b)?
+        // A relationship between ids of no task, artifact or iteration of this project is not exported.
+        let foreign = insert_rel(conn, gest.store.sync.entities.zero_id(), gest.store.sync.entities.zero_id())?
+        write_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.read(gest.store.sync.paths.relationship_path(gest_dir, rel_id))? == "id: ${rel_id.to_string()}\nrel_type: blocks\nsource_type: task\nsource_id: ${a.to_string()}\ntarget_type: task\ntarget_id: ${b.to_string()}\n"
+        assert !gest.store.sync.entities.testing.exists(gest.store.sync.paths.relationship_path(gest_dir, foreign))
+    }
+}

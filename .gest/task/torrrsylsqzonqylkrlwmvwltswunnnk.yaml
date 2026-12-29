@@ -1,0 +1,7 @@
+id: torrrsylsqzonqylkrlwmvwltswunnnk
+title: 'Web: one extra reload ping if a page connects within 0.2 s of server start; local-mode web writes about 25% slower than Rust'
+status: open
+description: Documented deviations from the web round-2 fix report.
+metadata: {}
+created_at: 2026-12-29T00:02:12.590064Z
+updated_at: 2026-12-29T00:02:12.590064Z

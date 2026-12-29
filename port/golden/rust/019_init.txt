@@ -1,0 +1,8 @@
+cmd: gest init
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  initialized project  <id1>
+
+  root  <ROOT>/proj
+--- stderr ---

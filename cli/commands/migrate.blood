@@ -1,0 +1,23 @@
+namespace gest.cmdline.commands.migrate
+
+// Port of src/cli/commands/migrate.rs: `gest migrate --from v0.4 [--path DIR]` imports a v0.4
+// flat-file data directory into the current store.
+
+/// `Command::call`: find the source directory (`--path`, else `discover::find_legacy_dir` from
+/// the current directory) and run the importer for `--from`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("migrate: entry")
+    let args = m.leaf()
+    let source = match args.one("path") {
+        .Some(p) => p,
+        .None => {
+            let cwd = gest.cmdline.commands.init.current_dir()?
+            match (try gest.cmdline.commands.migrate.discover.find_legacy_dir(cwd)) {
+                .Ok(d) => d,
+                .Err(e) => fail gest.cmdline.Error.Io { msg: e.msg },
+            }
+        },
+    }
+    // `--from` accepts only `v0.4`.
+    gest.cmdline.commands.migrate.v0_4.run(context, source)?
+}

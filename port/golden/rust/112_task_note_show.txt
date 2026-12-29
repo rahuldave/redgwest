@@ -1,0 +1,10 @@
+cmd: gest task note show <id21>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id       <id21>
+  body     Second note
+  created  <TS1:T.6+00:00>
+  author   <id23>
+  updated  <TS1:T.6+00:00>
+--- stderr ---

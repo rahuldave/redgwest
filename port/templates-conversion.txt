@@ -1,0 +1,50 @@
+# Conversion of gest's askama templates with tools/askama_to_blood.py (input for the web work package)
+#
+# Source: <gest>/templates, 30 files: 28 HTML templates and 2 scripts
+# (live.js, forms.js). The scripts are embedded with tools/embed_assets.py (web/assets.blood),
+# not converted.
+#
+# Method: each template was converted into its own scratch package with
+#   askama_to_blood.py TEMPLATE conv.<stem> render_<stem> conv.<stem>.Ctx
+# (default HTML type gest.web.templates.Html, a copy of web/templates/html.blood). A child of
+# base.html also got the converted base.html as render_base. Then `blood check` ran in a loop:
+# each field the code reads from Ctx was added as `pub NAME: str = ""`, and each unbound
+# gest.web.* function (csrf_token_placeholder, nonce_placeholder) as a stub returning "". The
+# loop stopped at the first error of any other kind. So "ok" means the generated code compiles
+# when every context value is a string; "fail" gives the first error after that, which in every
+# case comes from a placeholder type (a str where the template needs a Vec, an Option, a bool,
+# a number or a struct with getters). No converted output has a syntax error or a TODO askama
+# marker.
+#
+# A tool bug found here and fixed: `{% else if let Some(x) = e %}` (and `elif let`) became
+# `else if ctx.let Some(ctx.x) = ...`, a syntax error, in the 6 detail templates.
+#
+# Columns: template, result, TODO askama markers, details.
+artifacts/create.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected unsupported_pattern: a bare `Some` is no variant of the matched type; a lowercase name binds, or `_` matches anything (conv.artifacts_create.render_artifacts_create_block_content) at template.blood:30:8 
+artifacts/detail.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.artifacts_detail.render_artifacts_detail_block_content) at template.blood:35:15 (expr 13)
+artifacts/detail_content.html	fail	TODOs=0	after 1 str fields, 0 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.artifacts_detail_content.render_artifacts_detail_content) at template.blood:6:15 (expr 10)
+artifacts/edit.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.id` on `str` (conv.artifacts_edit.render_artifacts_edit_block_content) at template.blood:30:15 (expr 10)
+artifacts/list.html	fail	TODOs=0	after 4 str fields, 1 stubs | [check] rejected type_mismatch: found `str`; a `for` walks an array, a slice, a `Vec` or an `Iter` (conv.artifacts_list.render_artifacts_list_block_content) at template.blood:105:20 (expr 87)
+artifacts/list_content.html	fail	TODOs=0	after 4 str fields, 0 stubs | [check] rejected type_mismatch: found `str`; a `for` walks an array, a slice, a `Vec` or an `Iter` (conv.artifacts_list_content.render_artifacts_list_content) at template.blood:77:20 (expr 84)
+base.html	ok	TODOs=0	0 str fields, 1 stubs
+dashboard.html	ok	TODOs=0	10 str fields, 1 stubs
+dashboard_content.html	ok	TODOs=0	10 str fields, 0 stubs
+error.html	ok	TODOs=0	2 str fields, 1 stubs
+graphs/phases.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected type_mismatch: expected `bool`, found `str` (conv.graphs_phases.render_graphs_phases_block_content) at template.blood:28:8 (expr 5)
+graphs/relationships.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected type_mismatch: expected `bool`, found `str` (conv.graphs_relationships.render_graphs_relationships_block_content) at template.blood:28:8 (expr 5)
+iterations/board.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.id` on `str` (conv.iterations_board.render_iterations_board_block_content) at template.blood:36:15 (expr 13)
+iterations/board_content.html	fail	TODOs=0	after 1 str fields, 0 stubs | [check] rejected dot_call: no method `.id` on `str` (conv.iterations_board_content.render_iterations_board_content) at template.blood:7:15 (expr 10)
+iterations/detail.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.iterations_detail.render_iterations_detail_block_content) at template.blood:35:15 (expr 13)
+iterations/detail_content.html	fail	TODOs=0	after 1 str fields, 0 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.iterations_detail_content.render_iterations_detail_content) at template.blood:6:15 (expr 10)
+iterations/list.html	fail	TODOs=0	after 3 str fields, 1 stubs | [check] rejected invalid_operator: found `str`; `str` has no `+`: interpolate, `"${a}${b}"` or `"${a}y"`, or append to an owned copy, `let s = a.clone(); s.push(b)` (conv.iterations_list.render_iterations_list_block_cont
+iterations/list_content.html	fail	TODOs=0	after 3 str fields, 0 stubs | [check] rejected invalid_operator: found `str`; `str` has no `+`: interpolate, `"${a}${b}"` or `"${a}y"`, or append to an owned copy, `let s = a.clone(); s.push(b)` (conv.iterations_list_content.render_iterations_list_co
+not_found.html	ok	TODOs=0	0 str fields, 1 stubs
+search.html	fail	TODOs=0	after 4 str fields, 1 stubs | [check] rejected type_mismatch: found `str`; a `for` walks an array, a slice, a `Vec` or an `Iter` (conv.search.render_search_block_content) at template.blood:72:22 (expr 125)
+tasks/board.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected type_mismatch: found `str`; a `for` walks an array, a slice, a `Vec` or an `Iter` (conv.tasks_board.render_tasks_board_block_content) at template.blood:45:17 (expr 22)
+tasks/board_content.html	fail	TODOs=0	after 1 str fields, 0 stubs | [check] rejected type_mismatch: found `str`; a `for` walks an array, a slice, a `Vec` or an `Iter` (conv.tasks_board_content.render_tasks_board_content) at template.blood:17:17 (expr 19)
+tasks/create.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected unsupported_pattern: a bare `Some` is no variant of the matched type; a lowercase name binds, or `_` matches anything (conv.tasks_create.render_tasks_create_block_content) at template.blood:30:8 (expr 5)
+tasks/detail.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.tasks_detail.render_tasks_detail_block_content) at template.blood:35:15 (expr 13)
+tasks/detail_content.html	fail	TODOs=0	after 1 str fields, 0 stubs | [check] rejected dot_call: no method `.title` on `str` (conv.tasks_detail_content.render_tasks_detail_content) at template.blood:6:15 (expr 10)
+tasks/edit.html	fail	TODOs=0	after 1 str fields, 1 stubs | [check] rejected dot_call: no method `.id` on `str` (conv.tasks_edit.render_tasks_edit_block_content) at template.blood:30:15 (expr 10)
+tasks/list.html	fail	TODOs=0	after 4 str fields, 1 stubs | [check] rejected invalid_operator: found `str`; `str` has no `+`: interpolate, `"${a}${b}"` or `"${a}y"`, or append to an owned copy, `let s = a.clone(); s.push(b)` (conv.tasks_list.render_tasks_list_block_content) at te
+tasks/list_content.html	fail	TODOs=0	after 4 str fields, 0 stubs | [check] rejected invalid_operator: found `str`; `str` has no `+`: interpolate, `"${a}${b}"` or `"${a}y"`, or append to an owned copy, `let s = a.clone(); s.push(b)` (conv.tasks_list_content.render_tasks_list_content) at 

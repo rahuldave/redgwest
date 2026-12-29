@@ -1,0 +1,32 @@
+namespace gest.web.templates
+
+/// An HTML output buffer with askama's escaping.
+pub struct Html {
+    pub out: str = ""
+}
+
+/// Appends trusted markup unchanged (askama literal text and `|safe`).
+pub fn Html.raw(mut h: Html, s: str) {
+    h.out.push(s)
+}
+
+/// Appends text escaped the way askama 0.16 does: `& < > " '` become numeric references.
+pub fn Html.text(mut h: Html, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let rep = match s.byte(i) {
+            '&' => "&#38;",
+            '<' => "&#60;",
+            '>' => "&#62;",
+            '"' => "&#34;",
+            '\'' => "&#39;",
+            _ => "",
+        }
+        if rep != "" {
+            h.out.push(s[start..i])
+            h.out.push(rep)
+            start = i + 1
+        }
+    }
+    h.out.push(s[start..])
+}

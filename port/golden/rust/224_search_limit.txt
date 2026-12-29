@@ -1,0 +1,11 @@
+cmd: gest search is:task --limit 1
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 1 result for 'is:task'
+
+  ────────────────────────────────── tasks (1) ───────────────────────────────────
+
+  task  <id38>  Phase two  open
+--- stderr ---

@@ -1,0 +1,342 @@
+namespace gest.web.handlers.iteration
+
+// Iteration list, board and detail handlers (src/web/handlers/iteration.rs). See
+// gest.web.handlers.task for the handler shape.
+
+/// Shared data of the board page and its fragment (`IterationBoardData`).
+@derive(Eq, Show)
+pub struct IterationBoardData {
+    pub cancelled_tasks: Vec<gest.store.repo.iteration.IterationTaskRow>
+    pub done_tasks: Vec<gest.store.repo.iteration.IterationTaskRow>
+    pub in_progress_tasks: Vec<gest.store.repo.iteration.IterationTaskRow>
+    pub iteration: gest.store.model.iteration.Model
+    pub open_tasks: Vec<gest.store.repo.iteration.IterationTaskRow>
+}
+
+/// Shared data of the detail page and its fragment (`IterationDetailData`).
+@derive(Eq, Show)
+pub struct IterationDetailData {
+    pub description_html: str
+    pub iteration: gest.store.model.iteration.Model
+    pub phases: Vec<PhaseGroup>
+    pub status_counts: gest.store.repo.iteration.StatusCounts
+    pub tags: Vec<str>
+    pub task_count: i64
+    pub timeline_items: Vec<gest.web.timeline.TimelineItem>
+}
+
+/// Shared data of the list page and its fragment (`IterationListData`).
+@derive(Eq, Show)
+pub struct IterationListData {
+    pub active_count: u64
+    pub cancelled_count: u64
+    pub completed_count: u64
+    pub current_status: str
+    pub rows: Vec<IterationRow>
+}
+
+/// A list row: the iteration, its highest phase (0 for none), tags and task count.
+@derive(Eq, Show)
+pub struct IterationRow {
+    pub iteration: gest.store.model.iteration.Model
+    pub phase_count: u32
+    pub tags: Vec<str>
+    pub task_count: i64
+}
+
+/// The tasks of one phase, for the detail page.
+@derive(Eq, Show)
+pub struct PhaseGroup {
+    pub number: u32
+    pub tasks: Vec<gest.store.repo.iteration.IterationTaskRow>
+}
+
+priv fn web_err(e: gest.store.Error) -> gest.web.Error {
+    gest.web.Error.from_store(e)
+}
+
+/// `GET /iterations/{id}/board`: the board page.
+pub fn iteration_board(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_board(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_iteration_board(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /iterations/{id}/_board`: the board fragment.
+pub fn iteration_board_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_board(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.iterations.board_content.render_board_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /iterations/{id}`: the detail page.
+pub fn iteration_detail(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_iteration_detail(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /iterations/{id}/_detail`: the detail fragment.
+pub fn iteration_detail_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.iterations.detail_content.render_detail_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /iterations`: the list page.
+pub fn iteration_list(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_iteration_list(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /iterations/_list`: the list fragment.
+pub fn iteration_list_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_iteration_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.iterations.list_content.render_list_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// The list rows, with tags in one query and each iteration's counts and highest phase.
+priv fn build_iteration_rows(conn: gest.store.sqlite.Conn, iterations: Vec<gest.store.model.iteration.Model>) -> Vec<IterationRow>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let rows: Vec<IterationRow> = []
+    if iterations.is_empty() {
+        return rows
+    }
+    let ids: Vec<gest.store.model.primitives.id.Id> = []
+    for i in iterations {
+        ids.push(i.id.clone())
+    }
+    let tags_by_id = gest.store.repo.tag.for_entities(conn, .Iteration, ids)?
+    for it in iterations {
+        let tags: Vec<str> = []
+        if tags_by_id.lookup(it.id) is .Some(ts) {
+            for t in ts {
+                tags.push(t.label.clone())
+            }
+        }
+        let counts = gest.store.repo.iteration.task_status_counts(conn, it.id)?
+        let max_phase = gest.store.repo.iteration.max_phase(conn, it.id)?
+        rows.push(IterationRow { iteration: it.clone(), phase_count: max_phase ?? 0, tags, task_count: counts.total })
+    }
+    rows
+}
+
+/// The board payload of the iteration `id` names: its tasks bucketed by stored status text
+/// (`in-progress`, `done`, `cancelled`; anything else is open).
+pub fn load_iteration_board(state: gest.web.state.AppState, id: str) -> IterationBoardData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_board_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some(data) = got else {
+        fail gest.web.Error.NotFound
+    }
+    data
+}
+
+priv fn load_board_store(conn: gest.store.sqlite.Conn, id: str) -> Option<IterationBoardData>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let iter_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, id)?
+    let found = gest.store.repo.iteration.find_by_id(conn, iter_id)?
+    let .Some(iteration) = found else {
+        return .None
+    }
+    let tasks = gest.store.repo.iteration.tasks_with_phase(conn, iter_id)?
+    let data = IterationBoardData { cancelled_tasks: [], done_tasks: [], in_progress_tasks: [], iteration, open_tasks: [] }
+    for t in tasks {
+        if t.status == "in-progress" {
+            data.in_progress_tasks.push(t.clone())
+        } else if t.status == "done" {
+            data.done_tasks.push(t.clone())
+        } else if t.status == "cancelled" {
+            data.cancelled_tasks.push(t.clone())
+        } else {
+            data.open_tasks.push(t.clone())
+        }
+    }
+    .Some(data)
+}
+
+/// The detail payload of the iteration `id` names: description HTML, phases in ascending order,
+/// status counts, tags and timeline.
+pub fn load_iteration_detail(state: gest.web.state.AppState, id: str) -> IterationDetailData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_detail_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some(data) = got else {
+        fail gest.web.Error.NotFound
+    }
+    let timeline_items = match (try gest.web.timeline.build_timeline(conn, .Iteration, data.iteration.id)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    data.timeline_items = timeline_items
+    data
+}
+
+priv fn load_detail_store(conn: gest.store.sqlite.Conn, id: str) -> Option<IterationDetailData>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let iter_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, id)?
+    let found = gest.store.repo.iteration.find_by_id(conn, iter_id)?
+    let .Some(iteration) = found else {
+        return .None
+    }
+    let tags = gest.store.repo.tag.for_entity(conn, .Iteration, iter_id)?
+    let tasks = gest.store.repo.iteration.tasks_with_phase(conn, iter_id)?
+    let status_counts = gest.store.repo.iteration.task_status_counts(conn, iter_id)?
+    // BTreeMap<u32, Vec<_>>: phases ascending, each phase's tasks in query order.
+    let numbers: Vec<u32> = []
+    for t in tasks {
+        if !numbers.contains(t.phase) {
+            numbers.push(t.phase)
+        }
+    }
+    numbers.sort()
+    let phases: Vec<PhaseGroup> = []
+    for n in numbers {
+        let group = PhaseGroup { number: n, tasks: [] }
+        for t in tasks {
+            if t.phase == n {
+                group.tasks.push(t.clone())
+            }
+        }
+        phases.push(group)
+    }
+    let task_count = status_counts.total
+    let description_html = gest.web.markdown.render_markdown_to_html(iteration.description)
+    .Some(IterationDetailData { description_html, iteration, phases, status_counts, tags, task_count, timeline_items: [] })
+}
+
+/// The list payload: the rows of the `status` tab (`all` when none; a value that is no status
+/// shows every iteration) and the count of each status.
+pub fn load_iteration_list(state: gest.web.state.AppState, status: Option<str>) -> IterationListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try load_list_store(state, conn, status)) {
+        .Ok(d) => d,
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn load_list_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, status: Option<str>) -> IterationListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let all_iterations = gest.store.repo.iteration.all(conn, state.project_id(), gest.store.model.iteration.Filter.all())?
+    let active_count: u64 = 0
+    let completed_count: u64 = 0
+    let cancelled_count: u64 = 0
+    for i in all_iterations {
+        match i.status {
+            .Active => active_count += 1,
+            .Completed => completed_count += 1,
+            .Cancelled => cancelled_count += 1,
+        }
+    }
+    let current_status = status.clone() ?? "all"
+    let filter = gest.store.model.iteration.Filter.all()
+    if current_status != "all" {
+        let parsed: Option<gest.store.model.primitives.iteration_status.IterationStatus> = try gest.store.model.primitives.iteration_status.IterationStatus.parse(current_status)
+        filter.status = parsed
+    }
+    let iterations = gest.store.repo.iteration.all(conn, state.project_id(), filter)?
+    let rows = build_iteration_rows(conn, iterations)?
+    IterationListData { active_count, cancelled_count, completed_count, current_status, rows }
+}

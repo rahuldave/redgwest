@@ -1,0 +1,42 @@
+namespace gest.ui.components.views.project_list
+
+// Port of src/ui/components/views/project_list.rs: the project list, or an empty-list message.
+
+pub struct ProjectEntry {
+    pub archived: bool
+    pub id: str
+    pub prefix_len: u64
+    pub root: str
+}
+
+pub struct Component {
+    pub entries: Vec<ProjectEntry>
+}
+
+pub fn Component.new(entries: Vec<ProjectEntry>) -> Component {
+    Component { entries: entries.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    if c.entries.is_empty() {
+        return gest.ui.components.molecules.empty_list.Component.new("projects").to_string()
+    }
+    let theme = gest.ui.style.global()
+    let count = c.entries.len()
+    let summary = "${count} ${if count == 1 { "project" } else { "projects" }}"
+    let grid = gest.ui.components.molecules.grid.Component.new().spacing(2)
+    for entry in c.entries {
+        let id = gest.ui.components.atoms.id.Component.new(entry.id).prefix_len(entry.prefix_len).to_string()
+        let root_style = if entry.archived { theme.project_list_root_archived() } else { theme.project_list_root() }
+        let root = gest.ui.components.atoms.title.Component.new(entry.root, root_style).to_string()
+        let row = gest.ui.components.molecules.row.Component.new()
+            .col(gest.ui.components.atoms.column.Component.natural(id))
+            .col(gest.ui.components.atoms.column.Component.natural(root))
+        if entry.archived {
+            let badge = gest.ui.components.atoms.badge.Component.new("[archived]", theme.project_list_archived_badge()).to_string()
+            row = row.col(gest.ui.components.atoms.column.Component.natural(badge))
+        }
+        grid.push(row)
+    }
+    gest.ui.components.molecules.grouped_list.Component.new("projects", summary).row(grid.to_string()).to_string()
+}

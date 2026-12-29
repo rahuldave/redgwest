@@ -1,0 +1,89 @@
+namespace gest.cmdline.commands.task.claim
+
+// Port of src/cli/commands/task/claim.rs: `gest task claim <id> [--as <name>]` assigns the task
+// and marks it in progress. The arguments are declared in cli/app.blood (`cmd_task_claim`).
+
+/// What the store part of a claim gives the printer.
+priv struct Claimed {
+    envelope: gest.ui.envelope.Envelope
+    prefix_len: u64
+    task: gest.store.model.task.Model
+}
+
+/// Assign the task to the resolved author and transition it to `in-progress` within a recorded
+/// transaction. The author is `--as`, else the git author (or `$USER`), else `unknown`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task claim: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let raw_id = args.one("id") ?? ""
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = gest.cmdline.commands.task.create.lift(try gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id))?
+    let found = gest.cmdline.commands.task.create.lift(try gest.store.repo.task.find_by_id(conn, id))?
+    let .Some(before_task) = found else {
+        fail gest.cmdline.Error.NotFound { msg: "task not found: ${raw_id}" }
+    }
+    let before = before_task.to_json()
+
+    let author_name = "unknown"
+    let author_email: Option<str> = .None
+    if args.one("as_author") is .Some(name) {
+        author_name = name.clone()
+    } else if gest.io.git.resolve_author_or_env() is .Some(ga) {
+        author_name = ga.name.clone()
+        author_email = ga.email.clone()
+    }
+
+    let done = gest.cmdline.commands.task.create.lift(try store_part(conn, project_id, id, before_task, before, author_name, author_email))?
+
+    let short_id = done.task.id.short().clone()
+    let title = done.task.title.clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("claimed task")
+        gest.ui.components.molecules.success_message.Component.new("claimed task")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("title", title.clone())
+            .field("assigned to", author_name.clone())
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    id: gest.store.model.primitives.id.Id,
+    before_task: gest.store.model.task.Model,
+    before: gest.serde_json.Value,
+    author_name: str,
+    author_email: Option<str>,
+) -> Claimed needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let author = gest.store.repo.author.find_or_create(conn, author_name, author_email, .Human)?
+
+    let patch = gest.store.model.task.Patch {
+        assigned_to: .Some(.Some(author.id.clone())),
+        status: .Some(.InProgress),
+    }
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "task claim")?
+    let task = gest.store.repo.task.update(conn, id, patch)?
+    gest.store.repo.transaction.record_semantic_event(
+        conn,
+        tx.id,
+        "tasks",
+        id.to_string(),
+        "modified",
+        .Some(before.clone()),
+        .Some("status-change"),
+        .Some(before_task.status.to_string()),
+        .Some(task.status.to_string()),
+    )?
+
+    let envelope = gest.ui.envelope.load_one(conn, .Task, task.id, task.to_json(), true)?
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(id.to_string()) ?? 1
+    Claimed { envelope, prefix_len, task }
+}

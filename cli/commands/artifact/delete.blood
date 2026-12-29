@@ -1,0 +1,83 @@
+namespace gest.cmdline.commands.artifact.delete
+
+// Port of src/cli/commands/artifact/delete.rs: `gest artifact delete <id> [--yes] [--force]`
+// removes an artifact and its dependent rows (notes, tags, relationships) in one recorded
+// transaction, writes a tombstone over its sidecar file and forgets the file's digest.
+
+/// What the counting part gives the prompt.
+priv struct Found {
+    artifact: gest.store.model.artifact.Model
+    target: str
+}
+
+/// What the deleting part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    report: gest.store.repo.entity.delete.DeleteReport
+}
+
+/// Delete the artifact after a confirmation (skipped by `--yes`); `--force` is accepted and does
+/// nothing, as in Rust.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact delete: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let yes = args.flag("yes")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let found = st(try find(conn, raw_id))?
+    if !gest.cmdline.prompt.confirm_destructive("delete", found.target, yes)? {
+        gest.logging.info("artifact delete: aborted by user")
+        return
+    }
+
+    let artifact = found.artifact
+    let done = delete(conn, context, project_id, artifact)?
+    let short_id = artifact.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("deleted artifact")
+        gest.ui.components.molecules.success_message.Component.new("deleted artifact")
+            .id(short_id.clone())
+            .field("title", artifact.title)
+            .field("notes", "${done.report.notes}")
+            .field("tags", "${done.report.tags}")
+            .field("relationships", "${done.report.relationships}")
+            .to_string()
+    })?
+}
+
+priv fn find(conn: gest.store.sqlite.Conn, raw_id: str) -> Found needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, .Artifacts, raw_id)?
+    let artifact = gest.store.repo.artifact.find_required_by_id(conn, id)?
+
+    let notes = gest.store.repo.note.for_entity(conn, .Artifact, artifact.id)?
+    let tags = gest.store.repo.tag.for_entity(conn, .Artifact, artifact.id)?
+    let relationships = gest.store.repo.relationship.for_entity(conn, .Artifact, artifact.id)?
+
+    let target = "artifact ${artifact.id.short()} (${notes.len()} notes, ${tags.len()} tags, ${relationships.len()} relationships)"
+    Found { artifact, target }
+}
+
+priv fn delete(conn: gest.store.sqlite.Conn, context: gest.AppContext, project_id: gest.store.model.primitives.id.Id, artifact: gest.store.model.artifact.Model) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    // Build the envelope before cascade-delete removes sidecars from the database.
+    let envelope = st(try gest.ui.envelope.load_one(conn, .Artifact, artifact.id, artifact.to_json(), true))?
+
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "artifact delete"))?
+    let report = st(try gest.store.repo.entity.delete.delete_with_cascade(conn, tx.id, .Artifact, artifact.id))?
+
+    let deleted_at = gest.chrono.DateTime.now()
+    st(try gest.store.sync.tombstone.tombstone_artifact(context.gest_dir, artifact.id, deleted_at))?
+    st(try gest.store.sync.digest.invalidate(conn, project_id, "${gest.store.sync.paths.ARTIFACT_DIR}/${artifact.id.to_string()}.md"))?
+    Done { envelope, report }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

@@ -1,0 +1,9 @@
+cmd: gest purge --dry-run --tasks --iterations --artifacts --relationships
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+Purge summary:
+  tasks: 2 (1 done, 1 cancelled)
+  iterations: 1 (0 completed, 1 cancelled)
+  artifacts: 1
+--- stderr ---

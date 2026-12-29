@@ -1,0 +1,59 @@
+namespace gest.ui.components.molecules.grid
+
+// Port of the tests in src/ui/components/molecules/grid.rs.
+
+priv fn natural(s: str) -> gest.ui.components.atoms.column.Component {
+    gest.ui.components.atoms.column.Component.natural(s)
+}
+
+test "gest::ui::components::molecules::grid::tests::it_aligns_natural_columns_across_rows" {
+    provide { gest.ui.Terminal.None } {
+        let grid = Component.new().spacing(2).max_width(80)
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("a")).col(natural("bb")))
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("ccc")).col(natural("d")))
+        let output = grid.to_string()
+        let lines = output.lines()
+        assert lines.len() == 2
+        // First column should be padded to 3 (max of "a" and "ccc")
+        assert lines[0].starts_with("a  ")
+        assert lines[1].starts_with("ccc")
+    }
+}
+
+test "gest::ui::components::molecules::grid::tests::it_preserves_flex_columns" {
+    provide { gest.ui.Terminal.None } {
+        let grid = Component.new().spacing(2).max_width(40)
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("id")).col(gest.ui.components.atoms.column.Component.flex(1, "title")))
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("longer")).col(gest.ui.components.atoms.column.Component.flex(1, "t")))
+        let output = grid.to_string()
+        let lines = output.lines()
+        assert lines.len() == 2
+    }
+}
+
+test "gest::ui::components::molecules::grid::tests::it_renders_empty_grid" {
+    provide { gest.ui.Terminal.None } {
+        assert Component.new().to_string() == ""
+    }
+}
+
+// Not in the Rust suite: trailing padding of the last cell, rows with fewer cells, an
+// empty-content natural column that stays natural (width 0), and flex columns after promotion.
+test "extra::grid::padding_and_ragged_rows" {
+    provide { gest.ui.Terminal.None } {
+        let grid = Component.new()
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("a")).col(natural("bb")).col(natural("x")))
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("ccc")).col(natural("d")))
+        grid.push(gest.ui.components.molecules.row.Component.new().col(natural("")).col(natural("")))
+        assert grid.to_string() == "a    bb  x\nccc  d \n       "
+        let empty_col = Component.new()
+        empty_col.push(gest.ui.components.molecules.row.Component.new().col(natural("")).col(natural("a")))
+        empty_col.push(gest.ui.components.molecules.row.Component.new().col(natural("")).col(natural("b")))
+        assert empty_col.to_string() == "  a\n  b"
+        let flex = Component.new().max_width(20)
+        flex.push(gest.ui.components.molecules.row.Component.new().col(natural("id")).col(gest.ui.components.atoms.column.Component.flex(1, "t")))
+        flex.push(gest.ui.components.molecules.row.Component.new().col(natural("longer")).col(gest.ui.components.atoms.column.Component.flex(1, "u")))
+        // 20 - 2 spacing - 6 (promoted fixed) = 12 for the flex cell.
+        assert flex.to_string() == "id      t           \nlonger  u           "
+    }
+}

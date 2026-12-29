@@ -1,0 +1,61 @@
+namespace gest.cmdline.commands.config.set
+
+// Extra tests for `gest config set`: value inference, dot paths and the project file walk. The
+// Rust tests of the command are integration tests (tests/integration/commands/config).
+
+priv fn v(x: toml.Value) -> str {
+    gest.config.serde.value(x, false)
+}
+
+test "extra::config::set parse_scalar tries bool, then i64, then a finite f64, else a string" {
+    assert v(parse_scalar("true")) == v(toml.Value.Bool { v: true })
+    assert v(parse_scalar("false")) == v(toml.Value.Bool { v: false })
+    assert v(parse_scalar("True")) == v(gest.config.serde.string("True"))
+    assert v(parse_scalar("42")) == v(toml.Value.Int { v: 42 })
+    assert v(parse_scalar("+7")) == v(toml.Value.Int { v: 7 })
+    assert v(parse_scalar("-9223372036854775808")) == v(toml.Value.Int { v: -9223372036854775807 - 1 })
+    assert v(parse_scalar("9223372036854775808")) == v(toml.Value.Float { v: 9223372036854775808.0 })
+    assert v(parse_scalar("1.5")) == v(toml.Value.Float { v: 1.5 })
+    assert v(parse_scalar("1e3")) == v(toml.Value.Float { v: 1000.0 })
+    assert v(parse_scalar("inf")) == v(gest.config.serde.string("inf"))
+    assert v(parse_scalar("NaN")) == v(gest.config.serde.string("NaN"))
+    assert v(parse_scalar("1_000")) == v(gest.config.serde.string("1_000"))
+    assert v(parse_scalar("")) == v(gest.config.serde.string(""))
+}
+
+test "extra::config::set set_dot_path keeps siblings and replaces a scalar in the way" {
+    let root = gest.config.serde.parse("[log]\nlevel = \"warn\"\nformat = \"json\"\na = 1\n")?
+    let out = set_dot_path(move root, "log.level", gest.config.serde.string("debug"))
+    assert gest.config.serde.to_string_pretty(out) == "[log]\na = 1\nformat = \"json\"\nlevel = \"debug\"\n"
+    let r2 = gest.config.serde.parse("a = 1\n")?
+    let out2 = set_dot_path(move r2, "a.b.c", toml.Value.Int { v: 2 })
+    assert gest.config.serde.to_string_pretty(out2) == "[a.b]\nc = 2\n"
+}
+
+test "extra::config::set an empty segment is a key of its own" {
+    let out = set_dot_path(gest.config.serde.table(), "a..b", toml.Value.Int { v: 1 })
+    let .Some(a) = gest.config.serde.get(out, "a") else {
+        assert false
+        return
+    }
+    assert gest.config.serde.get(a, "").is_some()
+}
+
+test "extra::config::set the nearest project file wins, .gest.toml before .config/gest.toml" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-cfgset")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let deep = "${root}/a/b"
+        std.sys.Fs.make_dir_all("${root}/a/.config")?
+        std.sys.Fs.make_dir_all(deep)?
+        // Nothing yet: the current directory's .gest.toml.
+        assert resolve_project_config_path_in(deep) == "${deep}/.gest.toml"
+        gest.rust_fs.write_str("${root}/.gest.toml", "")?
+        assert resolve_project_config_path_in(deep) == "${root}/.gest.toml"
+        gest.rust_fs.write_str("${root}/a/.config/gest.toml", "")?
+        assert resolve_project_config_path_in(deep) == "${root}/a/.config/gest.toml"
+        gest.rust_fs.write_str("${root}/a/.gest.toml", "")?
+        assert resolve_project_config_path_in(deep) == "${root}/a/.gest.toml"
+    }
+}

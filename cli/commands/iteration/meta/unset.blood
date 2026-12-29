@@ -1,0 +1,12 @@
+namespace gest.cmdline.commands.iteration.meta.unset
+
+// Port of src/cli/commands/iteration/meta/unset.rs: `gest iteration meta unset <id> <path>` (alias
+// `delete`).
+
+/// Remove the metadata value at the dot path `path`, through the shared meta action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let path = args.one("path") ?? ""
+    gest.actions.meta.unset(context, .Iteration, id, path, gest.ui.json_output.Flags.from_level(args))?
+}

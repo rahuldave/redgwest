@@ -1,0 +1,10 @@
+[package]
+name = "gest"
+version = "0.6.0"
+edition = "2021"
+[dependencies.libsql]
+default-features = false
+features = ["core", "remote"]
+version = "0.9"
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

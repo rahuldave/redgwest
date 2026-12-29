@@ -1,0 +1,6 @@
+cmd: gest iteration next <id33> --agent bot
+cwd: <ROOT>/proj
+exit: 64
+--- stdout ---
+--- stderr ---
+ERROR --agent requires --claim

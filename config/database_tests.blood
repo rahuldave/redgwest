@@ -1,0 +1,66 @@
+namespace gest.config.database
+
+// Port of the tests in src/config/database.rs.
+
+test "gest::config::database::tests::url::it_builds_full_url_from_all_components" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { scheme: .Some("libsql"), host: .Some("db.example.com"), port: .Some(8080), username: .Some("user"), password: .Some("pass") }
+        assert settings.url() == .Some("libsql://user:pass@db.example.com:8080")
+    }
+}
+
+test "gest::config::database::tests::url::it_builds_url_from_host_with_default_scheme" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { host: .Some("localhost") }
+        assert settings.url() == .Some("sqlite://localhost")
+    }
+}
+
+test "gest::config::database::tests::url::it_builds_url_with_custom_scheme" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { scheme: .Some("libsql"), host: .Some("db.example.com") }
+        assert settings.url() == .Some("libsql://db.example.com")
+    }
+}
+
+test "gest::config::database::tests::url::it_ignores_password_without_username" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { host: .Some("localhost"), password: .Some("secret") }
+        assert settings.url() == .Some("sqlite://localhost")
+    }
+}
+
+test "gest::config::database::tests::url::it_includes_port" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { host: .Some("localhost"), port: .Some(5432) }
+        assert settings.url() == .Some("sqlite://localhost:5432")
+    }
+}
+
+test "gest::config::database::tests::url::it_includes_username" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { host: .Some("localhost"), username: .Some("admin") }
+        assert settings.url() == .Some("sqlite://admin@localhost")
+    }
+}
+
+test "gest::config::database::tests::url::it_includes_username_and_password" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { host: .Some("localhost"), username: .Some("admin"), password: .Some("secret") }
+        assert settings.url() == .Some("sqlite://admin:secret@localhost")
+    }
+}
+
+test "gest::config::database::tests::url::it_returns_explicit_url_as_is" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings { url: .Some("libsql://my-db.turso.io"), host: .Some("ignored.example.com") }
+        assert settings.url() == .Some("libsql://my-db.turso.io")
+    }
+}
+
+test "gest::config::database::tests::url::it_returns_none_when_no_url_or_host" {
+    provide { gest.logging.Logger.Off } {
+        let settings = Settings.default()
+        assert settings.url() == .None
+    }
+}

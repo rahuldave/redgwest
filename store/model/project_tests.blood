@@ -1,0 +1,14 @@
+namespace gest.store.model.project
+
+// Port of the tests in src/store/model/project.rs.
+
+test "gest::store::model::project::tests::new::it_sets_timestamps_to_now" {
+    provide { std.sys.Host } {
+        let before = gest.chrono.DateTime.now()
+        let project = Model.new("/tmp/test")
+        let after = gest.chrono.DateTime.now()
+
+        assert project.created_at >= before && project.created_at <= after
+        assert project.created_at == project.updated_at
+    }
+}

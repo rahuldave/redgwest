@@ -1,0 +1,53 @@
+namespace gest.rust_debug
+
+test "extra::rust_debug::debug_matches_the_oracle_panic_payload" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("a'\"")
+    b.push_byte(0xFF)
+    b.push_str("\u{301}\n\t\u{1}é\u{200b}z\\\u{7f}\u{ffff}😀")
+    assert debug_os_bytes(b.view_of()) == r#""a'\"\xFF\u{301}\n\t\u{1}é\u{200b}z\\\u{7f}\u{ffff}😀""#
+    assert debug_str("i\u{307}x") == r#""i\u{307}x""#
+}
+
+// Every line of fixtures/unicode/vectors.tsv was written by rustc 1.95.0 itself
+// (port/scripts/unicode_tables.py): the input bytes, `str::to_lowercase` (which checks
+// `gest.rust_str.to_lowercase`), `{:?}` of the str and `{:?}` of the OsStr, in hex.
+test "extra::rust_debug::three_thousand_rustc_vectors_agree" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/unicode/vectors.tsv")?
+        let n: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let f = line.split("\t")
+            assert f.len() == 4
+            let input = unhex(f[0])
+            assert debug_os_bytes(input.view_of()) == unhex(f[3]).to_str()?
+            if f[1] != "-" {
+                let s = input.to_str()?
+                assert gest.rust_str.to_lowercase(s) == unhex(f[1]).to_str()?
+                assert debug_str(s) == unhex(f[2]).to_str()?
+                assert is_utf8(input.view_of())
+            } else {
+                assert !is_utf8(input.view_of())
+            }
+            n += 1
+        }
+        assert n == 3000
+    }
+}
+
+priv fn unhex(h: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < h.len() {
+        b.push_byte(nib(h.byte(i)) * 16 + nib(h.byte(i + 1)))
+        i += 2
+    }
+    b
+}
+
+priv fn nib(c: u8) -> u8 {
+    if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+}

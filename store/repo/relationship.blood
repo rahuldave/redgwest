@@ -1,0 +1,211 @@
+namespace gest.store.repo.relationship
+
+// Port of src/store/repo/relationship.rs: typed, directed links between two entities, stored in
+// the `relationships` table. Each row names a relationship type and a source and target, each
+// given by entity type and id. Rust's `HashMap<Id, Vec<Model>>` is a `Map`, which keeps the order
+// in which the query first met each entity; Rust callers look entries up by key.
+
+/// The columns of `relationships` in the order that the relationship model's `try_from` reads them.
+const SELECT_COLUMNS: str = "id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at"
+
+priv fn rels_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.relationship.Model> fails { gest.store.Error } {
+    let out: Vec<gest.store.model.relationship.Model> = []
+    for row in rows {
+        out.push(gest.store.model.relationship.Model.try_from(row)?)
+    }
+    out
+}
+
+/// Create a new relationship between two entities, with a fresh id and both timestamps set to now.
+///
+/// Returns the inserted relationship, or an error when the insert or the read back fails.
+pub fn create(
+    conn: gest.store.sqlite.Conn,
+    rel_type: gest.store.model.primitives.relationship_type.RelationshipType,
+    source_type: gest.store.model.primitives.entity_type.EntityType,
+    source_id: gest.store.model.primitives.id.Id,
+    target_type: gest.store.model.primitives.entity_type.EntityType,
+    target_id: gest.store.model.primitives.id.Id,
+) -> gest.store.model.relationship.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::create")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now().to_rfc3339()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO relationships (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [
+            id.to_value(),
+            gest.store.repo.text(rel_type.to_string()),
+            source_id.to_value(),
+            gest.store.repo.text(source_type.to_string()),
+            target_id.to_value(),
+            gest.store.repo.text(target_type.to_string()),
+            gest.store.repo.text(now),
+            gest.store.repo.text(now),
+        ],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(rel) = found else {
+        fail gest.store.Error.InvalidValue { msg: "relationship not found after insert" }
+    }
+    rel
+}
+
+/// Delete a relationship by its id. Returns `false` when no relationship has that id.
+pub fn delete(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::delete")
+    let affected = gest.store.repo.execute(conn, "DELETE FROM relationships WHERE id = ?1", [id.to_value()])?
+    affected > 0
+}
+
+/// Find relationships between a source and target endpoint pair, in that direction only.
+///
+/// When `rel_type` is `Some`, the unique index guarantees at most one row. When it is `None`,
+/// every relationship between the pair is returned, one per distinct `rel_type`. Rows are ordered
+/// by `rel_type` ascending.
+pub fn find_by_endpoints(
+    conn: gest.store.sqlite.Conn,
+    source_type: gest.store.model.primitives.entity_type.EntityType,
+    source_id: gest.store.model.primitives.id.Id,
+    target_type: gest.store.model.primitives.entity_type.EntityType,
+    target_id: gest.store.model.primitives.id.Id,
+    rel_type: Option<gest.store.model.primitives.relationship_type.RelationshipType>,
+) -> Vec<gest.store.model.relationship.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::find_by_endpoints")
+    let rows = match rel_type {
+        .Some(rt) => gest.store.repo.query(
+            conn,
+            "SELECT ${SELECT_COLUMNS} FROM relationships WHERE source_type = ?1 AND source_id = ?2 AND target_type = ?3 AND target_id = ?4 AND rel_type = ?5 ORDER BY rel_type ASC",
+            [
+                gest.store.repo.text(source_type.to_string()),
+                source_id.to_value(),
+                gest.store.repo.text(target_type.to_string()),
+                target_id.to_value(),
+                gest.store.repo.text(rt.to_string()),
+            ],
+        )?,
+        .None => gest.store.repo.query(
+            conn,
+            "SELECT ${SELECT_COLUMNS} FROM relationships WHERE source_type = ?1 AND source_id = ?2 AND target_type = ?3 AND target_id = ?4 ORDER BY rel_type ASC",
+            [
+                gest.store.repo.text(source_type.to_string()),
+                source_id.to_value(),
+                gest.store.repo.text(target_type.to_string()),
+                target_id.to_value(),
+            ],
+        )?,
+    }
+    rels_of(rows)?
+}
+
+/// Find a relationship by its id: `None` when no row has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.relationship.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM relationships WHERE id = ?1", [id.to_value()])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.relationship.Model.try_from(rows[0])?)
+}
+
+/// Return all relationships attached to each of the given entities in a single query.
+///
+/// Each relationship is listed under every queried entity it touches (with `entity_type` as that
+/// endpoint's type): one whose both endpoints are in `entity_ids` appears under both keys.
+/// Entities with no relationships are absent. An empty `entity_ids` returns an empty map without
+/// issuing a query.
+///
+/// Rust binds the id list twice (`2N+1` values) for a statement whose placeholders run only to
+/// `?N+1`, because both `IN (..)` lists reuse `?2..?N+1`; libsql ignores the surplus values. The
+/// port's SQLite wrapper refuses a count mismatch, so it binds the first `N+1` values, the ones the
+/// statement reads.
+pub fn for_entities(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_ids: Vec<gest.store.model.primitives.id.Id>,
+) -> Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.relationship.Model>>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::for_entities")
+    let map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.relationship.Model>> = Map.new()
+    if entity_ids.is_empty() {
+        return map
+    }
+
+    let marks: Vec<str> = []
+    for i in 2..entity_ids.len() + 2 {
+        marks.push("?${i}")
+    }
+    let placeholders = std.text.join(marks, ", ")
+    let sql = "SELECT ${SELECT_COLUMNS} FROM relationships WHERE (source_type = ?1 AND source_id IN (${placeholders})) OR (target_type = ?1 AND target_id IN (${placeholders}))"
+
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(entity_type.to_string())]
+    // Rust's `HashSet<&Id>`: one hash lookup per row, not a scan of the id list.
+    let wanted: Set<gest.store.model.primitives.id.Id> = Set.new()
+    for id in entity_ids {
+        params.push(id.to_value())
+        wanted.insert(id.clone())
+    }
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let rel = gest.store.model.relationship.Model.try_from(row)?
+        let matches_source = rel.source_type == entity_type && wanted.contains(rel.source_id)
+        let matches_target = rel.target_type == entity_type && wanted.contains(rel.target_id)
+        if matches_source && matches_target {
+            map.push_entry(rel.source_id.clone(), rel.clone())
+            map.push_entry(rel.target_id.clone(), rel)
+        } else if matches_source {
+            map.push_entry(rel.source_id.clone(), rel)
+        } else if matches_target {
+            map.push_entry(rel.target_id.clone(), rel)
+        }
+    }
+    map
+}
+
+/// Return all relationships where the entity is either source or target, in no set order.
+pub fn for_entity(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_id: gest.store.model.primitives.id.Id) -> Vec<gest.store.model.relationship.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::relationship::for_entity")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT ${SELECT_COLUMNS} FROM relationships WHERE (source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2)",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value()],
+    )?
+    rels_of(rows)?
+}
+
+/// Build the JSON payload stored in the audit log for a relationship row.
+///
+/// The object mirrors the `relationships` column set, so `gest.store.repo.transaction.undo` can
+/// re-insert the row verbatim via an `INSERT` whose column list is the object's key set. All eight
+/// values are strings; timestamps are RFC 3339 (`+00:00`).
+pub fn relationship_audit_payload(rel: gest.store.model.relationship.Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("id", gest.store.json_str(rel.id.to_string())),
+        gest.store.json_entry("rel_type", gest.store.json_str(rel.rel_type.to_string())),
+        gest.store.json_entry("source_id", gest.store.json_str(rel.source_id.to_string())),
+        gest.store.json_entry("source_type", gest.store.json_str(rel.source_type.to_string())),
+        gest.store.json_entry("target_id", gest.store.json_str(rel.target_id.to_string())),
+        gest.store.json_entry("target_type", gest.store.json_str(rel.target_type.to_string())),
+        gest.store.json_entry("created_at", gest.store.json_str(rel.created_at.to_rfc3339())),
+        gest.store.json_entry("updated_at", gest.store.json_str(rel.updated_at.to_rfc3339())),
+    ])
+}

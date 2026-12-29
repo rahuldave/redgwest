@@ -1,0 +1,302 @@
+namespace gest.store.meta
+
+// Port of src/store/meta.rs: JSON metadata helpers for reading and writing dot-delimited key
+// paths. They operate on `gest.serde_json.Value` trees and are shared by all `meta` subcommands
+// across artifacts, iterations, and tasks. They support:
+//
+// * resolving values at a dot path (`outer.inner.leaf`)
+// * inserting values at a dot path, auto-creating intermediate objects
+// * removing values at a dot path
+// * parsing scalar strings into typed JSON values
+// * flattening nested objects into dot-path key/value pairs
+// * formatting values for human display
+
+/// Maximum number of dot-delimited segments allowed in a key path.
+pub const MAX_DEPTH: u64 = 32
+
+/// `path.split('.')`: every piece between dots, empty pieces included, so `""` is one segment.
+pub fn split_dots(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '.' {
+            out.push(path[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(path[start..path.len()].clone())
+    out
+}
+
+/// Flatten a JSON value into dot-path key/value pairs for `--raw` output.
+///
+/// Nested objects are recursively flattened so each leaf becomes a single `key.subkey=value`
+/// entry, in the map's key order; an empty object adds no pair. A non-object root produces a single
+/// empty-key entry.
+pub fn flatten_dot_paths(root: gest.serde_json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match root {
+        .Object { entries } => flatten_object(entries, "", mut out),
+        other => out.push(("", format_meta_value(other))),
+    }
+    out
+}
+
+/// Format a JSON value as a human-friendly string: a JSON string unquoted, any other value
+/// pretty-printed as JSON.
+pub fn format_meta_value(value: gest.serde_json.Value) -> str {
+    match value {
+        .String { s } => s.clone(),
+        other => gest.serde_json.to_string_pretty(other),
+    }
+}
+
+/// Parse a string into the most specific JSON scalar type: a JSON boolean for exactly `true` or
+/// `false`, a number for an `i64` or a finite `f64` (as Rust's `str::parse` reads them), else a
+/// JSON string.
+pub fn parse_scalar(s: str) -> gest.serde_json.Value {
+    if s == "true" {
+        return gest.serde_json.Value.Bool { v: true }
+    }
+    if s == "false" {
+        return gest.serde_json.Value.Bool { v: false }
+    }
+    if parse_rust_i64(s) is .Some(n) {
+        return gest.serde_json.Value.from_i64(n)
+    }
+    if parse_rust_f64(s) is .Some(f) {
+        if f == f && f != std.f64.INFINITY && f != -std.f64.INFINITY {
+            return gest.serde_json.Value.from_f64(f)
+        }
+    }
+    gest.serde_json.Value.String { s: s.clone() }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Rust's `str::parse::<i64>`: an optional `+` or `-`, then one or more ASCII digits, in range.
+pub fn parse_rust_i64(s: str) -> Option<i64> {
+    let n = s.len()
+    let i: u64 = 0
+    let negative = false
+    if n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        negative = s.byte(0) == '-'
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let magnitude: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if magnitude > (18446744073709551615 - d) / 10 {
+            return .None
+        }
+        magnitude = magnitude * 10 + d
+        i += 1
+    }
+    if negative {
+        if magnitude > 9223372036854775808 {
+            return .None
+        }
+        if magnitude == 9223372036854775808 {
+            return .Some(std.i64.MIN)
+        }
+        return .Some(-(magnitude.to_i64()))
+    }
+    if magnitude > 9223372036854775807 {
+        return .None
+    }
+    .Some(magnitude.to_i64())
+}
+
+/// Rust's `str::parse::<f64>` for the finite forms: an optional sign, digits with an optional
+/// `.` (at least one digit in all), and an optional exponent `e`/`E` with an optional sign and at
+/// least one digit. `inf`, `infinity` and `nan` parse in Rust but are not finite, so the caller
+/// treats them as text either way; they return `.None` here.
+pub fn parse_rust_f64(s: str) -> Option<f64> {
+    let n = s.len()
+    let i: u64 = 0
+    let sign = ""
+    if n > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        if s.byte(0) == '-' {
+            sign = "-"
+        }
+        i = 1
+    }
+    let int_start = i
+    while i < n && is_digit(s.byte(i)) {
+        i += 1
+    }
+    let int_digits = s[int_start..i]
+    let frac_digits = ""
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let f_start = i
+        while i < n && is_digit(s.byte(i)) {
+            i += 1
+        }
+        frac_digits = s[f_start..i]
+    }
+    if int_digits.is_empty() && frac_digits.is_empty() {
+        return .None
+    }
+    let exp_sign = ""
+    let exp_digits = ""
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            if s.byte(i) == '-' {
+                exp_sign = "-"
+            }
+            i += 1
+        }
+        let e_start = i
+        while i < n && is_digit(s.byte(i)) {
+            i += 1
+        }
+        exp_digits = s[e_start..i]
+        if exp_digits.is_empty() {
+            return .None
+        }
+    }
+    if i != n {
+        return .None
+    }
+    // Normalize to a form any float reader takes. An exponent past 99999 already means infinity
+    // or zero, so it is clamped there to stay in range.
+    let exp: u64 = 0
+    for k in 0..exp_digits.len() {
+        if exp < 100000 {
+            exp = exp * 10 + (exp_digits.byte(k) - '0').to_u64()
+        }
+    }
+    if exp > 99999 {
+        exp = 99999
+    }
+    let int_part = if int_digits.is_empty() { "0" } else { int_digits }
+    let frac_part = if frac_digits.is_empty() { "0" } else { frac_digits }
+    let text = "${sign}${int_part}.${frac_part}e${exp_sign}${exp}"
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    parsed
+}
+
+/// Walk a dot-delimited path through nested objects, returning the leaf value, or `None` when a
+/// key is missing or a segment meets a non-object.
+pub fn resolve_path(root: gest.serde_json.Value, path: str) -> Option<gest.serde_json.Value> {
+    let current = root.clone()
+    for seg in split_dots(path) {
+        let next: Option<gest.serde_json.Value> = match current {
+            .Object { entries } => gest.serde_json.map_get(entries, seg),
+            _ => .None,
+        }
+        let .Some(v) = next else {
+            return .None
+        }
+        current = v
+    }
+    .Some(current)
+}
+
+/// Insert a value at a dot-delimited path, creating intermediate objects as needed; a non-object
+/// on the way is replaced by an object.
+///
+/// Returns `false` and leaves `root` unchanged if `path` exceeds `MAX_DEPTH` segments or if `root`
+/// is not an object. Otherwise it stores the value and returns `true`.
+pub fn set_path(mut root: gest.serde_json.Value, path: str, move value: gest.serde_json.Value) -> bool {
+    let segments = split_dots(path)
+    if segments.is_empty() || segments.len() > MAX_DEPTH {
+        return false
+    }
+    if !root.is_object() {
+        return false
+    }
+    let entries: Vec<gest.serde_json.Entry> = match std.mem.replace(mut root, gest.serde_json.Value.Null) {
+        .Object { entries } => entries,
+        _ => [],
+    }
+    root = gest.serde_json.Value.Object { entries: set_nested(entries, segments, 0, value) }
+    true
+}
+
+/// Remove a value at a dot-delimited path. Returns `true` if a value was removed.
+pub fn unset_path(mut root: gest.serde_json.Value, path: str) -> bool {
+    let segments = split_dots(path)
+    if segments.is_empty() {
+        return false
+    }
+    if !root.is_object() {
+        return false
+    }
+    let entries: Vec<gest.serde_json.Entry> = match std.mem.replace(mut root, gest.serde_json.Value.Null) {
+        .Object { entries } => entries,
+        _ => [],
+    }
+    let removed = unset_nested(mut entries, segments, 0)
+    root = gest.serde_json.Value.Object { entries }
+    removed
+}
+
+/// Append one dot-path entry per leaf of `map`, recursing into nested objects. `prefix` is the dot
+/// path of `map` itself; empty at the root.
+priv fn flatten_object(map: Vec<gest.serde_json.Entry>, prefix: str, mut out: Vec<(str, str)>) {
+    for e in map {
+        let path = if prefix.is_empty() { e.key.clone() } else { "${prefix}.${e.key}" }
+        match e.value {
+            .Object { entries } => flatten_object(entries, path, mut out),
+            other => out.push((path, format_meta_value(other))),
+        }
+    }
+}
+
+/// Store `value` under the key path `segments[idx..]`, replacing any non-object on the way with an
+/// empty object. Returns the updated object.
+priv fn set_nested(move map: Vec<gest.serde_json.Entry>, segments: Vec<str>, idx: u64, move value: gest.serde_json.Value) -> Vec<gest.serde_json.Entry> {
+    let out = map
+    if idx >= segments.len() {
+        return out
+    }
+    let first = segments[idx].clone()
+    if idx + 1 == segments.len() {
+        let _ = gest.serde_json.map_insert(mut out, first, value)
+        return out
+    }
+    let existing = gest.serde_json.map_remove(mut out, first)
+    let inner: Vec<gest.serde_json.Entry> = match existing {
+        .Some(.Object { entries }) => entries.clone(),
+        _ => [],
+    }
+    let updated = set_nested(inner, segments, idx + 1, value)
+    let _ = gest.serde_json.map_insert(mut out, first, gest.serde_json.Value.Object { entries: updated })
+    out
+}
+
+/// Remove the value under the key path `segments[idx..]`. `true` when the last key existed and was
+/// removed; `false` when a key is missing or a segment meets a non-object.
+priv fn unset_nested(mut map: Vec<gest.serde_json.Entry>, segments: Vec<str>, idx: u64) -> bool {
+    if idx >= segments.len() {
+        return false
+    }
+    let first = segments[idx].clone()
+    if idx + 1 == segments.len() {
+        return gest.serde_json.map_remove(mut map, first).is_some()
+    }
+    let .Some(next) = gest.serde_json.map_get(map, first) else {
+        return false
+    }
+    let .Object { entries } = next else {
+        return false
+    }
+    let inner = entries.clone()
+    let removed = unset_nested(mut inner, segments, idx + 1)
+    if removed {
+        let _ = gest.serde_json.map_insert(mut map, first, gest.serde_json.Value.Object { entries: inner })
+    }
+    removed
+}

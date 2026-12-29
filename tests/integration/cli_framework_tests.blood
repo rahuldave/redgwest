@@ -1,0 +1,711 @@
+namespace gest_itest
+
+// WP07 differential tests: the start-up side effects of each outcome class, the broken-pipe
+// exits, and the worked commands (`task cancel`, `task tag`, `task untag`) against the oracle on
+// copies of one oracle-made project, with the database shared both ways.
+
+/// A sandbox like port/scripts/golden.sh's: no inherited variables, XDG and HOME inside `root`,
+/// proxies at a closed port, no GEST_* variables.
+priv fn sandbox_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${root}/home", "USER=golden", "LANG=C.UTF-8", "TZ=UTC", "TERM=dumb",
+        "XDG_CONFIG_HOME=${root}/home/.config", "XDG_DATA_HOME=${root}/home/.local/share",
+        "XDG_STATE_HOME=${root}/home/.local/state", "XDG_CACHE_HOME=${root}/home/.cache", "TMPDIR=${root}/tmp",
+        "HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+        "EDITOR=false", "NO_COLOR=1",
+    ]
+}
+
+priv fn run_at(bin: str, root: str, args: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    run_in(bin, "${root}/proj", args, sandbox_env(root))?
+}
+
+priv fn sh(args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(args[0].clone())
+    cmd.args = args.slice(1, args.len())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+/// Every path under `root/home` and `root/proj`, sorted, without SQLite's `-wal` and `-shm`
+/// files (macOS's system SQLite keeps them; see PORTING.md Addenda, WP07).
+priv fn tree(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "cd \"$$1\" && find home proj | grep -v -e '-wal$$' -e '-shm$$' | sort", "sh", root.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+/// The oracle through a link named `gest`, so clap prints `gest` in usage lines.
+priv fn oracle_link(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let link = "${dir}/gest"
+    sh(["ln", "-s", oracle_bin()?, link.clone()])?
+    link
+}
+
+priv fn fresh(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "${base}/${name}"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${root}/${d}")?
+    }
+    root
+}
+
+priv fn digit_at(t: str, k: u64) -> bool {
+    k < t.len() && t.byte(k) >= '0' && t.byte(k) <= '9'
+}
+
+/// Timestamps (`2026-12-28T10:00:00.123456Z`, `+00:00`) replaced by `<TS>`, and `root` by `ROOT`.
+priv fn norm(s: str, root: str) -> str {
+    let t = s.replace(root, "ROOT")
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if i + 19 <= t.len() && digit_at(t, i) && digit_at(t, i + 3) && t.byte(i + 4) == '-' && t.byte(i + 7) == '-' && t.byte(i + 10) == 'T' {
+            let j = i + 10
+            while j < t.len() && (digit_at(t, j) || t.byte(j) == ':' || t.byte(j) == '.' || t.byte(j) == 'T' || t.byte(j) == '+' || t.byte(j) == 'Z') {
+                j += 1
+            }
+            out.push("<TS>")
+            i = j
+            continue
+        }
+        let d = std.text.decode_char(t, i)
+        out.push(t[i..i + d.len].clone())
+        i += d.len
+    }
+    out
+}
+
+test "extra::cli_framework::startup_side_effects_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsf")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let lines: Vec<Vec<str>> = [
+            [], ["--help"], ["-V"], ["-vvv", "-V"], ["task"], ["bogus"], ["--no-color"],
+            ["-v", "task", "list"], ["-vv", "task", "cancel", "abc"], ["-v", "tag", "add", "x", "y"],
+            ["-vv", "version"], ["init", "--local"], ["-vvv", "init", "--local"],
+        ]
+        let n: u64 = 0
+        for args in lines {
+            let a = fresh(t.path(), "a${n}")?
+            let b = fresh(t.path(), "b${n}")?
+            n += 1
+            let ra = run_at(ours, a, args)?
+            let rb = run_at(theirs, b, args)?
+            assert ra.code == rb.code
+            assert norm(ra.stderr, a) == norm(rb.stderr, b)
+            assert tree(a)? == tree(b)?
+            if args != ["-vv", "version"] {
+                // The banner's build date and revision differ (WP04); everything else is equal,
+                // apart from the new project's id.
+                std.r#test.expect(cf_short(ra.stdout, a)?, cf_short(rb.stdout, b)?)
+            }
+        }
+    }
+}
+
+test "extra::cli_framework::a_closed_stdout_exits_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gbp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let n: u64 = 0
+        let lines: Vec<Vec<str>> = [["--help"], ["-V"], ["version"], [], ["task"]]
+        for args in lines {
+            let a = fresh(t.path(), "a${n}")?
+            let b = fresh(t.path(), "b${n}")?
+            n += 1
+            let script = "( sleep 0.3; \"$$@\" 2>\"$$ERR\"; echo $$? >\"$$CODE\" ) | true"
+            let outs: Vec<(str, str)> = []
+            for (bin, root) in [(ours.clone(), a.clone()), (theirs.clone(), b.clone())] {
+                let cmd = std.sys.command("/bin/sh")
+                let argv: Vec<str> = ["-c", script.clone(), "sh", bin.clone()]
+                for x in args {
+                    argv.push(x.clone())
+                }
+                cmd.args = argv
+                cmd.cwd = "${root}/proj"
+                let env = sandbox_env(root)
+                env.push("ERR=${root}/err")
+                env.push("CODE=${root}/code")
+                cmd.env = .Some(env)
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                let _ = std.sys.Process.run_status(cmd)?
+                let err = std.sys.Fs.read_text("${root}/err")?
+                // The panic line names the thread id, which differs per run.
+                let at = err.find("(") ?? err.len()
+                let close = err.find(")") ?? err.len()
+                let shown = if at < close { "${err[0..at]}${err[close..err.len()]}" } else { err }
+                outs.push((std.sys.Fs.read_text("${root}/code")?, shown))
+            }
+            std.r#test.expect(outs[0].0, outs[1].0)
+            std.r#test.expect(outs[0].1, outs[1].1)
+        }
+    }
+}
+
+/// The worked commands on two copies of an oracle-made project: identical output, and the
+/// oracle accepts what the port wrote.
+test "extra::cli_framework::worked_commands_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gwk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        assert run_at(theirs, seed, ["init"])?.code == 0
+        let id1 = run_at(theirs, seed, ["task", "create", "First task", "-q"])?.stdout.trim()
+        let id2 = run_at(theirs, seed, ["task", "create", "Second", "--metadata", "a.b=1", "-q"])?.stdout.trim()
+        assert run_at(theirs, seed, ["task", "tag", id2.clone(), "keep"])?.code == 0
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        for c in [a.clone(), b.clone()] {
+            sh(["cp", "-R", seed.clone(), c.clone()])?
+            let db = "${c}/home/.local/share/gest/gest.db"
+            sh(["sqlite3", db, "UPDATE projects SET root = replace(root, '${seed}', '${c}')"])?
+        }
+        let lines: Vec<Vec<str>> = [
+            ["task", "tag", id1.clone(), "docs"], ["task", "tag", id1.clone(), "docs"], ["task", "tag", id1.clone(), "alpha,beta"],
+            ["task", "untag", id1.clone(), "alpha"], ["task", "untag", id1.clone(), "docs", "--json"],
+            ["task", "tag", id2.clone(), "x", "-q"], ["task", "tag", id2.clone(), "y", "-r"],
+            ["task", "cancel", id1.clone()], ["task", "cancel", id2.clone(), "--json"], ["task", "cancel", id2.clone()],
+            ["task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"], ["task", "tag", id1[0..2].clone(), "z"], ["task", "cancel", "k"],
+            ["task", "untag", id2.clone(), "keep", "-q"], ["-vv", "task", "tag", id2.clone(), "z"],
+            ["task", "tag", id2.clone(), "  sp  "], ["task", "untag", id2.clone(), "", "--json"],
+            ["-vvv", "task", "list"], ["-vv", "task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"], ["task", "list", "--raw", "--all"],
+            ["tag", "remove", id2.clone(), "x", "--json"],
+        ]
+        for args in lines {
+            let ra = run_at(ours, a, args)?
+            let rb = run_at(theirs, b, args)?
+            assert ra.code == rb.code
+            assert norm(ra.stdout, a) == norm(rb.stdout, b)
+            assert norm(ra.stderr, a) == norm(rb.stderr, b)
+        }
+        // Interchange: the oracle reads the port's database, the port reads the oracle's.
+        let show_a = run_at(theirs, a, ["task", "show", id1.clone(), "--json"])?
+        let show_b = run_at(theirs, b, ["task", "show", id1.clone(), "--json"])?
+        assert show_a.code == 0 && norm(show_a.stdout, a) == norm(show_b.stdout, b)
+        let ra = run_at(ours, b, ["task", "untag", id2.clone(), "z", "--json"])?
+        let rb = run_at(theirs, a, ["task", "untag", id2.clone(), "z", "--json"])?
+        assert ra.code == 0 && norm(ra.stdout, b) == norm(rb.stdout, a)
+        assert tree(a)? == tree(b)?.replace("/b/", "/a/")
+    }
+}
+
+// ---- Findings of the WP07 review, round 1.
+
+priv fn cf_sh(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+/// `text` with `root` as ROOT, timestamps as TS, ids as ID, digests as HEX and a panic's thread
+/// id as TID.
+priv fn cf_mask(text: str, root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "printf %s \"$$1\" | sed -E -e \"s#$$2#ROOT#g\" -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.]+(Z|[+]00:00)?/TS/g' -e 's/[k-z]{32}/ID/g' -e 's/[0-9a-f]{64}/HEX/g' -e \"s/thread 'main' [(][0-9]+[)]/thread 'main' (TID)/\""
+    cf_sh(script, [text.clone(), root.clone()])?
+}
+
+/// `text` with `root` as ROOT and short ids (8 letters k-z) as SID.
+priv fn cf_short(text: str, root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    cf_sh("printf %s \"$$1\" | sed -E -e \"s#$$2#ROOT#g\" -e 's/[k-z]{8}/SID/g'", [text.clone(), root.clone()])?
+}
+
+/// What a command left behind in a local project: the database rows (sorted) and every `.gest`
+/// file with its content, masked.
+priv fn cf_state(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "cd \"$$1/proj\" && { sqlite3 .gest/gest.db .dump; find .gest -type f ! -name 'gest.db*' | while read f; do printf '%s\t' \"$$f\"; tr '\\n' '|' < \"$$f\"; echo; done; } | sed -E -e \"s#$$1#ROOT#g\" -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.]+(Z|[+]00:00)?/TS/g' -e 's/[k-z]{32}/ID/g' -e 's/[0-9a-f]{64}/HEX/g' | sort"
+    cf_sh(script, [root.clone()])?
+}
+
+/// A local project made by the oracle in `seed`: `init --local`, a task with a tag. The first
+/// task's short id.
+priv fn cf_seed(theirs: str, seed: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    assert run_at(theirs, seed, ["init", "--local"])?.code == 0
+    let id = run_at(theirs, seed, ["task", "create", "First", "-d", "x", "-q"])?.stdout.trim()
+    assert run_at(theirs, seed, ["task", "tag", id.clone(), "keep"])?.code == 0
+    id
+}
+
+/// A copy of `seed` at `root` with the stored project root moved there.
+priv fn cf_copy(seed: str, root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = cf_sh("rm -rf \"$$2\" && cp -R \"$$1\" \"$$2\" && sqlite3 \"$$2/proj/.gest/gest.db\" \"UPDATE projects SET root = '$$2/proj'\"", [seed.clone(), root.clone()])?
+}
+
+/// Runs `bin args` in `root/proj` through `script`, which writes the exit code to `$CODE` and
+/// may write stderr to `$ERR`. The code and the stderr file (empty when none).
+priv fn cf_run(bin: str, root: str, script: str, args: Vec<str>) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", script.clone(), "sh", bin.clone()]
+    for x in args {
+        argv.push(x.clone())
+    }
+    cmd.args = argv
+    cmd.cwd = "${root}/proj"
+    let env = sandbox_env(root)
+    env.push("ERR=${root}/err")
+    env.push("CODE=${root}/code")
+    env.push("OUT=${root}/out")
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let _ = std.sys.Fs.write("${root}/err", [])?
+    let _ = std.sys.Process.run_status(cmd)?
+    (std.sys.Fs.read_text("${root}/code")?, std.sys.Fs.read_text("${root}/err")?)
+}
+
+/// Findings 1 and 2: a closed stdout counts as written (Rust's `handle_ebadf`), so the command
+/// and the sync export still run; a stderr whose reader is gone panics the first `eprintln!`
+/// (exit 101). Exit code, database rows and `.gest` files, against the oracle.
+@timeout(secs: 900)
+test "extra::cli_framework::closed_and_dead_streams_keep_the_data_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gds")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        let id = cf_seed(theirs, seed)?
+        let modes: Vec<str> = [
+            // stdout closed, stderr to a file.
+            "exec </dev/null; \"$$@\" >&- 2>\"$$ERR\"; echo $$? >\"$$CODE\"",
+            // stdout to a file, stderr a pipe whose reader has exited.
+            "exec </dev/null; ( sleep 0.3; \"$$@\" >\"$$OUT\"; echo $$? >\"$$CODE\" ) 2>&1 | true",
+            // both a dead pipe.
+            "exec </dev/null; ( sleep 0.3; \"$$@\"; echo $$? >\"$$CODE\" ) 2>&1 | true",
+        ]
+        let lines: Vec<Vec<str>> = [
+            ["task", "create", "New", "-d", "x"], ["task", "tag", id.clone(), "t1"], ["task", "note", "add", id.clone(), "--body", "n"],
+            ["task", "cancel", id.clone()], ["-v", "task", "list"], ["task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"], ["bogus"], ["version"],
+            ["iteration", "create", "It"], ["tag", "remove", id.clone(), "keep", "--json"],
+        ]
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        for mode in modes {
+            for args in lines {
+                cf_copy(seed, a)?
+                cf_copy(seed, b)?
+                let (ca, ea) = cf_run(ours, a, mode, args)?
+                let (cb, eb) = cf_run(theirs, b, mode, args)?
+                std.r#test.expect(ca, cb)
+                std.r#test.expect(cf_mask(ea, a)?, cf_mask(eb, b)?)
+                std.r#test.expect(cf_state(a)?, cf_state(b)?)
+            }
+        }
+    }
+}
+
+/// A TCP server in `dir` that holds every connection open and logs `open` and `closed` lines to
+/// `dir/conn.log` and to its stdout, so a test can wait for them (`cf_await`); prints its port
+/// first. It exits when its stdin closes (the test process is gone) or
+/// after 10 minutes, so a failed test leaves no server behind. The child and the port.
+priv fn cf_hold_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let src: Vec<str> = [
+        "import os, socket, sys, threading",
+        "threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()",
+        "threading.Timer(600, os._exit, (0,)).start()",
+        "log = open(sys.argv[1], 'a', buffering=1)",
+        "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(50)",
+        "print(s.getsockname()[1], flush=True)",
+        "def hold(c):",
+        "    log.write('open\\n'); print('open', flush=True)",
+        "    while c.recv(4096): pass",
+        "    log.write('closed\\n'); print('closed', flush=True)",
+        "while True:",
+        "    c, _ = s.accept()",
+        "    threading.Thread(target=hold, args=(c,), daemon=True).start()",
+    ]
+    let text = ""
+    for l in src {
+        text.push(l)
+        text.push("\n")
+    }
+    std.sys.Fs.write("${dir}/hold.py", std.bytes.of_str(text))?
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["python3", "-I", "${dir}/hold.py", "${dir}/conn.log"]
+    cmd.env = .Some(["PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 100000000)
+        let _ = r
+        if (out.to_str() ?? "").contains("\n") {
+            break
+        }
+    }
+    (child, (out.to_str() ?? "").trim())
+}
+
+/// The `open` lines the hold server has logged in `seen`.
+priv fn cf_opens(seen: std.bytes.Bytes) -> u64 {
+    (seen.to_str() ?? "").split("open\n").len() - 1
+}
+
+/// Reads the hold server's stdout into `seen` until it has logged at least `opened` `open`
+/// lines and, when `all_closed`, as many `closed` lines as `open` lines; false when 30 s pass
+/// with nothing new first.
+priv fn cf_await(mut server: std.sys.IoChild, mut seen: std.bytes.Bytes, opened: u64, all_closed: bool) -> bool {
+    loop {
+        let text = seen.to_str() ?? ""
+        let opens = cf_opens(seen)
+        let closes = text.split("closed\n").len() - 1
+        if opens >= opened && (!all_closed || closes == opens) {
+            return true
+        }
+        let r: Result<u64, std.sys.IoError> = try server.read_stdout_within(mut seen, 30000000000)
+        if !(r is .Ok(n) && n > 0) {
+            return false
+        }
+    }
+}
+
+/// Finding 3: `gest version` stopped by SIGTERM or SIGINT while the update check waits on a
+/// proxy that never answers dies of the signal, as the oracle does, and leaves no curl behind:
+/// the proxy sees every connection closed.
+@timeout(secs: 300)
+test "extra::cli_framework::a_signal_during_the_update_check_leaves_no_curl" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsg")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let (server, port) = cf_hold_server(t.path())?
+        defer std.sys.IoChild.abort(move server)
+        let seen = std.bytes.Bytes.new()
+        let connections: u64 = 0
+        let n: u64 = 0
+        let sigs: Vec<i32> = [15, 2, 1]
+        for sig in sigs {
+            let exits: Vec<str> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "r${n}")?
+                n += 1
+                let env: Vec<str> = []
+                for kv in sandbox_env(root) {
+                    if !kv.contains("_PROXY=") {
+                        env.push(kv.clone())
+                    }
+                }
+                env.push("HTTPS_PROXY=http://127.0.0.1:${port}")
+                let cmd = std.sys.command(bin.clone())
+                cmd.args = ["version"]
+                cmd.cwd = "${root}/proj"
+                cmd.env = .Some(env)
+                let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+                let child = std.sys.spawn_io(cmd, opts)?
+                // The update check is waiting on the proxy once the proxy holds its connection.
+                connections = cf_opens(seen) + 1
+                assert cf_await(mut server, mut seen, connections, false)
+                let _ = try std.sys.Process.kill(child.pid().to_u64(), sig)
+                let out = std.bytes.Bytes.new()
+                for _ in 0..100 {
+                    let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 100000000)
+                    if r is .Ok(0) {
+                        break
+                    }
+                }
+                let exit = std.sys.IoChild.close_exit(move child)?
+                exits.push("${exit}")
+            }
+            std.r#test.expect(exits[0], exits[1])
+            // Every connection the proxy saw is closed: the proxy logs it, so the test waits on
+            // that line, not a clock. The log file says the same.
+            assert cf_await(mut server, mut seen, connections, true)
+            let log = std.sys.Fs.read_text("${t.path()}/conn.log")?
+            assert log.split("open\n").len() == log.split("closed\n").len()
+        }
+    }
+}
+
+/// Finding 4: the proxy reqwest picks from the environment (hyper-util's matcher: upper case
+/// first and an empty value counts, `REQUEST_METHOD` turns proxies off, NO_PROXY, the URI
+/// rules) and the debug lines it logs, against the oracle. Outside traffic is blocked by
+/// `sandbox-exec`, so only connections to this machine are tried; the proxy password is never
+/// logged.
+@timeout(secs: 600)
+test "extra::cli_framework::the_proxy_and_its_log_lines_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gpx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let cases: Vec<Vec<str>> = [
+            ["HTTPS_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://user:sekrit@127.0.0.1:9"],
+            ["HTTPS_PROXY=http://127.0.0.1:9/some/path"],
+            ["HTTPS_PROXY=HTTP://127.0.0.1:9"],
+            ["HTTPS_PROXY=", "https_proxy=http://127.0.0.1:8", "ALL_PROXY=http://127.0.0.1:9"],
+            ["https_proxy=http://127.0.0.1:8", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=127.0.0.1:9"],
+            ["HTTPS_PROXY=https://127.0.0.1:9"],
+            ["HTTPS_PROXY=socks5://user:sekrit@127.0.0.1:9"],
+            ["HTTPS_PROXY=ftp://127.0.0.1:8", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://h:1:2", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://[::1]:9"],
+            ["HTTPS_PROXY=http://127.0.0.1", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://127.0.0.1:99999", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://a b:9", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://127.0.0.1:9@", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=x", "ALL_PROXY=http://127.0.0.1:9"],
+            ["HTTPS_PROXY=http://127.0.0.1:9", "REQUEST_METHOD=GET"],
+            ["HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY=.github.com"],
+            ["HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY=ub.com"],
+            ["HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY=", "no_proxy=*"],
+            ["HTTP_PROXY=http://127.0.0.1:9"],
+        ]
+        let profile = "(version 1)(allow default)(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))"
+        let n: u64 = 0
+        for extra in cases {
+            let shown: Vec<str> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "p${n}")?
+                n += 1
+                let env: Vec<str> = []
+                for kv in sandbox_env(root) {
+                    if !kv.contains("_PROXY=") {
+                        env.push(kv.clone())
+                    }
+                }
+                for kv in extra {
+                    env.push(kv.clone())
+                }
+                let r = run_in("/usr/bin/sandbox-exec", "${root}/proj", ["-p", profile.clone(), bin.clone(), "-vv", "version"], env)?
+                assert r.code == 0
+                assert !r.stderr.contains("sekrit")
+                let lines = ""
+                for l in r.stderr.split("\n") {
+                    // A direct connection's addresses come from DNS; only local ones are kept.
+                    let local = l.contains("127.0.0.1") || l.contains("[::1]")
+                    if l.contains("starting new connection") || l.contains("proxy(") || (l.contains("connecting to") && local) {
+                        lines.push(l.clone())
+                        lines.push("\n")
+                    }
+                }
+                shown.push(lines)
+            }
+            std.r#test.expect(shown[0], shown[1])
+        }
+    }
+}
+
+/// Finding 7: the pager's debug line, under a terminal of 3 rows (`script` gives the pty).
+@timeout(secs: 300)
+test "extra::cli_framework::the_pager_logs_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gpg")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let logs: Vec<str> = []
+        let n: u64 = 0
+        for bin in [ours.clone(), theirs.clone()] {
+            let root = fresh(t.path(), "g${n}")?
+            n += 1
+            assert run_at(bin, root, ["init"])?.code == 0
+            for k in 0..5 {
+                assert run_at(bin, root, ["task", "create", "t${k}", "-d", "x"])?.code == 0
+            }
+            let env = sandbox_env(root)
+            env.push("GEST_PAGER=cat")
+            let r = run_in("/usr/bin/script", "${root}/proj", ["-q", "/dev/null", "/bin/sh", "-c", "stty rows 3 cols 80; exec \"$$@\" </dev/null", "sh", bin.clone(), "-vv", "task", "list"], env)?
+            assert r.code == 0
+            let kept = ""
+            for l in r.stdout.split("\n") {
+                if l.contains("DEBUG") || l.contains("INFO") {
+                    kept.push(l.replace(root, "ROOT").replace("\r", ""))
+                    kept.push("\n")
+                }
+            }
+            logs.push(kept)
+        }
+        assert logs[0].contains("pager: spawning cat")
+        std.r#test.expect(logs[0], logs[1])
+    }
+}
+
+/// Finding 2, the config loader's `eprintln!`: a `[colors]` warning written to a stderr whose
+/// reader is gone panics (exit 101), as in the oracle, though the command itself succeeds.
+@timeout(secs: 300)
+test "extra::cli_framework::a_config_warning_on_a_dead_stderr_panics_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gcw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        assert run_at(theirs, seed, ["init"])?.code == 0
+        std.sys.Fs.make_dir_all("${seed}/home/.config/gest")?
+        std.sys.Fs.write("${seed}/home/.config/gest/config.toml", std.bytes.of_str("[colors.palette]\nbogus = \"red\"\n"))?
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        let dead = "exec </dev/null; ( sleep 0.3; \"$$@\" >\"$$OUT\"; echo $$? >\"$$CODE\" ) 2>&1 | true"
+        let piped = "exec </dev/null; \"$$@\" >\"$$OUT\" 2>\"$$ERR\"; echo $$? >\"$$CODE\""
+        let modes: Vec<str> = [dead, piped]
+        let lines: Vec<Vec<str>> = [["task", "list"], ["tag", "list"]]
+        for mode in modes {
+            for args in lines {
+                for (root, bin) in [(a.clone(), ours.clone()), (b.clone(), theirs.clone())] {
+                    let _ = cf_sh("rm -rf \"$$2\" && cp -R \"$$1\" \"$$2\" && sqlite3 \"$$2/home/.local/share/gest/gest.db\" \"UPDATE projects SET root = replace(root, '$$1', '$$2')\"", [seed.clone(), root.clone()])?
+                }
+                let (ca, ea) = cf_run(ours, a, mode, args)?
+                let (cb, eb) = cf_run(theirs, b, mode, args)?
+                std.r#test.expect(ca, cb)
+                std.r#test.expect(ea, eb)
+            }
+        }
+    }
+}
+
+/// Round 2, findings 2 and 9: odd standard streams, against the oracle. A stdin open for writing
+/// only reads as `EBADF`, which Rust takes as the end of input, so a delete prompt declines; a
+/// stdout open for reading only fails each write with `EBADF`, which Rust counts as written; with
+/// all three closed, Rust opens `/dev/null` on each before the database is opened, so nothing the
+/// command writes to stderr lands in a file. Exit code, stdout, stderr, database rows and `.gest`
+/// files.
+@timeout(secs: 900)
+test "extra::cli_framework::odd_standard_streams_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gfd")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        let id = cf_seed(theirs, seed)?
+        let modes: Vec<str> = [
+            // stdin write-only.
+            ": >\"$$OUT\"; \"$$@\" 0>/dev/null >\"$$OUT\" 2>\"$$ERR\"; echo $$? >\"$$CODE\"",
+            // stdout read-only.
+            ": >\"$$OUT\"; exec </dev/null; \"$$@\" 1</dev/null 2>\"$$ERR\"; echo $$? >\"$$CODE\"",
+            // stdin write-only and stdout read-only: the prompt's own write fails with EBADF.
+            ": >\"$$OUT\"; \"$$@\" 0>/dev/null 1</dev/null 2>\"$$ERR\"; echo $$? >\"$$CODE\"",
+            // all three closed.
+            ": >\"$$OUT\"; \"$$@\" <&- >&- 2>&-; echo $$? >\"$$CODE\"",
+        ]
+        let lines: Vec<Vec<str>> = [
+            ["task", "delete", id.clone()], ["-vv", "task", "create", "Logged", "-d", "x"], ["-vv", "task", "list"],
+            ["task", "tag", id.clone(), "t1"], ["task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"],
+        ]
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        for mode in modes {
+            for args in lines {
+                cf_copy(seed, a)?
+                cf_copy(seed, b)?
+                let (ca, ea) = cf_run(ours, a, mode, args)?
+                let (cb, eb) = cf_run(theirs, b, mode, args)?
+                std.r#test.expect(ca, cb)
+                std.r#test.expect(cf_short(cf_mask(ea, a)?, a)?, cf_short(cf_mask(eb, b)?, b)?)
+                let oa = std.sys.Fs.read_text("${a}/out")?
+                let ob = std.sys.Fs.read_text("${b}/out")?
+                std.r#test.expect(cf_short(cf_mask(oa, a)?, a)?, cf_short(cf_mask(ob, b)?, b)?)
+                std.r#test.expect(cf_state(a)?, cf_state(b)?)
+            }
+        }
+    }
+}
+
+/// The editor for the test below: it writes a line to stderr and one to stdout, and only then
+/// the new body, so a stream that reaches it closed makes it fail.
+priv const CF_EDITOR: str = r#"#!/bin/sh
+echo editing >&2 && echo saving && printf 'edited body\n' > "$1"
+"#
+
+/// Round 8 (version-client fix report): gest started with a standard stream closed. Rust opens
+/// `/dev/null` on the closed descriptor at startup without close-on-exec, so the editor of
+/// `artifact update --edit` inherits it, writes into it, and the update succeeds (exit 0). The
+/// port's `/dev/null` used to be close-on-exec: the editor saw fd 2 closed, failed, and gest
+/// exited 70. Each mode closes another set of the three; a start that left fd 2 closed (the
+/// surviving mutant of the round 2 review) fails each mode that closes it. Exit code, stdout and
+/// stderr files, database rows and `.gest` files.
+@timeout(secs: 600)
+test "extra::cli_framework::a_closed_standard_stream_reaches_the_editor_as_dev_null_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gfe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        let _ = cf_seed(theirs, seed)?
+        let art = run_at(theirs, seed, ["artifact", "create", "Spec", "-b", "old body", "-q"])?.stdout.trim()
+        assert art.len() == 8
+        std.sys.write_text("${seed}/editor.sh", CF_EDITOR)?
+        let _ = cf_sh("chmod +x \"$$1\"", ["${seed}/editor.sh"])?
+        let modes: Vec<str> = [
+            // stderr closed.
+            ": >\"$$OUT\"; EDITOR=\"$$PWD/../editor.sh\" \"$$@\" <&- >\"$$OUT\" 2>&-; echo $$? >\"$$CODE\"",
+            // stdout closed, stderr to a file.
+            ": >\"$$OUT\"; EDITOR=\"$$PWD/../editor.sh\" \"$$@\" </dev/null >&- 2>\"$$ERR\"; echo $$? >\"$$CODE\"",
+            // all three closed.
+            ": >\"$$OUT\"; EDITOR=\"$$PWD/../editor.sh\" \"$$@\" <&- >&- 2>&-; echo $$? >\"$$CODE\"",
+            // stdin and stderr closed, stdout to a file.
+            ": >\"$$OUT\"; EDITOR=\"$$PWD/../editor.sh\" \"$$@\" 0<&- 2>&- >\"$$OUT\"; echo $$? >\"$$CODE\"",
+        ]
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        let ran: u64 = 0
+        for mode in modes {
+            cf_copy(seed, a)?
+            cf_copy(seed, b)?
+            let (ca, ea) = cf_run(ours, a, mode, ["artifact", "update", art.clone(), "--edit"])?
+            let (cb, eb) = cf_run(theirs, b, mode, ["artifact", "update", art.clone(), "--edit"])?
+            // The oracle's editor ran to the end in every mode.
+            assert cb.trim() == "0"
+            std.r#test.expect(ca, cb)
+            std.r#test.expect(cf_short(cf_mask(ea, a)?, a)?, cf_short(cf_mask(eb, b)?, b)?)
+            let oa = std.sys.Fs.read_text("${a}/out")?
+            let ob = std.sys.Fs.read_text("${b}/out")?
+            std.r#test.expect(cf_short(cf_mask(oa, a)?, a)?, cf_short(cf_mask(ob, b)?, b)?)
+            let sa = cf_state(a)?
+            assert sa.contains("edited body")
+            std.r#test.expect(sa, cf_state(b)?)
+            ran += 1
+        }
+        assert ran == 4
+    }
+}

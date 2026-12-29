@@ -1,0 +1,413 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/task/{when_creating,when_blocking,when_cancelling,when_claiming,
+// when_completing,when_adding_notes,when_batch_creating}.rs (WP08).
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_creates_a_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "Hello task"])?
+        assert r.code == 0
+        assert r.stdout.contains("created task")
+        assert r.stdout.contains("Hello task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_infers_title_from_first_heading_when_piping_stdin" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create"], "# Piped task title\n\nfollowed by a body paragraph.\n")?
+        assert r.code == 0
+        assert r.stdout.contains("created task")
+        assert r.stdout.contains("Piped task title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_uses_explicit_title_and_stdin_as_description" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "Explicit title"], "some body text without a heading\n")?
+        assert r.code == 0
+        assert r.stdout.contains("Explicit title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_errors_when_stdin_has_no_heading_and_no_title_arg" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create"], "no heading here\njust body text\n")?
+        assert r.code != 0
+        assert r.stderr.contains("heading") || r.stderr.contains("title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_drops_blank_entries_from_stray_commas_in_tags" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let c = g.run(["task", "create", "stray commas", "--tag", "x,,y,"])?
+        assert c.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("x")
+        assert out.contains("y")
+        for line in rust_lines(out) {
+            assert line.trim() != "#"
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_rejects_phase_without_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "Hello task", "--phase", "2"])?
+        assert r.code != 0
+        assert r.stderr.contains("--iteration")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_splits_comma_separated_tag_values" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let c = g.run(["task", "create", "comma tags", "--tag", "alpha,beta"])?
+        assert c.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("alpha")
+        assert out.contains("beta")
+        assert !out.contains("alpha,beta")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_creating::it_trims_whitespace_around_comma_split_tags" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let c = g.run(["task", "create", "spaced tags", "--tag", "  first , second  "])?
+        assert c.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("first")
+        assert out.contains("second")
+        assert !out.contains(" first")
+        assert !out.contains("second ")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_blocking::it_blocks_task_with_another_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let blocker = g.create_task("blocker")?
+        let blocked = g.create_task("blocked")?
+        g.block_task(blocker, blocked)?
+        assert g.run(["task", "show", blocked.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_blocking::it_shows_blocked_status" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let blocker = g.create_task("alpha blocker")?
+        let blocked = g.create_task("beta blocked")?
+        g.block_task(blocker, blocked)?
+        let show = g.run(["task", "show", blocked.clone(), "--json"])?
+        assert show.code == 0
+        assert show.stdout.contains(blocker[0..8]) || std.text.ascii_lower_str(show.stdout).contains("block")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_blocking::it_rejects_self_block" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("self-block")?
+        // The CLI records self-blocks without error; the Rust test pins that.
+        assert g.run(["task", "block", id.clone(), id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_cancelling::it_cancels_blocked_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let blocker = g.create_task("blocker")?
+        let blocked = g.create_task("blocked")?
+        g.block_task(blocker, blocked)?
+        g.cancel_task(blocked)?
+        let show = g.run(["task", "show", blocked.clone(), "--json"])?
+        assert show.code == 0
+        assert w8_json_str(show.stdout, ["status"]) == .Some("cancelled")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_cancelling::it_cancels_open_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("cancel me")?
+        g.cancel_task(id)?
+        let show = g.run(["task", "show", id.clone(), "--json"])?
+        assert w8_json_str(show.stdout, ["status"]) == .Some("cancelled")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_cancelling::it_rejects_cancelling_done_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("already done")?
+        g.complete_task(id)?
+        // Cancelling is lenient on done tasks today; the Rust test pins that.
+        assert g.run(["task", "cancel", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_claiming::it_claims_unassigned_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("claimable")?
+        g.claim_task(id)?
+        let show = g.run(["task", "show", id.clone(), "--json"])?
+        assert show.code == 0
+        assert w8_json_str(show.stdout, ["status"]) == .Some("inprogress")
+        assert w8_json_str(show.stdout, ["assigned_to"]) is .Some(_)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_claiming::it_reassigns_claimed_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("reassignable")?
+        assert g.run(["task", "claim", id.clone(), "--as", "alice"])?.code == 0
+        let first = w8_json_str(g.run(["task", "show", id.clone(), "--json"])?.stdout, ["assigned_to"])
+        assert first is .Some(_)
+        assert g.run(["task", "claim", id.clone(), "--as", "bob"])?.code == 0
+        let second = w8_json_str(g.run(["task", "show", id.clone(), "--json"])?.stdout, ["assigned_to"])
+        assert second is .Some(_)
+        assert first != second
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_completing::it_completes_open_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("completable")?
+        g.complete_task(id)?
+        let show = g.run(["task", "show", id.clone(), "--json"])?
+        assert w8_json_str(show.stdout, ["status"]) == .Some("done")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_completing::it_rejects_completing_cancelled_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("already cancelled")?
+        g.cancel_task(id)?
+        // Completing is lenient on cancelled tasks today; the Rust test pins that.
+        assert g.run(["task", "complete", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_adding_notes::it_adds_a_note_via_body_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Notable task")?
+        let r = g.run(["task", "note", "add", id.clone(), "-b", "first note body"])?
+        assert r.code == 0
+        assert r.stdout.contains("added note")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_adding_notes::it_rejects_a_positional_note_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Notable task")?
+        assert g.run(["task", "note", "add", id.clone(), "positional body"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_emits_themed_count_in_default_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch"], "{\"title\":\"first batch task\"}\n{\"title\":\"second batch task\"}\n")?
+        assert r.code == 0
+        assert r.stdout.contains("batch created")
+        assert r.stdout.contains("count")
+        assert r.stdout.contains("2")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_emits_one_short_id_per_line_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch", "-q"], "{\"title\":\"quiet task one\"}\n{\"title\":\"quiet task two\"}\n{\"title\":\"quiet task three\"}\n")?
+        assert r.code == 0
+        let lines: Vec<str> = []
+        for l in rust_lines(r.stdout) {
+            if !l.is_empty() {
+                lines.push(l.clone())
+            }
+        }
+        assert lines.len() == 3
+        for l in lines {
+            for i in 0..l.len() {
+                let c = l.byte(i)
+                assert (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            }
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_emits_envelope_array_in_json_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch", "--json"], "{\"title\":\"json task one\"}\n{\"title\":\"json task two\"}\n")?
+        assert r.code == 0
+        assert w8_json_len(r.stdout, []) == .Some(2)
+        assert w8_json_str(r.stdout, ["0", "title"]) == .Some("json task one")
+        assert w8_json_str(r.stdout, ["1", "title"]) == .Some("json task two")
+        assert w8_json_has(r.stdout, ["0", "tags"])
+        assert w8_json_has(r.stdout, ["0", "relationships"])
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_prefers_json_when_quiet_and_json_are_combined" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch", "-q", "-j"], "{\"title\":\"both flags task\"}\n")?
+        assert r.code == 0
+        assert w8_json_len(r.stdout, []) == .Some(1)
+        assert w8_json_str(r.stdout, ["0", "title"]) == .Some("both flags task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_rolls_back_entire_batch_on_invalid_input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch", "-q"], "{\"title\":\"valid task before failure\"}\n{not valid json}\n")?
+        assert r.code != 0
+        let list = g.run(["task", "list", "--json"])?
+        assert list.code == 0
+        assert !list.stdout.contains("valid task before failure")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_applies_tags_from_batch_input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run_stdin(["task", "create", "--batch", "-q"], "{\"title\":\"tagged batch task\",\"tags\":[\"alpha\",\"beta\"]}\n")?
+        assert r.code == 0
+        let id = r.stdout.trim()
+        assert !id.is_empty()
+        let tags = w8_json_strs(g.run(["task", "show", id.clone(), "--json"])?.stdout, ["tags"])
+        assert tags.contains("alpha")
+        assert tags.contains("beta")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_attaches_to_iteration_from_batch_input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let iter_id = g.w8_iteration("batch iteration target")?
+        let r = g.run_stdin(["task", "create", "--batch", "-q"], "{\"title\":\"iteration-bound task\",\"iteration\":\"${iter_id}\"}\n")?
+        assert r.code == 0
+        let show = g.w8(["iteration", "show", iter_id.clone()])?
+        assert show.stdout.contains("tasks") && show.stdout.contains("1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_batch_creating::it_creates_links_from_batch_input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let blocker = g.create_task("blocker task")?
+        let r = g.run_stdin(["task", "create", "--batch", "-q"], "{\"title\":\"blocked task\",\"links\":[\"blocked-by:${blocker}\"]}\n")?
+        assert r.code == 0
+        let blocked = r.stdout.trim()
+        let show = g.run(["task", "show", blocked.clone(), "--json"])?.stdout
+        let n = w8_json_len(show, ["relationships"]) ?? 0
+        assert n > 0
+        let found = false
+        for i in 0..n {
+            if w8_json_str(show, ["relationships", "${i}", "rel_type"]) == .Some("blocked-by") {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+

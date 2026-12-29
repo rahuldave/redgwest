@@ -1,0 +1,14 @@
+cmd: gest task note add <id2> -b Third\ note --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "author_id": "<ID17>",
+  "body": "Third note",
+  "created_at": "<TS1:T.6Z>",
+  "entity_id": "<ID2>",
+  "entity_type": "task",
+  "id": "<ID22>",
+  "updated_at": "<TS1:T.6Z>"
+}
+--- stderr ---

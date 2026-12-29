@@ -1,0 +1,100 @@
+namespace gest.cmdline.commands.task.delete
+
+// Port of src/cli/commands/task/delete.rs: `gest task delete <id>` (alias `rm`) deletes a task
+// and all of its dependent rows, after a confirmation, and writes a tombstone file. The
+// arguments are declared in cli/app.blood (`cmd_task_delete`).
+
+/// What the lookup before the `--force` check gives the rest of the command.
+priv struct Found {
+    iteration_ids: Vec<gest.store.model.primitives.id.Id>
+    task: gest.store.model.task.Model
+}
+
+/// Confirm and cascade-delete the task along with its notes, tags, relationships, and iteration
+/// memberships, writing a tombstone file. A task in an iteration needs `--force`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task delete: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let found = gest.cmdline.commands.task.create.lift(try find(conn, args.one("id") ?? ""))?
+    let task = found.task
+    if !found.iteration_ids.is_empty() && !args.flag("force") {
+        let shorts: Vec<str> = []
+        for i in found.iteration_ids {
+            shorts.push(i.short().clone())
+        }
+        fail gest.cmdline.Error.InvalidState {
+            msg: "task ${task.id.short()} is a member of ${found.iteration_ids.len()} iteration(s): ${std.text.join(shorts, ", ")}. Use --force to remove from all iterations and delete.",
+        }
+    }
+
+    let (notes, tags, relationships) = gest.cmdline.commands.task.create.lift(try count_sidecars(conn, task.id))?
+    let target = "task ${task.id.short()} (${notes} notes, ${tags} tags, ${relationships} relationships, ${found.iteration_ids.len()} iteration memberships)"
+    if !gest.cmdline.prompt.confirm_destructive("delete", target, args.flag("yes"))? {
+        gest.logging.info("task delete: aborted by user")
+        return
+    }
+
+    // Capture the envelope before the cascade deletes sidecars.
+    let envelope = gest.cmdline.commands.task.create.lift(try gest.ui.envelope.load_one(conn, .Task, task.id, task.to_json(), true))?
+
+    let report = gest.cmdline.commands.task.create.lift(try cascade(conn, project_id, task.id))?
+
+    let deleted_at = gest.chrono.DateTime.now()
+    gest.cmdline.commands.task.create.lift(try gest.store.sync.tombstone.tombstone_task(context.gest_dir, task.id, deleted_at))?
+    gest.cmdline.commands.task.create.lift(try gest.store.sync.digest.invalidate(conn, project_id, "${gest.store.sync.paths.TASK_DIR}/${task.id.to_string()}.yaml"))?
+
+    let short_id = task.id.short().clone()
+    let title = task.title.clone()
+    output.print_envelope(envelope, short_id, { =>
+        gest.logging.info("deleted task")
+        gest.ui.components.molecules.success_message.Component.new("deleted task")
+            .id(short_id.clone())
+            .field("title", title.clone())
+            .field("notes", "${report.notes}")
+            .field("tags", "${report.tags}")
+            .field("relationships", "${report.relationships}")
+            .field("iteration_memberships", "${report.iteration_tasks}")
+            .to_string()
+    })?
+}
+
+priv fn find(conn: gest.store.sqlite.Conn, raw_id: str) -> Found needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let task = gest.store.repo.task.find_required_by_id(conn, id)?
+    let iteration_ids = iteration_memberships(conn, task.id)?
+    Found { iteration_ids, task }
+}
+
+/// The numbers of notes, tags and relationships of the task, for the prompt.
+priv fn count_sidecars(conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id) -> (u64, u64, u64) needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let notes = gest.store.repo.note.for_entity(conn, .Task, task_id)?
+    let tags = gest.store.repo.tag.for_entity(conn, .Task, task_id)?
+    let relationships = gest.store.repo.relationship.for_entity(conn, .Task, task_id)?
+    (notes.len(), tags.len(), relationships.len())
+}
+
+priv fn cascade(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, task_id: gest.store.model.primitives.id.Id) -> gest.store.repo.entity.delete.DeleteReport needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "task delete")?
+    gest.store.repo.entity.delete.delete_with_cascade(conn, tx.id, .Task, task_id)?
+}
+
+/// Every iteration id that currently holds this task in its `iteration_tasks` join table,
+/// sorted.
+pub fn iteration_memberships(conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id) -> Vec<gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = gest.store.repo.query(conn, "SELECT iteration_id FROM iteration_tasks WHERE task_id = ?1 ORDER BY iteration_id", [gest.store.repo.text(task_id.to_string())])?
+    let out: Vec<gest.store.model.primitives.id.Id> = []
+    for row in rows {
+        let id_str = gest.store.text_at(row, 0)?
+        let id = match (try gest.store.model.primitives.id.Id.parse(id_str)) {
+            .Ok(i) => i,
+            .Err(e) => fail gest.store.Error.InvalidValue { msg: "invalid iteration id in iteration_tasks: ${e.msg}" },
+        }
+        out.push(id)
+    }
+    out
+}

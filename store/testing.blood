@@ -1,0 +1,35 @@
+namespace gest.store.testing
+
+// Port of the `#[cfg(test)] pub mod testing` in src/store.rs: shared fixtures for the repo tests.
+// Rust's `setup_project_db` makes its own temp dir and returns it; the port takes the directory,
+// so the caller owns the `std.r#test.TempDir`, and returns the store, a connection and the id.
+
+/// Spin up a temporary database in `dir`, insert a project row (root `/tmp/repo-test`), and hand
+/// back a ready-to-use connection plus the project id. The caller closes the connection.
+pub fn setup_project_db(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let project = gest.store.model.project.Model.new("/tmp/repo-test")
+    insert_project(conn, project)?
+    let project_id = project.id.clone()
+    (store, conn, project_id)
+}
+
+priv fn insert_project(conn: gest.store.sqlite.Conn, project: gest.store.model.project.Model) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let r = try conn.execute(
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.sqlite.Val.Text(project.id.to_string()),
+            gest.store.sqlite.Val.Text(project.root.clone()),
+            gest.store.sqlite.Val.Text(project.created_at.to_rfc3339()),
+            gest.store.sqlite.Val.Text(project.updated_at.to_rfc3339()),
+        ],
+    )
+    if r is .Err(e) {
+        fail gest.store.Error.from_sql(e)
+    }
+}

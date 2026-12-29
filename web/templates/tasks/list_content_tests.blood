@@ -1,0 +1,56 @@
+namespace gest.web.templates.tasks.list_content
+
+// The task list fragment against the bytes askama rendered for the same rows
+// (fixtures/list_content.oracle.html), and the escaping of `Html.text`.
+
+priv fn model(id: str, title: str, status: gest.store.model.primitives.task_status.TaskStatus, priority: Option<u8>) -> gest.store.model.task.Model {
+    let t = gest.chrono.DateTime.from_timestamp_nanos(0)
+    gest.store.model.task.Model {
+        assigned_to: .None,
+        created_at: t,
+        description: "",
+        id: gest.store.model.primitives.id.Id.from(id),
+        metadata: .Null,
+        priority,
+        project_id: gest.store.model.primitives.id.Id.from("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"),
+        resolved_at: .None,
+        status,
+        title: title.clone(),
+        updated_at: t,
+    }
+}
+
+priv fn row(task: gest.store.model.task.Model, tags: Vec<str>, blocking: bool) -> gest.web.handlers.task.TaskRow {
+    gest.web.handlers.task.TaskRow { blocked_by_display: "", blocking, is_blocked: false, tags: tags.clone(), task: task.clone() }
+}
+
+/// The rows the Rust oracle rendered into fixtures/list_content.oracle.html.
+priv fn oracle_rows() -> gest.web.handlers.task.TaskListData {
+    gest.web.handlers.task.TaskListData {
+        rows: [
+            row(model("zlyrmqqowkxlwptkzkkzrwknpxttyvtx", "Tag <b>&\"q\"</b>", .Open, .Some(3)), ["x", "y"], false),
+            row(model("oourrrvytrvsxkvxuvrzposllvrmqskm", "Written from Blood", .Open, .Some(2)), [], false),
+            row(model("nknrpsoxlzutwlxxovzslquqprvrzuxk", "Second task", .InProgress, .None), ["beta"], false),
+            row(model("xxytnrxqotnloyruyksukwquzwmtqutq", "First task", .Done, .Some(1)), ["alpha"], true),
+        ],
+        current_status: "all",
+        open_count: 2,
+        in_progress_count: 1,
+        done_count: 1,
+        cancelled_count: 0,
+    }
+}
+
+test "extra::web::templates::list_content_renders_byte_identical_to_askama" {
+    let h = gest.web.templates.Html {}
+    render_list_content(mut h, oracle_rows())
+    let want = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/list_content.oracle.html")? }
+    assert h.out.len() == want.len()
+    assert h.out == want
+}
+
+test "extra::web::templates::html_text_escapes_like_askama" {
+    let h = gest.web.templates.Html {}
+    h.text("a&b<c>\"d'e")
+    assert h.out == "a&#38;b&#60;c&#62;&#34;d&#39;e"
+}

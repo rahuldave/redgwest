@@ -1,0 +1,18 @@
+namespace gest.store.model.primitives
+
+// Port of src/store/model/primitives.rs. The Rust file declares the submodules and re-exports each
+// `Primitive` under its domain name. Blood has no re-exports, so each submodule names its type by
+// that domain name: `gest.store.model.primitives.id.Id`, `author_type.AuthorType`,
+// `entity_type.EntityType`, `iteration_status.IterationStatus`, `priority.Priority`,
+// `relationship_type.RelationshipType` and `task_status.TaskStatus`.
+
+/// The `String` that a primitive's `FromStr` (or `TryFrom`) returns as its error.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub msg: str
+}
+
+/// Rust's `str::to_lowercase`, as the primitives' `FromStr` impls apply it (`gest.rust_str`).
+pub fn lowercase(s: str) -> str {
+    gest.rust_str.to_lowercase(s)
+}

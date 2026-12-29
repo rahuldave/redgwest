@@ -1,0 +1,42 @@
+namespace gest.cmdline.commands.generate.completions
+
+// Port of src/cli/commands/generate/completions.rs: `gest generate completions <shell>` writes the
+// shell completion script on stdout. clap_complete builds the script from the clap command tree;
+// the port prints the oracle's script for that tree, captured byte for byte by
+// port/scripts/cli_generate.sh (`gest.cmdline.commands.generate.captures`). Any change to the
+// command tree must regenerate the captures.
+
+/// Where clap_complete 4.6.11 panics when it cannot write the script (`.expect` in
+/// `src/aot/shells/shell.rs`).
+pub const PANIC_LOCATION: str = "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap_complete-4.6.11/src/aot/shells/shell.rs:86:14"
+
+/// `Command::call`: write the completion script of `shell` to stdout.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let _ = context
+    let shell = m.leaf().one("shell") ?? ""
+    write_script(script(shell))?
+}
+
+/// The script clap_complete generates for `shell` (`bash`, `elvish`, `fish`, `powershell` or
+/// `zsh`), `""` for any other name (the parser accepts only these five).
+pub fn script(shell: str) -> str {
+    gest.cmdline.commands.generate.captures.asset("completions/${shell}.txt") ?? ""
+}
+
+/// `generate(shell, cmd, "gest", &mut io::stdout())`: one write of the whole script. Rust's
+/// stdout drops a write to a closed descriptor (EBADF) silently; any other failure is the
+/// `failed to write completion file` panic (exit 101).
+pub fn write_script(text: str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.kind is .Other { code } {
+                if code == 9 {
+                    return
+                }
+            }
+            fail gest.io.Panic { text: gest.io.panic_text(PANIC_LOCATION, "failed to write completion file: ${gest.io.io_error_debug(e)}") }
+        },
+    }
+}
+

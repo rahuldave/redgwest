@@ -1,0 +1,109 @@
+namespace gest.ui.components.views.artifact_detail
+
+// Port of src/ui/components/views/artifact_detail.rs: an artifact's fields, its markdown body
+// between separators, and its notes.
+
+pub const INDENT: str = "  "
+pub const LABEL_PAD: u64 = 9
+
+pub struct NoteView {
+    pub body: str
+    pub id: str
+}
+
+pub struct Component {
+    pub body: Option<str>
+    pub created: Option<str>
+    pub id: str
+    pub id_prefix_len: u64
+    pub notes: Vec<NoteView>
+    pub tags: Vec<str>
+    pub title: str
+    pub updated: Option<str>
+}
+
+pub fn Component.new(id: str, title: str) -> Component {
+    Component { body: .None, created: .None, id: id.clone(), id_prefix_len: 2, notes: [], tags: [], title: title.clone(), updated: .None }
+}
+
+/// Kept for API parity; archived artifacts render the same.
+pub fn Component.archived(move c: Component) -> Component {
+    c
+}
+
+pub fn Component.body(move c: Component, body: str) -> Component {
+    Component { body: .Some(body.clone()), ..c }
+}
+
+/// Test-only in Rust (`#[cfg(test)]`).
+pub fn Component.created(move c: Component, created: str) -> Component {
+    Component { created: .Some(created.clone()), ..c }
+}
+
+pub fn Component.id_prefix_len(move c: Component, len: u64) -> Component {
+    Component { id_prefix_len: len, ..c }
+}
+
+pub fn Component.note(move c: Component, id: str, body: str) -> Component {
+    let out = c
+    out.notes.push(NoteView { body: body.clone(), id: id.clone() })
+    out
+}
+
+pub fn Component.tags(move c: Component, tags: Vec<str>) -> Component {
+    Component { tags: tags.clone(), ..c }
+}
+
+/// Test-only in Rust (`#[cfg(test)]`).
+pub fn Component.updated(move c: Component, updated: str) -> Component {
+    Component { updated: .Some(updated.clone()), ..c }
+}
+
+priv fn field(text: str, style: gest.ui.yansi.Style) -> str needs { gest.ui.yansi.Switch } {
+    gest.ui.components.atoms.label.Component.new(text, style).pad_to(LABEL_PAD).to_string()
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    let theme = gest.ui.style.global()
+    let width = gest.ui.components.molecules.row.terminal_width().to_u64()
+    let inner = gest.ui.components.molecules.row.sat_sub(width, 2)
+    let label_style = theme.artifact_detail_label()
+    let value_style = theme.artifact_detail_value()
+    let f = ""
+    f.push("${gest.ui.components.atoms.id.Component.new(c.id).prefix_len(c.id_prefix_len).to_string()}\n")
+    f.push("\n")
+    f.push("${INDENT}${field("title", label_style)}${gest.ui.components.atoms.value.Component.new(c.title, value_style).to_string()}\n")
+    if !c.tags.is_empty() {
+        f.push("${INDENT}${field("tags", label_style)}${gest.ui.components.atoms.tag.Component.new(c.tags, theme.tag()).to_string()}\n")
+    }
+    if c.created is .Some(created) {
+        f.push("${INDENT}${field("created", label_style)}${gest.ui.components.atoms.value.Component.new(created, value_style).to_string()}\n")
+    }
+    if c.updated is .Some(updated) {
+        f.push("${INDENT}${field("updated", label_style)}${gest.ui.components.atoms.value.Component.new(updated, value_style).to_string()}\n")
+    }
+    if c.body is .Some(body) {
+        f.push("\n")
+        let sep = gest.ui.components.atoms.separator.Component.labeled("content", theme.artifact_detail_separator()).width(inner).to_string()
+        f.push("${INDENT}${sep}\n")
+        f.push("\n")
+        let rendered = gest.ui.markdown.render(body, gest.ui.components.molecules.row.sat_sub(width, INDENT.len()))
+        for line in gest.ui.markdown.render.rust_lines(rendered) {
+            f.push("${INDENT}${line}\n")
+        }
+        f.push("\n")
+        let rule = gest.ui.components.atoms.separator.Component.rule(theme.artifact_detail_separator()).width(inner).to_string()
+        f.push("${INDENT}${rule}\n")
+    }
+    if !c.notes.is_empty() {
+        f.push("\n")
+        let sep = gest.ui.components.atoms.separator.Component.labeled("notes", theme.artifact_detail_separator()).width(inner).to_string()
+        f.push("${INDENT}${sep}\n")
+        for note in c.notes {
+            f.push("\n")
+            f.push("${INDENT}${field("note", label_style)}${gest.ui.components.atoms.id.Component.new(note.id).to_string()}\n")
+            f.push("${INDENT}${field("body", label_style)}${gest.ui.components.atoms.value.Component.new(note.body, value_style).to_string()}\n")
+        }
+    }
+    f
+}

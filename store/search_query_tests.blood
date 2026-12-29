@@ -1,0 +1,156 @@
+namespace gest.store.search_query
+
+// Port of the tests in src/store/search_query.rs.
+
+priv fn is(v: str) -> Filter {
+    Filter.Is { value: v.clone() }
+}
+
+priv fn tag(v: str) -> Filter {
+    Filter.Tag { value: v.clone() }
+}
+
+priv fn status(v: str) -> Filter {
+    Filter.Status { value: v.clone() }
+}
+
+test "gest::store::search_query::tests::parse::it_collects_exclude_filters_with_negation_prefix" {
+    let q = parse("-tag:wip -status:done")
+
+    let want: Vec<Filter> = [tag("wip"), status("done")]
+    assert q.exclude == want
+    assert q.include.is_empty()
+    assert q.text.is_empty()
+}
+
+test "gest::store::search_query::tests::parse::it_collects_multiple_same_type_filters_for_or_semantics" {
+    let q = parse("is:artifact is:task")
+
+    let want: Vec<Filter> = [is("artifact"), is("task")]
+    assert q.include == want
+    assert q.text.is_empty()
+}
+
+test "gest::store::search_query::tests::parse::it_combines_filters_and_free_text" {
+    let q = parse("is:task tag:urgent fix login bug")
+
+    let want: Vec<Filter> = [is("task"), tag("urgent")]
+    assert q.include == want
+    let words: Vec<str> = ["fix", "login", "bug"]
+    assert q.text == words
+}
+
+test "gest::store::search_query::tests::parse::it_handles_empty_query" {
+    let q = parse("")
+
+    assert q.is_empty()
+}
+
+test "gest::store::search_query::tests::parse::it_handles_whitespace_only_query" {
+    let q = parse("   ")
+
+    assert q.is_empty()
+}
+
+test "gest::store::search_query::tests::parse::it_is_case_insensitive_for_prefixes" {
+    let q = parse("IS:task TAG:Urgent")
+
+    let want: Vec<Filter> = [is("task"), tag("urgent")]
+    assert q.include == want
+}
+
+test "gest::store::search_query::tests::parse::it_lowercases_filter_values" {
+    let q = parse("status:InProgress")
+
+    let want: Vec<Filter> = [status("inprogress")]
+    assert q.include == want
+}
+
+test "gest::store::search_query::tests::parse::it_parses_all_supported_filter_types" {
+    let q = parse("is:artifact tag:foo status:open")
+
+    let want: Vec<Filter> = [is("artifact"), tag("foo"), status("open")]
+    assert q.include == want
+}
+
+test "gest::store::search_query::tests::parse::it_parses_plain_text_query" {
+    let q = parse("hello world")
+
+    assert q.include.is_empty()
+    assert q.exclude.is_empty()
+    let words: Vec<str> = ["hello", "world"]
+    assert q.text == words
+}
+
+test "gest::store::search_query::tests::parse::it_treats_bare_dash_as_free_text" {
+    let q = parse("- foo")
+
+    let words: Vec<str> = ["-", "foo"]
+    assert q.text == words
+}
+
+test "gest::store::search_query::tests::parse::it_treats_dash_without_colon_as_free_text" {
+    let q = parse("-nocolon foo")
+
+    let words: Vec<str> = ["-nocolon", "foo"]
+    assert q.text == words
+}
+
+test "gest::store::search_query::tests::parse::it_treats_empty_value_filter_as_free_text" {
+    let q = parse("tag: foo")
+
+    let words: Vec<str> = ["tag:", "foo"]
+    assert q.text == words
+    assert q.include.is_empty()
+}
+
+test "gest::store::search_query::tests::parse::it_treats_unknown_prefixes_as_free_text" {
+    let q = parse("foo:bar baz:qux hello")
+
+    assert q.include.is_empty()
+    let words: Vec<str> = ["foo:bar", "baz:qux", "hello"]
+    assert q.text == words
+}
+
+test "gest::store::search_query::tests::parsed_query::it_is_empty_when_default" {
+    let q = ParsedQuery.default()
+
+    assert q.is_empty()
+}
+
+test "gest::store::search_query::tests::parsed_query::it_is_not_empty_with_filters" {
+    let q = ParsedQuery { include: [tag("foo")] }
+
+    assert !q.is_empty()
+}
+
+test "gest::store::search_query::tests::parsed_query::it_is_not_empty_with_text" {
+    let q = ParsedQuery { text: ["hello"] }
+
+    assert !q.is_empty()
+}
+
+// Beyond the Rust suite: Unicode whitespace splits tokens, values keep everything after the first
+// colon, a negated unknown prefix stays text, and Unicode letters lowercase.
+test "parse splits on Unicode whitespace and keeps the rest verbatim" {
+    let q = parse("a\u{3000}b\u{a0}-foo:bar tag:A:B STATUS:\u{c4}")
+    let words: Vec<str> = ["a", "b", "-foo:bar"]
+    assert q.text == words
+    let want: Vec<Filter> = [tag("a:b"), status("\u{e4}")]
+    assert q.include == want
+}
+
+test "extra::search_query::parse_lowercases_as_rust_to_lowercase" {
+    let q = parse("tag:\u{3A3}\u{391}\u{3A3} \u{130}s:task")
+    let want: Vec<Filter> = [tag("\u{3C3}\u{3B1}\u{3C2}")]
+    assert q.include == want
+    // `İs` lowercases to `i` plus U+0307, which is no known prefix: the token stays text.
+    let words: Vec<str> = ["\u{130}s:task"]
+    assert q.text == words
+}
+
+test "extra::search_query::ogham_space_mark_splits_and_its_neighbour_does_not" {
+    // Rust: "a\u{1680}b\u{1681}c".split_whitespace() is ["a", "b\u{1681}c"].
+    let words: Vec<str> = ["a", "b\u{1681}c"]
+    assert split_whitespace("a\u{1680}b\u{1681}c") == words
+}

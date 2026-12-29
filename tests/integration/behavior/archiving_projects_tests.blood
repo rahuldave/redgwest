@@ -1,0 +1,55 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_archiving_projects.rs.
+
+/// `archive_via_sql`: set `archived_at` and `updated_at` of the project row with the sqlite3 CLI.
+priv fn wp10_archive_via_sql(g: GestCmd, project_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, StepFailed } {
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let _ = wp10_sqlite(g.db_path(), "UPDATE projects SET archived_at = '${now}', updated_at = '${now}' WHERE id = '${project_id}';")?
+}
+
+test "integration::behavior::when_archiving_projects::it_hides_archived_projects_from_default_list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/to-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "to-archive")?
+        wp10_archive_via_sql(g, id)?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        let arr = wp10_items(wp10_json(r.stdout)?)
+        assert arr.len() == 1
+        assert wp10_str(arr[0], "id") != .Some(id)
+    }
+}
+
+test "integration::behavior::when_archiving_projects::it_reveals_archived_projects_with_all_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/to-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "to-archive")?
+        wp10_archive_via_sql(g, id)?
+        let r = g.run(["project", "list", "--all", "--json"])?
+        assert r.code == 0
+        assert wp10_items(wp10_json(r.stdout)?).len() == 2
+    }
+}
+
+test "integration::behavior::when_archiving_projects::it_labels_archived_projects_in_human_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/to-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "to-archive")?
+        wp10_archive_via_sql(g, id)?
+        let r = g.run(["project", "list", "--all"])?
+        assert r.code == 0
+        let plain = strip_ansi(r.stdout)
+        assert plain.contains("[archived]")
+        assert plain.contains("2 projects")
+    }
+}

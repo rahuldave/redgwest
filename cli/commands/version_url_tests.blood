@@ -1,0 +1,77 @@
+namespace gest.cmdline.commands.version
+
+// Redirect `Location` values and next-page links against the url crate 2.5.8, http 1.5 and
+// reqwest's policy. cli/commands/version_url_cases.tsv comes from port/scripts/wp07_ref (the
+// reference program `rref url` and urlgen.py); see its README.
+
+priv fn uc_hex(h: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(h) ?? 0
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn uc_str(h: str) -> str {
+    std.text.from_utf8_lossy(uc_hex(h).view_of())
+}
+
+priv fn uc_show(u: gest.uri.Uri) -> str {
+    let a = u.authority ?? ""
+    "ok ${u.display} ${gest.uri.host(a)} ${gest.uri.port_or_default(u.scheme, a)}"
+}
+
+/// What the port does with one case, in the TSV's words.
+priv fn uc_port(kind: str, base: str, v: Vec<u8>) -> str {
+    if kind == "n" {
+        let .Some(t) = request_target(std.text.from_utf8_lossy(v.view_of())) else { return "err" }
+        return uc_show(t)
+    }
+    let .Some(bu) = gest.uri.parse(base) else { return "err" }
+    match redirect_target(bu, v) {
+        .Follow { uri } => if uri.scheme == .Some("http") || uri.scheme == .Some("https") { uc_show(uri) } else { "err scheme" },
+        .Kept => "err kept",
+        .Refused => "err refused",
+    }
+}
+
+/// Whether the port leaves the case out: its host needs idna's Unicode tables (a byte that is
+/// not ASCII, or an `xn--` label). Such a redirect is kept, not followed (PORTING.md Addenda).
+priv fn uc_needs_idna(v: Vec<u8>) -> bool {
+    let t = std.text.ascii_lower_str(std.text.from_utf8_lossy(v.view_of()))
+    for b in v {
+        if b >= 0x80 {
+            return true
+        }
+    }
+    t.contains("xn--")
+}
+
+@timeout(secs: 600)
+test "extra::version::redirects_and_next_links_resolve_like_the_url_crate" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("cli/commands/version_url_cases.tsv")?
+        let bad: u64 = 0
+        let idna: u64 = 0
+        let n: u64 = 0
+        for line in text.lines() {
+            let f = line.split("\t")
+            n += 1
+            let want = uc_str(f[3])
+            let v = uc_hex(f[2])
+            let got = uc_port(f[0], uc_str(f[1]), v)
+            if got == want {
+                continue
+            }
+            if uc_needs_idna(v) && (got == "err kept" || got == "err") {
+                idna += 1
+                continue
+            }
+            bad += 1
+            if bad < 20 {
+                let _ = dbg("${f[0]} base=${uc_str(f[1])} v=${gest.io.debug_str(uc_str(f[2]))} want=${want} got=${got}")
+            }
+        }
+        let _ = dbg("cases=${n} differences=${bad} idna_left_out=${idna}")
+        assert n >= 2000
+        assert bad == 0
+    }
+}

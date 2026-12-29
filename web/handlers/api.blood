@@ -1,0 +1,18 @@
+namespace gest.web.handlers.api
+
+// JSON/HTML API endpoints used by client-side JavaScript (src/web/handlers/api.rs).
+
+/// `POST /api/render-markdown`: the `body` form field rendered to HTML, as
+/// `text/html; charset=utf-8`. The `Form` extractor answers 415, 413 or 422 first.
+pub fn api_render_markdown(request: gest.web.axum.Request) -> gest.web.axum.Response {
+    let got = try gest.web.axum.form_required_fields(request, ["body"])
+    match got {
+        .Ok(fields) => {
+            let html_output = gest.web.markdown.render_markdown_to_html(fields[0])
+            let r = gest.web.axum.Response { status: 200, body: .Full { bytes: std.bytes.of_str(html_output) } }
+            r.headers.insert("content-type", "text/html; charset=utf-8")
+            r
+        },
+        .Err(rejection) => rejection.into_response(),
+    }
+}

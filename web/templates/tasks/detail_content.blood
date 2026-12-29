@@ -1,0 +1,308 @@
+namespace gest.web.templates.tasks.detail_content
+
+/// Generated from templates/tasks/detail_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_detail_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskDetailData) needs { gest.web.nonce.Markers } {
+    h.raw(r#"<h1 class="section-heading">"#)
+    h.text("${ctx.task.title}")
+    h.raw(r#"</h1>
+<div class="summary">
+  <a href="/tasks?status=open">&larr; tasks</a>
+  &middot;
+  <a href="/tasks/"#)
+    h.text("${ctx.task.id.to_string()}")
+    h.raw(r#"/edit">edit</a>
+</div>
+
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest task show "#)
+    h.text("${ctx.task.id.short()}")
+    h.raw(r#"</span>
+  </div>
+  <div class="term-body">
+    <table>
+      <tbody>
+        <tr>
+          <td class="c-pewter" style="width:120px">ID</td>
+          <td>
+            <span class="id-prefix">"#)
+    h.text("${ctx.task.id.short()}")
+    h.raw(r#"</span>
+          </td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Title</td>
+          <td>"#)
+    h.text("${ctx.task.title}")
+    h.raw(r#"</td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Status</td>
+          <td>
+            "#)
+    if ctx.task.status.to_string() == "open" {
+        h.raw(r#"
+              <span class="status-open">&#9675; open</span>
+            "#)
+    } else if ctx.task.status.to_string() == "in-progress" {
+        h.raw(r#"
+              <span class="status-in-progress">&#9680; in-progress</span>
+            "#)
+    } else if ctx.task.status.to_string() == "done" {
+        h.raw(r#"
+              <span class="status-done">&#9679; done</span>
+            "#)
+    } else if ctx.task.status.to_string() == "cancelled" {
+        h.raw(r#"
+              <span class="status-cancelled">&#10007; cancelled</span>
+            "#)
+    }
+    h.raw(r#"
+            "#)
+    if ctx.is_blocked {
+        h.raw(r#"
+              <span class="status-blocked" style="margin-left: 8px;">BLOCKED</span>
+            "#)
+    }
+    h.raw(r#"
+            "#)
+    if ctx.blocking {
+        h.raw(r#"
+              <span class="status-blocking" style="margin-left: 8px;">BLOCKING</span>
+            "#)
+    }
+    h.raw(r#"
+          </td>
+        </tr>
+        "#)
+    if ctx.task.priority is .Some(p) {
+        h.raw(r#"
+        <tr>
+          <td class="c-pewter">Priority</td>
+          <td><span class="priority">P"#)
+        h.text("${p}")
+        h.raw(r#"</span></td>
+        </tr>
+        "#)
+    }
+    h.raw(r#"
+        "#)
+    if ctx.task.assigned_to is .Some(who) {
+        h.raw(r#"
+        <tr>
+          <td class="c-pewter">Assigned to</td>
+          <td>"#)
+        h.text(who.to_string())
+        h.raw(r#"</td>
+        </tr>
+        "#)
+    }
+    h.raw(r#"
+        "#)
+    if !ctx.tags.is_empty() {
+        h.raw(r#"
+        <tr>
+          <td class="c-pewter">Tags</td>
+          <td>
+            "#)
+        for tag in ctx.tags {
+            h.raw(r#"
+              <a href="/search?q=tag:"#)
+            h.text("${tag}")
+            h.raw(r#"" class="tag">#"#)
+            h.text("${tag}")
+            h.raw(r#"</a>"#)
+            h.text(" ")
+            h.raw(r#"
+            "#)
+        }
+        h.raw(r#"
+          </td>
+        </tr>
+        "#)
+    }
+    h.raw(r#"
+        <tr>
+          <td class="c-pewter">Created</td>
+          <td class="c-dim">"#)
+    h.text(gest.web.timeline.format_display(ctx.task.created_at))
+    h.raw(r#"</td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Updated</td>
+          <td class="c-dim">"#)
+    h.text(gest.web.timeline.format_display(ctx.task.updated_at))
+    h.raw(r#"</td>
+        </tr>
+      </tbody>
+    </table>
+
+    "#)
+    if !ctx.display_links.is_empty() {
+        h.raw(r#"
+    <hr class="rule">
+    <h2 class="section-heading">Links</h2>
+    <table>
+      <tbody>
+        "#)
+        for link in ctx.display_links {
+            h.raw(r#"
+        <tr>
+          <td class="c-pewter" style="width:120px">"#)
+            h.text("${link.rel}")
+            h.raw(r#"</td>
+          <td>
+            "#)
+            if link.href is .Some(href) {
+                h.raw(r#"
+              <a href=""#)
+                h.text("${href}")
+                h.raw(r#""><span class="id-prefix">"#)
+                h.text("${link.display_text}")
+                h.raw(r#"</span></a>
+            "#)
+            } else {
+                h.raw(r#"
+              <span class="id-prefix">"#)
+                h.text("${link.display_text}")
+                h.raw(r#"</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+        </tr>
+        "#)
+        }
+        h.raw(r#"
+      </tbody>
+    </table>
+    "#)
+    }
+    h.raw(r#"
+
+    "#)
+    if !ctx.description_html.is_empty() {
+        h.raw(r#"
+    <hr class="rule">
+    <h2 class="section-heading">Description</h2>
+    <div class="md-content">
+      "#)
+        h.raw(ctx.description_html)
+        h.raw(r#"
+    </div>
+    "#)
+    }
+    h.raw(r#"
+  </div>
+</div>
+
+"#)
+    if !ctx.timeline_items.is_empty() {
+        h.raw(r#"
+<h2 class="section-heading" style="margin-top: 24px;">Activity</h2>
+"#)
+        for item in ctx.timeline_items {
+            h.raw(r#"
+  "#)
+            if item.as_note() is .Some(note) {
+                h.raw(r#"
+    <div class="note-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          "#)
+                if note.author_gravatar.is_some() {
+                    h.raw(r#"
+          <img class="note-avatar" src=""#)
+                    h.text(note.author_gravatar.clone() ?? "")
+                    h.raw(r#"" alt="" />
+          "#)
+                }
+                h.raw(r#"
+          "#)
+                if note.author_name.is_some() {
+                    h.raw(r#"
+          <span style="font-weight: 600;">"#)
+                    h.text(note.author_name.clone() ?? "")
+                    h.raw(r#"</span>
+          "#)
+                    if note.author_is_agent {
+                        h.raw(r#"<span class="note-agent-badge">agent</span>"#)
+                    }
+                    h.raw(r#"
+          "#)
+                }
+                h.raw(r#"
+          <span class="c-dim">"#)
+                h.text("${note.id_short}")
+                h.raw(r#"</span>
+          <span class="c-dim">&middot; "#)
+                h.text("${note.created_at_display}")
+                h.raw(r#"</span>
+        </div>
+      </div>
+      <div class="note-body md-content">
+        "#)
+                h.raw(note.body_html)
+                h.raw(r#"
+      </div>
+    </div>
+  "#)
+            } else if item.as_event() is .Some(event) {
+                h.raw(r#"
+    <div class="note-card event-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          "#)
+                if event.author_gravatar.is_some() {
+                    h.raw(r#"
+          <img class="note-avatar" src=""#)
+                    h.text(event.author_gravatar.clone() ?? "")
+                    h.raw(r#"" alt="" />
+          "#)
+                }
+                h.raw(r#"
+          <span>"#)
+                h.text("${event.display_text}")
+                h.raw(r#"</span>
+          <span class="c-dim">&middot; "#)
+                h.text("${event.created_at_display}")
+                h.raw(r#"</span>
+        </div>
+      </div>
+    </div>
+  "#)
+            }
+            h.raw(r#"
+"#)
+        }
+        h.raw(r#"
+"#)
+    }
+    h.raw(r#"
+
+<div class="note-card">
+  <form method="post" action="/tasks/"#)
+    h.text("${ctx.task.id.to_string()}")
+    h.raw(r#"/notes">
+    <input type="hidden" name="_csrf" value=""#)
+    h.text("${gest.web.csrf.csrf_token_placeholder()}")
+    h.raw(r#"">
+    <div class="form-group md-preview-container">
+      <label for="note-body">Add a note</label>
+      <button type="button" class="btn md-preview-btn md-preview-toggle" data-target="note-body">Preview</button>
+      <textarea
+        id="note-body"
+        name="body"
+        class="form-textarea"
+        placeholder="Write a note... (Markdown supported)"
+        rows="3"
+        style="min-height: 80px;"
+      ></textarea>
+      <div id="note-body-preview" class="md-preview md-content"></div>
+    </div>
+    <div class="form-actions" style="margin-top: 12px;">
+      <button type="submit" class="btn btn-primary">Add Note</button>
+    </div>
+  </form>
+</div>"#)
+}

@@ -1,0 +1,9 @@
+cmd: gest task unlink <id5> <id10>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  unlinked task  <id5>
+
+  rel     relates-to
+  target  <id10>
+--- stderr ---

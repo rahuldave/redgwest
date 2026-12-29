@@ -1,0 +1,270 @@
+namespace gest.ui.markdown.render
+
+// Port of the tests in src/ui/markdown/render.rs, plus extra cases.
+
+priv fn render_md_ansi(input: str, width: u64) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        render(gest.ui.markdown.parse.parse(input), width)
+    }
+}
+
+priv fn render_md(input: str, width: u64) -> str {
+    strip_ansi(render_md_ansi(input, width))
+}
+
+priv fn render_md_plain(input: str, width: u64) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        render(gest.ui.markdown.parse.parse(input), width)
+    }
+}
+
+/// The test helper of render.rs: drop CSI sequences (to the first ASCII letter) and OSC
+/// sequences (to BEL).
+priv fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x1b {
+            i += 1
+            if i >= s.len() {
+                break
+            }
+            let d = std.text.decode_char(s, i)
+            i += d.len
+            let c: u32 = d.c
+            if c == '[' {
+                while i < s.len() {
+                    let n = std.text.decode_char(s, i)
+                    i += n.len
+                    let nc: u32 = n.c
+                    if (nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') {
+                        break
+                    }
+                }
+            } else if c == ']' {
+                while i < s.len() {
+                    let n = std.text.decode_char(s, i)
+                    i += n.len
+                    let nc: u32 = n.c
+                    if nc == 0x07 {
+                        break
+                    }
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn border_of(pick: u8) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let theme = gest.ui.style.global()
+        let st = if pick == 0 {
+            theme.markdown_alert_caution_border()
+        } else if pick == 1 {
+            theme.markdown_alert_important_border()
+        } else if pick == 2 {
+            theme.markdown_alert_note_border()
+        } else if pick == 3 {
+            theme.markdown_alert_tip_border()
+        } else {
+            theme.markdown_alert_warning_border()
+        }
+        gest.ui.yansi.paint("| ", st)
+    }
+}
+
+priv fn count_border_lines(out: str) -> u64 {
+    let n: u64 = 0
+    for l in rust_lines(out) {
+        if l.starts_with("| ") {
+            n += 1
+        }
+    }
+    n
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_does_not_wrap_code_blocks" {
+    let long = "a".repeat(100)
+    let out = render_md("```\n${long}\n```", 20)
+    assert out.contains(long)
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_alert_caution_with_distinct_color" {
+    let out = render_md_ansi("> [!CAUTION]\n> danger", 80)
+    assert out.contains(border_of(0))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_alert_important_with_distinct_color" {
+    let out = render_md_ansi("> [!IMPORTANT]\n> read this", 80)
+    assert out.contains(border_of(1))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_alert_note_with_distinct_color" {
+    let out = render_md_ansi("> [!NOTE]\n> heads up", 80)
+    assert out.contains(border_of(2))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_alert_tip_with_distinct_color" {
+    let out = render_md_ansi("> [!TIP]\n> nice", 80)
+    assert out.contains(border_of(3))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_alert_warning_with_distinct_color" {
+    let out = render_md_ansi("> [!WARNING]\n> careful", 80)
+    assert out.contains(border_of(4))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_block_quote_border_on_every_line" {
+    let out = render_md("> first paragraph\n>\n> second paragraph\n>\n> third paragraph", 80)
+    assert count_border_lines(out) >= 3
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_code_block_with_left_border" {
+    let out = render_md("```\nlet x = 1;\nlet y = 2;\n```", 80)
+    assert out.contains("| let x = 1;")
+    assert out.contains("| let y = 2;")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_h1_with_single_hash_prefix" {
+    assert render_md("# Heading One", 80).contains("# Heading One")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_h3_with_triple_hash_prefix" {
+    assert render_md("### Heading Three", 80).contains("### Heading Three")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_h6_with_sextuple_hash_prefix" {
+    assert render_md("###### Heading Six", 80).contains("###### Heading Six")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_heading_with_blank_line_after" {
+    let out = render_md("# Title\n\nbody", 80)
+    assert out.contains("# Title")
+    assert out.contains("# Title\n\n")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_horizontal_rule_full_width" {
+    let out = render_md("---", 20)
+    assert out.contains("─".repeat(20))
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_inline_code" {
+    assert render_md("Use `foo` here", 80).contains("foo")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_link_with_osc8_escape" {
+    let out = render_md_ansi("[click](https://example.com)", 80)
+    assert out.contains("\x1b]8;;https://example.com\x07")
+    assert out.contains("click")
+    assert out.contains("\x1b]8;;\x07")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_ordered_list" {
+    let out = render_md("1. first\n2. second", 80)
+    assert out.contains("1. first")
+    assert out.contains("2. second")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_plain_paragraph" {
+    assert render_md("Hello world", 80).contains("Hello world")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_renders_unordered_list" {
+    let out = render_md("- one\n- two", 80)
+    assert out.contains("• one")
+    assert out.contains("• two")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_returns_empty_for_empty_input" {
+    assert render_md("", 80).is_empty()
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_styles_heading_prefix_inside_the_same_span" {
+    let out = render_md_ansi("# Title", 80)
+    assert !out.contains("\x1b[0m# ") && !out.contains("\x1b[m# ")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_underlines_headings_in_ansi_output" {
+    let out = render_md_ansi("# Title", 80)
+    assert out.contains("\x1b[4m") || out.contains(";4;") || out.contains(";4m") || out.contains("\x1b[4;")
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_word_wraps_paragraphs" {
+    let out = render_md("one two three four five six seven", 10)
+    assert rust_lines(out).len() >= 2
+}
+
+test "gest::ui::markdown::render::tests::render_fn::it_wraps_block_quote_lines_with_border" {
+    let out = render_md("> one two three four five six seven eight nine ten", 12)
+    assert count_border_lines(out) >= 2
+}
+
+test "gest::ui::markdown::render::tests::word_wrap_fn::it_breaks_long_lines" {
+    assert word_wrap("one two three four five", 10).contains("\n")
+}
+
+test "gest::ui::markdown::render::tests::word_wrap_fn::it_returns_input_when_width_is_zero" {
+    assert word_wrap("hello world", 0) == "hello world"
+}
+
+test "extra::markdown::render_exact_plain" {
+    assert render_md_plain("# T\n\npara one\n\n- a\n- b\n\n---", 6) == "# T\n\n\npara\none\n\n• a\n• b\n\n──────\n"
+    assert render_md_plain("> q\n>\n> - x\n>   y", 10) == "| q\n| \n| • x y\n"
+    assert render_md_plain("1. a\n\n   b\n2. c", 0) == "1. a\n   \n   b\n2. c\n"
+    assert render_md_plain("```\nx\r", 0) == "| x\r\n"
+    assert word_wrap("  a  b\n\nc ", 3) == "a b\n\nc"
+    assert word_wrap("日本 x", 4) == "日本\nx"
+    assert rust_lines("a\r\nb\n\nc\r") == ["a", "b", "", "c\r"]
+    assert rust_lines("\r\n") == [""]
+    assert rust_lines("") == []
+}
+
+test "extra::markdown::unbalanced_frames_lose_content" {
+    assert render_md_plain("x *a **b** c* `d` [e](u) ![i](s)", 0) == "x a b c d e i\n"
+    assert render_md_plain("<div>\nhtml\n</div>\n\n$$m$$ [^f]\n\n[^f]: note", 0) == " \n\nnote\n"
+}
+
+// Not in the Rust suite: the oracle's `task show` renders 16,749 nested block quotes, 8,374
+// nested quoted lists and 49,450 nested emphasis markers before its stack overflows. The port
+// keeps the pending render calls on the heap, so it renders deeper input (25,000 levels here; the
+// recursive port crashed at 13,385 quotes). The expected text follows the oracle's rule.
+@timeout(secs: 600)
+test "extra::markdown::render_of_deep_nesting_does_not_overflow_the_stack" {
+    let n: u64 = 25000
+    let quotes = std.bytes.Bytes.new()
+    let quoted_list = std.bytes.Bytes.new()
+    let want_quotes = std.bytes.Bytes.new()
+    let want_list = std.bytes.Bytes.new()
+    for _ in 0..n {
+        quotes.push_str("> ")
+        quoted_list.push_str("> - ")
+        want_quotes.push_str("| ")
+        want_list.push_str("| \u{2022} ")
+    }
+    quotes.push_str("a")
+    quoted_list.push_str("a")
+    want_quotes.push_str("a\n")
+    want_list.push_str("a\n")
+    assert render_md_plain(quotes.to_str() ?? "", 0) == (want_quotes.to_str() ?? "")
+    assert render_md_plain(quoted_list.to_str() ?? "", 0) == (want_list.to_str() ?? "")
+    let stars = "*".repeat(2 * n)
+    let em = render_md_plain("${stars}a${stars}", 0)
+    assert em == "a\n"
+}
+
+// Review mutant M21 (`w - 2` as `w - 1` for a quote's inner width). `task show` and
+// `artifact show` render a body at the terminal width less their 2-column indent, 78 at the
+// default 80 columns, so a quote's text gets 76 columns. The oracle's `task show` wraps a quote
+// line of 77 columns and keeps one of 76 (the texts below are its output, without the indent).
+// tests/integration/wp09_oracle_tests.blood runs both through the binaries.
+test "extra::markdown::a_quote_line_one_column_wider_than_its_quote_wraps" {
+    let words = "word word word word word word word word word word word word word word word"
+    assert render_md_plain("> ${words} ab", 78) == "| ${words}\n| ab\n"
+    assert render_md_plain("> ${words} a", 78) == "| ${words} a\n"
+    assert render_md("> ${words} ab", 78) == "| ${words}\n| ab\n"
+}

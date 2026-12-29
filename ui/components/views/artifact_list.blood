@@ -1,0 +1,52 @@
+namespace gest.ui.components.views.artifact_list
+
+// Port of src/ui/components/views/artifact_list.rs: the artifact list, or an empty-list message.
+
+pub struct ArtifactEntry {
+    pub archived: bool
+    pub id: str
+    pub prefix_len: u64
+    pub tags: Vec<str>
+    pub title: str
+}
+
+pub struct Component {
+    pub entries: Vec<ArtifactEntry>
+}
+
+pub fn Component.new(entries: Vec<ArtifactEntry>) -> Component {
+    Component { entries: entries.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    if c.entries.is_empty() {
+        return gest.ui.components.molecules.empty_list.Component.new("artifacts").to_string()
+    }
+    let theme = gest.ui.style.global()
+    let count = c.entries.len()
+    let summary = "${count} ${if count == 1 { "artifact" } else { "artifacts" }}"
+    let grid = gest.ui.components.molecules.grid.Component.new().spacing(2)
+    for entry in c.entries {
+        let id = gest.ui.components.atoms.id.Component.new(entry.id).prefix_len(entry.prefix_len).to_string()
+        let title_style = if entry.archived { theme.artifact_list_title_archived() } else { theme.artifact_list_title() }
+        let title = gest.ui.components.atoms.title.Component.new(entry.title, title_style).to_string()
+        let tag_str = if !entry.tags.is_empty() {
+            let tag_style = if entry.archived { theme.artifact_list_tag_archived() } else { theme.tag() }
+            gest.ui.components.atoms.tag.Component.new(entry.tags, tag_style).to_string()
+        } else {
+            ""
+        }
+        let row = gest.ui.components.molecules.row.Component.new()
+            .col(gest.ui.components.atoms.column.Component.natural(id))
+            .col(gest.ui.components.atoms.column.Component.natural(title))
+        if !tag_str.is_empty() {
+            row = row.col(gest.ui.components.atoms.column.Component.natural(tag_str))
+        }
+        if entry.archived {
+            let badge = gest.ui.components.atoms.badge.Component.new("[archived]", theme.artifact_list_archived_badge()).to_string()
+            row = row.col(gest.ui.components.atoms.column.Component.natural(badge))
+        }
+        grid.push(row)
+    }
+    gest.ui.components.molecules.grouped_list.Component.new("artifacts", summary).row(grid.to_string()).to_string()
+}

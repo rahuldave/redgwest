@@ -1,0 +1,21 @@
+namespace gest.ui.components.molecules.empty_list
+
+// Port of src/ui/components/molecules/empty_list.rs: the placeholder shown in place of an empty
+// list view.
+
+/// A styled placeholder message for empty entity lists.
+pub struct Component {
+    /// Plural entity name, shown as `no <entity>`.
+    pub entity: str
+}
+
+/// Create a new empty list placeholder for the plural name of what is missing, such as `tasks`.
+pub fn Component.new(entity: str) -> Component {
+    Component { entity: entity.clone() }
+}
+
+/// `Display`: two spaces, then `no <entity>` in the `muted` style.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    "  ${gest.ui.yansi.paint("no ${c.entity}", theme.muted())}"
+}

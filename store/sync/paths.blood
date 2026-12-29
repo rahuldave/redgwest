@@ -1,0 +1,314 @@
+namespace gest.store.sync.paths
+
+// Port of src/store/sync/paths.rs: repo-relative path helpers for the per-entity `.gest/` layout
+// (ADR-0016).
+//
+// Every entity type has a single function that produces the absolute filesystem path inside a
+// project's `gest_dir`. The functions are pure — they do no I/O — so they serve both at write time
+// and at read time. The repo-relative path (the `sync_digests` cache key) comes from `relative`,
+// which strips the `gest_dir` prefix. Rust's `Path`/`PathBuf` become `str`; `join` follows
+// `PathBuf::push`, and `relative` compares path components as `Path::strip_prefix` does.
+
+/// File name of the project metadata file.
+pub const PROJECT_FILE: str = "project.yaml"
+
+/// Subdirectory name for artifact entity files.
+pub const ARTIFACT_DIR: str = "artifact"
+
+/// Subdirectory name for author entity files.
+pub const AUTHOR_DIR: str = "author"
+
+/// Subdirectory name for event entity files (sharded by month).
+pub const EVENT_DIR: str = "event"
+
+/// Subdirectory name for iteration entity files.
+pub const ITERATION_DIR: str = "iteration"
+
+/// Subdirectory name nested under each entity type that owns notes.
+pub const NOTES_DIR: str = "notes"
+
+/// Subdirectory name for relationship entity files.
+pub const RELATIONSHIP_DIR: str = "relationship"
+
+/// Subdirectory name for tag entity files.
+pub const TAG_DIR: str = "tag"
+
+/// Subdirectory name for task entity files.
+pub const TASK_DIR: str = "task"
+
+/// `Path::join`: `child` alone when it is absolute, else `base` and `child` with one `/`.
+pub fn join(base: str, child: str) -> str {
+    gest.config.dirs.join(base, child)
+}
+
+/// Path to an artifact body file: `artifact/<id>.md`.
+pub fn artifact_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, ARTIFACT_DIR), "${id.to_string()}.md")
+}
+
+/// Path to an artifact note file: `artifact/notes/<note_id>.yaml`.
+pub fn artifact_note_path(gest_dir: str, note_id: gest.store.model.primitives.id.Id) -> str {
+    join(join(join(gest_dir, ARTIFACT_DIR), NOTES_DIR), "${note_id.to_string()}.yaml")
+}
+
+/// Path to an author file: `author/<id>.yaml`.
+pub fn author_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, AUTHOR_DIR), "${id.to_string()}.yaml")
+}
+
+/// Path to an event file: `event/<yyyy-mm>/<event_id>.yaml`.
+///
+/// Events are sharded into monthly subdirectories (per the event's `created_at` timestamp) so
+/// that no single directory grows without bound.
+pub fn event_path(gest_dir: str, event_id: gest.store.model.primitives.id.Id, created_at: gest.chrono.DateTime) -> str {
+    join(join(join(gest_dir, EVENT_DIR), event_shard(created_at)), "${event_id.to_string()}.yaml")
+}
+
+/// Compute the monthly shard segment for an event timestamp (e.g. `2026-04`): the year padded to
+/// four digits and the month to two (`format!("{:04}-{:02}", year, month)`).
+pub fn event_shard(created_at: gest.chrono.DateTime) -> str {
+    let days = floor_div(created_at.secs, 86400)
+    let (year, month, _day) = gest.chrono.civil_from_days(days)
+    "${pad_year(year)}-${pad2(month)}"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// `{:04}` of an `i32`: zero padded to width 4, a minus sign counted in the width.
+priv fn pad_year(y: i64) -> str {
+    let neg = y < 0
+    let digits = if neg { "${-y}" } else { "${y}" }
+    let width: u64 = if neg { 3 } else { 4 }
+    let out = if neg { "-" } else { "" }
+    let i = digits.len()
+    while i < width {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// Path to an iteration file: `iteration/<id>.yaml`.
+pub fn iteration_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, ITERATION_DIR), "${id.to_string()}.yaml")
+}
+
+/// Path to an iteration note file: `iteration/notes/<note_id>.yaml`.
+pub fn iteration_note_path(gest_dir: str, note_id: gest.store.model.primitives.id.Id) -> str {
+    join(join(join(gest_dir, ITERATION_DIR), NOTES_DIR), "${note_id.to_string()}.yaml")
+}
+
+/// Path to the project metadata file: `project.yaml`.
+pub fn project_path(gest_dir: str) -> str {
+    join(gest_dir, PROJECT_FILE)
+}
+
+/// The components of a path as `Path::components` yields them: a leading `/` becomes the root
+/// component `/`, empty segments and interior `.` segments are dropped, a leading `.` is kept.
+pub fn components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.starts_with("/") {
+        out.push("/")
+    }
+    let first = true
+    for part in path.split("/") {
+        if part.is_empty() {
+            first = false
+            continue
+        }
+        if part == "." && !(first && !path.starts_with("/")) {
+            first = false
+            continue
+        }
+        out.push(part.clone())
+        first = false
+    }
+    out
+}
+
+/// `Path::starts_with`: whether the components of `base` are a prefix of those of `path`.
+pub fn path_starts_with(path: str, base: str) -> bool {
+    let p = components(path)
+    let b = components(base)
+    if b.len() > p.len() {
+        return false
+    }
+    for i in 0..b.len() {
+        if p[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Compute the repo-relative form of `path` against `gest_dir`.
+///
+/// Returns `None` if `path` is not contained in `gest_dir`. The result uses forward slashes
+/// regardless of host platform so that `sync_digests` keys are portable across operating systems.
+pub fn relative(gest_dir: str, path: str) -> Option<str> {
+    let p = components(path)
+    let b = components(gest_dir)
+    if b.len() > p.len() {
+        return .None
+    }
+    for i in 0..b.len() {
+        if p[i] != b[i] {
+            return .None
+        }
+    }
+    let parts: Vec<str> = []
+    for i in b.len()..p.len() {
+        parts.push(p[i].clone())
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Path to a relationship file: `relationship/<id>.yaml`.
+pub fn relationship_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, RELATIONSHIP_DIR), "${id.to_string()}.yaml")
+}
+
+/// Path to a tag file: `tag/<id>.yaml`.
+pub fn tag_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, TAG_DIR), "${id.to_string()}.yaml")
+}
+
+/// Path to a task file: `task/<id>.yaml`.
+pub fn task_path(gest_dir: str, id: gest.store.model.primitives.id.Id) -> str {
+    join(join(gest_dir, TASK_DIR), "${id.to_string()}.yaml")
+}
+
+/// Path to a task note file: `task/notes/<note_id>.yaml`.
+pub fn task_note_path(gest_dir: str, note_id: gest.store.model.primitives.id.Id) -> str {
+    join(join(join(gest_dir, TASK_DIR), NOTES_DIR), "${note_id.to_string()}.yaml")
+}
+
+/// `Path::parent`: the path without its last component, or `None` for a root or empty path.
+///
+/// Like Rust, it slices the original text and does not normalise it: `//x//y` gives `//x`,
+/// `a/./b` gives `a`, `x/../y` gives `x/..`, `./a` gives `.`, and `a` or `.` give `""`.
+/// (`Components::next_back` then `as_path`, for Unix paths.)
+pub fn parent(path: str) -> Option<str> {
+    let n = path.len()
+    let root: u64 = if n > 0 && path.byte(0) == '/' { 1 } else { 0 }
+    // A leading `.` is a `CurDir` component only at the very start, before the body.
+    let cur: u64 = if root == 0 && (path == "." || path.starts_with("./")) { 1 } else { 0 }
+    let start = root + cur
+    let end = trim_back(path, start, n)
+    if end == start {
+        // `next_back` gives `CurDir` (parent `""`), `RootDir` (no parent) or nothing.
+        if cur == 1 {
+            return .Some("")
+        }
+        return .None
+    }
+    // Drop the last component and the one separator before it, then trailing `.` and empty
+    // components.
+    let i = end
+    while i > start && path.byte(i - 1) != '/' {
+        i -= 1
+    }
+    let cut = if i > start { i - 1 } else { i }
+    let kept = trim_back(path, start, cut)
+    .Some(path[0..kept].clone())
+}
+
+/// `Components::trim_right` over `path[start..end]`: drops trailing empty and `.` components
+/// (with the separator before each), and returns the new end.
+priv fn trim_back(path: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let j = e
+        while j > start && path.byte(j - 1) != '/' {
+            j -= 1
+        }
+        let len = e - j
+        let skip = len == 0 || (len == 1 && path.byte(j) == '.')
+        if !skip {
+            break
+        }
+        e = if j > start { j - 1 } else { j }
+    }
+    e
+}
+
+/// `Path::file_name`: the last component, unless it is `..` or the root.
+pub fn file_name(path: str) -> Option<str> {
+    let c = components(path)
+    if c.is_empty() {
+        return .None
+    }
+    let last = c[c.len() - 1].clone()
+    if last == "/" || last == ".." || last == "." {
+        return .None
+    }
+    .Some(last)
+}
+
+/// `Path::file_stem`: the file name before its last `.`; a name that starts with its only `.`
+/// is all stem.
+pub fn file_stem(path: str) -> Option<str> {
+    let .Some(name) = file_name(path) else {
+        return .None
+    }
+    let dot = last_dot(name)
+    if dot is .Some(i) {
+        if i > 0 {
+            return .Some(name[0..i].clone())
+        }
+    }
+    .Some(name)
+}
+
+/// `Path::extension`: the text after the last `.` of the file name, if the `.` is not the first
+/// character.
+pub fn extension(path: str) -> Option<str> {
+    let .Some(name) = file_name(path) else {
+        return .None
+    }
+    let dot = last_dot(name)
+    if dot is .Some(i) {
+        if i > 0 {
+            return .Some(name[i + 1..name.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn last_dot(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `PathBuf`'s `Ord`: compare component by component.
+pub fn compare_paths(a: str, b: str) -> Ordering {
+    let ca = components(a)
+    let cb = components(b)
+    let n = std.num.min(ca.len(), cb.len())
+    for i in 0..n {
+        if ca[i] != cb[i] {
+            return if ca[i] < cb[i] { .Less } else { .Greater }
+        }
+    }
+    if ca.len() < cb.len() {
+        .Less
+    } else if ca.len() > cb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}

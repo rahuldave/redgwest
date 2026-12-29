@@ -1,0 +1,23 @@
+namespace gest.cmdline.commands.config.get
+
+// Extra tests for `gest config get`.
+
+test "extra::config::get display shows a string bare and anything else as inline TOML" {
+    assert display_toml_value(gest.config.serde.string("warn")) == "warn"
+    assert display_toml_value(toml.Value.Int { v: 3 }) == "3"
+    let t = gest.config.serde.insert(gest.config.serde.table(), "level", gest.config.serde.string("warn"))
+    assert display_toml_value(t) == "{ level = \"warn\" }"
+}
+
+test "extra::config::get a dotted key walks tables only" {
+    let doc = gest.config.serde.parse("[log]\nlevel = \"warn\"\nlist = [1]\n")?
+    assert display_toml_value(resolve_dotted_key(doc, "log.level") ?? toml.Value.Int { v: 0 }) == "warn"
+    assert resolve_dotted_key(doc, "log.list.0").is_none()
+    assert resolve_dotted_key(doc, "log.nope").is_none()
+    assert resolve_dotted_key(doc, "").is_none()
+}
+
+test "extra::config::get toml_to_json sorts tables and wraps a date-time" {
+    let doc = gest.config.serde.parse("z = 1\na = 1979-05-27\n")?
+    assert gest.serde_json.to_string(toml_to_json(doc)) == "{\"a\":{\"$$__toml_private_datetime\":\"1979-05-27\"},\"z\":1}"
+}

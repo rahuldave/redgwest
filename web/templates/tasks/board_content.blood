@@ -1,0 +1,222 @@
+namespace gest.web.templates.tasks.board_content
+
+/// Generated from templates/tasks/board_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_board_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskBoardData) {
+    h.raw(r#"<div class="summary">
+  <a href="/tasks">&larr; Tasks</a>
+</div>
+
+<h1 class="section-heading">Kanban Board</h1>
+
+<div class="kanban">
+  <div class="kanban-col">
+    <div class="kanban-col-header status-open">&#9675; Open ("#)
+    h.text("${ctx.open_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.open_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id.to_string()}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id.short()}")
+        h.raw(r#"</span>
+        "#)
+        if task.priority is .Some(p) {
+            h.raw(r#"
+        &middot; <span class="priority">[P"#)
+            h.text("${p}")
+            h.raw(r#"]</span>
+        "#)
+        }
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.open_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-in-progress">&#9680; In Progress ("#)
+    h.text("${ctx.in_progress_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.in_progress_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id.to_string()}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id.short()}")
+        h.raw(r#"</span>
+        "#)
+        if task.priority is .Some(p) {
+            h.raw(r#"
+        &middot; <span class="priority">[P"#)
+            h.text("${p}")
+            h.raw(r#"]</span>
+        "#)
+        }
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.in_progress_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-done">
+      &#9679; Done ("#)
+    h.text("${ctx.done_tasks.len()}")
+    h.raw(r#")
+      <select class="form-select" data-nav-select aria-label="done row cap">
+        <option value="/tasks/board?done=10&amp;cancelled="#)
+    h.text("${ctx.cancelled_limit}")
+    h.raw(r#"""#)
+    if ctx.done_limit == 10 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">10</option>
+        <option value="/tasks/board?done=20&amp;cancelled="#)
+    h.text("${ctx.cancelled_limit}")
+    h.raw(r#"""#)
+    if ctx.done_limit == 20 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">20</option>
+        <option value="/tasks/board?done=50&amp;cancelled="#)
+    h.text("${ctx.cancelled_limit}")
+    h.raw(r#"""#)
+    if ctx.done_limit == 50 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">50</option>
+      </select>
+    </div>
+    "#)
+    for task in ctx.done_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id.to_string()}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id.short()}")
+        h.raw(r#"</span>
+        "#)
+        if task.priority is .Some(p) {
+            h.raw(r#"
+        &middot; <span class="priority">[P"#)
+            h.text("${p}")
+            h.raw(r#"]</span>
+        "#)
+        }
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.done_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-cancelled">
+      &#10007; Cancelled ("#)
+    h.text("${ctx.cancelled_tasks.len()}")
+    h.raw(r#")
+      <select class="form-select" data-nav-select aria-label="cancelled row cap">
+        <option value="/tasks/board?done="#)
+    h.text("${ctx.done_limit}")
+    h.raw(r#"&amp;cancelled=10""#)
+    if ctx.cancelled_limit == 10 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">10</option>
+        <option value="/tasks/board?done="#)
+    h.text("${ctx.done_limit}")
+    h.raw(r#"&amp;cancelled=20""#)
+    if ctx.cancelled_limit == 20 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">20</option>
+        <option value="/tasks/board?done="#)
+    h.text("${ctx.done_limit}")
+    h.raw(r#"&amp;cancelled=50""#)
+    if ctx.cancelled_limit == 50 {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">50</option>
+      </select>
+    </div>
+    "#)
+    for task in ctx.cancelled_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id.to_string()}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id.short()}")
+        h.raw(r#"</span>
+        "#)
+        if task.priority is .Some(p) {
+            h.raw(r#"
+        &middot; <span class="priority">[P"#)
+            h.text("${p}")
+            h.raw(r#"]</span>
+        "#)
+        }
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.cancelled_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+</div>"#)
+}

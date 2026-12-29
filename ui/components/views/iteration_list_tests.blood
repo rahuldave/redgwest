@@ -1,0 +1,12 @@
+namespace gest.ui.components.views.iteration_list
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle, piped,
+// without the final newline.
+
+test "extra::iteration_list::matches_oracle" {
+    let e = gest.ui.components.views.iteration_list.IterationEntry { id: "yvvkwqsl", prefix_len: 1, summary: "3 phases · 3 tasks", title: "Sprint one" }
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        gest.ui.components.views.iteration_list.Component.new([e]).to_string()
+    }
+    assert out == "iterations  1 iteration\n\nyvvkwqsl  Sprint one  3 phases · 3 tasks"
+}

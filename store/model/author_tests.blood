@@ -1,0 +1,29 @@
+namespace gest.store.model.author
+
+// Port of the tests in src/store/model/author.rs.
+
+test "gest::store::model::author::tests::new::it_creates_a_human_author" {
+    provide { std.sys.Host } {
+        let author = Model.new("Alice", .Human)
+
+        assert author.name == "Alice"
+        assert author.author_type == .Human
+        assert author.email == .None
+    }
+}
+
+test "gest::store::model::author::tests::new::it_creates_an_agent_author" {
+    provide { std.sys.Host } {
+        let author = Model.new("Claude", .Agent)
+
+        assert author.author_type == .Agent
+    }
+}
+
+test "gest::store::model::author::tests::with_email::it_sets_the_email" {
+    provide { std.sys.Host } {
+        let author = Model.new("Alice", .Human).with_email("alice@example.com")
+
+        assert author.email == .Some("alice@example.com")
+    }
+}

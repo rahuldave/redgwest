@@ -1,0 +1,93 @@
+namespace gest.web.form_urlencoded
+
+// A port of the parts of the `form_urlencoded` 1.2.2 crate that gest uses: `parse`, the
+// `application/x-www-form-urlencoded` parser that the CSRF layer, `forms::extract_link_fields`,
+// the raw-body handlers and axum's `Form` and `Query` extractors (through serde_urlencoded) read
+// with. `+` is a space, `%XX` with two hex digits is that byte, any other `%` stays as it is, and
+// the bytes then become text with `String::from_utf8_lossy`.
+
+/// One `name=value` pair, both decoded.
+@derive(Eq, Show)
+pub struct Pair {
+    pub name: str
+    pub value: str
+}
+
+/// `form_urlencoded::parse(input)` collected: every non-empty `&`-separated sequence, split at
+/// its first `=` (a sequence without `=` has an empty value), in input order. Duplicates stay.
+pub fn parse(input: [u8]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let n = input.len()
+    let start: u64 = 0
+    while start <= n {
+        let end = start
+        while end < n && input[end] != '&' {
+            end += 1
+        }
+        if end > start {
+            let eq = start
+            while eq < end && input[eq] != '=' {
+                eq += 1
+            }
+            let name = decode(input, start, eq)
+            let value = if eq < end { decode(input, eq + 1, end) } else { "" }
+            out.push(Pair { name, value })
+        }
+        start = end + 1
+    }
+    out
+}
+
+/// `parse` over the bytes of `s`.
+pub fn parse_str(s: str) -> Vec<Pair> {
+    let b = std.bytes.of_str(s)
+    parse(b.view_of())
+}
+
+/// The value of the first pair named `name`.
+pub fn first(pairs: Vec<Pair>, name: str) -> Option<str> {
+    for p in pairs {
+        if p.name == name {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+/// Decodes `input[from..to]`: `+` to a space, valid `%XX` to its byte, then UTF-8 lossily.
+priv fn decode(input: [u8], from: u64, to: u64) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let b = input[i]
+        if b == '+' {
+            bytes.push_byte(' ')
+            i += 1
+            continue
+        }
+        if b == '%' && i + 2 < to {
+            let hi = hex(input[i + 1])
+            let lo = hex(input[i + 2])
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        bytes.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}

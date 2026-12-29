@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Black-box checks of `gest self-update` against a fake GitHub release server.
+
+Usage: self_update_check.py GEST_BINARY [SCENARIO ...]
+
+The Rust oracle cannot be pointed at a fake server (rustls refuses it), so the expected output
+here is self_update 1.3.3 and self-replace 1.5.1 read from their source (see PORTING.md Addenda,
+WP10 review fixes, round 2). Each scenario copies GEST_BINARY into a fresh sandbox, serves a
+release on 127.0.0.1, and puts a `curl` shim first on PATH that sends https://api.github.com/ to
+that server. HOME, the XDG directories and TMPDIR are inside the sandbox. No request may leave
+127.0.0.1: the shim refuses any other URL or proxy, and on macOS gest runs under sandbox-exec with
+a profile that denies outbound network but to localhost. The script checks that block before the
+first scenario and stops if it does not hold. Scenarios that need a full disk use a small HFS+
+disk image (hdiutil, macOS only).
+
+Every server, disk image and child is stopped before the script exits. It prints one line per
+scenario and exits 0 when every one passed.
+"""
+
+import http.server
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import proc_guard  # noqa: E402
+
+API = "https://api.github.com/repos/rahuldave/gest"
+ASSET = "gest-aarch64-apple-darwin.tar.gz"
+CONFIG = {}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, status, body, headers=()):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        p = self.path
+        CONFIG.setdefault("seen", []).append(p)
+        if p.startswith("/api/repos/rahuldave/gest/releases?"):
+            return self.send(200, json.dumps(CONFIG.get("list", [])).encode())
+        if p == "/api/repos/rahuldave/gest/releases/latest":
+            return self.send(200, json.dumps(CONFIG["latest"]).encode())
+        if p.startswith("/api/repos/rahuldave/gest/releases/tags/"):
+            if CONFIG.get("tag404"):
+                return self.send(404, b"{}")
+            return self.send(200, json.dumps(CONFIG["tag"]).encode())
+        if p.startswith("/api/dl/r"):
+            # A chain of redirects: r<k> moves to r<k+1>, up to r<CONFIG["hops"]>.
+            k = int(p[len("/api/dl/r"):].split(".")[0])
+            if k < CONFIG["hops"]:
+                return self.send(302, b"", [("Location", "/dl/r%d.tar.gz" % (k + 1))])
+            return self.send(200, CONFIG["archive"])
+        if p.startswith("/api/dl/slow"):
+            # A download that sends its first bytes and then stalls until the client goes away.
+            self.send_response(200)
+            self.send_header("Content-Length", str(64 * 1024 * 1024))
+            self.end_headers()
+            try:
+                self.wfile.write(b"\x1f\x8b" + b"\0" * 4094)
+                self.wfile.flush()
+                CONFIG["slow_started"] = True
+                for _ in range(600):
+                    time.sleep(0.1)
+                    self.wfile.write(b"\0")
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
+        if p.startswith("/api/dl/"):
+            if CONFIG.get("dl404"):
+                return self.send(404, b"not found")
+            return self.send(200, CONFIG["archive"])
+        self.send(500, b"unexpected")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def release(version, name=ASSET, file="a.tar.gz"):
+    return {
+        "tag_name": "v" + version,
+        "created_at": "2026-01-01T00:00:00Z",
+        "assets": [{"name": name, "url": "https://api.github.com/dl/" + file}],
+    }
+
+
+def targz(entries):
+    """A .tar.gz of (name, data, mode, type) entries."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        for name, data, mode, typ in entries:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data) if typ == tarfile.REGTYPE else 0
+            ti.mode = mode
+            ti.type = typ
+            t.addfile(ti, io.BytesIO(data) if typ == tarfile.REGTYPE else None)
+    return buf.getvalue()
+
+
+NEW = b"#!/bin/sh\necho new gest\n"
+
+# The sandbox-exec profile: no outbound network but to localhost.
+PROFILE = """(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+"""
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def contained(root, argv):
+    """`argv` under the network sandbox, where there is one."""
+    if sys.platform == "darwin":
+        return [SANDBOX_EXEC, "-f", os.path.join(root, "net.sb")] + argv
+    return argv
+
+
+def tar_header(name, size, kind, mode=0o755, gnu=False, extra=None):
+    """A raw tar header block; `extra` sets (offset, bytes) fields before the checksum."""
+    h = bytearray(512)
+    h[0:len(name)] = name
+    h[100:108] = b"%07o\0" % mode
+    h[108:116] = b"0000000\0"
+    h[116:124] = b"0000000\0"
+    h[124:136] = b"%011o\0" % size
+    h[136:148] = b"00000000000\0"
+    h[156:157] = kind
+    h[257:265] = b"ustar  \0" if gnu else b"ustar\x0000"
+    for off, val in extra or []:
+        h[off:off + len(val)] = val
+    h[148:156] = b" " * 8
+    h[148:156] = b"%06o\0 " % sum(h)
+    return bytes(h)
+
+
+def pad(data):
+    return data + b"\0" * (-len(data) % 512)
+
+
+def gz(data):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    body = c.compress(data) + c.flush()
+    return (b"\x1f\x8b\x08\x00\0\0\0\0\0\xff" + body + zlib.crc32(data).to_bytes(4, "little")
+            + (len(data) & 0xFFFFFFFF).to_bytes(4, "little"))
+
+
+def default_signals():
+    """In the child before exec: the signals that the scenarios send get their default action.
+    A shell starts a background job (`cmd &`) with SIGINT and SIGQUIT ignored, and gest inherits
+    that, so an ignored SIGQUIT would not end gest, and the scenario would fail."""
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGINT):
+        signal.signal(s, signal.SIG_DFL)
+
+
+class Sandbox:
+    def __init__(self, root, binary, port, exe_dir=None):
+        self.root = root
+        for d in ["home", "xdg/config", "xdg/data", "xdg/state", "xdg/cache", "tmp", "cwd", "shim", "bin"]:
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        self.exe_dir = exe_dir or os.path.join(root, "bin")
+        self.exe = os.path.join(self.exe_dir, "gest")
+        shutil.copyfile(binary, self.exe)
+        os.chmod(self.exe, 0o755)
+        self.log = os.path.join(root, "curl.log")
+        self.extra_env = {}
+        shim = os.path.join(root, "shim", "curl")
+        local = "http://127.0.0.1:%d/" % port
+        with open(shim, "w") as f:
+            f.write("#!/bin/bash\n")
+            f.write('printf "%%s\\n" "$*" >> "%s"\n' % self.log)
+            # Send api.github.com to the local server, and refuse every other host.
+            f.write('a=()\nfor x in "$@"; do\n'
+                    '  y="${x//https:\\/\\/api.github.com\\//%sapi/}"\n'
+                    '  y="${y//http:\\/\\/api.github.com\\//%sapi/}"\n'
+                    '  case "$y" in http://127.0.0.1:%d/*) ;; http:*|https:*|*://*) echo "shim: refused $y" >> "%s"; exit 7;; esac\n'
+                    '  a+=("$y")\ndone\n' % (local, local, port, self.log))
+            # A proxy gest chose must be local too. The URL is now http, so curl reads
+            # http_proxy: carry an https_proxy over to it.
+            f.write('for v in "$http_proxy" "$https_proxy"; do\n'
+                    '  case "$v" in ""|http://127.0.0.1:*) ;; *) echo "shim: refused proxy $v" >> "%s"; exit 7;; esac\n'
+                    'done\n'
+                    '[ -n "$https_proxy" ] && export http_proxy="$https_proxy"\n'
+                    'unset https_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy\n' % self.log)
+            f.write('exec /usr/bin/curl "${a[@]}"\n')
+        os.chmod(shim, 0o755)
+
+    def env(self):
+        r = self.root
+        e = {
+            "HOME": r + "/home",
+            "XDG_CONFIG_HOME": r + "/xdg/config",
+            "XDG_DATA_HOME": r + "/xdg/data",
+            "XDG_STATE_HOME": r + "/xdg/state",
+            "XDG_CACHE_HOME": r + "/xdg/cache",
+            "TMPDIR": r + "/tmp",
+            "PATH": r + "/shim:/usr/bin:/bin",
+            "NO_COLOR": "1",
+        }
+        e.update(self.extra_env)
+        return e
+
+    def popen(self, args, stdout=subprocess.PIPE):
+        return proc_guard.popen(contained(os.path.dirname(self.root), [self.exe] + args), cwd=self.root + "/cwd",
+                                env=self.env(), stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE,
+                                preexec_fn=default_signals)
+
+    def run(self, args, timeout=120):
+        p = self.popen(args)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        finally:
+            proc_guard.stop(p, signal.SIGKILL, 5)
+        return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+    def leftovers(self):
+        temps = [n for n in os.listdir(self.exe_dir) if ".__temp__" in n]
+        tmp = os.listdir(self.root + "/tmp")
+        return temps, tmp
+
+
+def status_block(exe, url="https://api.github.com/dl/a.tar.gz", name=ASSET):
+    return ("\ngest release status:\n"
+            "  * Current exe: %s\n"
+            "  * New exe release: %s\n"
+            "  * New exe download url: %s\n"
+            "\nThe new release will be downloaded/extracted and the existing binary will be replaced.\n"
+            % (exe, json.dumps(name), json.dumps(url)))
+
+
+HEADER_TAG = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.6.1\n"
+              "Checking target-arch... aarch64-apple-darwin\n"
+              "Checking current version... v0.6.0\n"
+              "Looking for tag: v0.6.1\n")
+
+
+class Failure(Exception):
+    pass
+
+
+def expect(cond, what):
+    if not cond:
+        raise Failure(what)
+
+
+def same_file(path, data):
+    with open(path, "rb") as f:
+        return f.read() == data
+
+
+# ---- scenarios ---------------------------------------------------------------------------------
+
+def sc_success_keeps_mode(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", NEW, 0o644, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 0, "exit %d, stderr %r" % (code, err))
+    want = HEADER_TAG + status_block(sb.exe) + "Downloading...\nExtracting archive... Done\nReplacing binary file... Done\n"
+    expect(out.startswith(want), "stdout %r, wanted it to start %r" % (out, want))
+    expect("updated gest" in out, "no success message: %r" % out)
+    expect(same_file(sb.exe, NEW), "the new binary was not installed")
+    mode = stat.S_IMODE(os.stat(sb.exe).st_mode)
+    expect(mode == 0o755, "the installed binary has mode %o, not the old 755" % mode)
+    temps, tmp = sb.leftovers()
+    expect(temps == [] and tmp == [], "left behind: %r %r" % (temps, tmp))
+
+
+def sc_dot_slash_entry_first_match(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([
+        ("other", b"x", 0o755, tarfile.REGTYPE),
+        (".//gest", NEW, 0o755, tarfile.REGTYPE),
+        ("gest", b"second", 0o755, tarfile.REGTYPE),
+    ]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 0, "exit %d, stderr %r" % (code, err))
+    expect(same_file(sb.exe, NEW), "not the first entry that is gest")
+
+
+def sc_nested_entry_is_not_found(ctx):
+    sb = ctx.sandbox()
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("dir/gest", NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith('InternalError: Could not find the required path in the archive: "gest"\n'), "stderr %r" % err)
+    expect(out.endswith("Downloading...\nExtracting archive... "), "stdout %r" % out)
+    expect(same_file(sb.exe, old), "the binary changed")
+    expect(sb.leftovers()[1] == [], "temp dir left: %r" % (sb.leftovers(),))
+
+
+def sc_not_gzip_is_not_found(ctx):
+    sb = ctx.sandbox()
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as t:
+        ti = tarfile.TarInfo("gest")
+        ti.size = len(NEW)
+        t.addfile(ti, io.BytesIO(NEW))
+    CONFIG.update(tag=release("0.6.1"), archive=raw.getvalue())
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74 and err.endswith('InternalError: Could not find the required path in the archive: "gest"\n'), "exit %d stderr %r" % (code, err))
+
+
+def sc_unsafe_asset_name(ctx):
+    sb = ctx.sandbox()
+    name = "../../esc/x-aarch64-apple-darwin.tar.gz"
+    CONFIG.update(tag=release("0.6.1", name=name), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith("InvalidAssetNameError: unsafe asset name: %s\n" % json.dumps(name)), "stderr %r" % err)
+    expect(out == HEADER_TAG, "stdout %r" % out)
+    expect(not os.path.exists(os.path.join(sb.root, "esc")), "wrote outside the temp dir")
+
+
+def sc_tag_is_url_encoded(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(tag404=True)
+    code, out, err = sb.run(["self-update", "--target", "../x y"])
+    url = API + "/releases/tags/v..%2Fx%20y"
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith("NotFoundError: no resource found at %s (HTTP 404)\n" % url), "stderr %r" % err)
+    expect("Looking for tag: v../x y\n" in out, "stdout %r" % out)
+
+
+def sc_download_404(ctx):
+    sb = ctx.sandbox()
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(tag=release("0.6.1"), dl404=True, archive=b"")
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith("NotFoundError: no resource found at https://api.github.com/dl/a.tar.gz (HTTP 404)\n"), "stderr %r" % err)
+    expect(same_file(sb.exe, old), "the binary changed")
+    expect(sb.leftovers()[1] == [], "temp dir left: %r" % (sb.leftovers(),))
+
+
+def sc_listing_lines(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(
+        latest=release("0.7.0"),
+        list=[release("0.7.0"), release("0.6.2-rc.1"), release("0.6.1"), {"tag_name": "nightly", "created_at": "x", "assets": []}, release("0.5.0")],
+        archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    want = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.7.0\n"
+            "Checking target-arch... aarch64-apple-darwin\n"
+            "Checking current version... v0.6.0\n"
+            "Checking latest released version... v0.6.1 (1 versions compatible)\n"
+            "New release found! v0.6.0 --> v0.6.1\n"
+            "New release is compatible\n")
+    expect(out.startswith(want), "stdout %r" % out)
+
+
+def sc_listing_up_to_date(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(latest=release("0.6.0"), list=[release("0.6.0"), release("0.5.0")])
+    code, out, err = sb.run(["self-update"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    expect(out.startswith("Checking target-arch... aarch64-apple-darwin\nChecking current version... v0.6.0\n"
+                          "Checking latest released version... up-to-date.\n"), "stdout %r" % out)
+    expect("gest is already up to date" in out, "stdout %r" % out)
+
+
+def sc_not_writable_dir(ctx):
+    sb = ctx.sandbox()
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    os.chmod(sb.exe_dir, 0o555)
+    try:
+        code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    finally:
+        os.chmod(sb.exe_dir, 0o755)
+    expect(code == 74, "exit %d" % code)
+    want = ("InstallPathNotWritableError: cannot write to install path %s: run with elevated privileges"
+            " or configure a user-writable install path\n" % sb.exe)
+    expect(err.endswith(want), "stderr %r" % err)
+    expect(out.endswith("Extracting archive... Done\nReplacing binary file... "), "stdout %r" % out)
+    expect(same_file(sb.exe, old), "the binary changed")
+
+
+def sc_full_disk(ctx):
+    if sys.platform != "darwin":
+        return "skipped (no hdiutil)"
+    mnt = ctx.disk_image(40)
+    sb = ctx.sandbox(exe_dir=mnt)
+    old = open(sb.exe, "rb").read()
+    # Leave less room on the image than the new binary needs.
+    free = shutil.disk_usage(mnt).free
+    with open(os.path.join(mnt, "fill"), "wb") as f:
+        f.write(b"\0" * max(0, free - 8 * 1024 * 1024))
+    big = os.urandom(20 * 1024 * 1024)
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", big, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d stderr %r" % (code, err))
+    expect(err.endswith("IoError: installing to %s: No space left on device (os error 28)\n" % sb.exe), "stderr %r" % err)
+    expect(os.path.exists(sb.exe), "the installed binary is gone")
+    expect(same_file(sb.exe, old), "the installed binary changed")
+    temps, tmp = sb.leftovers()
+    expect(temps == [] and tmp == [], "left behind: %r %r" % (temps, tmp))
+
+
+def sc_sigint_mid_copy(ctx):
+    if sys.platform != "darwin":
+        return "skipped (no hdiutil)"
+    mnt = ctx.disk_image(600)
+    sb = ctx.sandbox(exe_dir=mnt)
+    old = open(sb.exe, "rb").read()
+    big = b"\x7fELF" + b"z" * (400 * 1024 * 1024)
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", big, 0o755, tarfile.REGTYPE)]))
+    p = sb.popen(["self-update", "--target", "0.6.1"])
+    # Interrupt as soon as the copy is seen in progress: a temp file on the image that holds
+    # some of the new binary but not all of it.
+    deadline = time.time() + 300
+    hit = False
+    while time.time() < deadline and p.poll() is None and not hit:
+        for n in os.listdir(mnt):
+            if ".__temp__" not in n:
+                continue
+            try:
+                size = os.path.getsize(os.path.join(mnt, n))
+            except OSError:
+                continue
+            if 0 < size < len(big):
+                p.send_signal(signal.SIGINT)
+                hit = True
+                break
+        time.sleep(0.001)
+    try:
+        out, err = p.communicate(timeout=60)
+    finally:
+        proc_guard.stop(p, signal.SIGKILL, 5)
+    expect(hit, "the copy was not seen in progress: exit %r, stdout %r" % (p.returncode, out[-200:]))
+    expect(p.returncode == -signal.SIGINT, "exit %r, stderr %r" % (p.returncode, err[-300:]))
+    expect(os.path.exists(sb.exe), "the installed binary is gone")
+    data = open(sb.exe, "rb").read()
+    expect(data == old or data == big, "the installed binary is partial (%d bytes)" % len(data))
+
+
+# ---- WP10 review round 2 ------------------------------------------------------------------------
+
+def sc_closed_stdout(ctx):
+    # tokio runs `call` on a worker thread: the println! panic is reported from there, and the
+    # JoinError becomes the IoError of exit 74 (the oracle shows the same, offline).
+    sb = ctx.sandbox()
+    r, w = os.pipe()
+    os.close(r)
+    p = sb.popen(["self-update", "--target", "0.6.1"], stdout=w)
+    os.close(w)
+    try:
+        _, err = p.communicate(timeout=60)
+    finally:
+        proc_guard.stop(p, signal.SIGKILL, 5)
+    err = err.decode("utf-8", "replace")
+    expect(p.returncode == 74, "exit %r, stderr %r" % (p.returncode, err))
+    expect("\nthread 'tokio-rt-worker' (" in "\n" + err and "failed printing to stdout: Broken pipe (os error 32)" in err,
+           "stderr %r" % err)
+    expect(err.endswith('\nERROR task 9 panicked with message "failed printing to stdout: Broken pipe (os error 32)"\n'),
+           "stderr %r" % err)
+
+
+def sc_redirects(ctx):
+    # reqwest follows 10 redirects; the 11th fails, named by the URL first asked for.
+    sb = ctx.sandbox()
+    CONFIG.update(tag=release("0.6.1", file="r0.tar.gz"), hops=10, archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 0 and same_file(sb.exe, NEW), "10 redirects: exit %d stderr %r" % (code, err))
+    sb = ctx.sandbox()
+    CONFIG.update(hops=11)
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith("TransportError: error following redirect for url (https://api.github.com/dl/r0.tar.gz)\n"), "stderr %r" % err)
+    expect(sb.leftovers()[1] == [], "temp dir left: %r" % (sb.leftovers(),))
+
+
+def sc_proxy_env(ctx):
+    # reqwest picks the download's proxy from the environment by the asset URL's scheme, and
+    # NO_PROXY turns it off for the host. The release lookup is https, so HTTP_PROXY leaves it.
+    url = "http://api.github.com/dl/a.tar.gz"
+    rel = release("0.6.1")
+    rel["assets"][0]["url"] = url
+    CONFIG.update(tag=rel, archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    sb = ctx.sandbox()
+    sb.extra_env = {"HTTP_PROXY": "http://127.0.0.1:9"}
+    old = open(sb.exe, "rb").read()
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d stderr %r" % (code, err))
+    expect(err.endswith("TransportError: error sending request for url (%s)\n" % url), "stderr %r" % err)
+    expect(same_file(sb.exe, old), "the binary changed")
+    sb = ctx.sandbox()
+    sb.extra_env = {"HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": "api.github.com"}
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 0 and same_file(sb.exe, NEW), "NO_PROXY: exit %d stderr %r" % (code, err))
+
+
+def sc_full_tmpdir(ctx):
+    if sys.platform != "darwin":
+        return "skipped (no hdiutil)"
+    mnt = ctx.disk_image(8)
+    sb = ctx.sandbox()
+    sb.extra_env = {"TMPDIR": mnt}
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", os.urandom(20 * 1024 * 1024), 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d stderr %r" % (code, err))
+    expect(err.endswith("IoError: No space left on device (os error 28)\n"), "stderr %r" % err)
+    expect(same_file(sb.exe, old), "the binary changed")
+
+
+def sc_signals_leave_no_child(ctx):
+    # A signal that kills gest mid-download leaves no curl behind, and the temp dir holds only
+    # the archive while the download runs.
+    # The download's file name holds this run's temp dir name, so that `pgrep -f` below finds
+    # only this run's curl, never the curl of another run of the script at the same time.
+    for n, sig in enumerate([signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGINT]):
+        sb = ctx.sandbox()
+        CONFIG.clear()
+        slow = "slow-%s-%d.tar.gz" % (os.path.basename(ctx.root), n)
+        CONFIG.update(tag=release("0.6.1", file=slow))
+        p = sb.popen(["self-update", "--target", "0.6.1"])
+        try:
+            deadline = time.time() + 60
+            while not CONFIG.get("slow_started") and time.time() < deadline and p.poll() is None:
+                time.sleep(0.01)
+            expect(CONFIG.get("slow_started"), "the download did not start: exit %r" % p.poll())
+            tmp = sb.root + "/tmp"
+            dirs = os.listdir(tmp)
+            expect(len(dirs) == 1 and os.listdir(os.path.join(tmp, dirs[0])) == [ASSET],
+                   "temp dir mid-download: %r" % [(d, os.listdir(os.path.join(tmp, d))) for d in dirs])
+            p.send_signal(sig)
+            p.communicate(timeout=30)
+        finally:
+            proc_guard.stop(p, signal.SIGKILL, 5)
+        expect(p.returncode == -sig, "%s: exit %r" % (sig.name, p.returncode))
+        marker = "dl/" + slow
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            left = subprocess.run(["pgrep", "-f", marker], stdout=subprocess.PIPE).stdout.split()
+            if not left:
+                break
+            time.sleep(0.05)
+        for pid in left:
+            os.kill(int(pid), signal.SIGKILL)
+        expect(not left, "%s: a child outlived gest: %r" % (sig.name, left))
+
+
+def sc_hostile_archives(ctx):
+    # tar 0.4.46 as self_update drives it: a FIFO entry unpacks as an empty regular file, a GNU
+    # long name names the next entry, a sparse entry keeps its hole, and a short entry fails.
+    cases = [
+        ("fifo", pad(tar_header(b"gest", 0, b"6", 0o750)) + b"\0" * 1024, 0, b"", 0o750),
+        ("longname", pad(tar_header(b"././@LongLink", 5, b"L", gnu=True)) + pad(b"gest\0")
+         + tar_header(b"zzz", len(NEW), b"0", gnu=True) + pad(NEW) + b"\0" * 1024, 0, NEW, 0o755),
+        ("sparse", tar_header(b"gest", 1024, b"S", gnu=True, extra=[
+            (386, b"%011o\0" % 0), (398, b"%011o\0" % 512), (410, b"%011o\0" % (1 << 20)), (422, b"%011o\0" % 512),
+            (483, b"%011o\0" % ((1 << 20) + 512))]) + b"A" * 512 + b"B" * 512 + b"\0" * 1024,
+         0, b"A" * 512 + b"\0" * ((1 << 20) - 512) + b"B" * 512, 0o755),
+        ("short", tar_header(b"gest", 1000, b"0") + b"a" * 100, 74, None, None),
+    ]
+    for name, tar, want_code, want, mode in cases:
+        sb = ctx.sandbox()
+        old = open(sb.exe, "rb").read()
+        CONFIG.clear()
+        CONFIG.update(tag=release("0.6.1"), archive=gz(tar))
+        code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+        expect(code == want_code, "%s: exit %d stderr %r" % (name, code, err))
+        if want is None:
+            expect(err.endswith("`\n") and "IoError: failed to unpack `" in err, "%s: stderr %r" % (name, err))
+            expect(same_file(sb.exe, old), "%s: the binary changed" % name)
+        else:
+            expect(same_file(sb.exe, want), "%s: installed %d bytes" % (name, os.path.getsize(sb.exe)))
+            got = stat.S_IMODE(os.stat(sb.exe).st_mode)
+            expect(got == 0o755, "%s: mode %o" % (name, got))
+
+
+SCENARIOS = [
+    ("success_keeps_the_old_mode", sc_success_keeps_mode),
+    ("the_first_entry_named_gest_wins", sc_dot_slash_entry_first_match),
+    ("a_nested_gest_is_not_found", sc_nested_entry_is_not_found),
+    ("a_tar_that_is_not_gzip_is_not_found", sc_not_gzip_is_not_found),
+    ("an_unsafe_asset_name_is_refused", sc_unsafe_asset_name),
+    ("the_tag_is_url_encoded", sc_tag_is_url_encoded),
+    ("a_404_download_is_not_found", sc_download_404),
+    ("the_listing_prints_selfupdates_lines", sc_listing_lines),
+    ("the_listing_says_up_to_date", sc_listing_up_to_date),
+    ("an_unwritable_directory_is_not_writable", sc_not_writable_dir),
+    ("a_full_disk_keeps_the_binary", sc_full_disk),
+    ("sigint_mid_copy_keeps_a_whole_binary", sc_sigint_mid_copy),
+    ("a_closed_stdout_panics_on_the_worker", sc_closed_stdout),
+    ("ten_redirects_are_followed_the_eleventh_fails", sc_redirects),
+    ("the_download_takes_the_proxy_from_the_env", sc_proxy_env),
+    ("a_full_tmpdir_fails_the_download", sc_full_tmpdir),
+    ("signals_leave_no_child_and_no_extra_temp_file", sc_signals_leave_no_child),
+    ("hostile_archives_unpack_as_tar_does", sc_hostile_archives),
+]
+
+
+class Context:
+    def __init__(self, binary, root, port):
+        self.binary = binary
+        self.root = root
+        self.port = port
+        self.images = []
+        self.n = 0
+
+    def sandbox(self, exe_dir=None):
+        self.n += 1
+        return Sandbox(os.path.join(self.root, "sb%d" % self.n), self.binary, self.port, exe_dir)
+
+    def disk_image(self, mb):
+        self.n += 1
+        img = os.path.join(self.root, "img%d.dmg" % self.n)
+        mnt = os.path.join(self.root, "mnt%d" % self.n)
+        os.makedirs(mnt)
+        subprocess.run(["hdiutil", "create", "-size", "%dm" % mb, "-fs", "HFS+", "-volname", "gx%d" % self.n, img],
+                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", mnt, img], check=True, stdout=subprocess.DEVNULL)
+        self.images.append(mnt)
+        return mnt
+
+    def close(self):
+        for mnt in self.images:
+            subprocess.run(["hdiutil", "detach", "-force", mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def network_is_blocked(root):
+    """Under the sandbox, a connection to a host that is not local fails at once."""
+    if sys.platform != "darwin":
+        return True
+    t0 = time.time()
+    r = subprocess.run(contained(root, ["/usr/bin/curl", "-s", "-o", "/dev/null", "--max-time", "5",
+                                        "--noproxy", "*", "http://192.0.2.1/"]),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+    return r.returncode == 7 and time.time() - t0 < 3
+
+
+def main():
+    binary = os.path.abspath(sys.argv[1])
+    only = set(sys.argv[2:])
+    root = tempfile.mkdtemp(prefix="gest-su-")
+    with open(os.path.join(root, "net.sb"), "w") as f:
+        f.write(PROFILE)
+    if not network_is_blocked(root):
+        shutil.rmtree(root, ignore_errors=True)
+        print("FAIL the network sandbox does not block outbound connections; no scenario was run")
+        sys.exit(1)
+    port = free_port()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.handle_error = lambda *a: None  # a client gest killed mid-response
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    ctx = Context(binary, root, port)
+    failed = 0
+    try:
+        for name, fn in SCENARIOS:
+            if only and name not in only:
+                continue
+            CONFIG.clear()
+            try:
+                note = fn(ctx)
+                print("PASS %s%s" % (name, " " + note if note else ""))
+            except Failure as e:
+                failed += 1
+                print("FAIL %s: %s" % (name, e))
+            except Exception as e:  # noqa: BLE001
+                failed += 1
+                print("FAIL %s: %r" % (name, e))
+    finally:
+        server.shutdown()
+        ctx.close()
+        subprocess.run(["chmod", "-R", "u+w", root], stderr=subprocess.DEVNULL)
+        shutil.rmtree(root, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

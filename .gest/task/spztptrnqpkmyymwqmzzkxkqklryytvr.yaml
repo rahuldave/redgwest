@@ -1,0 +1,12 @@
+id: spztptrnqpkmyymwqmzzkxkqklryytvr
+title: 'WP10: admin commands'
+status: done
+description: 'Layer 5. Spec: port/modules.md. Done when its Rust tests in port/tests.tsv are ported and pass, and an adversarial review is clean.'
+tags:
+- port
+metadata:
+  github:
+    issue: 12
+created_at: 2026-12-28T04:23:19.494452Z
+updated_at: 2026-12-29T01:15:27.135532Z
+resolved_at: 2026-12-29T01:15:27.135532Z

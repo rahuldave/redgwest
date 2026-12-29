@@ -1,0 +1,13 @@
+cmd: gest task note list <id2>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id    <id22>
+  body  Third note
+
+  id    <id21>
+  body  Second note
+
+  id    <id20>
+  body  First note on the parser
+--- stderr ---

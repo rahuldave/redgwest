@@ -1,0 +1,192 @@
+namespace gest.cmdline.build
+
+// clap's build step (builder/command.rs `_build_self`, `_check_help_and_version`,
+// `_propagate_global_args`, `_build_subcommand`; builder/arg.rs `Arg::_build`), done once for the
+// whole tree: the `-h, --help` flag, the `help` subcommand, global arguments copied into every
+// subcommand, positional indexes, each argument's default action, number of values, value
+// parser and default values, and the names the usage lines start with.
+
+/// The built command tree of `app`, run as `gest`.
+pub fn build(move app: gest.cmdline.spec.Cmd) -> gest.cmdline.spec.Cmd {
+    build_for(move app, .Some("gest"))
+}
+
+/// The built command tree of `app` for the program name `bin`: the file name of argv[0] when it
+/// has one in UTF-8, as `Command::try_get_matches_from` sets `bin_name` (see `bin_name_of`).
+/// Without one, the root's usage line falls back to its name `gest` and each subcommand's
+/// starts with the subcommand alone (`task create`), as clap's `_build_subcommand` does.
+pub fn build_for(move app: gest.cmdline.spec.Cmd, bin: Option<str>) -> gest.cmdline.spec.Cmd {
+    let has_bin = bin.is_some()
+    let name = bin.clone() ?? app.name.clone()
+    app.bin_name = name.clone()
+    app.usage_name = name
+    app.path = ["gest"]
+    build_cmd(move app, has_bin)
+}
+
+/// `Path::new(argv0).file_name()` then `to_str()`: the last component of the path when it is a
+/// normal one (not `/`, `.` or `..`; trailing slashes and `.` components do not count), and only
+/// when it is valid UTF-8.
+pub fn bin_name_of(argv0: [u8]) -> Option<str> {
+    // Rust's `Components` from the back: split at `/`, drop empty parts and `.` parts (a leading
+    // `.` is `CurDir`, which is no file name either).
+    let last: Option<Vec<u8>> = .None
+    let part: Vec<u8> = []
+    let i: u64 = 0
+    while i <= argv0.len() {
+        if i == argv0.len() || argv0[i] == '/' {
+            let dot = part.len() == 1 && part[0] == '.'
+            if !part.is_empty() && !dot {
+                last = .Some(part.clone())
+            }
+            part = []
+        } else {
+            part.push(argv0[i])
+        }
+        i += 1
+    }
+    let .Some(name) = last else {
+        return .None
+    }
+    if name.len() == 2 && name[0] == '.' && name[1] == '.' {
+        return .None
+    }
+    let r: Result<str, std.Malformed> = try std.text.from_utf8(name)
+    r.ok()
+}
+
+/// The help subcommand clap adds to every command that has subcommands.
+priv fn help_subcommand() -> gest.cmdline.spec.Cmd {
+    let arg = gest.cmdline.spec.pos("subcommand").append().num(0, std.u64.MAX).value_name("COMMAND")
+    let c = gest.cmdline.spec.cmd("help").arg(arg)
+    c.disable_help_flag = true
+    c.disable_version_flag = true
+    c.is_help = true
+    c
+}
+
+priv fn build_cmd(move c: gest.cmdline.spec.Cmd, has_bin: bool) -> gest.cmdline.spec.Cmd {
+    if c.subs.is_empty() {
+        c.disable_help_subcommand = true
+    }
+    // `_check_help_and_version`: the help flag goes after the command's own arguments (and after
+    // the global ones its parent copied in); gest disables every version flag.
+    if !c.disable_help_flag {
+        c.args.push(gest.cmdline.spec.flag("help").short("h").long("help").action(.Help))
+    }
+    if !c.disable_help_subcommand {
+        c.subs.push(help_subcommand())
+    }
+    // `_propagate_global_args`: every global argument not already there goes to each
+    // subcommand but the generated `help`.
+    let globals: Vec<gest.cmdline.spec.Arg> = []
+    for a in c.args {
+        if a.global {
+            globals.push(a.clone())
+        }
+    }
+    for k in 0..c.subs.len() {
+        if c.subs[k].is_help {
+            continue
+        }
+        for g in globals {
+            if !c.subs[k].has_arg(g.id) {
+                c.subs[k].args.push(g.clone())
+            }
+        }
+    }
+    // `Arg::_build` and positional indexes.
+    let pos_counter: u64 = 1
+    for k in 0..c.args.len() {
+        let a = std.mem.replace(mut c.args[k], gest.cmdline.spec.flag(""))
+        let built = build_arg(move a)
+        if built.positional && built.index.is_none() {
+            built.index = .Some(pos_counter)
+            pos_counter += 1
+        }
+        let _old = std.mem.replace(mut c.args[k], built)
+    }
+    // `_build_subcommand`: names, then the subcommand's own build.
+    let mid = " "
+    for s in gest.cmdline.usage.required_usage_from(c, .None, [], .None, true) {
+        mid.push(gest.cmdline.strip.strip(s))
+        mid.push(" ")
+    }
+    for k in 0..c.subs.len() {
+        let s = std.mem.replace(mut c.subs[k], gest.cmdline.spec.cmd(""))
+        if has_bin {
+            s.usage_name = "${c.bin_name}${mid}${s.name}"
+            s.bin_name = "${c.bin_name} ${s.name}"
+        } else {
+            s.usage_name = s.name.clone()
+            s.bin_name = s.name.clone()
+        }
+        let path = c.path.clone()
+        path.push(s.name.clone())
+        s.path = path
+        let built = build_cmd(move s, true)
+        let _old = std.mem.replace(mut c.subs[k], built)
+    }
+    c
+}
+
+/// clap `Arg::_build`: the default number of values, value parser and default values of the
+/// action.
+priv fn build_arg(move a: gest.cmdline.spec.Arg) -> gest.cmdline.spec.Arg {
+    let action = a.action_or_set()
+    a.action = .Some(action)
+    match action {
+        .SetTrue => {
+            if a.defaults.is_empty() {
+                a.defaults = ["false"]
+            }
+            if a.default_missing.is_empty() {
+                a.default_missing = ["true"]
+            }
+            if a.kind.is_none() {
+                a.kind = .Some(.Bool)
+            }
+        },
+        .SetFalse => {
+            if a.defaults.is_empty() {
+                a.defaults = ["true"]
+            }
+            if a.default_missing.is_empty() {
+                a.default_missing = ["false"]
+            }
+            if a.kind.is_none() {
+                a.kind = .Some(.Bool)
+            }
+        },
+        .Count => {
+            if a.defaults.is_empty() {
+                a.defaults = ["0"]
+            }
+            if a.kind.is_none() {
+                a.kind = .Some(.Count)
+            }
+        },
+        _ => {
+            if a.kind.is_none() {
+                a.kind = .Some(.Str)
+            }
+        },
+    }
+    if a.num.is_none() {
+        if a.value_names.len() > 1 {
+            a.num = .Some(gest.cmdline.spec.Range { min: a.value_names.len(), max: a.value_names.len() })
+        } else {
+            a.num = .Some(default_num(action))
+        }
+    }
+    a
+}
+
+/// clap `ArgAction::default_num_args`.
+priv fn default_num(action: gest.cmdline.spec.Action) -> gest.cmdline.spec.Range {
+    match action {
+        .Set => gest.cmdline.spec.Range { min: 1, max: 1 },
+        .Append => gest.cmdline.spec.Range { min: 1, max: 1 },
+        _ => gest.cmdline.spec.Range { min: 0, max: 0 },
+    }
+}

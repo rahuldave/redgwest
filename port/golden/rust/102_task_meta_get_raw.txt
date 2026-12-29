@@ -1,0 +1,6 @@
+cmd: gest task meta get <id10> review.score -r
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+42
+--- stderr ---

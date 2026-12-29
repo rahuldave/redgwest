@@ -1,0 +1,563 @@
+namespace gest.web.handlers.graph
+
+// Mermaid graph handlers for the web dashboard (src/web/handlers/graph.rs).
+//
+// Rust keeps the loaded tasks in a `BTreeMap<String, TaskNode>` and the selected ids in
+// `HashSet`s. The port keeps the tasks as a `Vec<TaskNode>` sorted by id (the map's iteration
+// order) and looks ids up in a `Set<str>`; every SQL list is sorted first, as in Rust, so the
+// order of a set never shows.
+
+/// The task columns, in the order `task::Model::try_from` reads a row.
+priv const TASK_SELECT_COLUMNS: str = "id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at"
+
+/// The context of graphs/relationships.html (`RelationshipGraphTemplate`).
+@derive(Eq, Show)
+pub struct RelationshipGraphCtx {
+    pub direction: str
+    pub graph: MermaidGraph
+    pub include_all: bool
+    pub sections: Vec<PhaseGraphSection>
+    pub single_diagram: bool
+}
+
+/// The context of graphs/phases.html (`PhaseGraphTemplate`).
+@derive(Eq, Show)
+pub struct PhaseGraphCtx {
+    pub direction: str
+    pub include_all: bool
+    pub sections: Vec<PhaseGraphSection>
+}
+
+/// What the graph pages draw (`GraphData`).
+@derive(Eq, Show)
+pub struct GraphData {
+    pub iteration_tasks: Vec<IterationTaskEdge>
+    pub iterations: Vec<IterationNode>
+    pub relationships: Vec<RelationshipEdge>
+    /// The tasks shown, sorted by full id.
+    pub tasks: Vec<TaskNode>
+}
+
+@derive(Eq, Show)
+pub struct IterationNode {
+    pub id: str
+    pub status: str
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct IterationTaskEdge {
+    pub iteration_id: str
+    pub phase: u32
+    pub task_id: str
+}
+
+@derive(Eq, Show)
+pub struct MermaidGraph {
+    pub mermaid: str
+    pub task_count: u64
+    pub title: str
+}
+
+@derive(Eq, Show)
+pub struct PhaseGraphSection {
+    pub iteration_id: str
+    pub iteration_short_id: str
+    pub iteration_status: str
+    pub iteration_title: str
+    pub phases: Vec<PhaseGraph>
+}
+
+@derive(Eq, Show)
+pub struct PhaseGraph {
+    pub graph: MermaidGraph
+    pub number: u32
+}
+
+@derive(Eq, Show)
+pub struct RelationshipEdge {
+    pub rel_type: gest.store.model.primitives.relationship_type.RelationshipType
+    pub source_id: str
+    pub source_type: gest.store.model.primitives.entity_type.EntityType
+    pub target_id: str
+    pub target_type: gest.store.model.primitives.entity_type.EntityType
+}
+
+@derive(Eq, Show)
+pub struct TaskNode {
+    pub id: str
+    pub priority: Option<u8>
+    pub status: str
+    pub title: str
+}
+
+/// `GET /graphs` and `GET /graphs/relationships`: the project diagram, and a phase section per
+/// iteration when there are several and `single` is off.
+pub fn graph_relationships(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["all", "direction", "single"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let include_all = parse_include_all(params[0].clone())
+    let direction = parse_direction(params[1].clone())
+    let single_diagram = parse_bool(params[2].clone())
+    let data = match (try load_graph_data(state, include_all)) {
+        .Ok(d) => d,
+        .Err(e) => return gest.web.Error.from_store(e).into_response(),
+    }
+    let sections: Vec<PhaseGraphSection> = if !single_diagram && data.iterations.len() > 1 { build_phase_sections(data, direction) } else { [] }
+    let graph = MermaidGraph {
+        task_count: data.tasks.len(),
+        title: "project relationships",
+        mermaid: build_mermaid(data.iterations, data.tasks, data.iteration_tasks, data.relationships, direction, true),
+    }
+    let h = gest.web.templates.Html {}
+    gest.web.templates.graphs.relationships.render_relationships(mut h, RelationshipGraphCtx { direction, graph, include_all, sections, single_diagram })
+    gest.web.axum.Response.html(200, h.out)
+}
+
+/// `GET /graphs/phases`: a section per iteration with a diagram per phase; `single` is ignored.
+pub fn graph_phases(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["all", "direction", "single"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let include_all = parse_include_all(params[0].clone())
+    let direction = parse_direction(params[1].clone())
+    let data = match (try load_graph_data(state, include_all)) {
+        .Ok(d) => d,
+        .Err(e) => return gest.web.Error.from_store(e).into_response(),
+    }
+    let sections = build_phase_sections(data, direction)
+    let h = gest.web.templates.Html {}
+    gest.web.templates.graphs.phases.render_phases(mut h, PhaseGraphCtx { direction, include_all, sections })
+    gest.web.axum.Response.html(200, h.out)
+}
+
+/// `TD`, `BT`, `LR` or `RL` as given; `TB` for anything else.
+pub fn parse_direction(direction: Option<str>) -> str {
+    if direction is .Some(d) {
+        if d == "TD" || d == "BT" || d == "LR" || d == "RL" {
+            return d.clone()
+        }
+    }
+    "TB"
+}
+
+/// The `all` flag (`parse_bool`).
+pub fn parse_include_all(value: Option<str>) -> bool {
+    parse_bool(value)
+}
+
+/// `true` for `1`, `true`, `yes` or `all`; `false` for anything else or nothing.
+pub fn parse_bool(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => v == "1" || v == "true" || v == "yes" || v == "all",
+        .None => false,
+    }
+}
+
+/// Load the iterations (oldest first), their phase memberships, the relationships of their
+/// tasks and the tasks themselves. Without `include_all`, finished iterations and done or
+/// cancelled tasks are left out, and so are edges to the tasks left out.
+pub fn load_graph_data(state: gest.web.state.AppState, include_all: bool) -> GraphData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let conn = state.store().connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let filter = if include_all { gest.store.model.iteration.Filter.all() } else { gest.store.model.iteration.Filter {} }
+    let iterations = stable_sort_by_created(gest.store.repo.iteration.all(conn, state.project_id(), filter)?)
+    let iteration_ids: Vec<gest.store.model.primitives.id.Id> = []
+    let iteration_nodes: Vec<IterationNode> = []
+    for i in iterations {
+        iteration_ids.push(i.id.clone())
+        iteration_nodes.push(IterationNode { id: i.id.to_string(), status: i.status.to_string(), title: i.title.clone() })
+    }
+    let iteration_tasks = fetch_iteration_task_edges(conn, iteration_ids)?
+    let task_ids: Set<str> = Set.new()
+    for edge in iteration_tasks {
+        let _ = task_ids.insert(edge.task_id.clone())
+    }
+    let relationships = fetch_task_relationship_edges(conn, task_ids)?
+    for rel in relationships {
+        if rel.source_type == .Task {
+            let _ = task_ids.insert(rel.source_id.clone())
+        }
+        if rel.target_type == .Task {
+            let _ = task_ids.insert(rel.target_id.clone())
+        }
+    }
+    let tasks = fetch_task_nodes(conn, state.project_id(), task_ids, include_all)?
+    let kept = id_set(tasks)
+    let edges: Vec<IterationTaskEdge> = []
+    for edge in iteration_tasks {
+        if kept.contains(edge.task_id) {
+            edges.push(edge.clone())
+        }
+    }
+    let rels: Vec<RelationshipEdge> = []
+    for rel in relationships {
+        if (rel.source_type != .Task || kept.contains(rel.source_id)) && (rel.target_type != .Task || kept.contains(rel.target_id)) {
+            rels.push(rel.clone())
+        }
+    }
+    GraphData { iteration_tasks: edges, iterations: iteration_nodes, relationships: rels, tasks }
+}
+
+/// `sort_by_key(|i| *i.created_at())`: a stable sort.
+priv fn stable_sort_by_created(move items: Vec<gest.store.model.iteration.Model>) -> Vec<gest.store.model.iteration.Model> {
+    let out: Vec<gest.store.model.iteration.Model> = []
+    for it in items {
+        let pos = out.len()
+        while pos > 0 && gest.chrono.DateTime.compare(out[pos - 1].created_at, it.created_at) == .Greater {
+            pos -= 1
+        }
+        let _ = try out.insert(pos, it.clone())
+    }
+    out
+}
+
+priv fn id_set(tasks: Vec<TaskNode>) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for t in tasks {
+        let _ = s.insert(t.id.clone())
+    }
+    s
+}
+
+priv fn sorted(ids: Set<str>) -> Vec<str> {
+    let v: Vec<str> = []
+    for id in ids.items_view() {
+        v.push(id.clone())
+    }
+    v.sort()
+    v
+}
+
+/// The phase memberships of the iterations, by iteration, phase and the time each was added.
+pub fn fetch_iteration_task_edges(conn: gest.store.sqlite.Conn, iteration_ids: Vec<gest.store.model.primitives.id.Id>) -> Vec<IterationTaskEdge>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let edges: Vec<IterationTaskEdge> = []
+    if iteration_ids.is_empty() {
+        return edges
+    }
+    let sql = "SELECT iteration_id, task_id, phase FROM iteration_tasks WHERE iteration_id IN (${placeholders(iteration_ids.len(), 1)}) ORDER BY iteration_id, phase, created_at"
+    let params: Vec<gest.store.sqlite.Val> = []
+    for id in iteration_ids {
+        params.push(gest.store.repo.text(id.to_string()))
+    }
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let iteration_id = gest.store.text_at(row, 0)?
+        let task_id = gest.store.text_at(row, 1)?
+        let phase = gest.store.i64_at(row, 2)?
+        edges.push(IterationTaskEdge { iteration_id, task_id, phase: low_u32(phase) })
+    }
+    edges
+}
+
+/// `x as u32`: the low 32 bits.
+priv fn low_u32(x: i64) -> u32 {
+    let m: i64 = x & 4294967295
+    m.to_u32()
+}
+
+/// Every relationship with a task end among `task_ids`, by type and creation time. Rust binds
+/// the ids twice for placeholders that run only to `?N` (both `IN` lists reuse `?1..?N`); libsql
+/// ignores the surplus, and the port's wrapper refuses a count mismatch, so it binds them once.
+pub fn fetch_task_relationship_edges(conn: gest.store.sqlite.Conn, task_ids: Set<str>) -> Vec<RelationshipEdge>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let edges: Vec<RelationshipEdge> = []
+    if task_ids.len() == 0 {
+        return edges
+    }
+    let ids = sorted(task_ids)
+    let ph = placeholders(ids.len(), 1)
+    let sql = "SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = 'task' AND source_id IN (${ph})) OR (target_type = 'task' AND target_id IN (${ph})) ORDER BY rel_type, created_at"
+    let params: Vec<gest.store.sqlite.Val> = []
+    for id in ids {
+        params.push(gest.store.repo.text(id))
+    }
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let rel = gest.store.model.relationship.Model.try_from(row)?
+        edges.push(RelationshipEdge {
+            rel_type: rel.rel_type,
+            source_id: rel.source_id.to_string(),
+            source_type: rel.source_type,
+            target_id: rel.target_id.to_string(),
+            target_type: rel.target_type,
+        })
+    }
+    edges
+}
+
+/// The project's tasks among `task_ids` (without `include_all`, not done or cancelled), sorted
+/// by id.
+pub fn fetch_task_nodes(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, task_ids: Set<str>, include_all: bool) -> Vec<TaskNode>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let found: Vec<TaskNode> = []
+    if task_ids.len() == 0 {
+        return found
+    }
+    let ids = sorted(task_ids)
+    let task_filter = if include_all { "" } else { " AND status NOT IN ('done', 'cancelled')" }
+    let sql = "SELECT ${TASK_SELECT_COLUMNS} FROM tasks WHERE project_id = ?1 AND id IN (${placeholders(ids.len(), 2)})${task_filter} ORDER BY created_at, title"
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(project_id.to_string())]
+    for id in ids {
+        params.push(gest.store.repo.text(id))
+    }
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let task = gest.store.model.task.Model.try_from(row)?
+        found.push(TaskNode { id: task.id.to_string(), priority: task.priority, status: task.status.to_string(), title: task.title.clone() })
+    }
+    // BTreeMap<String, TaskNode>: by id; a later row with the same id replaces the earlier one.
+    sort_nodes(found)
+}
+
+priv fn sort_nodes(move nodes: Vec<TaskNode>) -> Vec<TaskNode> {
+    let out: Vec<TaskNode> = []
+    for n in nodes {
+        let pos = out.len()
+        while pos > 0 && out[pos - 1].id > n.id {
+            pos -= 1
+        }
+        if pos > 0 && out[pos - 1].id == n.id {
+            out[pos - 1] = n.clone()
+        } else {
+            let _ = try out.insert(pos, n.clone())
+        }
+    }
+    out
+}
+
+/// `?start, ?start+1, ...` for `count` values.
+pub fn placeholders(count: u64, start: u64) -> str {
+    let parts: Vec<str> = []
+    for i in start..start + count {
+        parts.push("?${i}")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// One section per iteration, in `data.iterations` order, with a diagram per phase in ascending
+/// order; an iteration without tasks has no phases.
+pub fn build_phase_sections(data: GraphData, direction: str) -> Vec<PhaseGraphSection> {
+    let sections: Vec<PhaseGraphSection> = []
+    for iteration in data.iterations {
+        let numbers: Vec<u32> = []
+        for edge in data.iteration_tasks {
+            if edge.iteration_id == iteration.id && !numbers.contains(edge.phase) {
+                numbers.push(edge.phase)
+            }
+        }
+        numbers.sort()
+        let phases: Vec<PhaseGraph> = []
+        for n in numbers {
+            phases.push(PhaseGraph { graph: related_phase_graph(data, iteration.id, n, direction), number: n })
+        }
+        sections.push(PhaseGraphSection {
+            iteration_id: iteration.id.clone(),
+            iteration_short_id: take_chars(iteration.id, 8),
+            iteration_status: iteration.status.clone(),
+            iteration_title: iteration.title.clone(),
+            phases,
+        })
+    }
+    sections
+}
+
+/// One phase of an iteration: its tasks and the tasks directly related to them. A relationship
+/// counts only when one of its task ends is in the phase.
+pub fn related_phase_graph(data: GraphData, iteration_id: str, phase: u32, direction: str) -> MermaidGraph {
+    let selected: Set<str> = Set.new()
+    for edge in data.iteration_tasks {
+        if edge.iteration_id == iteration_id && edge.phase == phase {
+            let _ = selected.insert(edge.task_id.clone())
+        }
+    }
+    let selected_relationships: Vec<RelationshipEdge> = []
+    for rel in data.relationships {
+        if (rel.source_type == .Task && selected.contains(rel.source_id)) || (rel.target_type == .Task && selected.contains(rel.target_id)) {
+            selected_relationships.push(rel.clone())
+        }
+    }
+    for rel in selected_relationships {
+        if rel.source_type == .Task {
+            let _ = selected.insert(rel.source_id.clone())
+        }
+        if rel.target_type == .Task {
+            let _ = selected.insert(rel.target_id.clone())
+        }
+    }
+    let selected_tasks: Vec<TaskNode> = []
+    for t in data.tasks {
+        if selected.contains(t.id) {
+            selected_tasks.push(t.clone())
+        }
+    }
+    let kept = id_set(selected_tasks)
+    let relationships: Vec<RelationshipEdge> = []
+    for rel in selected_relationships {
+        if (rel.source_type != .Task || kept.contains(rel.source_id)) && (rel.target_type != .Task || kept.contains(rel.target_id)) {
+            relationships.push(rel.clone())
+        }
+    }
+    MermaidGraph {
+        task_count: selected_tasks.len(),
+        title: "phase ${phase}",
+        mermaid: build_mermaid([], selected_tasks, [], relationships, direction, false),
+    }
+}
+
+/// Mermaid flowchart source for the iterations, tasks (sorted by id) and edges, one statement a
+/// line. Task-to-task relationships are drawn in their parent or blocker direction; an edge with
+/// an end outside `tasks` is skipped.
+pub fn build_mermaid(
+    iterations: Vec<IterationNode>,
+    tasks: Vec<TaskNode>,
+    iteration_tasks: Vec<IterationTaskEdge>,
+    relationships: Vec<RelationshipEdge>,
+    direction: str,
+    stack_iterations: bool,
+) -> str {
+    let lines: Vec<str> = [
+        "flowchart ${direction}",
+        "  classDef iteration fill:#17324d,stroke:#67b7dc,color:#f6fbff;",
+        "  classDef active fill:#15391f,stroke:#6fcf97,color:#f7fff9;",
+        "  classDef open fill:#2f2f2f,stroke:#d6d6d6,color:#ffffff;",
+        "  classDef progress fill:#463814,stroke:#f2c94c,color:#fff8db;",
+        "  classDef done fill:#20382f,stroke:#7bd88f,color:#f1fff3;",
+        "  classDef cancelled fill:#3d2525,stroke:#eb5757,color:#fff4f4;",
+        "  classDef legend fill:#11161c,stroke:#6b7280,color:#e5e7eb;",
+    ]
+    let previous: Option<str> = .None
+    for iteration in iterations {
+        let ident = node_id("I", iteration.id)
+        lines.push("  ${ident}[\"${label([take_chars(iteration.id, 8), wrapped_title(iteration.title), iteration.status.clone()])}\"]")
+        lines.push("  class ${ident} iteration;")
+        lines.push("  click ${ident} \"/iterations/${iteration.id}\" _self")
+        if stack_iterations && previous is .Some(p) {
+            lines.push("  ${node_id("I", p)} -. \"next iteration\" .-> ${ident}")
+        }
+        previous = .Some(iteration.id.clone())
+    }
+    let ids = id_set(tasks)
+    for task in tasks {
+        let ident = node_id("T", task.id)
+        let priority = match task.priority {
+            .Some(p) => "P${p}",
+            .None => "",
+        }
+        lines.push("  ${ident}[\"${label([take_chars(task.id, 8), wrapped_title(task.title), task.status.clone(), priority])}\"]")
+        lines.push("  class ${ident} ${mermaid_class_for_status(task.status)};")
+        lines.push("  click ${ident} \"/tasks/${task.id}\" _self")
+    }
+    for edge in iteration_tasks {
+        if ids.contains(edge.task_id) {
+            lines.push("  ${node_id("I", edge.iteration_id)} -- \"phase ${edge.phase}\" --> ${node_id("T", edge.task_id)}")
+        }
+    }
+    for rel in relationships {
+        if rel.source_type != .Task || rel.target_type != .Task {
+            continue
+        }
+        if !ids.contains(rel.source_id) || !ids.contains(rel.target_id) {
+            continue
+        }
+        let (source, target, text) = relationship_display(rel)
+        lines.push("  ${node_id("T", source)} -- \"${escape_label(text)}\" --> ${node_id("T", target)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The drawn source, target and label of a relationship: `parent of`, `blocks` or `relates to`.
+pub fn relationship_display(rel: RelationshipEdge) -> (str, str, str) {
+    match rel.rel_type {
+        .ChildOf => (rel.target_id.clone(), rel.source_id.clone(), "parent of"),
+        .ParentOf => (rel.source_id.clone(), rel.target_id.clone(), "parent of"),
+        .BlockedBy => (rel.target_id.clone(), rel.source_id.clone(), "blocks"),
+        .Blocks => (rel.source_id.clone(), rel.target_id.clone(), "blocks"),
+        .RelatesTo => (rel.source_id.clone(), rel.target_id.clone(), "relates to"),
+    }
+}
+
+/// `<kind>_<first twelve chars of the id>`.
+pub fn node_id(kind: str, entity_id: str) -> str {
+    "${kind}_${take_chars(entity_id, 12)}"
+}
+
+/// The first `n` chars of `s` (`s.chars().take(n)`).
+pub fn take_chars(s: str, n: u64) -> str {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < s.len() && k < n {
+        i += std.text.decode_char(s, i).len
+        k += 1
+    }
+    s[0..i].clone()
+}
+
+/// The non-empty parts, escaped, joined by ` | `.
+pub fn label(parts: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            kept.push(escape_label(p))
+        }
+    }
+    std.text.join(kept, " | ")
+}
+
+/// Backslashes and double quotes escaped, newlines turned into spaces.
+pub fn escape_label(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+}
+
+/// The title as given with four words or fewer, else its words four to a line joined by
+/// `<br/>` (words split at Unicode whitespace).
+pub fn wrapped_title(title: str) -> str {
+    let words = gest.store.search_query.split_whitespace(title)
+    if words.len() <= 4 {
+        return title.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < words.len() {
+        if i > 0 {
+            out.push("<br/>")
+        }
+        let end = if i + 4 < words.len() { i + 4 } else { words.len() }
+        out.push(std.text.join(words.slice(i, end), " "))
+        i = end
+    }
+    out
+}
+
+/// The Mermaid class of a status: `active`, `open`, `progress`, `done` (done or completed) or
+/// `cancelled`; `open` for anything else.
+pub fn mermaid_class_for_status(status: str) -> str {
+    if status == "active" {
+        "active"
+    } else if status == "in-progress" {
+        "progress"
+    } else if status == "done" || status == "completed" {
+        "done"
+    } else if status == "cancelled" {
+        "cancelled"
+    } else {
+        "open"
+    }
+}

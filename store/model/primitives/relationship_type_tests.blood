@@ -1,0 +1,43 @@
+namespace gest.store.model.primitives.relationship_type
+
+// Port of the tests in src/store/model/primitives/relationship_type.rs.
+
+test "gest::store::model::primitives::relationship_type::tests::display::it_formats_blocked_by" {
+    assert RelationshipType.BlockedBy.to_string() == "blocked-by"
+}
+
+test "gest::store::model::primitives::relationship_type::tests::display::it_formats_blocks" {
+    assert RelationshipType.Blocks.to_string() == "blocks"
+}
+
+test "gest::store::model::primitives::relationship_type::tests::display::it_formats_child_of" {
+    assert RelationshipType.ChildOf.to_string() == "child-of"
+}
+
+test "gest::store::model::primitives::relationship_type::tests::display::it_formats_parent_of" {
+    assert RelationshipType.ParentOf.to_string() == "parent-of"
+}
+
+test "gest::store::model::primitives::relationship_type::tests::display::it_formats_relates_to" {
+    assert RelationshipType.RelatesTo.to_string() == "relates-to"
+}
+
+test "gest::store::model::primitives::relationship_type::tests::inverse::it_inverts_blocked_by_to_blocks" {
+    assert RelationshipType.BlockedBy.inverse() == RelationshipType.Blocks
+}
+
+test "gest::store::model::primitives::relationship_type::tests::inverse::it_inverts_blocks_to_blocked_by" {
+    assert RelationshipType.Blocks.inverse() == RelationshipType.BlockedBy
+}
+
+test "gest::store::model::primitives::relationship_type::tests::inverse::it_inverts_child_of_to_parent_of" {
+    assert RelationshipType.ChildOf.inverse() == RelationshipType.ParentOf
+}
+
+test "gest::store::model::primitives::relationship_type::tests::inverse::it_inverts_parent_of_to_child_of" {
+    assert RelationshipType.ParentOf.inverse() == RelationshipType.ChildOf
+}
+
+test "gest::store::model::primitives::relationship_type::tests::inverse::it_keeps_relates_to_symmetric" {
+    assert RelationshipType.RelatesTo.inverse() == RelationshipType.RelatesTo
+}

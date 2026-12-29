@@ -1,0 +1,150 @@
+namespace gest.web.nonce
+
+priv fn html_response(body: str) -> gest.web.axum.Response {
+    let r = gest.web.axum.Response { status: 200, body: .Full { bytes: std.bytes.of_str(body) } }
+    r.headers.insert("content-type", "text/html; charset=utf-8")
+    r
+}
+
+priv fn count_of(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let rest = hay.clone()
+    while (try rest.find(needle)) is .Ok(i) {
+        n += 1
+        rest = rest[i + needle.len()..].clone()
+    }
+    n
+}
+
+test "gest::web::nonce::tests::base64_encode::it_encodes_empty_input_as_empty_string" {
+    let empty: Vec<u8> = []
+    assert base64_encode(empty.view_of()) == ""
+}
+
+test "gest::web::nonce::tests::base64_encode::it_encodes_one_byte_to_two_characters" {
+    let b: Vec<u8> = [0xff]
+    assert base64_encode(b.view_of()) == "_w"
+}
+
+test "gest::web::nonce::tests::base64_encode::it_encodes_three_bytes_to_four_characters" {
+    let a: Vec<u8> = [0x00, 0x00, 0x00]
+    let b: Vec<u8> = [0xff, 0xff, 0xff]
+    assert base64_encode(a.view_of()) == "AAAA"
+    assert base64_encode(b.view_of()) == "____"
+}
+
+test "gest::web::nonce::tests::base64_encode::it_encodes_two_bytes_to_three_characters" {
+    let b: Vec<u8> = [0xff, 0x00]
+    assert base64_encode(b.view_of()) == "_wA"
+}
+
+test "gest::web::nonce::tests::base64_encode::it_encodes_full_chunks_followed_by_a_remainder" {
+    assert base64_encode(std.bytes.of_str("hello").view_of()) == "aGVsbG8"
+    assert base64_encode(std.bytes.of_str("hello!!").view_of()) == "aGVsbG8hIQ"
+}
+
+test "gest::web::nonce::tests::csp_nonce::it_generates_a_distinct_nonce_each_call" {
+    provide { std.sys.Host } {
+        let a = CspNonce.generate()
+        let b = CspNonce.generate()
+        assert a.as_str() != b.as_str()
+    }
+}
+
+test "gest::web::nonce::tests::csp_nonce::it_produces_nonces_of_the_expected_length" {
+    provide { std.sys.Host } {
+        let nonce = CspNonce.generate()
+        // 16 bytes in base64url (no padding) = ceil(16 * 4 / 3) = 22 chars.
+        assert nonce.as_str().len() == 22
+    }
+}
+
+test "gest::web::nonce::tests::rewrite_html_body::it_drops_the_stale_content_length_after_rewriting" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let response = html_response("<style nonce=\"__CSP_NONCE__\"></style>")
+            response.headers.insert("content-length", "999")
+            let out = rewrite_html_body(move response, "abcd")
+            assert out.headers.get_bytes("content-length").is_none()
+        }
+    }
+}
+
+test "gest::web::nonce::tests::rewrite_html_body::it_leaves_a_non_utf8_html_body_untouched" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let bad: Vec<u8> = [0xff, 0xfe, 0xfd]
+            let response = gest.web.axum.Response { status: 200, body: .Full { bytes: bad.clone() } }
+            response.headers.insert("content-type", "text/html")
+            let out = rewrite_html_body(move response, "abcd")
+            assert out.body_bytes() == bad
+        }
+    }
+}
+
+test "gest::web::nonce::tests::rewrite_html_body::it_passes_non_html_responses_through_unchanged" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let response = gest.web.axum.Response { status: 200, body: .Full { bytes: std.bytes.of_str("{\"value\":\"__CSP_NONCE__\"}") } }
+            response.headers.insert("content-type", "application/json")
+            let out = rewrite_html_body(move response, "abcd")
+            assert (out.body_text() ?? "").contains("__CSP_NONCE__")
+        }
+    }
+}
+
+test "gest::web::nonce::tests::rewrite_html_body::it_replaces_every_occurrence_of_the_placeholder_in_an_html_body" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let placeholder = nonce_placeholder()
+            let response = html_response("<style nonce=\"${placeholder}\"></style><script nonce=\"${placeholder}\">1;</script>")
+            let out = rewrite_html_body(move response, "xYz123")
+            assert out.status == 200
+            let body = out.body_text() ?? ""
+            assert !body.contains(placeholder)
+            assert count_of(body, "nonce=\"xYz123\"") == 2
+        }
+    }
+}
+
+test "gest::web::nonce::tests::rewrite_html_body::it_leaves_user_text_that_spells_the_old_fixed_placeholder" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let response = html_response("<p>__CSP_NONCE__</p><textarea>__CSP_NONCE__</textarea>")
+            let out = rewrite_html_body(move response, "xYz123")
+            assert !(out.body_text() ?? "").contains("xYz123")
+        }
+    }
+}
+
+test "extra::web::nonce::random_marker_is_prefix_32_lowercase_hex_and_underscores" {
+    provide { std.sys.Host } {
+        let m = random_marker("__CSP_NONCE_")
+        assert m.len() == 12 + 32 + 2
+        assert m.starts_with("__CSP_NONCE_")
+        assert m.ends_with("__")
+        for i in 12..44 {
+            let c = m.byte(i)
+            assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        }
+        assert random_marker("x") != random_marker("x")
+    }
+}
+
+test "extra::web::nonce::rewrite_drops_content_length_of_utf8_html_even_without_a_placeholder" {
+    provide { std.sys.Host } {
+        provide { Markers.Fixed(random_marker("__CSP_NONCE_"), random_marker("__CSRF_TOKEN_")) } {
+            let response = html_response("<p>plain</p>")
+            response.headers.insert("content-length", "12")
+            let out = rewrite_html_body(move response, "n")
+            assert out.headers.get_bytes("content-length").is_none()
+            assert out.body_text() == .Some("<p>plain</p>")
+            // A content type that only starts with text/html counts; upper case does not.
+            let other = html_response("x")
+            other.headers.insert("content-type", "TEXT/HTML")
+            other.headers.insert("content-length", "1")
+            let kept = rewrite_html_body(move other, "n")
+            assert kept.headers.get_str("content-length") == .Some("1")
+        }
+    }
+}

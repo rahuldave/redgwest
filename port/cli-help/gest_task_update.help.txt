@@ -1,0 +1,24 @@
+Update a task
+
+Usage: gest task update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The task ID or prefix
+
+Options:
+      --assigned-to <ASSIGNED_TO>  Set the assigned author by name
+  -d, --description <DESCRIPTION>  Set the task description
+  -m, --metadata <KEY=VALUE>       Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)
+      --metadata-json <JSON>       Merge a JSON object into metadata (repeatable; applied after --metadata pairs)
+      --phase <PHASE>              Move the task to a phase within its iteration
+  -p, --priority <PRIORITY>        Set the task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest
+  -s, --status <STATUS>            Set the task status
+      --tag <TAG>                  Replace all tags on the task. Repeatable; comma-separated values split into multiple tags
+  -t, --title <TITLE>              Set the task title
+  -j, --json                       Emit output as JSON
+  -q, --quiet                      Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw                        Emit script-friendly plain output (no themed styling)
+      --no-color                   Disable ANSI color output
+      --no-pager                   Disable paging of long command output
+  -v, --verbose...                 Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help                       Print help

@@ -1,0 +1,16 @@
+Get a metadata value by dot-delimited path
+
+Usage: gest artifact meta get [OPTIONS] <ID> <PATH>
+
+Arguments:
+  <ID>    The artifact ID or prefix
+  <PATH>  The dot-delimited metadata path
+
+Options:
+  -j, --json        Emit output as JSON
+  -q, --quiet       Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw         Emit script-friendly plain output (no themed styling)
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

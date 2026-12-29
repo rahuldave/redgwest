@@ -1,0 +1,420 @@
+namespace gest.config.colors
+
+// Port of the tests in src/config/colors.rs. `yansi::Color` is `gest.ui.yansi.Color`; the
+// `toml::from_str` / `to_string` calls go through `gest.config.serde`.
+
+priv fn red() -> gest.ui.yansi.Color {
+    gest.ui.yansi.Color.Red
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> gest.ui.yansi.Color {
+    gest.ui.yansi.Color.Rgb { r, g, b }
+}
+
+/// `toml::from_str::<Value>(text).get("color").try_into::<ColorValue>()`.
+priv fn color_from_toml(text: str) -> ColorValue fails { gest.config.serde.SyntaxError, gest.config.serde.DeError } {
+    let doc = gest.config.serde.parse(text)?
+    let .Some(v) = gest.config.serde.get(doc, "color") else { fail gest.config.serde.DeError.custom("missing color") }
+    ColorValue.from_value(v)?
+}
+
+/// `toml::to_string(&Wrapper { color })`.
+priv fn wrapper_to_toml(color: ColorValue) -> str {
+    gest.config.serde.to_string(toml.Value.Table { entries: [toml.Entry { key: "color", value: color.to_value() }] })
+}
+
+/// `toml::from_str::<Settings>(text)`, with the warnings it would print.
+priv fn settings_from_toml(text: str, mut warnings: Vec<str>) -> Settings fails { gest.config.serde.SyntaxError, gest.config.serde.DeError } {
+    Settings.from_value(gest.config.serde.parse(text)?, mut warnings)?
+}
+
+test "gest::config::colors::tests::color_to_string::it_converts_named_colors" {
+    assert color_to_string(.Black) == "black"
+    assert color_to_string(.Blue) == "blue"
+    assert color_to_string(.BrightBlack) == "bright_black"
+    assert color_to_string(.BrightBlue) == "bright_blue"
+    assert color_to_string(.BrightCyan) == "bright_cyan"
+    assert color_to_string(.BrightGreen) == "bright_green"
+    assert color_to_string(.BrightMagenta) == "bright_magenta"
+    assert color_to_string(.BrightRed) == "bright_red"
+    assert color_to_string(.BrightWhite) == "bright_white"
+    assert color_to_string(.BrightYellow) == "bright_yellow"
+    assert color_to_string(.Cyan) == "cyan"
+    assert color_to_string(.Green) == "green"
+    assert color_to_string(.Magenta) == "magenta"
+    assert color_to_string(.Red) == "red"
+    assert color_to_string(.White) == "white"
+    assert color_to_string(.Yellow) == "yellow"
+}
+
+test "gest::config::colors::tests::color_to_string::it_converts_rgb_to_uppercase_hex" {
+    assert color_to_string(rgb(255, 128, 0)) == "#FF8000"
+    assert color_to_string(rgb(0, 0, 0)) == "#000000"
+    assert color_to_string(rgb(255, 255, 255)) == "#FFFFFF"
+}
+
+test "gest::config::colors::tests::color_to_string::it_falls_back_to_white_for_unknown_variants" {
+    assert color_to_string(gest.ui.yansi.Color.Fixed { n: 42 }) == "white"
+}
+
+test "gest::config::colors::tests::color_value_apply_to::it_applies_all_modifiers" {
+    let value = ColorValue { bg: .None, bold: true, dim: true, fg: .None, italic: true, underline: true }
+    let style = value.apply_to(gest.ui.yansi.Style.new())
+    assert style == gest.ui.yansi.Style.new().bold().dim().italic().underline()
+}
+
+test "gest::config::colors::tests::color_value_apply_to::it_applies_background_color" {
+    let value = ColorValue { bg: .Some(.Blue), bold: false, dim: false, fg: .None, italic: false, underline: false }
+    let style = value.apply_to(gest.ui.yansi.Style.new())
+    assert style == gest.ui.yansi.Style.new().bg(.Blue)
+}
+
+test "gest::config::colors::tests::color_value_apply_to::it_applies_everything_together" {
+    let value = ColorValue { bg: .Some(.Black), bold: true, dim: false, fg: .Some(.White), italic: true, underline: false }
+    let style = value.apply_to(gest.ui.yansi.Style.new())
+    assert style == gest.ui.yansi.Style.new().fg(.White).bg(.Black).bold().italic()
+}
+
+test "gest::config::colors::tests::color_value_apply_to::it_applies_foreground_color" {
+    let value = ColorValue { bg: .None, bold: false, dim: false, fg: .Some(red()), italic: false, underline: false }
+    let style = value.apply_to(gest.ui.yansi.Style.new())
+    assert style == gest.ui.yansi.Style.new().fg(.Red)
+}
+
+test "gest::config::colors::tests::color_value_apply_to::it_preserves_existing_style_properties" {
+    let value = ColorValue { bg: .None, bold: true, dim: false, fg: .None, italic: false, underline: false }
+    let style = value.apply_to(gest.ui.yansi.Style.new().fg(.Green))
+    assert style == gest.ui.yansi.Style.new().fg(.Green).bold()
+}
+
+test "gest::config::colors::tests::color_value_deserialize::it_defaults_missing_table_fields" {
+    let value = color_from_toml("\n        [color]\n        fg = \"cyan\"\n      ")?
+    assert value.fg == .Some(.Cyan)
+    assert value.bg == .None
+    assert !value.bold
+    assert !value.dim
+    assert !value.italic
+    assert !value.underline
+}
+
+test "gest::config::colors::tests::color_value_deserialize::it_deserializes_a_full_table" {
+    let value = color_from_toml("\n        [color]\n        fg = \"green\"\n        bg = \"black\"\n        bold = true\n        italic = true\n      ")?
+    assert value.fg == .Some(.Green)
+    assert value.bg == .Some(.Black)
+    assert value.bold
+    assert !value.dim
+    assert value.italic
+    assert !value.underline
+}
+
+test "gest::config::colors::tests::color_value_deserialize::it_deserializes_a_hex_string" {
+    let value = color_from_toml("color = \"#FF8000\"")?
+    assert value.fg == .Some(rgb(255, 128, 0))
+}
+
+test "gest::config::colors::tests::color_value_deserialize::it_deserializes_a_string_as_fg_only" {
+    let value = color_from_toml("color = \"red\"")?
+    assert value.fg == .Some(.Red)
+    assert value.bg == .None
+    assert !value.bold
+    assert !value.dim
+    assert !value.italic
+    assert !value.underline
+}
+
+test "gest::config::colors::tests::color_value_deserialize::it_rejects_invalid_color_names" {
+    let result: Option<ColorValue> = try color_from_toml("color = \"nope\"")
+    assert result == .None
+}
+
+test "gest::config::colors::tests::color_value_serialize::it_roundtrips_through_serialize_deserialize" {
+    let original = ColorValue { bg: .Some(rgb(10, 20, 30)), bold: true, dim: false, fg: .Some(rgb(255, 128, 0)), italic: true, underline: false }
+    let serialized = wrapper_to_toml(original)
+    let deserialized = color_from_toml(serialized)?
+    assert deserialized == original
+}
+
+test "gest::config::colors::tests::color_value_serialize::it_serializes_as_table_when_bg_present" {
+    let serialized = wrapper_to_toml(ColorValue { bg: .Some(.Black), bold: false, dim: false, fg: .Some(.White), italic: false, underline: false })
+    assert serialized.contains("bg")
+}
+
+test "gest::config::colors::tests::color_value_serialize::it_serializes_as_table_when_modifiers_present" {
+    let serialized = wrapper_to_toml(ColorValue { bg: .None, bold: true, dim: false, fg: .Some(.Green), italic: false, underline: false })
+    assert serialized.contains("fg")
+    assert serialized.contains("bold")
+}
+
+test "gest::config::colors::tests::color_value_serialize::it_serializes_fg_only_as_string" {
+    let serialized = wrapper_to_toml(ColorValue { bg: .None, bold: false, dim: false, fg: .Some(.Red), italic: false, underline: false })
+    assert serialized.contains("\"red\"")
+}
+
+test "gest::config::colors::tests::parse_color::it_dispatches_bare_names_to_named_parser" {
+    assert parse_color("red")? == .Red
+}
+
+test "gest::config::colors::tests::parse_color::it_dispatches_hex_strings_to_hex_parser" {
+    assert parse_color("#FF0000")? == rgb(255, 0, 0)
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_parses_a_valid_hex_string" {
+    assert parse_hex_color("4EA8E0")? == rgb(78, 168, 224)
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_parses_lowercase_hex" {
+    assert parse_hex_color("ff8000")? == rgb(255, 128, 0)
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_rejects_invalid_hex_characters" {
+    let msg = match (try parse_hex_color("GGHHII")) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+    assert msg.contains("invalid hex color")
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_rejects_too_long_hex" {
+    let result: Option<gest.ui.yansi.Color> = try parse_hex_color("FF00FF00")
+    assert result == .None
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_rejects_a_sign_in_a_pair" {
+    for input in ["+f0000", "00-f00", "0000+f"] {
+        let result: Option<gest.ui.yansi.Color> = try parse_hex_color(input)
+        assert result == .None
+    }
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_rejects_non_ascii_input_without_panicking" {
+    // Six bytes, but "é" takes two, so a pair boundary falls inside it.
+    for input in ["a\u{e9}000", "\u{e9}\u{e9}\u{e9}"] {
+        assert input.len() == 6
+        let result: Option<gest.ui.yansi.Color> = try parse_hex_color(input)
+        assert result == .None
+    }
+}
+
+test "gest::config::colors::tests::parse_hex_color::it_rejects_too_short_hex" {
+    let msg = match (try parse_hex_color("FFF")) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+    assert msg.contains("expected 6 hex digits")
+}
+
+test "gest::config::colors::tests::parse_named_color::it_is_case_insensitive" {
+    assert parse_named_color("RED")? == .Red
+    assert parse_named_color("Bright_Cyan")? == .BrightCyan
+}
+
+test "gest::config::colors::tests::parse_named_color::it_parses_all_bright_colors" {
+    let cases: Vec<(str, gest.ui.yansi.Color)> = [
+        ("bright_black", .BrightBlack),
+        ("bright_blue", .BrightBlue),
+        ("bright_cyan", .BrightCyan),
+        ("bright_green", .BrightGreen),
+        ("bright_magenta", .BrightMagenta),
+        ("bright_red", .BrightRed),
+        ("bright_white", .BrightWhite),
+        ("bright_yellow", .BrightYellow),
+    ]
+    for (name, expected) in cases {
+        assert parse_named_color(name)? == expected
+    }
+}
+
+test "gest::config::colors::tests::parse_named_color::it_parses_all_standard_colors" {
+    let cases: Vec<(str, gest.ui.yansi.Color)> = [
+        ("black", .Black),
+        ("blue", .Blue),
+        ("cyan", .Cyan),
+        ("green", .Green),
+        ("magenta", .Magenta),
+        ("red", .Red),
+        ("white", .White),
+        ("yellow", .Yellow),
+    ]
+    for (name, expected) in cases {
+        assert parse_named_color(name)? == expected
+    }
+}
+
+test "gest::config::colors::tests::parse_named_color::it_rejects_unknown_names" {
+    let msg = match (try parse_named_color("chartreuse")) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+    assert msg.contains("unknown color name")
+}
+
+test "gest::config::colors::tests::settings_deserialize::it_deserializes_empty_table" {
+    let warnings: Vec<str> = []
+    let settings = settings_from_toml("", mut warnings)?
+    assert settings.palette.len() == 0
+    assert settings.overrides.len() == 0
+}
+
+test "gest::config::colors::tests::settings_deserialize::it_deserializes_overrides" {
+    let warnings: Vec<str> = []
+    let settings = settings_from_toml("\n        [overrides.some_token]\n        fg = \"yellow\"\n        bold = true\n      ", mut warnings)?
+    let .Some(token) = settings.overrides.lookup("some_token") else { fail gest.config.serde.DeError.custom("missing some_token") }
+    assert token.fg == .Some(.Yellow)
+    assert token.bold
+}
+
+test "gest::config::colors::tests::settings_deserialize::it_deserializes_palette_entries" {
+    let warnings: Vec<str> = []
+    let settings = settings_from_toml("\n        [palette]\n        primary = \"blue\"\n        error = \"#D03838\"\n      ", mut warnings)?
+    assert settings.palette.lookup("primary") == .Some(.Blue)
+    assert settings.palette.lookup("error") == .Some(rgb(208, 56, 56))
+}
+
+test "gest::config::colors::tests::settings_deserialize::it_rejects_invalid_palette_colors" {
+    let warnings: Vec<str> = []
+    let result: Option<Settings> = try settings_from_toml("\n        [palette]\n        primary = \"invalid_color\"\n      ", mut warnings)
+    assert result == .None
+}
+
+test "gest::config::colors::tests::settings_deserialize::it_warns_on_unknown_palette_keys" {
+    let warnings: Vec<str> = []
+    let settings = settings_from_toml("\n        [palette]\n        primary = \"blue\"\n        nonexistent = \"red\"\n      ", mut warnings)?
+    assert settings.palette.contains("primary")
+    assert !settings.palette.contains("nonexistent")
+    assert warnings == ["warning: unknown palette key \"nonexistent\""]
+}
+
+test "gest::config::colors::tests::settings_iter::it_iterates_over_overrides" {
+    let overrides: Map<str, ColorValue> = Map.new()
+    overrides.insert("a", ColorValue { bg: .None, bold: false, dim: false, fg: .Some(.Red), italic: false, underline: false })
+    let settings = Settings { overrides, palette: Map.new() }
+    let entries = settings.iter()
+    assert entries.len() == 1
+    let (k, _) = entries[0].clone()
+    assert k == "a"
+}
+
+test "gest::config::colors::tests::settings_serialize::it_omits_empty_sections" {
+    let settings = Settings {}
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    assert serialized.trim().is_empty()
+}
+
+test "gest::config::colors::tests::settings_serialize::it_roundtrips_through_serialize_deserialize" {
+    let palette: Map<str, gest.ui.yansi.Color> = Map.new()
+    palette.insert("primary", rgb(100, 150, 200))
+    let overrides: Map<str, ColorValue> = Map.new()
+    overrides.insert("test.token", ColorValue { bg: .None, bold: true, dim: false, fg: .Some(.Green), italic: false, underline: false })
+    let original = Settings { overrides, palette }
+    let serialized = gest.config.serde.to_string(original.to_value())
+    let warnings: Vec<str> = []
+    let deserialized = settings_from_toml(serialized, mut warnings)?
+    assert deserialized == original
+}
+
+test "gest::config::colors::tests::settings_serialize::it_serializes_palette_as_string_values" {
+    let palette: Map<str, gest.ui.yansi.Color> = Map.new()
+    palette.insert("primary", gest.ui.yansi.Color.Blue)
+    let settings = Settings { overrides: Map.new(), palette }
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    assert serialized.contains("primary")
+    assert serialized.contains("blue")
+}
+
+// Not in the Rust suite: odd override forms compared with the oracle's `config show`. serde fills
+// `RawColorTable` from an array by position (bg, bold, dim, fg, italic, underline), and Rust's
+// Unicode `to_lowercase` makes `WHİTE` no color while KELVIN SIGN lowercases to `k`.
+
+/// What gest prints for `config show` with a global config holding `doc`: the settings document,
+/// or `ERROR ` and the message.
+priv fn blood_show(root: str, dir: str) -> str needs { std.sys.Host } fails { std.Malformed } {
+    let out = ""
+    provide { std.sys.Env.Fixed(gest.testing.env(root)?), gest.logging.Logger.Off } {
+        out = try {
+            gest.config.serde.to_string_pretty(gest.config.loader.load_in(dir)?.to_value())
+        } catch {
+            gest.config.Error.Parse { msg } => "ERROR ${msg}",
+            gest.config.Error.Read { msg } => "ERROR ${msg}",
+            gest.config.Error.XDGDirNotFound { what } => "ERROR could not resolve user's ${what} directory",
+            gest.config.Error.RemoteDatabaseUnsupported => "ERROR ${gest.config.Error.message(gest.config.Error.RemoteDatabaseUnsupported)}",
+            gest.io.Panic { text } => text.clone(),
+        }
+    }
+    out
+}
+
+/// The oracle's `config show` reduced as `blood_show` prints: the settings document after the
+/// header's blank line, or its stderr from `ERROR `.
+priv fn oracle_show(oracle: str, root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let o = gest.testing.run_oracle(oracle, root, ["config", "show"], [])?
+    let ok = o.status == std.sys.Exit.Code { code: 0 }
+    if !ok {
+        let err = o.stderr.clone()
+        let at: Option<u64> = try err.find("ERROR ")
+        let start = at ?? 0
+        return err[start..err.len() - 1].clone()
+    }
+    let at: Option<u64> = try o.stdout.find("\n\n")
+    let start = (at ?? 0) + 2
+    o.stdout[start..o.stdout.len() - 1].clone()
+}
+
+/// Override values of every odd shape: arrays of 0 to 7 elements, wrong element types, dates,
+/// and names in non-ASCII case.
+priv fn override_forms() -> Vec<str> {
+    let forms: Vec<str> = [
+        "[\"red\"]", "[\"red\", true]", "[\"red\", true, false]", "[\"red\", true, false, \"blue\"]",
+        "[\"red\", true, false, \"blue\", true]", "[\"red\", true, false, \"blue\", true, true]",
+        "[\"red\", true, false, \"blue\", true, true, 1]", "[\"red\", true, false, \"blue\", true, true, true]", "[]", "[\"red\", \"x\"]", "[1]", "[\"nope\"]",
+        "[true]", "[[\"red\"]]", "[{}]", "[\"red\", 1]", "[\"\", true]", "[\"nope\", false, false, \"bad\"]",
+        "[1979-05-27]", "1979-05-27", "07:32", "{ fg = 1979-05-27 }", "\"WHİTE\"", "\"blac\u{212A}\"",
+        "\"BLUE\"", "\"ＲＥＤ\"", "\"Bright_Red\"", "{ fg = \"red\", extra = 5 }", "{ bg = \"Red\", bold = 1 }",
+        "\"#ffFFff\"", "{ fg = \"#12345g\" }", "{ fg = \"ı\" }", "\"ﬀ\"", "5", "1.5", "true",
+    ]
+    forms
+}
+
+test "extra::colors::overrides::odd_forms_match_the_oracle" {
+    assert override_forms().len() >= 30
+    provide { std.sys.Host } {
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-colors")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let dir = gest.testing.make_dirs(root)?
+        std.sys.Fs.make_dir_all("${root}/xdg/config/gest")?
+        let forms = override_forms()
+        for form in forms {
+            let doc = "[colors.overrides]\nx = ${form}\n"
+            std.sys.Fs.write("${root}/xdg/config/gest/config.toml", std.bytes.of_str(doc))?
+            let want = oracle_show(oracle, root)?
+            let got = blood_show(root, dir)?
+            if got != want {
+                dbg(doc.clone())
+            }
+            assert got == want
+        }
+    }
+}
+
+test "extra::colors::overrides::an_array_fills_fields_by_position" {
+    let v = toml.Value.Array { items: [gest.config.serde.string("red"), toml.Value.Bool { v: true }, toml.Value.Bool { v: false }, gest.config.serde.string("blue")] }
+    let c = ColorValue.from_value(v)?
+    assert c == ColorValue { bg: .Some(.Red), bold: true, fg: .Some(.Blue) }
+    let one = ColorValue.from_value(toml.Value.Array { items: [gest.config.serde.string("red")] })?
+    assert one == ColorValue { bg: .Some(.Red) }
+    let seven: Vec<toml.Value> = [gest.config.serde.string("red")]
+    for _ in 0..6 {
+        seven.push(toml.Value.Bool { v: true })
+    }
+    let r = try ColorValue.from_value(toml.Value.Array { items: seven })
+    assert r.err() == .Some(gest.config.serde.DeError.custom("data did not match any variant of untagged enum RawColorValue"))
+}
+
+test "extra::colors::parse_named_color::it_lowercases_as_rust_does" {
+    let r = try parse_named_color("WHİTE")
+    assert r.is_err()
+    assert parse_named_color("blac\u{212A}")? == .Black
+    assert parse_named_color("YELLOW")? == .Yellow
+    assert (try parse_named_color("BLACK\u{301}")) is .Err(_)
+}

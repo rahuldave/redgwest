@@ -1,0 +1,148 @@
+namespace gest.store.model.primitives.id
+
+// Port of src/store/model/primitives/id.rs: the 128-bit identifier of every entity, written as 32
+// letters from `k` to `z`. Each byte is split into two nibbles and mapped through the reverse-hex
+// alphabet `zyxwvutsrqponmlk`, so `z` is 0 and `k` is 15. The port keeps the encoded text, which
+// is a bijection of the 16 bytes, so equality and hashing agree with Rust's.
+
+/// A 128-bit identifier encoded as a 32-character string using the `k`-`z` alphabet.
+@derive(Eq, Hash, Show)
+pub struct Id {
+    priv text: str
+}
+
+/// Alphabet used to encode bytes into the `k`-`z` character range.
+pub const REVERSE_HEX_CHARS: str = "zyxwvutsrqponmlk"
+
+/// Generate a new random `Id` from 16 random bytes. Rust's thread-local RNG panics when the
+/// operating system cannot supply randomness; the port traps in the same case.
+pub fn Id.new() -> Id needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(bytes) = got else {
+        assert false
+        return Id { text: "" }
+    }
+    if bytes.len() != 16 {
+        assert false
+    }
+    Id { text: encode(bytes) }
+}
+
+/// `Id::default()`, which delegates to `Id::new`.
+pub fn Id.default() -> Id needs { std.sys.Random } {
+    Id.new()
+}
+
+/// Validate that `s` is a valid ID prefix: 1-32 bytes, all in `[k-z]`. Returns `s` so callers can
+/// chain the result; the error says what is wrong.
+pub fn Id.validate_prefix(s: str) -> str fails { gest.store.model.primitives.Invalid } {
+    if s.is_empty() {
+        fail gest.store.model.primitives.Invalid { msg: "Id prefix must not be empty" }
+    }
+    if s.len() > 32 {
+        fail gest.store.model.primitives.Invalid { msg: "Id prefix must be at most 32 characters, got ${s.len()}" }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c < 107 || d.c > 122 {
+            let c = s[i..i + d.len]
+            fail gest.store.model.primitives.Invalid { msg: "Id prefix must contain only characters k-z, found '${c}'" }
+        }
+        i += d.len
+    }
+    s.clone()
+}
+
+/// Returns the first 8 characters of the encoded ID, which encode the first 4 bytes.
+pub fn Id.short(id: Id) -> str {
+    id.text[0..8]
+}
+
+/// `Display`: the 32-character `[k-z]` string.
+pub fn Id.to_string(id: Id) -> str {
+    id.text.clone()
+}
+
+/// `Value::from(id)`: the id as a TEXT value for SQLite.
+pub fn Id.to_value(id: Id) -> gest.store.sqlite.Val {
+    gest.store.sqlite.Val.Text(id.text.clone())
+}
+
+/// The id with these 16 raw bytes (`Primitive([u8; 16])`).
+pub fn Id.from_bytes(bytes: Vec<u8>) -> Id {
+    Id { text: encode(bytes) }
+}
+
+/// The 16 raw bytes of the id.
+pub fn Id.bytes(id: Id) -> Vec<u8> {
+    // An `Id` only ever holds 32 characters in `k`-`z`, so this cannot fail.
+    let got: Option<Vec<u8>> = try decode(id.text)
+    let .Some(bytes) = got else {
+        assert false
+        return []
+    }
+    bytes
+}
+
+/// `FromStr`: parses a 32-character `[k-z]` string. Fails when the string is not exactly 32 bytes
+/// long or holds a character outside `k`-`z`.
+pub fn Id.parse(s: str) -> Id fails { gest.store.model.primitives.Invalid } {
+    if s.len() != 32 {
+        fail gest.store.model.primitives.Invalid { msg: "Id must be exactly 32 characters, got ${s.len()}" }
+    }
+    let _ = decode(s)?
+    Id { text: s.clone() }
+}
+
+/// `From<&str>` / `From<String>`: parses the string, panicking (trapping) on invalid input.
+pub fn Id.from(s: str) -> Id {
+    let r: Option<Id> = try Id.parse(s)
+    let .Some(id) = r else {
+        assert false
+        return Id { text: "" }
+    }
+    id
+}
+
+/// Decode a 32-character `[k-z]` string back into 16 raw bytes.
+pub fn decode(s: str) -> Vec<u8> fails { gest.store.model.primitives.Invalid } {
+    if s.len() != 32 {
+        fail gest.store.model.primitives.Invalid { msg: "Id must be exactly 32 characters, got ${s.len()}" }
+    }
+    let out: Vec<u8> = []
+    for i in 0..16 {
+        let high = nibble_from_char(s.byte(i * 2))?
+        let low = nibble_from_char(s.byte(i * 2 + 1))?
+        out.push((high << 4) | low)
+    }
+    out
+}
+
+/// Encode 16 raw bytes into a 32-character `[k-z]` string, high nibble first.
+pub fn encode(bytes: Vec<u8>) -> str {
+    let s = ""
+    for b in bytes {
+        let high = (b >> 4).to_u64()
+        let low = (b & 15).to_u64()
+        s.push(REVERSE_HEX_CHARS[high..high + 1])
+        s.push(REVERSE_HEX_CHARS[low..low + 1])
+    }
+    s
+}
+
+/// Encode only the first 4 bytes into an 8-character string (for `short`).
+pub fn encode_prefix(bytes: Vec<u8>) -> str {
+    encode(bytes.slice(0, 4))
+}
+
+/// Convert a single `[k-z]` character byte to its nibble value: `z` is 0 and `k` is 15. The error
+/// shows the byte as Rust's `c as char` does, as the Latin-1 character of that value.
+pub fn nibble_from_char(c: u8) -> u8 fails { gest.store.model.primitives.Invalid } {
+    if c >= 'k' && c <= 'z' {
+        return 'z' - c
+    }
+    let shown = ""
+    std.text.push_scalar(mut shown, c.to_u32())
+    fail gest.store.model.primitives.Invalid { msg: "Id must contain only characters k-z, found '${shown}'" }
+}

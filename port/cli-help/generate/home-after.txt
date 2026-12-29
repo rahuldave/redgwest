@@ -1,0 +1,5 @@
+.
+./.local
+./.local/share
+./.local/share/gest
+./.local/share/gest/gest.db

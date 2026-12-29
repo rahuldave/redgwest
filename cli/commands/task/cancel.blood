@@ -1,0 +1,22 @@
+namespace gest.cmdline.commands.task.cancel
+
+// Port of src/cli/commands/task/cancel.rs: `gest task cancel <id>` sets the task's status to
+// cancelled. The arguments (`id` and the output flags) are declared in cli/app.blood
+// (`cmd_task_cancel`); this file reads them from the parse result.
+
+/// Cancel the task `id` names, through the shared status-transition action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    gest.actions.transition.transition_status(
+        context,
+        .Task,
+        id,
+        gest.actions.Status.Task { s: .Cancelled },
+        "task cancel",
+        "cancelled",
+        "cancelled task",
+        output,
+    )?
+}

@@ -1,0 +1,386 @@
+namespace gest.cmdline.commands.artifact.create
+
+// Port of src/cli/commands/artifact/create.rs: `gest artifact create [TITLE] [-b BODY | -s FILE]
+// [-i ITERATION] [-m K=V]... [--metadata-json J]... [-t TAG]...` and `gest artifact create
+// --batch` (NDJSON on stdin, one artifact per line, all in one SQL transaction).
+//
+// When stdin is piped and no title is given, the first markdown heading (`# …`) is the title and
+// the whole input is the body. With a title, piped stdin is the body when neither `--source` nor
+// `--body` gives one.
+
+/// One artifact record of the NDJSON batch (`BatchRecord`): every key but `title` may be absent
+/// or `null`; unknown keys are ignored.
+@derive(Eq, Show)
+pub struct BatchRecord {
+    /// The markdown body; empty when absent.
+    pub body: Option<str> = .None
+    /// An iteration ID or prefix to link the artifact to.
+    pub iteration: Option<str> = .None
+    /// The metadata to store as it is.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// Tag labels to attach, used as given.
+    pub tags: Option<Vec<str>> = .None
+    /// The artifact title, the one required key.
+    pub title: str = ""
+}
+
+/// What the store part of a single create gives the printer.
+priv struct Done {
+    artifact: gest.store.model.artifact.Model
+    prefix_len: u64
+}
+
+/// Insert a new artifact (or a batch from NDJSON stdin), attaching tags and any iteration link.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact create: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    if args.flag("batch") {
+        call_batch(context, output)?
+        return
+    }
+
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let (title, body) = resolve_title_and_body(args.one("title"), args.one("source"), args.one("body"))?
+    let metadata = gest.cmdline.meta_args.build_metadata(.None, args.many("metadata"), args.many("metadata_json"))?
+
+    let new = gest.store.model.artifact.New { body, metadata, title }
+    let done = match (try store_part(conn, project_id, new, args.many("tag"), args.one("iteration"))) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.artifact.id.short().clone()
+    gest.logging.info("created artifact ${short_id}")
+    let envelope = match (try gest.ui.envelope.load_one(conn, .Artifact, done.artifact.id, done.artifact.to_json(), true)) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    output.print_envelope(envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("created artifact")
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("title", done.artifact.title)
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    new: gest.store.model.artifact.New,
+    tags: Vec<str>,
+    iteration: Option<str>,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "artifact create")?
+    let artifact = gest.store.repo.artifact.create(conn, project_id, new)?
+    gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+
+    for label in gest.cmdline.tag_arg.normalize_tags(tags) {
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Artifact, artifact.id, label)?
+    }
+
+    if iteration is .Some(iteration_ref) {
+        link_iteration(conn, tx.id, artifact.id, iteration_ref)?
+    }
+
+    let id_str = artifact.id.to_string()
+    let prefix_lens = gest.store.repo.artifact.prefix_lengths(conn, project_id, [id_str])?
+    let prefix_len = prefix_lens[0]
+    Done { artifact, prefix_len }
+}
+
+/// Link the artifact to the iteration `iteration_ref` names (`relates-to`), recording the
+/// relationship's creation.
+priv fn link_iteration(
+    conn: gest.store.sqlite.Conn,
+    tx_id: gest.store.model.primitives.id.Id,
+    artifact_id: gest.store.model.primitives.id.Id,
+    iteration_ref: str,
+) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let iteration_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, iteration_ref)?
+    let rel = gest.store.repo.relationship.create(conn, .RelatesTo, .Artifact, artifact_id, .Iteration, iteration_id)?
+    gest.store.repo.transaction.record_event(conn, tx_id, "relationships", rel.id.to_string(), "created", .None)?
+}
+
+/// Create one artifact for each NDJSON line on stdin, all in one SQL transaction: a record that
+/// fails rolls back the whole batch.
+priv fn call_batch(context: gest.AppContext, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let input = read_stdin_or_empty()
+
+    match (try gest.store.begin_write(conn)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let artifacts: Vec<gest.store.model.artifact.Model> = match (try create_batch_records(project_id, conn, input)) {
+        .Ok(a) => {
+            match (try gest.store.repo.execute(conn, "COMMIT", [])) {
+                .Ok(_) => {},
+                .Err(e) => fail gest.cmdline.Error.from_store(e),
+            }
+            a
+        },
+        .Err(e) => {
+            // Rust: `let _ = conn.execute("ROLLBACK", ()).await;` — a failed rollback is ignored.
+            match (try gest.store.repo.execute(conn, "ROLLBACK", [])) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            fail e
+        },
+    }
+
+    let count = artifacts.len()
+    gest.logging.info("batch created ${count} artifacts")
+
+    let pairs: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)> = [(a.id.clone(), a.to_json()) for a in artifacts]
+    let envelopes = match (try gest.ui.envelope.load_many(conn, .Artifact, pairs, true)) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    output.print_envelopes_with_short_ids(
+        envelopes,
+        { => [a.id.short().clone() for a in artifacts] },
+        { =>
+            gest.ui.components.molecules.success_message.Component.new("batch created artifacts")
+                .field("count", "${count}")
+                .to_string()
+        },
+    )?
+}
+
+/// Create every artifact described in the NDJSON `input`, applying tags and any iteration link,
+/// inside the caller's SQL transaction. Blank lines are skipped; a line that is not a valid
+/// record fails with `Error::Argument` (`invalid NDJSON: <serde_json error>`).
+priv fn create_batch_records(project_id: gest.store.model.primitives.id.Id, conn: gest.store.sqlite.Conn, input: str) -> Vec<gest.store.model.artifact.Model> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.cmdline.Error } {
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "artifact batch create"))?
+    let artifacts: Vec<gest.store.model.artifact.Model> = []
+
+    for line in gest.ui.markdown.render.rust_lines(input) {
+        let trimmed = gest.cmdline.style.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+
+        let record = match (try decode_batch_record(trimmed)) {
+            .Ok(r) => r,
+            .Err(e) => fail gest.cmdline.Error.Argument { msg: "invalid NDJSON: ${e.message()}" },
+        }
+
+        let new = gest.store.model.artifact.New {
+            body: record.body ?? "",
+            metadata: record.metadata,
+            title: record.title,
+        }
+        let artifact = st(try gest.store.repo.artifact.create(conn, project_id, new))?
+        st(try gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact.id.to_string(), "created", .None, .Some("created"), .None, .None))?
+
+        if record.tags is .Some(tags) {
+            for label in tags {
+                let _ = st(try gest.store.repo.tag.attach_recorded(conn, tx.id, .Artifact, artifact.id, label))?
+            }
+        }
+
+        if record.iteration is .Some(iteration_ref) {
+            st(try link_iteration(conn, tx.id, artifact.id, iteration_ref))?
+        }
+
+        artifacts.push(artifact)
+    }
+
+    artifacts
+}
+
+/// `serde_json::from_str::<BatchRecord>(line)`: the record as serde_derive's visitor builds it
+/// from an object (by key) or an array (by position), with serde_json's error on failure.
+pub fn decode_batch_record(line: str) -> BatchRecord fails { gest.serde_json.Error } {
+    let d = gest.serde_json_de.De.new(line)
+    let kind = d.struct_begin("struct BatchRecord")?
+    let r: Result<BatchRecord, gest.serde_json.Error> = if kind == '{' { try visit_map(mut d) } else { try visit_seq(mut d) }
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    d.end()?
+    match r {
+        .Ok(rec) => rec,
+        .Err(e) => fail e,
+    }
+}
+
+/// An `Option<String>` field: `null` is `None`.
+priv fn opt_string(mut d: gest.serde_json_de.De) -> Option<str> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    .Some(d.string()?)
+}
+
+priv fn opt_value(mut d: gest.serde_json_de.De) -> Option<gest.serde_json.Value> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    .Some(d.value()?)
+}
+
+priv fn opt_strings(mut d: gest.serde_json_de.De) -> Option<Vec<str>> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    .Some(d.strings()?)
+}
+
+/// serde_derive's `visit_map`: each known key once (a repeat is `duplicate field`), unknown keys
+/// skipped, and `title` required.
+priv fn visit_map(mut d: gest.serde_json_de.De) -> BatchRecord fails { gest.serde_json.Error } {
+    let body: Option<Option<str>> = .None
+    let iteration: Option<Option<str>> = .None
+    let metadata: Option<Option<gest.serde_json.Value>> = .None
+    let tags: Option<Option<Vec<str>>> = .None
+    let title: Option<str> = .None
+    let first = true
+    loop {
+        let .Some(key) = d.next_key(mut first)? else {
+            break
+        }
+        match key {
+            "body" => {
+                if body.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `body`")
+                }
+                d.colon()?
+                body = .Some(opt_string(mut d)?)
+            },
+            "iteration" => {
+                if iteration.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `iteration`")
+                }
+                d.colon()?
+                iteration = .Some(opt_string(mut d)?)
+            },
+            "metadata" => {
+                if metadata.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `metadata`")
+                }
+                d.colon()?
+                metadata = .Some(opt_value(mut d)?)
+            },
+            "tags" => {
+                if tags.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `tags`")
+                }
+                d.colon()?
+                tags = .Some(opt_strings(mut d)?)
+            },
+            "title" => {
+                if title.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `title`")
+                }
+                d.colon()?
+                title = .Some(d.string()?)
+            },
+            _ => {
+                d.colon()?
+                d.ignore()?
+            },
+        }
+    }
+    let .Some(t) = title else {
+        fail gest.serde_json_de.custom("missing field `title`")
+    }
+    BatchRecord {
+        body: body ?? .None,
+        iteration: iteration ?? .None,
+        metadata: metadata ?? .None,
+        tags: tags ?? .None,
+        title: t,
+    }
+}
+
+/// serde_derive's `visit_seq`: the fields in declaration order; a missing element takes the
+/// field's default, except `title`, whose absence is `invalid length 4`.
+priv fn visit_seq(mut d: gest.serde_json_de.De) -> BatchRecord fails { gest.serde_json.Error } {
+    let first = true
+    let body: Option<str> = if d.next_element(mut first)? { opt_string(mut d)? } else { .None }
+    let iteration: Option<str> = if d.next_element(mut first)? { opt_string(mut d)? } else { .None }
+    let metadata: Option<gest.serde_json.Value> = if d.next_element(mut first)? { opt_value(mut d)? } else { .None }
+    let tags: Option<Vec<str>> = if d.next_element(mut first)? { opt_strings(mut d)? } else { .None }
+    if !d.next_element(mut first)? {
+        fail gest.serde_json_de.custom("invalid length 4, expected struct BatchRecord with 5 elements")
+    }
+    let title = d.string()?
+    BatchRecord { body, iteration, metadata, tags, title }
+}
+
+/// Find the title and body from the arguments, a `--source` file, `$EDITOR` or piped stdin.
+///
+/// With a title argument, the body comes from `--source`, then `--body`, then `$EDITOR` when
+/// stdin is a terminal, then stdin. With no title and piped stdin, the first `# heading` is the
+/// title and the whole input is the body.
+priv fn resolve_title_and_body(title: Option<str>, source: Option<str>, body: Option<str>) -> (str, str) needs { std.sys.Host, gest.logging.Logger } fails { gest.cmdline.Error } {
+    if title is .Some(t) {
+        // Title given explicitly — body from --source, --body, stdin, or editor
+        let text = if source is .Some(path) {
+            read_source(path)?
+        } else if body is .Some(b) {
+            b.clone()
+        } else if std.sys.Stdio.is_tty(0) {
+            match (try gest.io.editor.edit_text_with_suffix("", ".md")) {
+                .Ok(s) => s,
+                .Err(e) => fail gest.cmdline.Error.Editor { msg: e.message() },
+            }
+        } else {
+            read_stdin_or_empty()
+        }
+        return (t.clone(), text)
+    }
+    if !std.sys.Stdio.is_tty(0) {
+        // No title arg, stdin is piped — parse title from first heading
+        let input = read_stdin_or_empty()
+        let .Some(heading) = gest.cmdline.commands.helpers.extract_heading(input) else {
+            fail gest.cmdline.Error.Argument { msg: "no title provided and no # heading found in stdin" }
+        }
+        return (heading, input)
+    }
+    fail gest.cmdline.Error.Argument { msg: "artifact title is required" }
+}
+
+/// `std::fs::read_to_string(path)`, its failure as `Error::Editor`.
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    match (try gest.rust_fs.read_to_string(path)) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => fail gest.cmdline.Error.Editor { msg: "failed to read source file: ${gest.io.INVALID_UTF8_MESSAGE}" },
+        .Err(e) => fail gest.cmdline.Error.Editor { msg: "failed to read source file: ${gest.io.io_error_message(e)}" },
+    }
+}
+
+/// `std::io::read_to_string(std::io::stdin()).unwrap_or_default()`: all of stdin, or `""` when
+/// it cannot be read or is not UTF-8.
+pub fn read_stdin_or_empty() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut b)
+        match got {
+            .Some(n) => if n == 0 { break },
+            .None => return "",
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

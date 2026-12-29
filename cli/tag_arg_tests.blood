@@ -1,0 +1,49 @@
+namespace gest.cmdline.tag_arg
+
+// Port of the tests in src/cli/tag_arg.rs.
+
+test "gest::cli::tag_arg::tests::normalize_tags_fn::it_drops_empty_entries" {
+    assert normalize_tags(["a", "", "b"]) == ["a", "b"]
+}
+
+test "gest::cli::tag_arg::tests::normalize_tags_fn::it_preserves_order" {
+    assert normalize_tags(["c", "a", "b"]) == ["c", "a", "b"]
+}
+
+test "gest::cli::tag_arg::tests::normalize_tags_fn::it_keeps_each_label_once" {
+    assert normalize_tags(["x", "y", "x"]) == ["x", "y"]
+}
+
+test "gest::cli::tag_arg::tests::normalize_tags_fn::it_returns_empty_for_all_blank" {
+    assert normalize_tags(["", ""]).is_empty()
+}
+
+test "gest::cli::tag_arg::tests::trim_tag_fn::it_returns_empty_for_whitespace_only" {
+    assert trim_tag("   ") == ""
+}
+
+test "gest::cli::tag_arg::tests::trim_tag_fn::it_returns_unchanged_when_no_whitespace" {
+    assert trim_tag("tag") == "tag"
+}
+
+test "gest::cli::tag_arg::tests::trim_tag_fn::it_trims_leading_and_trailing_whitespace" {
+    assert trim_tag("  hello  ") == "hello"
+}
+
+// Beyond the Rust suite: Unicode whitespace, case sensitivity, and the parser's value hook.
+
+test "extra::tag_arg::unicode_whitespace_and_case" {
+    assert trim_tag("\u{3000}\ta b\u{2028}\n") == "a b"
+    // `normalize_tags` does not trim: a label of spaces stays, and case is kept.
+    assert normalize_tags([" ", "A", "a", "A"]) == [" ", "A", "a"]
+}
+
+test "extra::tag_arg::the_parser_splits_and_trims_tag_values" {
+    let .Run { m } = gest.cmdline.parse(["task", "create", "x", "--tag", " a , ,b,", "--tag", "a"]) else {
+        assert false
+        return
+    }
+    let raw = m.leaf().many("tag")
+    assert raw == ["a", "", "b", "", "a"]
+    assert normalize_tags(raw) == ["a", "b"]
+}

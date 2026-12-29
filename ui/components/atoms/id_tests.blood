@@ -1,0 +1,248 @@
+namespace gest.ui.components.atoms.id
+
+// Port of the tests in src/ui/components/atoms/id.rs.
+
+test "gest::ui::components::atoms::id::tests::min_unique_prefix_fn::it_handles_identical_ids" {
+    let ids: Vec<str> = ["aaaaaaaa", "aaaaaaaa"]
+    assert min_unique_prefix(ids) == 8
+}
+
+test "gest::ui::components::atoms::id::tests::min_unique_prefix_fn::it_increases_when_ids_share_a_prefix" {
+    let ids: Vec<str> = ["aaxyz111", "aaxyz222", "bbcde333"]
+    // "a"/"b" collide at len=1, "aa" collides at len=2..5, unique at len=6 (aaxyz1 vs aaxyz2)
+    assert min_unique_prefix(ids) == 6
+}
+
+test "gest::ui::components::atoms::id::tests::min_unique_prefix_fn::it_returns_1_for_a_single_id" {
+    let ids: Vec<str> = ["abcdefgh"]
+    assert min_unique_prefix(ids) == 1
+}
+
+test "gest::ui::components::atoms::id::tests::min_unique_prefix_fn::it_returns_1_for_empty_list" {
+    let ids: Vec<str> = []
+    assert min_unique_prefix(ids) == 1
+}
+
+test "gest::ui::components::atoms::id::tests::min_unique_prefix_fn::it_returns_1_when_all_ids_differ_at_first_char" {
+    let ids: Vec<str> = ["abcd1234", "bcde2345", "cdef3456"]
+    assert min_unique_prefix(ids) == 1
+}
+
+test "gest::ui::components::atoms::id::tests::prefix_lengths_two_tier_fn::it_gives_active_ids_shorter_prefixes_than_archived" {
+    // Active IDs all differ at first char -> prefix 1
+    let active: Vec<str> = ["aaa11111", "bbb22222", "ccc33333"]
+    // Full pool adds an archived ID sharing prefix with "aaa11111"
+    let all: Vec<str> = ["aaa11111", "bbb22222", "ccc33333", "aaa44444"]
+    let lengths = prefix_lengths_two_tier(active, all)
+    // Active IDs keep their short prefixes (computed against active pool only)
+    assert lengths[0] == 1
+    assert lengths[1] == 1
+    assert lengths[2] == 1
+    // Archived ID needs longer prefix (computed against full pool)
+    assert lengths[3] == 4
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_caps_at_eight_when_full_short_id_collides" {
+    // The target's 8-char prefix matches another entry's 8-char prefix but the full IDs differ
+    // past character 8 (pool values longer than 8).
+    let pool: Vec<str> = ["aaaaaaaab", "aaaaaaaaz"]
+    assert unique_prefix_length_for_id("aaaaaaaax", pool) == 8
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_skips_target_entry_in_pool" {
+    // Narrow-query pools include the target row itself; skip it so the target's own ID doesn't
+    // force the length to 8 spuriously.
+    let pool: Vec<str> = ["aaxyz111", "aaxyz222"]
+    assert unique_prefix_length_for_id("aaxyz111", pool) == 6
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_returns_1_for_empty_pool" {
+    let pool: Vec<str> = []
+    assert unique_prefix_length_for_id("abcdefgh", pool) == 1
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_returns_1_when_pool_shares_no_first_char" {
+    let pool: Vec<str> = ["bcde1234", "cdef5678"]
+    assert unique_prefix_length_for_id("abcd0000", pool) == 1
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_returns_common_plus_one_for_sibling_in_pool" {
+    let pool: Vec<str> = ["aaxyz111", "aaxyz222", "bbcde333"]
+    // "aaxyz1" vs "aaxyz2" -> 5 common chars -> prefix 6
+    assert unique_prefix_length_for_id("aaxyz111", pool) == 6
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_length_for_id_fn::it_matches_unique_prefix_lengths_for_same_pool" {
+    // Single-ID narrow path must agree with the full-pool per-ID computation.
+    let pool: Vec<str> = ["xmaaaaaa", "wbbbbbbb", "pccccccc", "xtdddddd", "oeeeeeee"]
+    let full = unique_prefix_lengths(pool)
+    assert full.len() == 5
+    for i in 0..pool.len() {
+        assert unique_prefix_length_for_id(pool[i], pool) == full[i]
+    }
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_lengths_fn::it_produces_per_id_variable_lengths" {
+    let ids: Vec<str> = ["xmaaaaaa", "wbbbbbbb", "pccccccc", "xtdddddd", "oeeeeeee"]
+    let lengths = unique_prefix_lengths(ids)
+    let want: Vec<u64> = [2, 1, 1, 2, 1]
+    assert lengths == want
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_lengths_fn::it_returns_1_for_a_single_id" {
+    let ids: Vec<str> = ["abcdefgh"]
+    let want: Vec<u64> = [1]
+    assert unique_prefix_lengths(ids) == want
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_lengths_fn::it_returns_empty_vec_for_empty_list" {
+    let ids: Vec<str> = []
+    let want: Vec<u64> = []
+    assert unique_prefix_lengths(ids) == want
+}
+
+test "gest::ui::components::atoms::id::tests::unique_prefix_lengths_fn::it_returns_8_for_all_identical_ids" {
+    let ids: Vec<str> = ["aaaaaaaa", "aaaaaaaa", "aaaaaaaa"]
+    let want: Vec<u64> = [8, 8, 8]
+    assert unique_prefix_lengths(ids) == want
+}
+
+test "gest::ui::components::atoms::id::tests::fmt::it_renders_short_id_without_padding" {
+    // Rust renders under the global switch, which the test harness leaves on.
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let id = Component.new("abc")
+        let rendered = id.to_string()
+        assert rendered.contains("ab")
+        assert rendered.contains("c")
+        assert !rendered.contains(" ")
+    }
+}
+
+test "gest::ui::components::atoms::id::tests::fmt::it_respects_custom_prefix_len" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let id = Component.new("abcdefgh").prefix_len(4)
+        // All 8 chars should be present
+        assert id.to_string() == "abcdefgh"
+    }
+}
+
+test "gest::ui::components::atoms::id::tests::fmt::it_truncates_to_8_characters" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let id = Component.new("abcdefghijklmnop")
+        let rendered = id.to_string()
+        assert rendered.contains("ab")
+        assert rendered.contains("cdefgh")
+        assert !rendered.contains("ijklmnop")
+    }
+}
+
+// Not in the Rust suite: the exact color bytes, a prefix past the shown length, a zero prefix,
+// and a later duplicate active ID winning the two-tier map, as `HashMap::from_iter` does.
+test "extra::id::color_bytes_and_prefix_clamping" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let theme = gest.ui.style.global()
+        let p = theme.id_prefix().prefix()
+        let r = theme.id_rest().prefix()
+        assert Component.new("abcdefghij").to_string() == "${p}ab\x1b[0m${r}cdefgh\x1b[0m"
+        // yansi paints an empty span too: its prefix and reset still appear.
+        assert Component.new("abc").prefix_len(9).to_string() == "${p}abc\x1b[0m${r}\x1b[0m"
+        assert Component.new("abc").prefix_len(0).to_string() == "${p}\x1b[0m${r}abc\x1b[0m"
+        assert Component.new("").to_string() == "${p}\x1b[0m${r}\x1b[0m"
+    }
+    let active: Vec<str> = ["aaaa1111", "aaaa1111", "bbbb2222"]
+    let all: Vec<str> = ["aaaa1111", "cccc3333"]
+    let lengths = prefix_lengths_two_tier(active, all)
+    let want: Vec<u64> = [8, 1]
+    assert lengths == want
+    // Multi-byte characters count as characters, not bytes, for the common prefix.
+    let pool: Vec<str> = ["\u{E9}\u{E9}a", "\u{E9}\u{E9}b"]
+    let full = unique_prefix_lengths(pool)
+    let want_full: Vec<u64> = [3, 3]
+    assert full == want_full
+}
+
+// Only the first copy of the target in the pool is skipped; a second copy collides on all 8
+// chars (gest's `unique_prefix_length_for_id`, checked against the Rust function).
+test "extra::id::prefix_for_id_skips_one_copy_of_the_target" {
+    assert unique_prefix_length_for_id("abcdefgh", ["abcdefgh"]) == 1
+    assert unique_prefix_length_for_id("abcdefgh", ["abcdefgh", "abcdefgh"]) == 8
+    assert unique_prefix_length_for_id("abcdefgh", ["abcdefgh", "abcdefgh", "abxyz"]) == 8
+}
+
+// WP06 review finding 1: `unique_prefix_lengths` sorts and compares neighbours. These tests hold it
+// to the all-pairs definition (the Rust loop, kept here as `xr_pairwise_lengths`).
+
+priv fn xr_pairwise_lengths(ids: Vec<str>) -> Vec<u64> {
+    let shorts: Vec<str> = [take_chars(id, 8) for id in ids]
+    let out: Vec<u64> = []
+    for i in 0..shorts.len() {
+        let len: u64 = 1
+        for j in 0..shorts.len() {
+            if i == j {
+                continue
+            }
+            let common = common_prefix_chars(shorts[i], shorts[j])
+            len = std.num.max(len, std.num.min(common + 1, 8))
+        }
+        out.push(len)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn xr_step(s: u64) -> u64 {
+    s * 6364136223846793005 + 1442695040888963407
+}
+
+test "extra::id::unique_prefix_lengths_equals_the_pairwise_rule_on_random_id_sets" {
+    let alphabets: Vec<Vec<str>> = [["k", "l"], ["k", "l", "m"], ["a", "é", "日", "😀"], ["k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]]
+    let seed: u64 = 12345
+    for round in 0..400 {
+        seed = xr_step(seed)
+        let alphabet = alphabets[(seed >> 33) % alphabets.len()].clone()
+        seed = xr_step(seed)
+        let count = (seed >> 33) % 40
+        let ids: Vec<str> = []
+        for _ in 0..count {
+            seed = xr_step(seed)
+            let len = (seed >> 33) % 12
+            let id = ""
+            for _ in 0..len {
+                seed = xr_step(seed)
+                id.push(alphabet[(seed >> 33) % alphabet.len()])
+            }
+            ids.push(id)
+            seed = xr_step(seed)
+            // Sometimes repeat an id, which forces the cap of 8.
+            if (seed >> 33) % 9 == 0 {
+                ids.push(ids[ids.len() - 1].clone())
+            }
+        }
+        let _ = round
+        assert unique_prefix_lengths(ids) == xr_pairwise_lengths(ids)
+    }
+}
+
+// The all-pairs loop grows with the square of the count: about 60 s for 40,000 ids under
+// `blood test`, so about 6 minutes for 100,000. Sorting takes a few seconds, far inside the limit.
+@timeout(secs: 120)
+test "extra::id::unique_prefix_lengths_is_fast_for_100k_ids" {
+    let seed: u64 = 99
+    let ids: Vec<str> = []
+    for _ in 0..100000 {
+        let id = ""
+        for _ in 0..32 {
+            seed = xr_step(seed)
+            let c = (seed >> 33) % 16
+            id.push("klmnopqrstuvwxyz"[c..c + 1])
+        }
+        ids.push(id)
+    }
+    let lens = unique_prefix_lengths(ids)
+    assert lens.len() == 100000
+    // Spot checks against the one-id rule over the whole pool.
+    for i in 0..40 {
+        let k = i * 2477
+        assert lens[k] == unique_prefix_length_for_id(ids[k], ids)
+    }
+}

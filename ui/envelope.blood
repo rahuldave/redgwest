@@ -1,0 +1,213 @@
+namespace gest.ui.envelope
+
+// Port of src/ui/envelope.rs: the JSON envelope that wraps a domain entity with its sidecar
+// data, so that a single JSON response carries everything a consumer needs.
+//
+// Rust's `Envelope<'a, T: Serialize>` borrows any serializable entity and `#[serde(flatten)]`s
+// its fields into the top level. Blood has no `Serialize`, so the port holds the entity as the
+// `gest.serde_json.Value` object that `serde_json::to_value(entity)` gives (each model's
+// `to_json()`). Every gest model declares its fields in alphabetical order, so the sorted keys of
+// that object are the struct order that serde's flatten writes.
+
+/// Serialization-only view of a note, without entity-linking fields.
+@derive(Eq, Show)
+pub struct NoteView {
+    /// Markdown body content.
+    pub body: str
+    /// When the note was first created.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier.
+    pub id: gest.store.model.primitives.id.Id
+    /// When the note body was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `impl From<&note::Model> for NoteView`.
+pub fn NoteView.from(m: gest.store.model.note.Model) -> NoteView {
+    NoteView { body: m.body.clone(), created_at: m.created_at, id: m.id.clone(), updated_at: m.updated_at }
+}
+
+/// `serde_json::to_value(&view)`: the fields in struct order, which is sorted order.
+pub fn NoteView.to_json(v: NoteView) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("body", gest.store.json_str(v.body)),
+        gest.store.json_entry("created_at", gest.store.json_time(v.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(v.id.to_string())),
+        gest.store.json_entry("updated_at", gest.store.json_time(v.updated_at)),
+    ])
+}
+
+/// Serialization-only view of a relationship, without the `source_type` field.
+@derive(Eq, Show)
+pub struct RelationshipView {
+    /// When the relationship was first recorded.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier.
+    pub id: gest.store.model.primitives.id.Id
+    /// Semantic kind of relationship.
+    pub rel_type: gest.store.model.primitives.relationship_type.RelationshipType
+    /// Identifier of the source (from-side) entity.
+    pub source_id: gest.store.model.primitives.id.Id
+    /// Identifier of the target (to-side) entity.
+    pub target_id: gest.store.model.primitives.id.Id
+    /// Domain type of the target entity.
+    pub target_type: gest.store.model.primitives.entity_type.EntityType
+    /// When the relationship was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `impl From<&relationship::Model> for RelationshipView`.
+pub fn RelationshipView.from(m: gest.store.model.relationship.Model) -> RelationshipView {
+    RelationshipView {
+        created_at: m.created_at,
+        id: m.id.clone(),
+        rel_type: m.rel_type,
+        source_id: m.source_id.clone(),
+        target_id: m.target_id.clone(),
+        target_type: m.target_type,
+        updated_at: m.updated_at,
+    }
+}
+
+/// `serde_json::to_value(&view)`: the fields in struct order, which is sorted order.
+pub fn RelationshipView.to_json(v: RelationshipView) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("created_at", gest.store.json_time(v.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(v.id.to_string())),
+        gest.store.json_entry("rel_type", gest.store.json_str(v.rel_type.to_string())),
+        gest.store.json_entry("source_id", gest.store.json_str(v.source_id.to_string())),
+        gest.store.json_entry("target_id", gest.store.json_str(v.target_id.to_string())),
+        gest.store.json_entry("target_type", gest.store.json_str(v.target_type.to_string())),
+        gest.store.json_entry("updated_at", gest.store.json_time(v.updated_at)),
+    ])
+}
+
+/// A JSON-serializable wrapper that flattens an entity and attaches sidecars.
+@derive(Eq, Show)
+pub struct Envelope {
+    /// The domain entity whose fields are promoted to the top level, as the object
+    /// `serde_json::to_value(entity)` gives.
+    pub entity: gest.serde_json.Value
+    /// Notes attached to this entity (omitted from output when `None`).
+    pub notes: Option<Vec<NoteView>>
+    /// Directed relationships involving this entity.
+    pub relationships: Vec<RelationshipView>
+    /// Tag labels attached to this entity.
+    pub tags: Vec<str>
+}
+
+/// What `serde_json::to_string_pretty(&envelope)` serializes: the entity's fields first, in struct
+/// order (`#[serde(flatten)]`), then `notes` (left out when `None`), `relationships` and `tags`.
+/// The object keeps this order; it is not sorted. A non-object entity contributes no fields
+/// (serde fails there; no gest entity is one).
+pub fn Envelope.to_json(e: Envelope) -> gest.serde_json.Value {
+    let entries: Vec<gest.serde_json.Entry> = []
+    if e.entity is .Object { entries: fields } {
+        for f in fields {
+            entries.push(f.clone())
+        }
+    }
+    if e.notes is .Some(notes) {
+        entries.push(gest.store.json_entry("notes", gest.serde_json.Value.Array { items: [n.to_json() for n in notes] }))
+    }
+    entries.push(gest.store.json_entry("relationships", gest.serde_json.Value.Array { items: [r.to_json() for r in e.relationships] }))
+    entries.push(gest.store.json_entry("tags", gest.serde_json.Value.Array { items: [gest.store.json_str(t) for t in e.tags] }))
+    gest.serde_json.Value.Object { entries }
+}
+
+/// `serde_json::to_value(&envelope)`: the same members in a `serde_json::Map`, whose keys are
+/// sorted (gest's serde_json has no `preserve_order`).
+pub fn Envelope.to_value(e: Envelope) -> gest.serde_json.Value {
+    let entries: Vec<gest.serde_json.Entry> = []
+    if e.to_json() is .Object { entries: all } {
+        for f in all {
+            let _ = gest.serde_json.map_insert(mut entries, f.key, f.value.clone())
+        }
+    }
+    gest.serde_json.Value.Object { entries }
+}
+
+/// Build envelopes for many entities using batch queries (one query per sidecar type).
+///
+/// `entities` pairs each entity's ID with its JSON, in output order. With `include_notes` false,
+/// `notes` is `None`. Fails with the store error from a sidecar query.
+pub fn load_many(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entities: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)>,
+    include_notes: bool,
+) -> Vec<Envelope> needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let ids: Vec<gest.store.model.primitives.id.Id> = []
+    for (id, _) in entities {
+        ids.push(id.clone())
+    }
+    let rels = gest.store.repo.relationship.for_entities(conn, entity_type, ids)?
+    let tags = gest.store.repo.tag.for_entities(conn, entity_type, ids)?
+    let note_map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.note.Model>> = if include_notes {
+        gest.store.repo.note.for_entities(conn, entity_type, ids)?
+    } else {
+        Map.new()
+    }
+    let out: Vec<Envelope> = []
+    for (id, entity) in entities {
+        out.push(assemble(mut rels, mut tags, include_notes, mut note_map, id, entity.clone()))
+    }
+    out
+}
+
+/// Build an envelope for a single entity, loading sidecars from the database.
+///
+/// `entity_id` looks the sidecars up; `entity` is the entity's JSON. With `include_notes` false,
+/// `notes` is `None`. Fails with the store error from a sidecar query.
+pub fn load_one(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    entity: gest.serde_json.Value,
+    include_notes: bool,
+) -> Envelope needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let ids: Vec<gest.store.model.primitives.id.Id> = [entity_id.clone()]
+    let rels = gest.store.repo.relationship.for_entities(conn, entity_type, ids)?
+    let tags = gest.store.repo.tag.for_entities(conn, entity_type, ids)?
+    let note_map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.note.Model>> = if include_notes {
+        gest.store.repo.note.for_entities(conn, entity_type, ids)?
+    } else {
+        Map.new()
+    }
+    assemble(mut rels, mut tags, include_notes, mut note_map, entity_id, entity.clone())
+}
+
+/// One envelope, taking (`HashMap::remove`) the entity's sidecars out of the batch maps, so a
+/// repeated ID gets empty sidecars the second time, as in Rust.
+priv fn assemble(
+    mut rels: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.relationship.Model>>,
+    mut tags: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.tag.Model>>,
+    include_notes: bool,
+    mut note_map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.note.Model>>,
+    id: gest.store.model.primitives.id.Id,
+    move entity: gest.serde_json.Value,
+) -> Envelope {
+    let relationships: Vec<RelationshipView> = []
+    if rels.remove(id) is .Some(list) {
+        for r in list {
+            relationships.push(RelationshipView.from(r))
+        }
+    }
+    let labels: Vec<str> = []
+    if tags.remove(id) is .Some(list) {
+        for t in list {
+            labels.push(t.label.clone())
+        }
+    }
+    let notes: Option<Vec<NoteView>> = .None
+    if include_notes {
+        let views: Vec<NoteView> = []
+        if note_map.remove(id) is .Some(list) {
+            for n in list {
+                views.push(NoteView.from(n))
+            }
+        }
+        notes = .Some(views)
+    }
+    Envelope { entity, notes, relationships, tags: labels }
+}

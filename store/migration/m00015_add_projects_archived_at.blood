@@ -1,0 +1,12 @@
+namespace gest.store.migration.m00015_add_projects_archived_at
+
+// Port of src/store/migration/m00015_add_projects_archived_at.rs: Add nullable `archived_at` timestamp to the `projects` table.
+// The SQL text is copied byte for byte, whitespace included, because SQLite stores it in
+// `sqlite_master` and a database must stay interchangeable with the Rust binary.
+
+/// Adds the `archived_at` column for soft-archive support on projects.
+pub const MIGRATION: gest.store.migration.Migration = gest.store.migration.Migration {
+    name: "add_projects_archived_at",
+    sql: "ALTER TABLE projects ADD COLUMN archived_at TEXT;",
+    version: 15,
+}

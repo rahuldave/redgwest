@@ -1,0 +1,118 @@
+namespace gest.io.pager
+
+// Port of the tests in src/io/pager.rs. Rust's `temp_env::with_vars` sets and unsets process
+// variables; the port runs each case under a fixed environment (`std.sys.Env.Fixed`).
+
+priv fn env_of(vars: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from(vars)?
+}
+
+test "gest::io::pager::tests::page::it_returns_ok_in_test_environment" {
+    // `blood test` gives the test no terminal on stdout, so the policy prints the text directly.
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-pager")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let context = gest.AppContext { gest_dir: .None, no_pager: false, project_id: .None, settings: gest.config.Settings.default(), store }
+        let r: Option<()> = try page("hello world\n", context)
+        assert r.is_some()
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_defaults_to_less_dash_r" {
+    provide { std.sys.Env.Fixed(env_of([])?) } {
+        assert resolve_pager(.None) == "less -R"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_ignores_empty_config_command" {
+    provide { std.sys.Env.Fixed(env_of([])?) } {
+        assert resolve_pager(.Some("")) == "less -R"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_ignores_empty_env_values" {
+    provide { std.sys.Env.Fixed(env_of([("GEST_PAGER", ""), ("PAGER", "")])?) } {
+        assert resolve_pager(.None) == "less -R"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_prefers_config_over_env" {
+    provide { std.sys.Env.Fixed(env_of([("GEST_PAGER", "most"), ("PAGER", "more")])?) } {
+        assert resolve_pager(.Some("less -FR")) == "less -FR"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_prefers_gest_pager_over_pager" {
+    provide { std.sys.Env.Fixed(env_of([("GEST_PAGER", "most"), ("PAGER", "more")])?) } {
+        assert resolve_pager(.None) == "most"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_respects_gest_pager_env" {
+    provide { std.sys.Env.Fixed(env_of([("GEST_PAGER", "most")])?) } {
+        assert resolve_pager(.None) == "most"
+    }
+}
+
+test "gest::io::pager::tests::resolve_pager::it_respects_pager_env" {
+    provide { std.sys.Env.Fixed(env_of([("PAGER", "more")])?) } {
+        assert resolve_pager(.None) == "more"
+    }
+}
+
+test "gest::io::pager::tests::should_page::it_pages_when_content_exceeds_terminal_rows" {
+    assert should_page(50, false, true, true, .Some(24))
+}
+
+test "gest::io::pager::tests::should_page::it_pages_when_terminal_size_is_unknown" {
+    assert should_page(1, false, true, true, .None)
+}
+
+test "gest::io::pager::tests::should_page::it_skips_paging_when_content_fits_on_screen" {
+    assert !should_page(10, false, true, true, .Some(24))
+}
+
+test "gest::io::pager::tests::should_page::it_skips_paging_when_content_is_one_short_of_terminal_height" {
+    // 23 lines on a 24-row terminal: lines == rows - 1, so we still skip.
+    assert !should_page(23, false, true, true, .Some(24))
+}
+
+test "gest::io::pager::tests::should_page::it_skips_paging_when_no_pager_flag_is_set" {
+    assert !should_page(1000, true, true, true, .Some(24))
+}
+
+test "gest::io::pager::tests::should_page::it_skips_paging_when_pager_is_disabled_in_config" {
+    assert !should_page(1000, false, false, true, .Some(24))
+}
+
+test "gest::io::pager::tests::should_page::it_skips_paging_when_stdout_is_not_a_tty" {
+    assert !should_page(1000, false, true, false, .Some(24))
+}
+
+// Beyond the Rust suite: the boundary, a zero-row terminal (saturating), and the config path.
+
+test "extra::pager::boundary_and_zero_rows" {
+    assert should_page(24, false, true, true, .Some(24))
+    assert !should_page(0, false, true, true, .Some(1))
+    assert should_page(1, false, true, true, .Some(1))
+    // 0 rows: `0.saturating_sub(1)` is 0, so any line pages, and no lines do not.
+    assert should_page(1, false, true, true, .Some(0))
+    assert !should_page(0, false, true, true, .Some(0))
+}
+
+test "extra::pager::config_command_beats_env_and_whitespace_counts_as_set" {
+    provide { std.sys.Env.Fixed(env_of([("GEST_PAGER", " "), ("PAGER", "more")])?) } {
+        // A command of one space is not empty, so it wins (and then fails to split into words).
+        assert resolve_pager(.None) == " "
+        assert resolve_pager(.Some("cat")) == "cat"
+    }
+}
+
+test "extra::pager::settings_command_reaches_resolve" {
+    provide { std.sys.Env.Fixed(env_of([])?) } {
+        let s = gest.config.pager.Settings.new(.Some("bat -p"), true)
+        assert resolve_pager(s.command()) == "bat -p"
+        assert resolve_pager(gest.config.pager.Settings.default().command()) == "less -R"
+    }
+}

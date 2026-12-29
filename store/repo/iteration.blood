@@ -1,0 +1,740 @@
+namespace gest.store.repo.iteration
+
+// Port of src/store/repo/iteration.rs: reads and writes the `iterations` table and its
+// `iteration_tasks` join table, which places tasks in phases.
+//
+// The SQL text, the parameter order and the ORDER BY clauses are Rust's. Rust's `HashMap`
+// results are `Map`s, which keep the order in which the query first met each key; Rust callers
+// only look entries up by key. `phase` is Rust's `u32`: a stored phase is read as `i64` and cut to
+// its low 32 bits, as `as u32` does.
+
+/// The columns of `iterations`, in the order that the iteration model's `try_from` reads them.
+pub const SELECT_COLUMNS: str = "id, project_id, title, status, description, metadata, completed_at, created_at, updated_at"
+
+/// A task's summary info within an iteration context.
+@derive(Eq, Show)
+pub struct IterationTaskRow {
+    /// Short ids of tasks that block this task (empty when no blockers exist).
+    pub blocked_by: Vec<str>
+    /// Full task id.
+    pub id: str
+    /// Truncated task id suitable for display.
+    pub id_short: str
+    /// True when this task blocks at least one other task.
+    pub is_blocking: bool
+    /// Phase number within the iteration.
+    pub phase: u32
+    /// Task priority (lower numbers are higher priority).
+    pub priority: Option<u8>
+    /// Task status string as stored in the database.
+    pub status: str
+    /// Task title.
+    pub title: str
+}
+
+/// Status counts for tasks in an iteration (also used for a project's tasks).
+@derive(Eq, Show)
+pub struct StatusCounts {
+    /// Number of tasks in the `cancelled` state.
+    pub cancelled: i64 = 0
+    /// Number of tasks in the `done` state.
+    pub done: i64 = 0
+    /// Number of tasks in the `in-progress` state.
+    pub in_progress: i64 = 0
+    /// Number of tasks in the `open` state.
+    pub open: i64 = 0
+    /// Total number of tasks across all states.
+    pub total: i64 = 0
+}
+
+/// One `(status, COUNT(*))` row: the count goes to the total, and replaces the field of a known
+/// status. An unknown status counts only in the total.
+pub fn StatusCounts.add(mut counts: StatusCounts, status: str, count: i64) {
+    counts.total += count
+    if status == "cancelled" {
+        counts.cancelled = count
+    } else if status == "done" {
+        counts.done = count
+    } else if status == "in-progress" {
+        counts.in_progress = count
+    } else if status == "open" {
+        counts.open = count
+    }
+}
+
+/// Batched blocker/blocking lookup for a single task inside an iteration.
+@derive(Eq, Show)
+pub struct BlockingInfo {
+    /// Full ids of the tasks that block this task.
+    pub blockers: Vec<str> = []
+    /// True when this task blocks at least one other task.
+    pub is_blocking: bool = false
+}
+
+/// `x as u32` for an `i64`: the low 32 bits.
+priv fn as_u32(x: i64) -> u32 {
+    let m: i64 = x & 4294967295
+    m.to_u32()
+}
+
+/// `x as u8` for an `i64`: the low 8 bits.
+priv fn as_u8(x: i64) -> u8 {
+    let m: i64 = x & 255
+    m.to_u8()
+}
+
+priv fn iterations_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.iteration.Model> fails { gest.store.Error } {
+    let out: Vec<gest.store.model.iteration.Model> = []
+    for row in rows {
+        out.push(gest.store.model.iteration.Model.try_from(row)?)
+    }
+    out
+}
+
+/// Add a task to an iteration at a specific phase.
+///
+/// The insert is `INSERT OR IGNORE`, so a task already in the iteration keeps its phase.
+pub fn add_task(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id, task_id: gest.store.model.primitives.id.Id, phase: u32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::add_task")
+    let _ = insert_task(conn, iteration_id, task_id, phase)?
+}
+
+/// Add a task to an iteration as part of a transaction, so that undo removes it.
+///
+/// The `created` event on `iteration_tasks` is recorded only when the task was not already in the
+/// iteration, with the row's key columns as its `before_data`. A task that was already there keeps
+/// its phase and is left out of the transaction, so undo keeps it.
+pub fn add_task_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    iteration_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+    phase: u32,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::add_task_recorded")
+    if insert_task(conn, iteration_id, task_id, phase)? {
+        let key = gest.store.json_object([
+            gest.store.json_entry("iteration_id", gest.store.json_str(iteration_id.to_string())),
+            gest.store.json_entry("task_id", gest.store.json_str(task_id.to_string())),
+        ])
+        gest.store.repo.transaction.record_event(conn, transaction_id, "iteration_tasks", task_id.to_string(), "created", .Some(key))?
+    }
+}
+
+/// Inserts the task into the iteration with `INSERT OR IGNORE`, and returns whether a row was
+/// inserted.
+priv fn insert_task(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id, task_id: gest.store.model.primitives.id.Id, phase: u32) -> bool
+    needs { gest.store.sqlite.Lite, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let inserted = gest.store.repo.execute(
+        conn,
+        "INSERT OR IGNORE INTO iteration_tasks (iteration_id, task_id, phase, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.repo.text(iteration_id.to_string()),
+            gest.store.repo.text(task_id.to_string()),
+            gest.store.sqlite.Val.Int(phase.to_i64()),
+            gest.store.repo.text(gest.chrono.DateTime.now().to_rfc3339()),
+        ],
+    )?
+    inserted > 0
+}
+
+/// Return iterations for a project, applying the given filter, newest first. Without `all`,
+/// completed and cancelled iterations are left out.
+pub fn all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, filter: gest.store.model.iteration.Filter) -> Vec<gest.store.model.iteration.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::all")
+    let conditions: Vec<str> = ["project_id = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(project_id.to_string())]
+    let idx: u64 = 2
+
+    if !filter.all {
+        conditions.push("status NOT IN ('completed', 'cancelled')")
+    }
+
+    if filter.status is .Some(status) {
+        conditions.push("status = ?${idx}")
+        params.push(gest.store.repo.text(status.to_string()))
+        idx += 1
+    }
+
+    if filter.has_available {
+        conditions.push("id IN (SELECT it.iteration_id FROM iteration_tasks it INNER JOIN tasks t ON t.id = it.task_id WHERE t.status = 'open')")
+    }
+
+    if filter.tag is .Some(tag) {
+        conditions.push("id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'iteration' AND t.label = ?${idx})")
+        params.push(gest.store.repo.text(tag))
+    }
+
+    let where_clause = std.text.join(conditions, " AND ")
+    let sql = "SELECT ${SELECT_COLUMNS} FROM iterations WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    iterations_of(rows)?
+}
+
+/// Create a new iteration in the given project.
+///
+/// The iteration gets a fresh id, the default status and an empty `{}` metadata object when none
+/// is given. Returns the iteration as read back after the insert.
+pub fn create(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, new: gest.store.model.iteration.New) -> gest.store.model.iteration.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::create")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now()
+    let metadata: str = match new.metadata {
+        .Some(m) => gest.serde_json.to_string(m),
+        .None => "{}",
+    }
+
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO iterations (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+        [
+            gest.store.repo.text(id.to_string()),
+            gest.store.repo.text(project_id.to_string()),
+            gest.store.repo.text(new.title),
+            gest.store.repo.text(gest.store.model.primitives.iteration_status.IterationStatus.default().to_string()),
+            gest.store.repo.text(new.description),
+            gest.store.repo.text(metadata),
+            gest.store.repo.text(now.to_rfc3339()),
+            gest.store.repo.text(now.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(it) = found else {
+        fail gest.store.Error.InvalidValue { msg: "iteration not found after insert" }
+    }
+    it
+}
+
+/// Find an iteration by its id: `None` when no iteration has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.iteration.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM iterations WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.iteration.Model.try_from(rows[0])?)
+}
+
+/// Find an iteration by its id, failing `Error.NotFound` (`iteration <short id>`) when no row
+/// matches.
+pub fn find_required_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> gest.store.model.iteration.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let found = find_by_id(conn, id)?
+    let .Some(it) = found else {
+        fail gest.store.Error.NotFound { what: "iteration ${id.short()}" }
+    }
+    it
+}
+
+/// Get the maximum phase number for an iteration, or `None` if it has no tasks.
+pub fn max_phase(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> Option<u32>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::max_phase")
+    let rows = gest.store.repo.query(conn, "SELECT MAX(phase) FROM iteration_tasks WHERE iteration_id = ?1", [gest.store.repo.text(iteration_id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    match gest.store.opt_i64_at(rows[0], 0) {
+        .Some(m) => .Some(as_u32(m)),
+        .None => .None,
+    }
+}
+
+/// `?1, ?2, ...` for `n` values.
+priv fn holders_from_one(n: u64) -> str {
+    let marks: Vec<str> = []
+    for i in 1..=n {
+        marks.push("?${i}")
+    }
+    std.text.join(marks, ", ")
+}
+
+/// Get the maximum phase number for each iteration in a single query. Iterations with no tasks
+/// are not in the map; an empty `iteration_ids` runs no query.
+pub fn max_phases_batch(conn: gest.store.sqlite.Conn, iteration_ids: Vec<gest.store.model.primitives.id.Id>) -> Map<gest.store.model.primitives.id.Id, Option<u32>>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::max_phases_batch")
+    let map: Map<gest.store.model.primitives.id.Id, Option<u32>> = Map.new()
+    if iteration_ids.is_empty() {
+        return map
+    }
+
+    let placeholders = holders_from_one(iteration_ids.len())
+    let sql = "SELECT iteration_id, MAX(phase) FROM iteration_tasks WHERE iteration_id IN (${placeholders}) GROUP BY iteration_id"
+
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(id.to_string()) for id in iteration_ids]
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let id_str = gest.store.text_at(row, 0)?
+        let max = gest.store.opt_i64_at(row, 1)
+        let id = gest.store.parse_id(id_str)?
+        let v: Option<u32> = match max {
+            .Some(m) => .Some(as_u32(m)),
+            .None => .None,
+        }
+        map.insert(id, v)
+    }
+    map
+}
+
+/// Return task counts grouped by status for each iteration in a single query. Iterations with no
+/// tasks are not in the map; an empty `iteration_ids` runs no query.
+pub fn task_status_counts_batch(conn: gest.store.sqlite.Conn, iteration_ids: Vec<gest.store.model.primitives.id.Id>) -> Map<gest.store.model.primitives.id.Id, StatusCounts>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::task_status_counts_batch")
+    let map: Map<gest.store.model.primitives.id.Id, StatusCounts> = Map.new()
+    if iteration_ids.is_empty() {
+        return map
+    }
+
+    let placeholders = holders_from_one(iteration_ids.len())
+    let sql = "SELECT it.iteration_id, t.status, COUNT(*) FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id IN (${placeholders}) GROUP BY it.iteration_id, t.status"
+
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(id.to_string()) for id in iteration_ids]
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let id_str = gest.store.text_at(row, 0)?
+        let status = gest.store.text_at(row, 1)?
+        let count = gest.store.i64_at(row, 2)?
+        let id = gest.store.parse_id(id_str)?
+        let counts: StatusCounts = map.lookup(id) ?? StatusCounts {}
+        counts.add(status, count)
+        map.insert(id, counts)
+    }
+    map
+}
+
+/// Return the minimum unique prefix length for a single iteration in the project.
+///
+/// Narrows the pool to iterations whose id starts with the first character of `id` (SQLite's
+/// `LIKE`, which ignores ASCII case). A target that is not terminal is resolved against the
+/// active pool only, otherwise against the full pool. Returns 1 when `id` is empty.
+pub fn prefix_length_for_id(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, id: str) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::prefix_length_for_id")
+    let .Some(first) = gest.store.repo.task.first_char(id) else {
+        return 1
+    }
+    let like_pattern = "${first}%"
+
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id, status NOT IN ('completed', 'cancelled') FROM iterations WHERE project_id = ?1 AND id LIKE ?2",
+        [gest.store.repo.text(project_id.to_string()), gest.store.repo.text(like_pattern)],
+    )?
+
+    let active_ids: Vec<str> = []
+    let all_ids: Vec<str> = []
+    let target_active = false
+    for row in rows {
+        let row_id = gest.store.text_at(row, 0)?
+        let is_active = gest.store.i64_at(row, 1)?
+        if is_active != 0 {
+            if row_id == id {
+                target_active = true
+            }
+            active_ids.push(row_id.clone())
+        }
+        all_ids.push(row_id)
+    }
+
+    if target_active {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, active_ids)
+    } else {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, all_ids)
+    }
+}
+
+/// Return per-id prefix lengths using two-tier resolution: active iterations (non-terminal
+/// status) are resolved against the active pool, terminal ones against the full pool.
+///
+/// The result is aligned to `iteration_ids`. An id that is not in the project gets 2.
+pub fn prefix_lengths_for_project(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, iteration_ids: Vec<str>) -> Vec<u64>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::prefix_lengths_for_project")
+    let active_ids = collect_ids(conn, "SELECT id FROM iterations WHERE project_id = ?1 AND status NOT IN ('completed', 'cancelled')", project_id)?
+    let all_ids = collect_ids(conn, "SELECT id FROM iterations WHERE project_id = ?1", project_id)?
+
+    let lengths = gest.ui.components.atoms.id.prefix_lengths_two_tier(active_ids, all_ids)
+
+    let len_map: Map<str, u64> = Map.new()
+    for i in 0..all_ids.len() {
+        len_map.insert(all_ids[i].clone(), lengths[i])
+    }
+
+    let out: Vec<u64> = []
+    for id in iteration_ids {
+        out.push(len_map.lookup(id) ?? 2)
+    }
+    out
+}
+
+/// Remove a task from an iteration as part of a transaction, so that undo puts it back in the
+/// same phase.
+///
+/// The `deleted` event on `iteration_tasks` is recorded only when the task was in the iteration,
+/// with the whole row (its `phase` and `created_at` too) as `before_data`. Returns `true` when a
+/// row was removed.
+pub fn remove_task_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    iteration_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::remove_task_recorded")
+    // Rust keeps `rows` on its row to the end: the DELETE and the event insert run inside its read
+    // transaction, so under another writer's lock they fail at once instead of waiting.
+    let rows = gest.store.repo.open_rows(
+        conn,
+        "SELECT phase, created_at FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2",
+        [gest.store.repo.text(iteration_id.to_string()), gest.store.repo.text(task_id.to_string())],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    let .Some(row) = gest.store.repo.next_row(mut rows)? else {
+        return false
+    }
+    let phase = gest.store.i64_at(row, 0)?
+    let created_at = gest.store.text_at(row, 1)?
+    if !delete_task_row(conn, iteration_id, task_id)? {
+        return false
+    }
+    let before = gest.store.json_object([
+        gest.store.json_entry("iteration_id", gest.store.json_str(iteration_id.to_string())),
+        gest.store.json_entry("task_id", gest.store.json_str(task_id.to_string())),
+        gest.store.json_entry("phase", gest.serde_json.Value.from_i64(phase)),
+        gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+    ])
+    gest.store.repo.transaction.record_event(conn, transaction_id, "iteration_tasks", task_id.to_string(), "deleted", .Some(before))?
+    true
+}
+
+/// Deletes the `iteration_tasks` row, and returns whether there was one. Private in Rust; public
+/// here so the sibling test file can call it.
+pub fn delete_task_row(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id, task_id: gest.store.model.primitives.id.Id) -> bool
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let affected = gest.store.repo.execute(
+        conn,
+        "DELETE FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2",
+        [gest.store.repo.text(iteration_id.to_string()), gest.store.repo.text(task_id.to_string())],
+    )?
+    affected > 0
+}
+
+/// Return task counts grouped by status for an iteration; all zero when it has no tasks.
+pub fn task_status_counts(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> StatusCounts
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::task_status_counts")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT t.status, COUNT(*) FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id = ?1 GROUP BY t.status",
+        [gest.store.repo.text(iteration_id.to_string())],
+    )?
+
+    let counts = StatusCounts { cancelled: 0, done: 0, in_progress: 0, open: 0, total: 0 }
+    for row in rows {
+        let status = gest.store.text_at(row, 0)?
+        let count = gest.store.i64_at(row, 1)?
+        counts.add(status, count)
+    }
+    counts
+}
+
+/// Return all tasks for an iteration with phase, priority, and blocking data.
+///
+/// Runs two queries: one for the base task rows and a batched one over `relationships` for
+/// blockers and blocking flags. The tasks are ordered by phase, then title; blockers are given by
+/// short id.
+pub fn tasks_with_phase(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> Vec<IterationTaskRow>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::tasks_with_phase")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT t.id, t.title, t.status, t.priority, it.phase FROM iteration_tasks it JOIN tasks t ON t.id = it.task_id WHERE it.iteration_id = ?1 ORDER BY it.phase, t.title",
+        [gest.store.repo.text(iteration_id.to_string())],
+    )?
+
+    let full_ids: Vec<str> = []
+    let result: Vec<IterationTaskRow> = []
+    for row in rows {
+        let full_id = gest.store.text_at(row, 0)?
+        let title = gest.store.text_at(row, 1)?
+        let status = gest.store.text_at(row, 2)?
+        let priority = gest.store.opt_i64_at(row, 3)
+        let phase = gest.store.i64_at(row, 4)?
+        let id_short = gest.store.parse_id(full_id)?.short().clone()
+        let p: Option<u8> = match priority {
+            .Some(x) => .Some(as_u8(x)),
+            .None => .None,
+        }
+        result.push(IterationTaskRow {
+            blocked_by: [],
+            id: full_id.clone(),
+            id_short,
+            is_blocking: false,
+            phase: as_u32(phase),
+            priority: p,
+            status,
+            title,
+        })
+        full_ids.push(full_id)
+    }
+
+    if result.is_empty() {
+        return result
+    }
+
+    let blocking = resolve_blocking_batch(conn, iteration_id)?
+    for i in 0..full_ids.len() {
+        if blocking.lookup(full_ids[i]) is .Some(info) {
+            let shorts: Vec<str> = []
+            for b in info.blockers {
+                shorts.push(gest.store.parse_id(b)?.short().clone())
+            }
+            result[i].blocked_by = shorts
+            result[i].is_blocking = info.is_blocking
+        }
+    }
+
+    result
+}
+
+/// Return the minimum unique prefix length over all active iterations (status not `completed`
+/// or `cancelled`) in the project. Rust compiles it only for tests.
+pub fn shortest_active_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::shortest_active_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM iterations WHERE project_id = ?1 AND status NOT IN ('completed', 'cancelled')", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Return the minimum unique prefix length over every iteration in the project. Rust compiles it
+/// only for tests.
+pub fn shortest_all_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::shortest_all_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM iterations WHERE project_id = ?1", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// `(blockers, is_blocking)` info keyed by full task id for every task in a `blocks` or
+/// `blocked-by` relationship that touches the iteration. Tasks with no entry have no blocking data.
+priv fn resolve_blocking_batch(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> Map<str, BlockingInfo>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT r.source_id, r.target_id, r.rel_type FROM relationships r WHERE r.source_type = 'task' AND r.target_type = 'task' AND r.rel_type IN ('blocks', 'blocked-by') AND (r.source_id IN (SELECT task_id FROM iteration_tasks WHERE iteration_id = ?1) OR r.target_id IN (SELECT task_id FROM iteration_tasks WHERE iteration_id = ?1))",
+        [gest.store.repo.text(iteration_id.to_string())],
+    )?
+
+    let map: Map<str, BlockingInfo> = Map.new()
+    for row in rows {
+        let source_id = gest.store.text_at(row, 0)?
+        let target_id = gest.store.text_at(row, 1)?
+        let rel_type = gest.store.text_at(row, 2)?
+        let blocker = ""
+        let blocked = ""
+        if rel_type == "blocks" {
+            blocker = source_id
+            blocked = target_id
+        } else if rel_type == "blocked-by" {
+            blocker = target_id
+            blocked = source_id
+        } else {
+            continue
+        }
+
+        // `entry().or_default()` then a change in place: a copy of the entry per row made a task
+        // with k blockers cost O(k^2).
+        let ai = map.ensure(blocker.clone(), BlockingInfo {})
+        map.with_value_mut(ai) { a => a.is_blocking = true }
+        let bi = map.ensure(blocked.clone(), BlockingInfo {})
+        map.with_value_mut(bi) { b => b.blockers.push(blocker.clone()) }
+    }
+
+    map
+}
+
+/// Run a query that selects ids for one project, and collect the first column in the order the
+/// query returns them.
+priv fn collect_ids(conn: gest.store.sqlite.Conn, sql: str, project_id: gest.store.model.primitives.id.Id) -> Vec<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(project_id.to_string())])?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(gest.store.text_at(row, 0)?)
+    }
+    ids
+}
+
+/// Update an existing iteration with the given patch.
+///
+/// `updated_at` is always set to now. A status in the patch, even the current one, sets
+/// `completed_at` to now for a terminal status and clears it otherwise. Fails `Error.NotFound`
+/// (`iteration <short id>`) when no iteration has that id.
+pub fn update(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, patch: gest.store.model.iteration.Patch) -> gest.store.model.iteration.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::update")
+    let now = gest.chrono.DateTime.now()
+    let sets: Vec<str> = ["updated_at = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(now.to_rfc3339())]
+    let idx: u64 = 2
+
+    if patch.title is .Some(title) {
+        sets.push("title = ?${idx}")
+        params.push(gest.store.repo.text(title))
+        idx += 1
+    }
+
+    if patch.description is .Some(description) {
+        sets.push("description = ?${idx}")
+        params.push(gest.store.repo.text(description))
+        idx += 1
+    }
+
+    if patch.status is .Some(status) {
+        sets.push("status = ?${idx}")
+        params.push(gest.store.repo.text(status.to_string()))
+        idx += 1
+
+        if status.is_terminal() {
+            sets.push("completed_at = ?${idx}")
+            params.push(gest.store.repo.text(now.to_rfc3339()))
+            idx += 1
+        } else {
+            sets.push("completed_at = NULL")
+        }
+    }
+
+    if patch.metadata is .Some(metadata) {
+        sets.push("metadata = ?${idx}")
+        params.push(gest.store.repo.text(gest.serde_json.to_string(metadata)))
+        idx += 1
+    }
+
+    let set_clause = std.text.join(sets, ", ")
+    params.push(gest.store.repo.text(id.to_string()))
+    let sql = "UPDATE iterations SET ${set_clause} WHERE id = ?${idx}"
+
+    let affected = gest.store.repo.execute(conn, sql, params.view_of())?
+
+    if affected == 0 {
+        fail gest.store.Error.NotFound { what: "iteration ${id.short()}" }
+    }
+
+    let found = find_by_id(conn, id)?
+    let .Some(it) = found else {
+        fail gest.store.Error.NotFound { what: "iteration ${id.short()}" }
+    }
+    it
+}
+
+/// Return the phase from one of the task's `iteration_tasks` rows (the first the query returns),
+/// or `None` when it is in no iteration.
+pub fn task_phase(conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id) -> Option<u32>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::task_phase")
+    let rows = gest.store.repo.query(conn, "SELECT phase FROM iteration_tasks WHERE task_id = ?1", [gest.store.repo.text(task_id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(as_u32(gest.store.i64_at(rows[0], 0)?))
+}
+
+/// Update the phase of a task in every iteration it belongs to. Succeeds even when the task is
+/// in no iteration.
+pub fn update_task_phase(conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id, phase: u32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::update_task_phase")
+    let _ = gest.store.repo.execute(
+        conn,
+        "UPDATE iteration_tasks SET phase = ?1 WHERE task_id = ?2",
+        [gest.store.sqlite.Val.Int(phase.to_i64()), gest.store.repo.text(task_id.to_string())],
+    )?
+}
+
+/// Update the phase of a task in every iteration it belongs to, as part of a transaction, so that
+/// undo puts each old phase back.
+///
+/// For each `iteration_tasks` row whose phase changes, a `modified` event is recorded with the
+/// row's key columns and its old phase as `before_data`.
+pub fn update_task_phase_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+    phase: u32,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::iteration::update_task_phase_recorded")
+    let rows = gest.store.repo.query(conn, "SELECT iteration_id, phase FROM iteration_tasks WHERE task_id = ?1", [gest.store.repo.text(task_id.to_string())])?
+    let before: Vec<gest.serde_json.Value> = []
+    for row in rows {
+        let old = gest.store.i64_at(row, 1)?
+        if old != phase.to_i64() {
+            before.push(gest.store.json_object([
+                gest.store.json_entry("iteration_id", gest.store.json_str(gest.store.text_at(row, 0)?)),
+                gest.store.json_entry("task_id", gest.store.json_str(task_id.to_string())),
+                gest.store.json_entry("phase", gest.serde_json.Value.from_i64(old)),
+            ]))
+        }
+    }
+    update_task_phase(conn, task_id, phase)?
+    for b in before {
+        gest.store.repo.transaction.record_event(conn, transaction_id, "iteration_tasks", task_id.to_string(), "modified", .Some(b.clone()))?
+    }
+}

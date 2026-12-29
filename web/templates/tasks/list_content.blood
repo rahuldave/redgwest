@@ -1,0 +1,256 @@
+namespace gest.web.templates.tasks.list_content
+
+/// Generated from templates/tasks/list_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_list_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskListData) {
+    h.raw(r#"<h1 class="section-heading">Tasks</h1>
+<div class="summary">
+  "#)
+    h.text("${ctx.rows.len()}")
+    h.raw(r#" task"#)
+    h.raw(if ctx.rows.len() == 1 { "" } else { "s" })
+    h.raw(r#"
+  &middot;
+  <a href="/tasks/board">kanban board</a>
+  &middot;
+  <a href="/tasks/new">+ new</a>
+</div>
+
+<div class="summary" style="margin-bottom: 12px;">
+  "#)
+    if ctx.current_status == "all" {
+        h.raw(r#"
+    <strong>All ("#)
+        h.text("${ctx.open_count + ctx.in_progress_count + ctx.done_count + ctx.cancelled_count}")
+        h.raw(r#")</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/tasks?status=all">All ("#)
+        h.text("${ctx.open_count + ctx.in_progress_count + ctx.done_count + ctx.cancelled_count}")
+        h.raw(r#")</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "open" {
+        h.raw(r#"
+    <strong class="status-open">Open ("#)
+        h.text("${ctx.open_count}")
+        h.raw(r#")</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/tasks?status=open" class="status-open">Open ("#)
+        h.text("${ctx.open_count}")
+        h.raw(r#")</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "in-progress" {
+        h.raw(r#"
+    <strong class="status-in-progress">In Progress ("#)
+        h.text("${ctx.in_progress_count}")
+        h.raw(r#")</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/tasks?status=in-progress" class="status-in-progress">In Progress ("#)
+        h.text("${ctx.in_progress_count}")
+        h.raw(r#")</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "done" {
+        h.raw(r#"
+    <strong class="status-done">Done ("#)
+        h.text("${ctx.done_count}")
+        h.raw(r#")</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/tasks?status=done" class="status-done">Done ("#)
+        h.text("${ctx.done_count}")
+        h.raw(r#")</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "cancelled" {
+        h.raw(r#"
+    <strong class="status-cancelled">Cancelled ("#)
+        h.text("${ctx.cancelled_count}")
+        h.raw(r#")</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/tasks?status=cancelled" class="status-cancelled">Cancelled ("#)
+        h.text("${ctx.cancelled_count}")
+        h.raw(r#")</a>
+  "#)
+    }
+    h.raw(r#"
+</div>
+
+"#)
+    if ctx.rows.is_empty() {
+        h.raw(r#"
+<p class="empty">No tasks found.</p>
+"#)
+    } else {
+        h.raw(r#"
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest task list"#)
+        if !ctx.current_status.is_empty() {
+            h.raw(r#" --status "#)
+            h.text("${ctx.current_status}")
+        }
+        h.raw(r#"</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:30px"></th>
+          <th style="width:90px">ID</th>
+          <th style="width:60px">Pri</th>
+          <th style="width:auto">Title</th>
+          <th style="width:100px">Info</th>
+          <th style="width:auto">Tags</th>
+          <th style="width:100px">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        "#)
+        for row in ctx.rows {
+            h.raw(r#"
+        <tr>
+          <td>
+            "#)
+            if row.task.status.to_string() == "open" {
+                h.raw(r#"
+              <span class="status-open">&#9675;</span>
+            "#)
+            } else if row.task.status.to_string() == "in-progress" {
+                h.raw(r#"
+              <span class="status-in-progress">&#9680;</span>
+            "#)
+            } else if row.task.status.to_string() == "done" {
+                h.raw(r#"
+              <span class="status-done">&#9679;</span>
+            "#)
+            } else if row.task.status.to_string() == "cancelled" {
+                h.raw(r#"
+              <span class="status-cancelled">&#10007;</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            <a href="/tasks/"#)
+            h.text("${row.task.id.to_string()}")
+            h.raw(r#"">
+              <span class="id-prefix">"#)
+            h.text("${row.task.id.short()}")
+            h.raw(r#"</span>
+            </a>
+          </td>
+          <td>
+            "#)
+            if row.task.priority is .Some(p) {
+                h.raw(r#"
+              <span class="priority">[P"#)
+                h.text("${p}")
+                h.raw(r#"]</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            "#)
+            if row.task.status.is_terminal() {
+                h.raw(r#"
+              <span class="c-dim">"#)
+                h.text("${row.task.title}")
+                h.raw(r#"</span>
+            "#)
+            } else {
+                h.raw(r#"
+              "#)
+                h.text("${row.task.title}")
+                h.raw(r#"
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            "#)
+            if row.is_blocked {
+                h.raw(r#"
+              <span class="status-blocked" title=""#)
+                h.text("${row.blocked_by_display}")
+                h.raw(r#"">blocked</span>
+            "#)
+            }
+            h.raw(r#"
+            "#)
+            if row.blocking {
+                h.raw(r#"
+              <span class="status-blocking">blocking</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            "#)
+            for tag in row.tags {
+                h.raw(r#"
+              <a href="/search?q=tag:"#)
+                h.text("${tag}")
+                h.raw(r#"" class="tag">#"#)
+                h.text("${tag}")
+                h.raw(r#"</a>"#)
+                h.text(" ")
+                h.raw(r#"
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            "#)
+            if row.task.status.to_string() == "open" {
+                h.raw(r#"
+              <span class="status-open">open</span>
+            "#)
+            } else if row.task.status.to_string() == "in-progress" {
+                h.raw(r#"
+              <span class="status-in-progress">in-progress</span>
+            "#)
+            } else if row.task.status.to_string() == "done" {
+                h.raw(r#"
+              <span class="status-done">done</span>
+            "#)
+            } else if row.task.status.to_string() == "cancelled" {
+                h.raw(r#"
+              <span class="status-cancelled">cancelled</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+        </tr>
+        "#)
+        }
+        h.raw(r#"
+      </tbody>
+    </table>
+  </div>
+</div>
+"#)
+    }
+}

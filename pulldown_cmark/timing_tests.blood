@@ -1,0 +1,144 @@
+namespace gest.pulldown_cmark
+
+// Not in the Rust suite: the parser runs in time linear in the input, as the crate does. Each
+// check parses an input and the same pattern four times longer, takes the best of three runs,
+// tries again up to twice, and asserts that the time grew by less than 11 times. A parser that
+// copies the text per inline block or per link grows by 12 to 16 times. The 1 MB paragraph
+// input must parse in under 12 s: the linear port takes about 0.7 s in a release build and 2.5 s
+// in a test build on a busy machine; the quadratic port took 22 s in a test build (the crate:
+// about 1 s).
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n {
+        out.push_str(s)
+    }
+    out.to_str() ?? ""
+}
+
+/// The best of three parse times of `text`, in nanoseconds.
+priv fn best_parse_ns(text: str) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let t0 = std.sys.Clock.now()
+        let n = parse_events(text).len()
+        let dt = std.sys.Clock.now() - t0
+        assert n > 0
+        best = std.num.min(best, dt)
+    }
+    best
+}
+
+/// The parse time of `text`, in nanoseconds.
+priv fn parse_ns(text: str) -> u64 needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let n = parse_events(text).len()
+    let dt = std.sys.Clock.now() - t0
+    assert n > 0
+    dt
+}
+
+/// The growth of the parse time from `unit * n` to `unit * 4n`, times 100, and the larger time.
+/// The two sizes are timed in turn, three times each, and the best time of each counts, so a
+/// burst of load on the machine hits both alike.
+priv fn growth_once(small_text: str, big_text: str) -> (u64, u64) needs { std.sys.Clock } {
+    let small = std.u64.MAX
+    let big = std.u64.MAX
+    for _ in 0..3 {
+        small = std.num.min(small, parse_ns(small_text))
+        big = std.num.min(big, parse_ns(big_text))
+    }
+    // A floor of 20 ms keeps a tiny, noisy small-run time from inflating the ratio.
+    (big * 100 / std.num.max(small, 20000000), big)
+}
+
+/// `growth_once` up to three times, until the growth is under 11 times: a linear parser gets
+/// there on some try even on a busy machine, and a quadratic one never does.
+priv fn growth(prefix: str, unit: str, n: u64, suffix: str) -> (u64, u64) needs { std.sys.Clock } {
+    growth_by(prefix, unit, n, suffix, 4, 1100)
+}
+
+/// `growth` from `n` units to `factor * n` units, retried until the growth (times 100) is under
+/// `limit`.
+priv fn growth_by(prefix: str, unit: str, n: u64, suffix: str, factor: u64, limit: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let small_text = "${prefix}${repeat(unit, n)}${suffix}"
+    let big_text = "${prefix}${repeat(unit, factor * n)}${suffix}"
+    let best: (u64, u64) = (std.u64.MAX, 0)
+    for _ in 0..3 {
+        let (ratio, big) = growth_once(small_text, big_text)
+        if ratio < best.0 {
+            best = (ratio, big)
+        }
+        if ratio < limit {
+            break
+        }
+    }
+    best
+}
+
+@timeout(secs: 900)
+test "extra::pulldown_cmark::parse_time_is_linear_in_the_input" {
+    provide { std.sys.Clock.Live } {
+        let cases: Vec<(str, str, u64, str)> = [
+            ("", "Some *text* with `code` and [link](u) and **bold**.\n\n", 5000, ""),
+            ("", "<a ", 7500, ""),
+            ("", "[a](", 7500, ""),
+            ("", "*a ", 12500, ""),
+            ("", "a*", 12500, ""),
+            ("", "[a]", 7500, ""),
+            ("", "[^a\n", 5000, ""),
+            ("[a]: b\n\n", "[a] ", 7500, ""),
+            ("", "<http://a> ", 7500, ""),
+            ("", "[a](b \"t\") ", 7500, ""),
+            ("", "`a", 10000, ""),
+            ("", "$$a", 10000, ""),
+            ("", "> ", 10000, "x\n"),
+        ]
+        let report = ""
+        for (prefix, unit, n, suffix) in cases {
+            let (ratio, big) = growth(prefix, unit, n, suffix)
+            if ratio >= 1100 || big >= 60000000000 {
+                report.push("${unit}: x4 input took ${ratio}/100 times longer, ${big / 1000000} ms\n")
+            }
+        }
+        assert report == ""
+    }
+}
+
+@timeout(secs: 900)
+test "extra::pulldown_cmark::parse_of_one_megabyte_of_paragraphs_is_fast" {
+    provide { std.sys.Clock.Live } {
+        let text = repeat("Some *text* with `code` and [link](u) and **bold**.\n\n", 20000)
+        assert text.len() == 1060000
+        let ns = best_parse_ns(text)
+        assert ns < 12000000000
+    }
+}
+
+// Code spans and math keep a queue of closers per run length or brace depth. Each lookup must
+// take the head of its queue in O(1), as Rust's `VecDeque::pop_front` does, not copy the queue.
+//
+// The input grows 8 times, from 20,000 units (17 to 27 ms in a test build) to 160,000, and the
+// time may grow at most 20 times: linear is 8, quadratic 64. A queue that is copied on each
+// lookup took 135 ms at 20,000 units. The test used to grow 5,000 units 4 times, with a limit of
+// 11: the small input took 4 to 7 ms, under the 20 ms floor of `growth_once`, so the limit was
+// really one on the large input's time, and a loaded machine broke it (12.2 at load average 29).
+@timeout(secs: 900)
+test "extra::pulldown_cmark::code_span_and_math_closers_are_linear" {
+    provide { std.sys.Clock.Live } {
+        let cases: Vec<(str, str, u64, str)> = [
+            ("", "``a`", 20000, ""),
+            ("", "`a``", 20000, ""),
+            ("$$$$a", " $$a", 20000, ""),
+            ("{$$a", " $$a", 20000, ""),
+        ]
+        let report = ""
+        for (prefix, unit, n, suffix) in cases {
+            let (ratio, big) = growth_by(prefix, unit, n, suffix, 8, 2000)
+            if ratio >= 2000 || big >= 60000000000 {
+                report.push("${prefix}${unit}: x8 input took ${ratio}/100 times longer, ${big / 1000000} ms\n")
+            }
+        }
+        assert report == ""
+    }
+}

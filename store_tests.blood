@@ -1,0 +1,295 @@
+namespace gest.store
+
+// Port of the tests in src/store.rs. Each test makes its own temp dir; the ones that resolve
+// directories from the environment run under `gest.testing.env`.
+
+priv fn settings_with_data_dir(dir: str) -> gest.config.Settings {
+    let s = gest.config.Settings.default()
+    s.storage = gest.config.storage.Settings.new(.None, .Some(dir.clone()), .None)
+    s
+}
+
+test "gest::store::tests::begin_write::it_holds_the_write_lock_before_the_first_statement" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = open_temp(tmp.path())?
+        let writer = store.connect()?
+        defer gest.store.sqlite.Conn.close(move writer)
+        let other = store.connect()?
+        defer gest.store.sqlite.Conn.close(move other)
+        other.set_busy_timeout(0)
+
+        begin_write(writer)?
+        let result: Option<i64> = try other.execute("BEGIN IMMEDIATE", [])
+        let _ = writer.execute("ROLLBACK", [])?
+
+        assert result.is_none()
+    }
+}
+
+// The Rust test releases the lock from a second tokio task. The SQLite service is not
+// `shareable`, so no Blood task but the test's own may call it; another process, the sqlite3
+// command line tool, holds the write lock instead and commits 300 ms after the test starts timing
+// (the `go` file). What the test checks is
+// the same: a connection from `Db.connect` waits for the lock rather than failing at once.
+test "gest::store::tests::connect::it_waits_for_another_connections_write_lock" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = open_temp(tmp.path())?
+        let waiter = store.connect()?
+        defer gest.store.sqlite.Conn.close(move waiter)
+
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = [store.path()]
+        let holder = std.sys.spawn_stdin(cmd)?
+        // The holder keeps the lock until 300 ms after `go` exists, and the parent makes `go` at
+        // `started`, however late it reads "locked".
+        let flag = "${tmp.path()}/go"
+        let script = "BEGIN IMMEDIATE;\n.shell echo locked\n${hold_after(flag, 300)}COMMIT;\n"
+        let seen = feed_and_wait(mut holder, script, "locked")
+
+        // Without a busy timeout this fails at once with "database is locked".
+        let started = std.sys.Clock.now()
+        std.sys.Fs.write(flag, []) ?? ()
+        let result: Option<i64> = try waiter.execute("BEGIN IMMEDIATE", [])
+        let waited_ms = (std.sys.Clock.now() - started) / 1000000
+        let out = std.sys.PipeChild.close(move holder)?
+
+        assert (seen.to_str() ?? "").contains("locked")
+        assert result.is_some()
+        assert waited_ms >= 300
+        assert out.status == std.sys.Exit.Code { code: 0 }
+        let _ = waiter.execute("COMMIT", [])?
+    }
+}
+
+/// Writes `script` to the child's stdin, then reads its stdout until `marker` shows, the child
+/// closes stdout, or 10 s pass. A read that times out (a slow `sqlite3` start under load) only
+/// reads again; nothing but end of file, another read error or the deadline stops early.
+priv fn feed_and_wait(mut child: std.sys.PipeChild, script: str, marker: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock } {
+    let seen = std.bytes.Bytes.new()
+    let w: Option<()> = try child.write_all(std.bytes.of_str(script))
+    child.close_stdin()
+    if w.is_none() {
+        return seen
+    }
+    let deadline = std.sys.Clock.now() + 10000000000
+    while !(seen.to_str() ?? "").contains(marker) && std.sys.Clock.now() < deadline {
+        let r = try child.read_within(mut seen, 100000000)
+        let more = match r {
+            .Ok(n) => n > 0,
+            .Err(e) => e.kind == std.sys.IoKind.TimedOut,
+        }
+        if !more {
+            break
+        }
+    }
+    seen
+}
+
+/// The `sqlite3` dot-command that holds the lock until the file `go` exists (at most 20 s) and
+/// then `ms` milliseconds more. The parent makes `go` when it starts timing, so the lock is held
+/// for at least `ms` of the measured time, however late the parent read the child's output.
+priv fn hold_after(go: str, ms: u64) -> str {
+    let f = ms % 1000
+    let frac = if f < 10 { "00${f}" } else if f < 100 { "0${f}" } else { "${f}" }
+    ".shell i=0; while [ ! -e '${go}' ] && [ $$i -lt 400 ]; do sleep 0.05; i=$$((i+1)); done; sleep ${ms / 1000}.${frac}\n"
+}
+
+test "gest::store::tests::open::it_creates_data_dir_if_missing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let nested = "${tmp.path()}/nested/dir"
+            let settings = settings_with_data_dir(nested)
+
+            let _store = open(settings)?
+
+            assert std.sys.Fs.exists(nested)?
+        }
+    }
+}
+
+test "gest::store::tests::open::it_creates_local_db_when_no_url" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let settings = settings_with_data_dir(tmp.path())
+
+            let store = open(settings)?
+            let conn = store.connect()?
+            defer gest.store.sqlite.Conn.close(move conn)
+
+            // Verify we can execute a basic query
+            let _ = conn.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)", [])?
+            let _ = conn.execute("INSERT INTO test (id) VALUES (1)", [])?
+            let rows = conn.query("SELECT id FROM test", [])?
+            let id = i64_at(rows[0], 0)?
+            assert id == 1
+            assert store.path() == "${tmp.path()}/gest.db"
+        }
+    }
+}
+
+test "gest::store::tests::open::it_enables_wal_for_file_backed_local_databases" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let settings = settings_with_data_dir(tmp.path())
+
+            let store = open(settings)?
+            let conn = store.connect()?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let rows = conn.query("PRAGMA journal_mode", [])?
+            let journal_mode = text_at(rows[0], 0)?
+
+            assert std.text.lower(journal_mode) == "wal"
+        }
+    }
+}
+
+/// Runs `chmod mode path`.
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The error `open_temp(dir)` fails with, as gest prints it.
+priv fn open_error(dir: str) -> str needs { gest.store.sqlite.Lite, gest.logging.Logger } {
+    match (try open_temp(dir)) {
+        .Ok(_) => "OK",
+        .Err(e) => e.message(),
+    }
+}
+
+// The oracle prints these lines (after `ERROR `) for a data dir whose gest.db is a directory, a
+// file with mode 000, and a missing file in a directory with mode 555, and exits 74:
+// Failed to connect to database: `Unable to open connection to local database <dir>/gest.db: 14`
+test "extra::store::connect_fails_as_libsql_connection_failed_when_the_database_cannot_open" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-open")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d1 = "${t.path()}/d1"
+        std.sys.Fs.make_dir_all("${d1}/gest-test.db")?
+        assert open_error(d1) == "Failed to connect to database: `Unable to open connection to local database ${d1}/gest-test.db: 14`"
+        let d2 = "${t.path()}/d2"
+        std.sys.Fs.make_dir_all(d2)?
+        std.sys.Fs.write("${d2}/gest-test.db", [])?
+        chmod("000", "${d2}/gest-test.db")?
+        assert open_error(d2) == "Failed to connect to database: `Unable to open connection to local database ${d2}/gest-test.db: 14`"
+        chmod("644", "${d2}/gest-test.db")?
+        let d3 = "${t.path()}/d3"
+        std.sys.Fs.make_dir_all(d3)?
+        chmod("555", d3)?
+        let msg = open_error(d3)
+        chmod("755", d3)?
+        assert msg == "Failed to connect to database: `Unable to open connection to local database ${d3}/gest-test.db: 14`"
+        // The variant keeps SQLite's primary result code.
+        match (try Db { file_backed: true, path: "${d1}/gest-test.db" }.connect()) {
+            .Ok(c) => {
+                gest.store.sqlite.Conn.close(move c)
+                assert false
+            },
+            .Err(e) => {
+                assert e == Error.Database { code: 14, message: "Failed to connect to database: `Unable to open connection to local database ${d1}/gest-test.db: 14`" }
+            },
+        }
+    }
+}
+
+test "extra::store::error_messages_match_the_rust_display_texts" {
+    // src/store.rs: `#[error("ambiguous id prefix '{0}': matches {1} entities")]` and its siblings.
+    assert Error.Ambiguous { prefix: "kq", count: 3 }.message() == "ambiguous id prefix 'kq': matches 3 entities"
+    assert Error.NotFound { what: "task kq" }.message() == "not found: task kq"
+    assert Error.NothingToUndo.message() == "nothing to undo"
+    assert Error.InvalidValue { msg: "x" }.message() == "invalid value: x"
+}
+
+test "extra::store::configure_sync_keeps_the_first_context_and_import_runs_once" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = open_temp(t.path())?
+        let first = gest.store.model.primitives.id.Id.parse("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")?
+        let second = gest.store.model.primitives.id.Id.parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")?
+        db.configure_sync(first, "${t.path()}/one")
+        db.configure_sync(second, "${t.path()}/two")
+        assert db.sync_ctx == .Some(SyncCtx { project_id: first.clone(), gest_dir: "${t.path()}/one" })
+        assert !db.imported
+        db.import_if_needed()?
+        assert db.imported
+        db.import_if_needed()?
+        assert db.imported
+    }
+}
+
+test "extra::store::json_helpers_write_null_for_none" {
+    assert json_opt_str(.None) == gest.serde_json.Value.Null
+    assert json_opt_str(.Some("a")) == gest.serde_json.Value.String { s: "a" }
+    assert json_opt_time(.None) == gest.serde_json.Value.Null
+    assert json_opt_id(.None) == gest.serde_json.Value.Null
+}
+
+// Not in the Rust suite: the web write lock is a real mutex. A second holder waits until the
+// first releases.
+test "extra::store::web_write_lock::it_excludes_a_second_holder_until_release" {
+    provide { WebWriteLock.Mutex, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Db { file_backed: true, path: "/nonexistent" }
+        let g = db.web_write_lock()
+        let order = std.sync.Shared.new_mutex<Vec<str>>([])
+        scope {
+            let t = fork {
+                let g2 = db.web_write_lock()
+                std.sync.Shared.with_mutex<Vec<str>, ()>(order, |mut v: Vec<str>| { v.push("second") })
+                g2.release()
+            }
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_timeout(50_000_000)
+            f.close()
+            std.sync.Shared.with_mutex<Vec<str>, ()>(order, |mut v: Vec<str>| { v.push("first") })
+            g.release()
+            std.tasks.Task.join(move t)
+        }
+        let got = std.sync.Shared.with_mutex<Vec<str>, str>(order, |mut v: Vec<str>| { std.text.join(v, ",") })
+        assert got == "first,second"
+        std.sync.Shared.release_mutex(move order)
+    }
+}
+
+// `std::fs::create_dir_all(&db_dir)` gives Rust's errors: `File exists` for a file at the path,
+// `Not a directory` for a file above it, and a symlink to a directory counts as a directory.
+test "extra::store::open_makes_the_data_dir_as_fs_create_dir_all_does" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.write("${root}/file", std.bytes.of_str("x"))?
+        let r1: Result<Db, Error> = try open_with_gest_dir(settings_with_data_dir("${root}/file"), .None)
+        assert r1.err() == .Some(Error.Io { kind: .Exists, msg: "File exists (os error 17)" })
+        let r2: Result<Db, Error> = try open_with_gest_dir(settings_with_data_dir("${root}/file/sub"), .None)
+        let m2 = match r2 {
+            .Ok(_) => "ok",
+            .Err(e) => e.message(),
+        }
+        assert m2 == "Not a directory (os error 20)"
+        std.sys.Fs.make_dir_all("${root}/real")?
+        std.sys.Fs.symlink("${root}/real", "${root}/link")?
+        let _ = open_with_gest_dir(settings_with_data_dir("${root}/link"), .None)?
+        assert std.sys.Fs.exists("${root}/real/gest.db")?
+        // A new tree gets mode 0777 under the umask, as `mkdir(0777)` gives.
+        std.sys.Fs.create_dir_mode("${root}/probe", 0o777)?
+        let want = std.sys.Fs.stat("${root}/probe")?.mode & 0o777
+        let _ = open_with_gest_dir(settings_with_data_dir("${root}/a/b"), .None)?
+        assert std.sys.Fs.stat("${root}/a")?.mode & 0o777 == want
+        assert std.sys.Fs.stat("${root}/a/b")?.mode & 0o777 == want
+    }
+}

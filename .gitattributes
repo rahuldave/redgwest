@@ -1,0 +1,5 @@
+* text=auto eol=lf
+port/golden/** -text
+port/cli-help/** -text
+port/storage/** -text
+fixtures/** -text

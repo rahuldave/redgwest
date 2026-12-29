@@ -1,0 +1,19 @@
+cmd: gest iteration create Sprint\ json --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "completed_at": null,
+  "created_at": "<TS1:T.6Z>",
+  "description": "",
+  "id": "<ID34>",
+  "metadata": {},
+  "project_id": "<ID1>",
+  "status": "active",
+  "title": "Sprint json",
+  "updated_at": "<TS1:T.6Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

@@ -1,0 +1,1839 @@
+namespace gest.web.server
+
+// The serving loop: what `axum::serve` over a tokio `TcpListener`, the reload-socket task and the
+// notify watcher do in Rust, as an event loop on `std.sys.Poll` with workers for the handlers.
+//
+// Scheduling: the loop accepts connections, drives each connection, keeps the `/events` streams,
+// accepts reload signals on the Unix socket and polls the file watcher. A request's handler runs
+// on a pool worker, as tokio runs each connection task on its worker threads; the connection is
+// frozen meanwhile. A write stops where Rust's `export_after_write` awaits the web write lock and
+// goes to the write lane: a first-come, first-served queue on the loop (tokio's mutex is fair)
+// and one task that runs one write at a time, so a waiting write holds no worker. While a write
+// waits in the queue its connection reads on, as hyper's does; when the client closes, the write
+// is dropped and never runs, as tokio drops the future at the lock's await. A write that has the
+// lock runs to the end, as Rust's does, since nothing after the lock waits.
+//
+// Each connection is a port of what hyper_util 0.1.21's `auto::Builder` and hyper 1.12.0's h1
+// server do with it (`ReadVersion`, then `proto::h1::{dispatch, conn, io, decode}`), step for
+// step, so the same bytes give the same answer, the same `connection` header, the same close
+// and the same reads:
+//
+// - `ReadVersion` reads at most 24 bytes first; hyper parses that alone. After a partial parse it
+//   parses again only when `is_complete_fast` sees a blank line in the new bytes.
+// - The handler is called as soon as the head is in. A body is read one frame ahead of the
+//   handler through hyper's one-slot body channel. Only the CSRF layer of a mutating method reads
+//   it (all of it); other handlers drop it, and after the answer hyper drains one frame, then
+//   closes when the body is not done.
+// - A body error (bad chunked framing, EOF) reaches the CSRF layer as a 500 `internal error`.
+// - EOF while a request is in flight (with nothing buffered) drops the connection without an
+//   answer: hyper's `allow_half_close` is off.
+// - The next request is read only after the previous answer is flushed (backpressure).
+// - The socket is read in hyper's sizes (8 KiB, adaptive), so a close with unread bytes resets
+//   the connection as Rust's does.
+//
+// HTTP/2 (the `PRI * HTTP/2.0` preface, which hyper_util hands to h2) is not served: the port
+// closes such a connection.
+
+priv const LISTENER: u64 = 0
+priv const RELOAD: u64 = 1
+priv const STOP: u64 = 2
+priv const WAKE: u64 = 3
+priv const FIRST_CONN: u64 = 16
+
+/// How long the accept loop sleeps after an accept error (axum's `handle_accept_error`).
+priv const ACCEPT_ERROR_PAUSE_NS: u64 = 1_000_000_000
+
+/// How long one poll waits when a watcher must be polled too.
+priv const WATCH_TICK_NS: u64 = 50_000_000
+
+/// The `Display` texts of hyper's connection errors.
+pub const INCOMPLETE: str = "connection closed before message completed"
+pub const IO_ERROR: str = "connection error"
+pub const BODY_WRITE: str = "error writing a body to connection"
+
+/// hyper's `INIT_BUFFER_SIZE`, the first read size.
+pub const INIT_BUFFER_SIZE: u64 = 8192
+
+/// hyper's `DEFAULT_MAX_BUFFER_SIZE`: a partial head this long answers 431.
+pub const MAX_BUFFER_SIZE: u64 = 417_792
+
+/// The HTTP/2 connection preface hyper_util's `ReadVersion` looks for.
+pub const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// hyper's `Reading`.
+@derive(Eq, Show, Copy)
+pub enum Reading {
+    Init
+    Continue
+    Body
+    KeepAlive
+    Closed
+}
+
+/// hyper's `Writing`. `Body` is only the `/events` stream here: a full body is written whole.
+@derive(Eq, Show, Copy)
+pub enum Writing {
+    Init
+    Body
+    KeepAlive
+    Closed
+}
+
+/// hyper's keep-alive state `KA`.
+@derive(Eq, Show, Copy)
+pub enum Ka {
+    Idle
+    Busy
+    Disabled
+}
+
+/// hyper's request body channel (`body::chan`) between the connection and the handler: one
+/// item slot.
+@derive(Eq, Show)
+pub struct Chan {
+    /// A data item waits in the slot.
+    pub has_item: bool = false
+    pub item: Vec<u8> = []
+    /// The slot holds an error.
+    pub item_err: bool = false
+    /// An error waits behind the item.
+    pub pending_error: bool = false
+    pub sender_open: bool = true
+    pub receiver_open: bool = true
+    pub want: bool = true
+}
+
+/// The request the handler is working on (hyper's `in_flight`).
+pub struct InFlight {
+    pub request: gest.web.axum.Request
+    /// The request has a body channel (its framing is not empty).
+    pub has_body: bool
+    /// The CSRF layer reads the whole body (POST, PUT, PATCH, DELETE).
+    pub mutating: bool
+    /// The body bytes the CSRF layer has taken so far.
+    pub collected: std.bytes.Bytes
+}
+
+/// One client connection.
+pub struct Conn {
+    pub fd: i32
+    /// The descriptor is open (it is closed when the connection ends).
+    pub open: bool = true
+    /// Registered with the poller, and with which interest.
+    pub registered: bool = false
+    pub reg_read: bool = false
+    pub reg_write: bool = false
+    /// hyper_util's `ReadVersion`: done, and the bytes it read (handed to hyper first).
+    pub version_read: bool = false
+    pub pre: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub pre_given: bool = false
+    /// hyper's read buffer, from `rpos`.
+    pub rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rpos: u64 = 0
+    pub partial_len: Option<u64> = .None
+    /// hyper's `ReadStrategy::Adaptive`.
+    pub read_next: u64 = INIT_BUFFER_SIZE
+    pub read_decrease_now: bool = false
+    /// The last read found nothing (wait for readable).
+    pub read_blocked: bool = false
+    /// The `BytesMut` behind hyper's read buffer, as numbers: whether it is shared (`split_to`
+    /// was used), the allocation, the offset of the buffer in it, and the buffer's capacity. A
+    /// read takes at most the spare capacity.
+    pub buf_shared: bool = false
+    pub buf_alloc: u64 = 0
+    pub buf_off: u64 = 0
+    pub buf_cap: u64 = 0
+    /// What waits to be written, from `sent`.
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub sent: u64 = 0
+    pub reading: Reading = .Init
+    pub writing: Writing = .Init
+    pub ka: Ka = .Busy
+    /// The dispatcher's `is_closing`.
+    pub closing: bool = false
+    /// The request version hyper keeps for its own answers (10 or 11).
+    pub version: u8 = 11
+    pub decoder: gest.web.hyper.Decoder = gest.web.hyper.Decoder { chunked: false }
+    /// hyper holds the body sender (`body_tx`).
+    pub has_sender: bool = false
+    pub chan: Chan = Chan {}
+    pub in_flight: Option<InFlight> = .None
+    /// A connection error: the socket is dropped without a shutdown.
+    pub failed: bool = false
+    /// The `Display` text of the error the connection ends with (hyper's, or an I/O error), which
+    /// axum logs at trace level; empty when it ends cleanly.
+    pub error: str = ""
+    /// hyper's `notify_read`: `maybe_notify` found bytes to read, so `poll_loop` goes round again.
+    pub notify_read: bool = false
+    /// The connection task was woken during a poll (a waker fired), so tokio polls it again.
+    pub woken: bool = false
+    /// The body sender's `poll_ready` gave `Pending` (kept for clarity; any receiver event wakes).
+    pub sender_parked: bool = false
+    /// The handler waits on the body (it gave `Pending`): a new item, error or end wakes it.
+    pub handler_waiting: bool = false
+    /// `/events`: the answer is a stream, whether it is chunked (HTTP/1.1) and when it last wrote.
+    pub sse: bool = false
+    pub chunked: bool = true
+    pub last_event_ns: u64 = 0
+    /// `/events`: reload signals not yet written because the socket was full.
+    pub missed: u64 = 0
+    /// Which connection this is (slots are reused): a worker's answer names it.
+    pub gen: u64 = 0
+    /// The service future, run on a worker as tokio runs each connection task on its pool: 0
+    /// none, 1 queued (`job_request`), 2 running on a pool worker, 3 answered (`job_response`),
+    /// 4 running on the write lane (it holds the web write lock), 5 waiting for the write lane
+    /// (`job_pending`; Rust's future waits on the lock, and tokio drops it when the client
+    /// goes away).
+    pub job: u8 = 0
+    pub job_request: Option<gest.web.axum.Request> = .None
+    pub job_response: Option<gest.web.axum.Response> = .None
+    pub job_pending: Option<gest.web.Pending> = .None
+}
+
+/// A request for a pool worker.
+priv struct Job {
+    pub slot: u64
+    pub gen: u64
+    pub request: gest.web.axum.Request
+}
+
+/// A write for the write lane: the request, stopped where it takes the web write lock.
+priv struct LaneJob {
+    pub slot: u64
+    pub gen: u64
+    pub pending: gest.web.Pending
+}
+
+/// What a worker made of a job.
+priv enum Outcome {
+    /// The answer.
+    Answer { response: gest.web.axum.Response }
+    /// A write that must take the web write lock: it goes to the write lane.
+    NeedsLock { pending: gest.web.Pending }
+}
+
+/// A worker's answer.
+priv struct Done {
+    pub slot: u64
+    pub gen: u64
+    pub outcome: Outcome
+    /// It came from the write lane.
+    pub lane: bool
+}
+
+/// The write lane: the writes waiting for the web write lock, first come first served (tokio's
+/// mutex is fair), and whether the lane runs one.
+priv struct Lane {
+    pub waiting: Vec<u64> = []
+    pub busy: bool = false
+}
+
+/// The descriptors and settings `run` serves with.
+@derive(Eq, Show)
+pub struct Config {
+    /// The bound TCP listener, as a raw descriptor.
+    pub listener: i32
+    /// The reload socket listener, if one was bound.
+    pub reload: Option<i32> = .None
+    /// A descriptor whose readability (data or EOF) stops the loop; tests only.
+    pub stop: Option<i32> = .None
+    /// The minimum time between two reloads the watcher sends.
+    pub debounce_ms: u64 = 0
+}
+
+/// Bind `ip:port` (IPv4) as tokio's `TcpListener::bind` does on Unix: `SO_REUSEADDR`, a backlog
+/// of 1024, non-blocking. Returns the raw descriptor.
+pub fn bind(ip: std.sys.Ipv4Addr, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    bind_addr(std.sys.SocketAddr.v4(ip, port))?
+}
+
+/// `bind` for any socket address, IPv4 or IPv6.
+pub fn bind_addr(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if set is .Err(e) {
+        close_fd(raw)
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    raw
+}
+
+/// The port a listener is bound to.
+pub fn local_port(listener: i32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(listener)
+    let got = try std.sys.Net.local_port(fd)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(p) => p,
+        .Err(e) => fail std.sys.IoError { kind: e.kind, path: e.path.clone() },
+    }
+}
+
+/// Close a raw descriptor, ignoring errors.
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+}
+
+/// `serve_addr` on the IPv4 address `ip`.
+pub fn serve(
+    store: gest.store.Db,
+    project_id: gest.store.model.primitives.id.Id,
+    ip: std.sys.Ipv4Addr,
+    port: u16,
+    gest_dir: Option<str>,
+    socket_path: Option<str>,
+    debounce_ms: u64,
+    csrf_key: gest.web.csrf.CsrfKey,
+    cache_dir: str,
+    stop: Option<i32>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc, std.sys.Stdio, std.tasks.Tasks }
+    fails { gest.web.Error }
+{
+    serve_addr(store, project_id, std.sys.SocketAddr.v4(ip, port), "${ip.text()}:${port}", gest_dir, socket_path, debounce_ms, csrf_key, cache_dir, stop)?
+}
+
+/// Port of `web::serve`: resolve the git author, start the `.gest/` watcher, bind the reload
+/// socket, then bind `addr` (written `addr_text`, as `SocketAddr` displays) and serve until `stop`
+/// (tests only) becomes readable.
+///
+/// The order of the steps and their log lines is Rust's: `watching {dir} for changes`,
+/// `listening for reload signals at {path}` (or the warning `failed to bind reload socket at
+/// {path}: {err}`), `starting web server at http://{addr}`, then the bind. A watcher that cannot
+/// watch `gest_dir` fails `Notify` with notify's FSEvents text; a failed bind fails `Io`.
+pub fn serve_addr(
+    store: gest.store.Db,
+    project_id: gest.store.model.primitives.id.Id,
+    addr: std.sys.SocketAddr,
+    addr_text: str,
+    gest_dir: Option<str>,
+    socket_path: Option<str>,
+    debounce_ms: u64,
+    csrf_key: gest.web.csrf.CsrfKey,
+    cache_dir: str,
+    stop: Option<i32>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc, std.sys.Stdio, std.tasks.Tasks }
+    fails { gest.web.Error }
+{
+    let state = gest.web.state.AppState.new(store, project_id).with_avatar_cache(gest.store.avatar_cache.AvatarCache.new(cache_dir))
+    // Resolve the git author once at startup so note creation can tag the user.
+    if gest.io.git.resolve_author_or_env() is .Some(ga) {
+        let conn = match (try state.store().connect()) {
+            .Ok(c) => c,
+            .Err(e) => fail gest.web.Error.Io { msg: e.message() },
+        }
+        let found = try gest.store.repo.author.find_or_create(conn, ga.name, ga.email, .Human)
+        gest.store.sqlite.Conn.close(move conn)
+        if found is .Ok(author) {
+            state = state.with_author_id(author.id.clone())
+        }
+    }
+    let w = match (try watch.Watch.open(watch.Config.new())) {
+        .Ok(w) => w,
+        .Err(e) => fail gest.web.Error.Notify { msg: gest.io.io_error_message(e) },
+    }
+    let watching = false
+    if gest_dir is .Some(dir) {
+        let exists = (try std.sys.Fs.exists(dir)) is .Ok(true)
+        if !exists || w.attach(dir).is_none() {
+            watch.Watch.close(move w)
+            fail gest.web.Error.Notify { msg: "No path was found. about [${gest.rust_debug.debug_str(dir)}]" }
+        }
+        watching = true
+        gest.logging.info("watching ${dir} for changes")
+    }
+    let reload: Option<i32> = .None
+    let guard: Option<gest.web.reload_ipc.ReloadSocketGuard> = .None
+    if socket_path is .Some(path) {
+        match (try gest.web.reload_ipc.bind_reload_socket(path)) {
+            .Ok(fd) => {
+                // tokio's `UnixListener::bind` registers the socket with mio.
+                trace_register(0)
+                gest.logging.info("listening for reload signals at ${path}")
+                reload = .Some(fd)
+                guard = .Some(gest.web.reload_ipc.ReloadSocketGuard.new(path))
+            },
+            .Err(err) => {
+                gest.logging.warn("failed to bind reload socket at ${path}: ${gest.io.io_error_message(err)}")
+            },
+        }
+    }
+    let app = gest.web.App.new(state, csrf_key)
+    gest.logging.info("starting web server at http://${addr_text}")
+    let listener = match (try bind_addr(addr)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            watch.Watch.close(move w)
+            if reload is .Some(r) {
+                gest.web.reload_ipc.close_listener(r)
+            }
+            if guard is .Some(g) {
+                g.drop()
+            }
+            fail gest.web.Error.Io { msg: gest.io.io_error_message(e) }
+        },
+    }
+    // tokio's `TcpListener::bind` registers the socket with mio.
+    trace_register(1)
+    let config = Config { listener, reload, stop, debounce_ms }
+    let ran = try run(app, config, move w, watching)
+    close_fd(listener)
+    if reload is .Some(r) {
+        gest.web.reload_ipc.close_listener(r)
+    }
+    if guard is .Some(g) {
+        g.drop()
+    }
+    if ran is .Err(e) {
+        fail gest.web.Error.Io { msg: gest.io.io_error_message(e) }
+    }
+}
+
+/// Serve on `config.listener` until `config.stop` becomes readable (never, without one), sending
+/// a reload to every `/events` stream for each signal on the reload socket and, when `watching`,
+/// for each change `w` reports (debounced as in Rust). Fails only when the poller cannot be set
+/// up.
+pub fn run(app: gest.web.App, config: Config, move w: watch.Watch, watching: bool)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    // Handlers run on a pool of workers, as axum's run on tokio's worker threads; the loop owns
+    // the sockets. A worker writes a byte to `wake` after each answer.
+    let (wake_rd, wake_wr) = match (try raw_pair()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            watch.Watch.close(move w)
+            fail e
+        },
+    }
+    defer {
+        close_fd(wake_rd)
+        close_fd(wake_wr)
+    }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let lane_jobs: std.sync.Channel<LaneJob> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
+    // `std.sys.Env` stays on this thread: each worker reads a copy of the environment.
+    let env_map = match (try std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes())) {
+        .Ok(m) => m,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+    let width = std.tasks.Tasks.width()
+    let workers = if width < 1 { 1 } else { width }
+    let ran = scope {
+        let pool = fork {
+            let ids: Vec<u64> = []
+            for k in 0..workers {
+                ids.push(k)
+            }
+            std.tasks.par_for(ids, |_k| worker(app, env_map, jobs, done, wake_wr))
+        }
+        // The write lane: one task runs the writes one at a time, in the order they reached the
+        // lock, so a write that waits for the lock holds no pool worker.
+        let writer = fork {
+            lane_worker(app, env_map, lane_jobs, done, wake_wr)
+        }
+        let out = try serve_loop(app, config, mut w, watching, jobs, lane_jobs, done, wake_rd)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(lane_jobs)
+        let _ = std.tasks.Task.join(move pool)
+        let _ = std.tasks.Task.join(move writer)
+        out
+    }
+    std.sync.Channel.close(done)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move lane_jobs)
+    std.sync.Channel.release(move done)
+    watch.Watch.close(move w)
+    ran?
+}
+
+/// A connected pair of Unix sockets, as raw descriptors.
+priv fn raw_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (std.os.into_raw(move a), std.os.into_raw(move b))
+}
+
+/// A worker: answer each job until the channel closes.
+priv fn worker(app: gest.web.App, env_map: std.sys.EnvMap, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, wake: i32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
+{
+    provide { std.sys.Env.Fixed(env_map.clone()) } {
+        answer_jobs(app, jobs, done, wake)
+    }
+}
+
+priv fn answer_jobs(app: gest.web.App, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, wake: i32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
+{
+    loop {
+        let got = try jobs.recv()
+        let .Ok(job) = got else {
+            return
+        }
+        let Job { slot, gen, request } = job
+        let outcome: Outcome = match gest.web.handle_front(app, request) {
+            .Answered { response } => .Answer { response: response.clone() },
+            .Ready { pending } => {
+                if pending.writes {
+                    .NeedsLock { pending: pending.clone() }
+                } else {
+                    .Answer { response: gest.web.handle_back(app, pending) }
+                }
+            },
+        }
+        let _ = done.send(Done { slot, gen, outcome, lane: false })
+        poke(wake)
+    }
+}
+
+/// Tell the loop that an answer waits (one byte on the wake socket).
+priv fn poke(wake: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(wake)
+    let one: Vec<u8> = [1]
+    let _ = try std.sys.Net.send_from(f, std.bytes.Bytes.from_vec(move one), 0)
+    let _ = std.os.into_raw(move f)
+}
+
+/// The write lane's task: run each write (the lock, import, route, export) until the channel
+/// closes.
+priv fn lane_worker(app: gest.web.App, env_map: std.sys.EnvMap, jobs: std.sync.Channel<LaneJob>, done: std.sync.Channel<Done>, wake: i32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
+{
+    provide { std.sys.Env.Fixed(env_map.clone()) } {
+        loop {
+            let got = try jobs.recv()
+            let .Ok(job) = got else {
+                return
+            }
+            let LaneJob { slot, gen, pending } = job
+            let response = gest.web.handle_back(app, pending)
+            let _ = done.send(Done { slot, gen, outcome: .Answer { response }, lane: true })
+            poke(wake)
+        }
+    }
+}
+
+priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watching: bool, jobs: std.sync.Channel<Job>, lane_jobs: std.sync.Channel<LaneJob>, done: std.sync.Channel<Done>, wake_rd: i32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Unix, std.os.Libc, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    register(mut poller, wake_rd, WAKE)?
+    register(mut poller, config.listener, LISTENER)?
+    if config.reload is .Some(r) {
+        register(mut poller, r, RELOAD)?
+    }
+    if config.stop is .Some(s) {
+        register(mut poller, s, STOP)?
+    }
+    let debounce_ns = config.debounce_ms * 1_000_000
+    // Rust starts `last_send` one debounce in the past, so the first change always reloads.
+    let last_send: u64 = 0
+    let first_send = true
+    let conns: Vec<Conn> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let stopping = false
+    // Request tasks that panicked so far (Rust's hook adds its note to the first one only).
+    let panics: u64 = 0
+    let next_gen: u64 = 0
+    let lane = Lane {}
+    // axum's `handle_accept_error`: after an accept error that is not a connection error, the
+    // accept loop sleeps 1 s (the listener leaves the poller until then).
+    let accept_paused_until: Option<u64> = .None
+    while !stopping {
+        if accept_paused_until is .Some(until) {
+            if std.sys.Clock.now() >= until {
+                accept_paused_until = .None
+                register(mut poller, config.listener, LISTENER)?
+                if accept_all(app, mut poller, mut conns, config.listener, mut panics, mut next_gen) {
+                    accept_paused_until = pause_accepts(mut poller, config.listener)
+                }
+            }
+        }
+        let timeout = earliest(next_timeout(conns, watching), accept_paused_until)
+        events.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut events, timeout)
+        let signals: u64 = 0
+        for ev in events {
+            let t = ev.token.raw
+            if t == LISTENER {
+                if accept_paused_until.is_none() && accept_all(app, mut poller, mut conns, config.listener, mut panics, mut next_gen) {
+                    accept_paused_until = pause_accepts(mut poller, config.listener)
+                }
+            } else if t == RELOAD {
+                if config.reload is .Some(r) {
+                    signals += gest.web.reload_ipc.accept_signals(r)
+                }
+            } else if t == STOP {
+                stopping = true
+            } else if t == WAKE {
+                let f: std.os.Fd = std.os.from_raw(wake_rd)
+                let sink = std.bytes.Bytes.with_capacity(4096)
+                let _ = try std.sys.Net.recv_upto(f, mut sink, 4096)
+                let _ = std.os.into_raw(move f)
+                loop {
+                    let .Ok(d) = done.try_recv() else {
+                        break
+                    }
+                    let Done { slot, gen, outcome, lane: from_lane } = d
+                    if from_lane {
+                        lane.busy = false
+                    }
+                    if slot < conns.len() && conns[slot].gen == gen && (conns[slot].job == 2 || conns[slot].job == 4) {
+                        match outcome {
+                            .Answer { response } => {
+                                conns[slot].job = 3
+                                conns[slot].job_response = .Some(response.clone())
+                                if conns[slot].open {
+                                    drive(app, mut conns, slot, mut panics, true)
+                                    settle(mut poller, mut conns, slot)
+                                } else {
+                                    conns[slot].job = 0
+                                    conns[slot].job_response = .None
+                                }
+                            },
+                            .NeedsLock { pending } => {
+                                conns[slot].job_pending = .Some(pending.clone())
+                                if !lane.busy && lane.waiting.is_empty() {
+                                    // The lock is free: Rust takes it at once, without a wait.
+                                    start_lane(mut conns, mut lane, slot, lane_jobs)
+                                } else {
+                                    // The future waits on the lock. tokio polls the connection
+                                    // again, and hyper reads on to see a close.
+                                    conns[slot].job = 5
+                                    lane.waiting.push(slot)
+                                    if conns[slot].open {
+                                        drive(app, mut conns, slot, mut panics, false)
+                                    }
+                                    cancel_if_gone(mut conns, mut lane, slot)
+                                    settle(mut poller, mut conns, slot)
+                                }
+                            },
+                        }
+                    }
+                }
+            } else if t >= FIRST_CONN {
+                let i = t - FIRST_CONN
+                if i < conns.len() && conns[i].open {
+                    drive(app, mut conns, i, mut panics, false)
+                    cancel_if_gone(mut conns, mut lane, i)
+                    settle(mut poller, mut conns, i)
+                }
+            }
+        }
+        lane_next(mut conns, mut lane, lane_jobs)
+        if watching {
+            batch.clear()
+            let got = try w.next_batch(mut batch, 0)
+            let n = match got {
+                .Ok(k) => k,
+                .Err(_) => 0,
+            }
+            overflows.clear()
+            let lost = w.take_overflow(mut overflows)
+            let changes = n + lost
+            for _ in 0..changes {
+                let now = std.sys.Clock.now()
+                if first_send || now - last_send >= debounce_ns {
+                    first_send = false
+                    last_send = now
+                    signals += 1
+                }
+            }
+        }
+        submit_all(mut conns, jobs)
+        if signals > 0 {
+            broadcast(mut conns, signals)
+        }
+        keep_alives(mut conns)
+        for i in 0..conns.len() {
+            if conns[i].open && conns[i].sse {
+                flush(mut conns, i)
+                settle(mut poller, mut conns, i)
+            }
+        }
+    }
+    for i in 0..conns.len() {
+        if conns[i].open {
+            conns[i].open = false
+            close_fd(conns[i].fd)
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// The earlier of two optional timeouts, `at` given as a clock time.
+priv fn earliest(timeout: Option<u64>, at: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(t) = at else {
+        return timeout
+    }
+    let now = std.sys.Clock.now()
+    let wait = if t > now { t - now } else { 0 }
+    match timeout {
+        .Some(x) => .Some(if x < wait { x } else { wait }),
+        .None => .Some(wait),
+    }
+}
+
+/// Stop polling the listener for 1 s (axum's `handle_accept_error` sleep); the time it ends.
+priv fn pause_accepts(mut poller: std.sys.Poller, listener: i32) -> Option<u64> needs { std.sys.Clock, std.sys.Poll } {
+    let tmp: std.os.Fd = std.os.from_raw(listener)
+    let _ = try std.sys.Poll.deregister_fd(mut poller, tmp.borrow())
+    let _ = std.os.into_raw(move tmp)
+    .Some(std.sys.Clock.now() + ACCEPT_ERROR_PAUSE_NS)
+}
+
+/// Hand the write at `slot` to the write lane, which then holds the web write lock for it.
+priv fn start_lane(mut conns: Vec<Conn>, mut lane: Lane, slot: u64, lane_jobs: std.sync.Channel<LaneJob>) {
+    let .Some(pending) = conns[slot].job_pending.clone() else {
+        conns[slot].job = 0
+        return
+    }
+    conns[slot].job_pending = .None
+    conns[slot].job = 4
+    lane.busy = true
+    let _ = lane_jobs.send(LaneJob { slot, gen: conns[slot].gen, pending })
+}
+
+/// When the lane is free, start the write that has waited longest.
+priv fn lane_next(mut conns: Vec<Conn>, mut lane: Lane, lane_jobs: std.sync.Channel<LaneJob>) {
+    while !lane.busy && !lane.waiting.is_empty() {
+        let .Some(slot) = lane.waiting.try_remove(0) else {
+            return
+        }
+        if conns[slot].job == 5 {
+            start_lane(mut conns, mut lane, slot, lane_jobs)
+        }
+    }
+}
+
+/// A write that waits for the lock on a connection that has ended is dropped, as tokio drops the
+/// connection task with its service future: it never runs.
+priv fn cancel_if_gone(mut conns: Vec<Conn>, mut lane: Lane, i: u64) {
+    if conns[i].job != 5 {
+        return
+    }
+    if conns[i].open && !conns[i].failed && !is_done(conns[i]) {
+        return
+    }
+    conns[i].job = 0
+    conns[i].job_pending = .None
+    lane.waiting.retain(|s: u64| s != i)
+}
+
+/// Hand each queued service future to the workers.
+priv fn submit_all(mut conns: Vec<Conn>, jobs: std.sync.Channel<Job>) {
+    for i in 0..conns.len() {
+        if conns[i].job == 1 {
+            let .Some(request) = conns[i].job_request.clone() else {
+                continue
+            }
+            conns[i].job_request = .None
+            conns[i].job = 2
+            let _ = jobs.send(Job { slot: i, gen: conns[i].gen, request })
+        }
+    }
+}
+
+priv fn register(mut poller: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move tmp); }
+    std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn next_timeout(conns: Vec<Conn>, watching: bool) -> Option<u64> needs { std.sys.Clock } {
+    let best: Option<u64> = if watching { .Some(WATCH_TICK_NS) } else { .None }
+    let now = std.sys.Clock.now()
+    for c in conns {
+        if c.open && c.sse {
+            let due = c.last_event_ns + gest.web.sse.KEEP_ALIVE_NS
+            let wait = if due > now { due - now } else { 0 }
+            best = match best {
+                .Some(b) => if wait < b { .Some(wait) } else { .Some(b) },
+                .None => .Some(wait),
+            }
+        }
+    }
+    best
+}
+
+/// Accept every waiting connection (axum's accept loop). True when an accept failed with an error
+/// that is not a connection error: axum logs it and sleeps 1 s before it accepts again, and the
+/// clients wait in the backlog.
+priv fn accept_all(app: gest.web.App, mut poller: std.sys.Poller, mut conns: Vec<Conn>, listener: i32, mut panics: u64, mut next_gen: u64) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc }
+{
+    let l: std.os.Fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l); }
+    let budget: u64 = 0
+    while budget < 1024 {
+        budget += 1
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let raw = match got {
+            .Ok(fd) => std.os.into_raw(move fd),
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    break
+                }
+                if is_connection_error(e) {
+                    // axum's `is_connection_error`: refused, aborted or reset; skip it.
+                    continue
+                }
+                gest.logging.error("accept error: ${gest.io.io_error_message(e)}")
+                return true
+            },
+        }
+        let slot = conns.len()
+        for i in 0..conns.len() {
+            // A slot whose answer is still being worked out is not reused.
+            if !conns[i].open && conns[i].job == 0 && slot == conns.len() {
+                slot = i
+            }
+        }
+        next_gen += 1
+        // tokio registers the stream with mio as it accepts it; axum then logs the peer.
+        trace_register(1 + next_gen)
+        gest.logging.trace("connection ${peer_text(raw)} accepted")
+        let c = Conn { fd: raw, gen: next_gen, rbuf: std.bytes.Bytes.with_capacity(INIT_BUFFER_SIZE), tx: std.bytes.Bytes.with_capacity(INIT_BUFFER_SIZE) }
+        if slot == conns.len() {
+            conns.push(c)
+        } else {
+            conns[slot] = c
+        }
+        drive(app, mut conns, slot, mut panics, false)
+        settle(mut poller, mut conns, slot)
+    }
+    false
+}
+
+/// axum's `is_connection_error`: `ConnectionRefused`, `ConnectionAborted` or `ConnectionReset`.
+priv fn is_connection_error(e: std.sys.IoError) -> bool {
+    let .Other { code } = e.kind else {
+        return false
+    }
+    if std.os.linux() {
+        code == 111 || code == 103 || code == 104
+    } else {
+        code == 61 || code == 53 || code == 54
+    }
+}
+
+/// The peer of a connected socket as Rust's `{:?}` writes a `SocketAddr`.
+priv fn peer_text(fd: i32) -> str needs { std.os.Libc } {
+    let sin = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    let got = try {
+        let _ = std.os.Libc.getpeername(fd, mut sin, mut len)?
+        std.os.sockaddr_decode(sin, len.len)?
+    }
+    match got {
+        .Ok(a) => a.text(),
+        .Err(_) => "",
+    }
+}
+
+/// mio's trace line when tokio registers an event source. The token is the address of tokio's
+/// `ScheduledIo` in Rust; the port prints a made-up address that differs per source.
+pub fn trace_register(n: u64) needs { gest.logging.Logger } {
+    gest.logging.trace("registering event source with poller: token=Token(${4_900_000_000 + n * 1536}), interests=READABLE | WRITABLE")
+}
+
+/// mio's trace line when tokio drops an event source.
+pub fn trace_deregister() needs { gest.logging.Logger } {
+    gest.logging.trace("deregistering event source from poller")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reads
+
+/// What one read of the socket gave.
+@derive(Eq, Show, Copy)
+priv enum IoRead {
+    Got
+    Eof
+    Blocked
+    Failed
+}
+
+/// hyper_util's `ReadVersion`: read up to 24 bytes while they match the HTTP/2 preface. True
+/// once it is done (the connection is HTTP/1); false while it waits for bytes, or when it failed.
+priv fn read_version(mut conns: Vec<Conn>, i: u64) -> bool needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(conns[i].fd)
+    defer { let _ = std.os.into_raw(move f); }
+    let reading = true
+    while reading && conns[i].pre.len() < 24 {
+        let before = conns[i].pre.len()
+        let got = try std.sys.Net.recv_upto(f, mut conns[i].pre, 24 - before)
+        match got {
+            .Ok(0) => {
+                reading = false
+            },
+            .Ok(_) => {
+                if !is_preface_prefix(conns[i].pre) {
+                    reading = false
+                }
+            },
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    conns[i].read_blocked = true
+                    return false
+                }
+                // hyper_util's `ReadVersion` fails with the I/O error itself.
+                conns[i].failed = true
+                conns[i].error = gest.io.io_error_message(e)
+                return false
+            },
+        }
+    }
+    conns[i].read_blocked = false
+    if conns[i].pre.len() == 24 && is_preface_prefix(conns[i].pre) {
+        // HTTP/2: not served by the port.
+        conns[i].failed = true
+        return false
+    }
+    conns[i].version_read = true
+    true
+}
+
+/// `Buffered::poll_read_from_io`: one read of at most the adaptive size onto the read buffer
+/// (the first one hands over what `ReadVersion` read, as `Rewind` does).
+priv fn io_read(mut conns: Vec<Conn>, i: u64) -> IoRead needs { std.sys.Net } {
+    conns[i].read_blocked = false
+    compact(mut conns, i)
+    let have = avail(conns[i])
+    let next = if have >= MAX_BUFFER_SIZE { 0 } else if conns[i].read_next < MAX_BUFFER_SIZE - have { conns[i].read_next } else { MAX_BUFFER_SIZE - have }
+    if conns[i].buf_cap - have < next {
+        reserve(mut conns, i, next)
+    }
+    let spare = conns[i].buf_cap - have
+    if !conns[i].pre_given {
+        // `Rewind`: what `ReadVersion` read comes first, alone.
+        conns[i].pre_given = true
+        let n = conns[i].pre.len()
+        if n > 0 {
+            conns[i].rbuf.push_bytes(conns[i].pre.view_of())
+            conns[i].pre.clear()
+            record_read(mut conns, i, n)
+            return .Got
+        }
+    }
+    let f: std.os.Fd = std.os.from_raw(conns[i].fd)
+    defer { let _ = std.os.into_raw(move f); }
+    match (try std.sys.Net.recv_upto(f, mut conns[i].rbuf, spare)) {
+        .Ok(0) => .Eof,
+        .Ok(n) => {
+            record_read(mut conns, i, n)
+            .Got
+        },
+        .Err(e) => {
+            if e.kind == .WouldBlock {
+                conns[i].read_blocked = true
+                .Blocked
+            } else {
+                .Failed
+            }
+        },
+    }
+}
+
+/// `BytesMut::reserve(additional)` (bytes 1.12.1 `reserve_inner`) on the numbers in `Conn`. A
+/// shared buffer is taken to be unique again (the request that held its head is gone).
+priv fn reserve(mut conns: Vec<Conn>, i: u64, additional: u64) {
+    let len = avail(conns[i])
+    let off = conns[i].buf_off
+    let alloc = conns[i].buf_alloc
+    if !conns[i].buf_shared {
+        if conns[i].buf_cap - len + off >= additional && off >= len {
+            conns[i].buf_cap += off
+            conns[i].buf_off = 0
+            return
+        }
+        // `Vec::reserve` on a vector of `off + len` bytes and capacity `alloc`.
+        if alloc - (off + len) < additional {
+            let need = off + len + additional
+            let grown = if alloc * 2 > need { alloc * 2 } else { need }
+            conns[i].buf_alloc = if grown < 8 { 8 } else { grown }
+        }
+        conns[i].buf_cap = conns[i].buf_alloc - off
+        return
+    }
+    let new_cap = len + additional
+    if alloc >= new_cap + off {
+        conns[i].buf_cap = new_cap
+    } else if alloc >= new_cap && off >= len {
+        conns[i].buf_off = 0
+        conns[i].buf_cap = alloc
+    } else {
+        let want = new_cap + off
+        conns[i].buf_alloc = if alloc * 2 > want { alloc * 2 } else { want }
+        conns[i].buf_cap = conns[i].buf_alloc - off
+    }
+}
+
+/// `ReadStrategy::record` (Adaptive, max `MAX_BUFFER_SIZE`).
+priv fn record_read(mut conns: Vec<Conn>, i: u64, n: u64) {
+    let next = conns[i].read_next
+    if n >= next {
+        conns[i].read_next = if next * 2 < MAX_BUFFER_SIZE { next * 2 } else { MAX_BUFFER_SIZE }
+        conns[i].read_decrease_now = false
+        return
+    }
+    let decr_to = prev_power_of_two(next)
+    if n < decr_to {
+        if conns[i].read_decrease_now {
+            conns[i].read_next = if decr_to > INIT_BUFFER_SIZE { decr_to } else { INIT_BUFFER_SIZE }
+            conns[i].read_decrease_now = false
+        } else {
+            conns[i].read_decrease_now = true
+        }
+    } else {
+        conns[i].read_decrease_now = false
+    }
+}
+
+/// `prev_power_of_two` (io.rs): `2^(bits(n) - 2)`, half of `n` when `n` is a power of two.
+priv fn prev_power_of_two(n: u64) -> u64 {
+    let top: u64 = 1
+    while top <= n / 2 {
+        top = top * 2
+    }
+    top / 2
+}
+
+/// Buffered bytes not yet consumed.
+priv fn avail(c: Conn) -> u64 {
+    c.rbuf.len() - c.rpos
+}
+
+/// Drop the consumed front of the read buffer.
+priv fn compact(mut conns: Vec<Conn>, i: u64) {
+    let pos = conns[i].rpos
+    if pos == 0 {
+        return
+    }
+    if pos >= conns[i].rbuf.len() {
+        conns[i].rbuf.clear()
+    } else {
+        conns[i].rbuf.consume(pos)
+    }
+    conns[i].rpos = 0
+    // `split_to(pos)`: the buffer starts `pos` later in the same allocation, and is shared.
+    conns[i].buf_off += pos
+    conns[i].buf_cap = if conns[i].buf_cap > pos { conns[i].buf_cap - pos } else { 0 }
+    conns[i].buf_shared = true
+    if conns[i].partial_len is .Some(p) {
+        conns[i].partial_len = .Some(if p > pos { p - pos } else { 0 })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// hyper's `State`
+
+priv fn close_read(mut conns: Vec<Conn>, i: u64) {
+    conns[i].reading = .Closed
+    conns[i].ka = .Disabled
+}
+
+priv fn close_write(mut conns: Vec<Conn>, i: u64) {
+    conns[i].writing = .Closed
+    conns[i].ka = .Disabled
+}
+
+priv fn close_state(mut conns: Vec<Conn>, i: u64) {
+    conns[i].reading = .Closed
+    conns[i].writing = .Closed
+    conns[i].ka = .Disabled
+}
+
+/// `State::try_keep_alive`.
+priv fn try_keep_alive(mut conns: Vec<Conn>, i: u64) {
+    let r = conns[i].reading
+    let w = conns[i].writing
+    if r == .KeepAlive && w == .KeepAlive {
+        if conns[i].ka == .Busy {
+            conns[i].ka = .Idle
+            conns[i].reading = .Init
+            conns[i].writing = .Init
+        } else {
+            close_state(mut conns, i)
+        }
+    } else if (r == .Closed && w == .KeepAlive) || (r == .KeepAlive && w == .Closed) {
+        close_state(mut conns, i)
+    }
+}
+
+/// `Conn::try_keep_alive`: the state's, then `maybe_notify`.
+priv fn conn_try_keep_alive(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
+    try_keep_alive(mut conns, i)
+    maybe_notify(mut conns, i)
+}
+
+/// `Conn::maybe_notify`: between messages (reading `Init`, not writing a body), look for the
+/// next one: with nothing buffered and the socket not known to be empty, one read (EOF closes);
+/// then ask `poll_loop` to read again.
+priv fn maybe_notify(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
+    if conns[i].reading != .Init || conns[i].writing == .Body || conns[i].sse {
+        return
+    }
+    if conns[i].read_blocked {
+        return
+    }
+    if avail(conns[i]) == 0 {
+        match io_read(mut conns, i) {
+            .Got => {},
+            .Blocked => return,
+            .Eof => {
+                if conns[i].ka == .Idle {
+                    close_state(mut conns, i)
+                } else {
+                    close_read(mut conns, i)
+                }
+                return
+            },
+            .Failed => {
+                close_state(mut conns, i)
+                conns[i].failed = true
+                conns[i].error = IO_ERROR
+            },
+        }
+    }
+    conns[i].notify_read = true
+}
+
+/// The dispatcher's `close`.
+priv fn dispatcher_close(mut conns: Vec<Conn>, i: u64) {
+    conns[i].closing = true
+    close_read(mut conns, i)
+    close_write(mut conns, i)
+}
+
+/// The dispatcher's `is_done`.
+priv fn is_done(c: Conn) -> bool {
+    if c.closing {
+        return true
+    }
+    let write_done = c.writing == .Closed || (c.in_flight.is_none() && !c.sse)
+    c.reading == .Closed && write_done
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dispatcher
+
+/// Move connection `i` as far as it can go now: tokio polling the connection task, which runs
+/// hyper's `poll_loop` (read, write, flush; again while `wants_read_again`, at most 16 times,
+/// then a yield), and polls it again only when a waker fired inside. Socket readiness, the
+/// other waker, is the poller's.
+priv fn drive(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64, resume: bool)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Stdio }
+{
+    if !conns[i].open || conns[i].job == 1 || conns[i].job == 2 || conns[i].job == 4 {
+        // The task is inside its service future (on a worker): nothing else of it runs.
+        return
+    }
+    if !conns[i].version_read {
+        if !read_version(mut conns, i) {
+            return
+        }
+    }
+    let polls: u64 = 0
+    // `resume`: the service future answered; go on in `poll_write` where it was called.
+    let skip_read = resume
+    while polls < 100_000 {
+        polls += 1
+        // A wake from before the service future was handed over still counts.
+        if !skip_read {
+            conns[i].woken = false
+        }
+        let passes: u64 = 0
+        loop {
+            passes += 1
+            if skip_read {
+                skip_read = false
+            } else {
+                poll_read(mut conns, i)
+                if conns[i].failed {
+                    return
+                }
+            }
+            poll_write(app, mut conns, i, mut panics)
+            if conns[i].job != 0 && conns[i].job != 5 {
+                return
+            }
+            if conns[i].failed {
+                return
+            }
+            flush(mut conns, i)
+            if conns[i].failed {
+                return
+            }
+            let again = conns[i].notify_read
+            conns[i].notify_read = false
+            if !again {
+                break
+            }
+            if passes >= 16 {
+                // `task::yield_now`: wake and go again.
+                conns[i].woken = true
+                break
+            }
+        }
+        if is_done(conns[i]) || !conns[i].woken {
+            return
+        }
+    }
+}
+
+/// The dispatcher's `poll_read`.
+priv fn poll_read(mut conns: Vec<Conn>, i: u64) needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        if conns[i].closing || conns[i].failed {
+            return
+        }
+        if conns[i].reading == .Init {
+            if conns[i].in_flight.is_some() {
+                return
+            }
+            if !poll_read_head(mut conns, i) {
+                return
+            }
+        } else if conns[i].has_sender {
+            if conns[i].reading == .Body || conns[i].reading == .Continue {
+                if !conns[i].chan.receiver_open {
+                    drop_sender(mut conns, i)
+                    poll_drain_or_close_read(mut conns, i)
+                    continue
+                }
+                if !chan_ready(conns[i].chan) {
+                    conns[i].sender_parked = true
+                    return
+                }
+                conns[i].sender_parked = false
+                match poll_read_body(mut conns, i) {
+                    .Pending => return,
+                    .Data { bytes } => {
+                        if conns[i].chan.receiver_open && chan_ready(conns[i].chan) {
+                            conns[i].chan.has_item = true
+                            conns[i].chan.item = bytes
+                            wake_handler(mut conns, i)
+                        } else {
+                            if conns[i].reading == .Body || conns[i].reading == .Continue {
+                                close_read(mut conns, i)
+                            }
+                            drop_sender(mut conns, i)
+                        }
+                    },
+                    .Trailers => {
+                        if !conns[i].chan.receiver_open {
+                            if conns[i].reading == .Body || conns[i].reading == .Continue {
+                                close_read(mut conns, i)
+                            }
+                            drop_sender(mut conns, i)
+                        }
+                    },
+                    .Done => drop_sender(mut conns, i),
+                    .Error => {
+                        if conns[i].chan.receiver_open {
+                            wake_handler(mut conns, i)
+                            if !conns[i].chan.has_item && !conns[i].chan.item_err {
+                                conns[i].chan.item_err = true
+                            } else {
+                                conns[i].chan.pending_error = true
+                            }
+                        }
+                        drop_sender(mut conns, i)
+                    },
+                }
+            } else {
+                drop_sender(mut conns, i)
+            }
+        } else {
+            poll_read_keep_alive(mut conns, i)
+            return
+        }
+    }
+}
+
+/// `Sender::poll_ready`'s condition (with the receiver open): wanted and the slot free.
+priv fn chan_ready(ch: Chan) -> bool {
+    ch.want && !ch.has_item && !ch.item_err && !ch.pending_error
+}
+
+priv fn drop_sender(mut conns: Vec<Conn>, i: u64) {
+    conns[i].has_sender = false
+    conns[i].chan.sender_open = false
+    conns[i].sender_parked = false
+    wake_handler(mut conns, i)
+}
+
+/// A send or close on the body channel wakes a handler that waits on it.
+priv fn wake_handler(mut conns: Vec<Conn>, i: u64) {
+    if conns[i].handler_waiting {
+        conns[i].woken = true
+    }
+}
+
+/// A want, a taken item or the receiver's drop wakes the connection task: the sender's
+/// `poll_ready` registers the task's waker on every call (`watch::Receiver::load`), so once the
+/// sender has been polled, each of these wakes it.
+priv fn wake_sender(mut conns: Vec<Conn>, i: u64) {
+    if conns[i].has_sender {
+        conns[i].sender_parked = false
+        conns[i].woken = true
+    }
+}
+
+/// The outcome of reading a request head.
+@derive(Eq, Show)
+priv enum HeadStep {
+    Pending
+    Head { head: gest.web.hyper.Head }
+    /// A parse error with hyper's answer (`status`), or none (`status` 0: EOF or a read error);
+    /// `what` is the error's `Display` text.
+    Failed { status: u16, what: str }
+}
+
+/// `Buffered::parse`: parse when worth it (always at first, then only when `is_complete_fast`
+/// sees a blank line in the new bytes), else read more.
+priv fn parse_buffered(mut conns: Vec<Conn>, i: u64) -> HeadStep needs { std.sys.Net } {
+    loop {
+        if avail(conns[i]) > 0 {
+            compact(mut conns, i)
+            let worth = match conns[i].partial_len {
+                .Some(p) => gest.web.hyper.is_complete_fast(conns[i].rbuf.view_of(), p),
+                .None => true,
+            }
+            if worth {
+                match gest.web.hyper.parse_head(conns[i].rbuf.view_of()) {
+                    .Done { head } => {
+                        conns[i].rpos = head.len
+                        conns[i].partial_len = .None
+                        return .Head { head }
+                    },
+                    .Error { status, what } => return .Failed { status, what },
+                    .Partial => {},
+                }
+            }
+        }
+        let curr = avail(conns[i])
+        if curr >= MAX_BUFFER_SIZE {
+            return .Failed { status: 431, what: gest.web.hyper.TOO_LARGE }
+        }
+        conns[i].partial_len = if curr > 0 { .Some(curr) } else { .None }
+        match io_read(mut conns, i) {
+            .Blocked => return .Pending,
+            .Eof => return .Failed { status: 0, what: INCOMPLETE },
+            .Failed => return .Failed { status: 0, what: IO_ERROR },
+            .Got => {},
+        }
+    }
+}
+
+/// The dispatcher's `poll_read_head` with `Conn::poll_read_head`: true when a head was read
+/// (read on), false when it waits or the read ended.
+priv fn poll_read_head(mut conns: Vec<Conn>, i: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    match parse_buffered(mut conns, i) {
+        .Pending => false,
+        .Failed { status, what } => {
+            on_read_head_error(mut conns, i, status, what)
+            false
+        },
+        .Head { head } => {
+            if conns[i].ka != .Disabled {
+                conns[i].ka = .Busy
+            }
+            if !head.keep_alive {
+                conns[i].ka = .Disabled
+            }
+            conns[i].version = head.request.version
+            let has_body = !(head.framing is .Empty)
+            if !has_body {
+                conns[i].reading = .KeepAlive
+            } else {
+                conns[i].decoder = gest.web.hyper.Decoder.new(head.framing)
+                conns[i].reading = if head.expect_continue && head.request.version == 11 { .Continue } else { .Body }
+                conns[i].chan = Chan { want: conns[i].reading != .Continue }
+                conns[i].has_sender = true
+            }
+            conns[i].in_flight = .Some(InFlight {
+                request: head.request.clone(),
+                has_body,
+                mutating: gest.web.csrf.is_mutating(head.request.method),
+                collected: std.bytes.Bytes.new(),
+            })
+            true
+        },
+    }
+}
+
+/// `Conn::on_read_head_error`: answer a parse error once (hyper's 400, 414 or 431, then close),
+/// drop the connection on EOF or a read error inside a message, or close quietly on EOF between
+/// messages.
+priv fn on_read_head_error(mut conns: Vec<Conn>, i: u64, status: u16, what: str) needs { std.sys.Clock } {
+    close_read(mut conns, i)
+    // `consume_leading_lines`.
+    compact(mut conns, i)
+    let k: u64 = 0
+    while k < conns[i].rbuf.len() && (conns[i].rbuf.view_of()[k] == 13 || conns[i].rbuf.view_of()[k] == 10) {
+        k += 1
+    }
+    conns[i].rpos = k
+    let was_mid_parse = status != 0 || avail(conns[i]) > 0
+    if !was_mid_parse {
+        // `poll_read_head` gives `None` with writing closed: the dispatcher closes.
+        dispatcher_close(mut conns, i)
+        return
+    }
+    conns[i].error = what.clone()
+    if conns[i].writing == .Init {
+        if has_h2_prefix(conns[i]) {
+            conns[i].error = gest.web.hyper.VERSION_H2
+            conns[i].failed = true
+            return
+        }
+        if status != 0 {
+            conns[i].tx.push_bytes(gest.web.hyper.error_head_for(status, conns[i].version, now_date()).view_of())
+            conns[i].writing = .Closed
+            return
+        }
+    }
+    conns[i].failed = true
+}
+
+/// Whether the bytes `ReadVersion` read so far are the start of the HTTP/2 preface.
+priv fn is_preface_prefix(pre: std.bytes.Bytes) -> bool {
+    let p = std.bytes.of_str(H2_PREFACE)
+    let v = pre.view_of()
+    if v.len() > p.len() {
+        return false
+    }
+    for k in 0..v.len() {
+        if v[k] != p[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_h2_prefix(c: Conn) -> bool {
+    let p = std.bytes.of_str(H2_PREFACE)
+    if avail(c) < 24 {
+        return false
+    }
+    for k in 0..24 {
+        if c.rbuf.view_of()[c.rpos + k] != p[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// One frame of the request body as `Conn::poll_read_body` gives it.
+@derive(Eq, Show)
+priv enum BodyFrame {
+    Pending
+    Data { bytes: Vec<u8> }
+    Trailers
+    /// The body ended (`None`).
+    Done
+    Error
+}
+
+/// `Conn::poll_read_body`: decode one frame, reading the socket when the buffer runs dry.
+priv fn poll_read_body(mut conns: Vec<Conn>, i: u64) -> BodyFrame needs { std.sys.Net } {
+    if conns[i].reading == .Continue {
+        if conns[i].writing == .Init {
+            conns[i].tx.push_bytes(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of())
+        }
+        conns[i].reading = .Body
+    }
+    let ret: BodyFrame = .Done
+    loop {
+        let got = conns[i].decoder.decode(conns[i].rbuf.view_of(), conns[i].rpos)
+        match got {
+            .NeedMore { used } => {
+                conns[i].rpos += used
+                match io_read(mut conns, i) {
+                    .Blocked => return .Pending,
+                    .Got => {},
+                    .Eof => {
+                        conns[i].reading = .Closed
+                        ret = .Error
+                        break
+                    },
+                    .Failed => {
+                        conns[i].reading = .Closed
+                        ret = .Error
+                        break
+                    },
+                }
+            },
+            .Data { used, from, len } => {
+                let bytes: Vec<u8> = []
+                for k in from..from + len {
+                    bytes.push(conns[i].rbuf.view_of()[k])
+                }
+                conns[i].rpos += used
+                if conns[i].decoder.is_eof() {
+                    conns[i].reading = .KeepAlive
+                    ret = if len > 0 { .Data { bytes } } else { .Done }
+                    break
+                }
+                if len == 0 {
+                    conns[i].reading = .Closed
+                    ret = .Done
+                    break
+                }
+                return .Data { bytes }
+            },
+            .End { used } => {
+                conns[i].rpos += used
+                conns[i].reading = .KeepAlive
+                ret = .Done
+                break
+            },
+            .Trailers { used, ok } => {
+                conns[i].rpos += used
+                if ok {
+                    conns[i].reading = .KeepAlive
+                    ret = .Trailers
+                } else {
+                    conns[i].reading = .Closed
+                    ret = .Error
+                }
+                break
+            },
+            .Error { used } => {
+                conns[i].rpos += used
+                conns[i].reading = .Closed
+                ret = .Error
+                break
+            },
+        }
+    }
+    conn_try_keep_alive(mut conns, i)
+    ret
+}
+
+/// `Conn::poll_drain_or_close_read`: the handler dropped the body; read one more frame, and close
+/// the read side unless that ended the body.
+priv fn poll_drain_or_close_read(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
+    if conns[i].reading == .Continue {
+        conns[i].reading = .Body
+    }
+    let _ = poll_read_body(mut conns, i)
+    if conns[i].reading != .Init && conns[i].reading != .KeepAlive {
+        close_read(mut conns, i)
+    }
+}
+
+/// `Conn::poll_read_keep_alive` (`mid_message_detect_eof`): with nothing buffered, one read to
+/// see EOF, which drops the connection.
+priv fn poll_read_keep_alive(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
+    if conns[i].reading == .Closed {
+        return
+    }
+    if avail(conns[i]) > 0 {
+        return
+    }
+    match io_read(mut conns, i) {
+        .Blocked => {},
+        .Got => {},
+        .Eof => {
+            close_read(mut conns, i)
+            conns[i].failed = true
+            conns[i].error = INCOMPLETE
+        },
+        .Failed => {
+            close_state(mut conns, i)
+            conns[i].failed = true
+            conns[i].error = IO_ERROR
+        },
+    }
+}
+
+/// The dispatcher's `poll_write`: once the handler has an answer, write its head and body.
+priv fn poll_write(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Stdio }
+{
+    if conns[i].closing || conns[i].sse || conns[i].writing != .Init || conns[i].in_flight.is_none() {
+        return
+    }
+    let .Some(response) = poll_handler(app, mut conns, i) else {
+        return
+    }
+    let .Some(f) = conns[i].in_flight.clone() else {
+        return
+    }
+    conns[i].in_flight = .None
+    if !response.panic_at.is_empty() {
+        // The connection task panicked: the hook's text, and the socket is dropped unanswered.
+        panics += 1
+        let text = gest.web.worker_panic_text(response.panic_at, response.panic_payload, panics == 1)
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) ?? ()
+        conns[i].failed = true
+        return
+    }
+    if response.reload {
+        broadcast(mut conns, 1)
+    }
+    let method = f.request.method.clone()
+    let version = conns[i].version
+    let keep_alive = conns[i].ka != .Disabled
+    conns[i].tx.push_bytes(gest.web.hyper.encode_head(response, method, version, keep_alive, now_date()).view_of())
+    if response.body is .Stream && method != "HEAD" {
+        // `/events`: a chunked stream (HTTP/1.1), or close-delimited (HTTP/1.0).
+        conns[i].sse = true
+        conns[i].chunked = version == 11
+        conns[i].writing = .Body
+        conns[i].last_event_ns = std.sys.Clock.now()
+        return
+    }
+    if method != "HEAD" {
+        let bytes = response.body_bytes()
+        if bytes.len() > 0 {
+            conns[i].tx.push_bytes(bytes.view_of())
+        }
+    }
+    conns[i].writing = if keep_alive { .KeepAlive } else { .Closed }
+}
+
+/// Poll the service future: the response once it is ready.
+///
+/// A method that is not mutating never reads the body; the extractors drop it on the first poll
+/// and the handler answers at once. A mutating method's CSRF layer takes the body item by item
+/// (`to_bytes`) and answers when the body ends, or with its 500 when the body fails.
+priv fn poll_handler(app: gest.web.App, mut conns: Vec<Conn>, i: u64) -> Option<gest.web.axum.Response>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    let .Some(f) = conns[i].in_flight.clone() else {
+        return .None
+    }
+    if conns[i].job == 3 {
+        conns[i].job = 0
+        let r = conns[i].job_response.clone()
+        conns[i].job_response = .None
+        return r
+    }
+    if conns[i].job != 0 {
+        return .None
+    }
+    conns[i].handler_waiting = false
+    if !f.mutating || !f.has_body {
+        if f.has_body {
+            conns[i].chan.receiver_open = false
+            wake_sender(mut conns, i)
+        }
+        let req = f.request.clone()
+        req.body = []
+        queue(mut conns, i, move req)
+        return .None
+    }
+    let collected = f.collected.clone()
+    let failed = false
+    loop {
+        if !conns[i].chan.want {
+            conns[i].chan.want = true
+            wake_sender(mut conns, i)
+        }
+        if conns[i].chan.has_item {
+            collected.push_bytes(conns[i].chan.item.view_of())
+            conns[i].chan.has_item = false
+            conns[i].chan.item = []
+            wake_sender(mut conns, i)
+            continue
+        }
+        if conns[i].chan.item_err || conns[i].chan.pending_error {
+            failed = true
+            break
+        }
+        if !conns[i].chan.sender_open {
+            break
+        }
+        // Still reading: keep what was taken.
+        conns[i].handler_waiting = true
+        conns[i].in_flight = .Some(InFlight { request: f.request.clone(), has_body: true, mutating: true, collected })
+        return .None
+    }
+    conns[i].chan.receiver_open = false
+    wake_sender(mut conns, i)
+    if failed {
+        return .Some(gest.web.body_error_response(app, f.request))
+    }
+    let req = f.request.clone()
+    req.body = std.bytes.Bytes.into_vec(move collected)
+    queue(mut conns, i, move req)
+    .None
+}
+
+/// Queue the request for a worker (`submit_all` hands it over at the end of the loop's turn).
+priv fn queue(mut conns: Vec<Conn>, i: u64, move req: gest.web.axum.Request) {
+    conns[i].job = 1
+    conns[i].job_request = .Some(req)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes
+
+/// `Buffered::poll_flush`, then (`Conn::poll_flush`) `try_keep_alive` once all is written.
+priv fn flush(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
+    if conns[i].failed || !conns[i].open {
+        return
+    }
+    if conns[i].tx.len() > conns[i].sent {
+        let f: std.os.Fd = std.os.from_raw(conns[i].fd)
+        defer { let _ = std.os.into_raw(move f); }
+        while conns[i].sent < conns[i].tx.len() {
+            match (try std.sys.Net.send_from(f, conns[i].tx, conns[i].sent)) {
+                .Ok(0) => {
+                    conns[i].failed = true
+                    conns[i].error = BODY_WRITE
+                    return
+                },
+                .Ok(n) => conns[i].sent += n,
+                .Err(e) => {
+                    if e.kind != .WouldBlock {
+                        // The dispatcher's `poll_flush` maps every write error to `BodyWrite`.
+                        conns[i].failed = true
+                        conns[i].error = BODY_WRITE
+                    }
+                    return
+                },
+            }
+        }
+    }
+    conns[i].tx.clear()
+    conns[i].sent = 0
+    if !conns[i].sse {
+        conn_try_keep_alive(mut conns, i)
+    }
+}
+
+priv fn now_date() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    gest.web.hyper.imf_date(if ns < 0 { 0 } else { ns / 1_000_000_000 })
+}
+
+/// Write `signals` pings to every `/events` stream, as each subscribed receiver of Rust's
+/// broadcast channel yields one item per send.
+priv fn broadcast(mut conns: Vec<Conn>, signals: u64) needs { std.sys.Clock } {
+    for i in 0..conns.len() {
+        if conns[i].open && conns[i].sse && !conns[i].failed {
+            if conns[i].tx.len() > conns[i].sent {
+                conns[i].missed += signals
+            } else {
+                for _ in 0..gest.web.sse.pings_for(signals) {
+                    push_event(mut conns, i, gest.web.sse.PING)
+                }
+            }
+        }
+    }
+}
+
+priv fn push_event(mut conns: Vec<Conn>, i: u64, text: str) needs { std.sys.Clock } {
+    if conns[i].chunked {
+        conns[i].tx.push_bytes(gest.web.hyper.chunk(text).view_of())
+    } else {
+        conns[i].tx.push_bytes(std.bytes.of_str(text).view_of())
+    }
+    conns[i].last_event_ns = std.sys.Clock.now()
+}
+
+/// axum's `KeepAlive::default()`: a `:` comment after 15 s without an event; and pings held
+/// back while the socket was full.
+priv fn keep_alives(mut conns: Vec<Conn>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..conns.len() {
+        if conns[i].open && conns[i].sse && !conns[i].failed {
+            if conns[i].missed > 0 && conns[i].tx.len() <= conns[i].sent {
+                let n = gest.web.sse.pings_for(conns[i].missed)
+                conns[i].missed = 0
+                for _ in 0..n {
+                    push_event(mut conns, i, gest.web.sse.PING)
+                }
+            }
+            if now >= conns[i].last_event_ns + gest.web.sse.KEEP_ALIVE_NS {
+                push_event(mut conns, i, gest.web.sse.KEEP_ALIVE)
+            }
+        }
+    }
+}
+
+/// After driving: end a failed or finished connection (a finished one is flushed first, then its
+/// write side is shut down, as hyper's `poll_shutdown` does), else ask the poller for what the
+/// connection waits on: readable after a read found nothing, writable while bytes wait. A
+/// connection that waits on neither is left out of the poller, so it never wakes the loop.
+priv fn settle(mut poller: std.sys.Poller, mut conns: Vec<Conn>, i: u64) needs { std.sys.Net, std.sys.Poll, gest.logging.Logger } {
+    if !conns[i].open {
+        return
+    }
+    let unflushed = conns[i].tx.len() > conns[i].sent
+    let finishing = !conns[i].failed && is_done(conns[i])
+    if conns[i].failed || (finishing && !unflushed) {
+        let f: std.os.Fd = std.os.from_raw(conns[i].fd)
+        if conns[i].registered {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, f.borrow())
+        }
+        if finishing {
+            if (try std.sys.Net.shutdown_write(f)).is_err() && conns[i].error.is_empty() {
+                conns[i].error = "error shutting down connection"
+            }
+        }
+        // axum logs the connection's error, then tokio drops the stream.
+        if !conns[i].error.is_empty() {
+            gest.logging.trace("failed to serve connection: ${conns[i].error}")
+        }
+        trace_deregister()
+        std.sys.Net.close_quiet(move f)
+        conns[i].open = false
+        conns[i].registered = false
+        conns[i].rbuf = std.bytes.Bytes.new()
+        conns[i].tx = std.bytes.Bytes.new()
+        conns[i].pre = std.bytes.Bytes.new()
+        conns[i].in_flight = .None
+        conns[i].chan = Chan {}
+        return
+    }
+    // A service future on a worker runs without a wait in Rust, so nothing else of the task runs;
+    // one that waits for the write lock (5) leaves hyper reading on.
+    let frozen = conns[i].job == 1 || conns[i].job == 2 || conns[i].job == 4
+    let want_read = conns[i].read_blocked && !finishing && !frozen
+    let want_write = unflushed && !frozen
+    let want_any = want_read || want_write
+    if want_read == conns[i].reg_read && want_write == conns[i].reg_write && conns[i].registered == want_any {
+        return
+    }
+    let f: std.os.Fd = std.os.from_raw(conns[i].fd)
+    defer { let _ = std.os.into_raw(move f); }
+    if !want_any {
+        if conns[i].registered {
+            let _ = try std.sys.Poll.deregister_fd(mut poller, f.borrow())
+            conns[i].registered = false
+        }
+        conns[i].reg_read = false
+        conns[i].reg_write = false
+        return
+    }
+    let interest = if want_read && want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    let token = std.sys.Token { raw: FIRST_CONN + i }
+    let ok = if conns[i].registered {
+        (try std.sys.Poll.modify_fd(mut poller, f.borrow(), token, interest)).is_ok()
+    } else {
+        (try std.sys.Poll.register_fd(mut poller, f.borrow(), token, interest)).is_ok()
+    }
+    if ok {
+        conns[i].registered = true
+        conns[i].reg_read = want_read
+        conns[i].reg_write = want_write
+    }
+}

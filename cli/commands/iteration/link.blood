@@ -1,0 +1,100 @@
+namespace gest.cmdline.commands.iteration.link
+
+// Port of src/cli/commands/iteration/link.rs: `gest iteration link <id> [<rel>] <target>
+// [--rel REL] [--artifact]`. An iteration-to-iteration link also writes the inverse link.
+
+/// What the store part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    source_id: gest.store.model.primitives.id.Id
+    target_id: gest.store.model.primitives.id.Id
+    prefix_len: u64
+}
+
+/// Link the iteration to another iteration (or to an artifact with `--artifact`) in a recorded
+/// transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration link: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let artifact = args.flag("artifact")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let (rel, target) = resolve_rel_and_target(args.many("args"), args.one("rel"))?
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let done = match (try store_part(conn, project_id, raw_id, target, rel, artifact)) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.source_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("linked iteration")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("rel", rel.to_string())
+            .field("target", done.target_id.short().clone())
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    raw_id: str,
+    target: str,
+    rel: gest.store.model.primitives.relationship_type.RelationshipType,
+    artifact: bool,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let source_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id)?
+    let target_type: gest.store.model.primitives.entity_type.EntityType = if artifact { .Artifact } else { .Iteration }
+    let target_table: gest.store.repo.resolve.Table = if artifact { .Artifacts } else { .Iterations }
+    let target_id = gest.store.repo.resolve.resolve_id(conn, target_table, target)?
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration link")?
+    let relationship = gest.store.repo.relationship.create(conn, rel, .Iteration, source_id, target_type, target_id)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "relationships", relationship.id.to_string(), "created", .None)?
+
+    // Write reciprocal link for iteration-to-iteration relationships.
+    if !artifact {
+        let inverse = gest.store.repo.relationship.create(conn, rel.inverse(), .Iteration, target_id, .Iteration, source_id)?
+        gest.store.repo.transaction.record_event(conn, tx.id, "relationships", inverse.id.to_string(), "created", .None)?
+    }
+
+    let iteration = gest.store.repo.iteration.find_required_by_id(conn, source_id)?
+    let prefix_len = gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string())?
+    let envelope = gest.ui.envelope.load_one(conn, .Iteration, source_id, iteration.to_json(), true)?
+    Done { envelope, source_id, target_id, prefix_len }
+}
+
+/// The relationship and target from `args` (`[REL] TARGET`, one or two values) and `--rel`. The
+/// positional `<rel>` form is deprecated: it prints a warning on stderr, and it cannot be combined
+/// with `--rel`.
+pub fn resolve_rel_and_target(args: Vec<str>, rel_flag: Option<str>) -> (gest.store.model.primitives.relationship_type.RelationshipType, str) needs { std.sys.Stdio, std.sys.Env } fails { gest.cmdline.Error, gest.io.Panic } {
+    if args.len() == 1 {
+        let rel: gest.store.model.primitives.relationship_type.RelationshipType = match rel_flag {
+            .Some(r) => parse_rel(r)?,
+            .None => .RelatesTo,
+        }
+        return (rel, args[0].clone())
+    }
+    if args.len() == 2 {
+        if rel_flag.is_some() {
+            fail gest.cmdline.Error.Argument { msg: "cannot specify rel both as a positional argument and via --rel" }
+        }
+        gest.cmdline.eprintln("warning: passing <rel> as a positional argument is deprecated; use --rel <type>. This form will be removed in a future release.")?
+        let rel = parse_rel(args[0])?
+        return (rel, args[1].clone())
+    }
+    fail gest.cmdline.Error.Argument { msg: "iteration link requires <target> or <rel> <target>" }
+}
+
+/// `RelationshipType::from_str`, its error as `Error::Argument`.
+priv fn parse_rel(s: str) -> gest.store.model.primitives.relationship_type.RelationshipType fails { gest.cmdline.Error } {
+    match (try gest.store.model.primitives.relationship_type.RelationshipType.parse(s)) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.cmdline.Error.Argument { msg: e.msg },
+    }
+}

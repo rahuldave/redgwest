@@ -1,0 +1,363 @@
+namespace gest.store.repo.tag
+
+// Port of src/store/repo/tag.rs: tags and their attachment to entities through the `entity_tags`
+// join table.
+//
+// Tags are global, keyed by a unique label, and shared by every project. Detaching a tag removes
+// only the join row, never the tag. Rust's `HashMap<Id, Vec<Tag>>` is a `Map`, which keeps the
+// order in which the query first met each entity; Rust callers look entries up by key.
+
+/// The columns of `tags` in the order that the tag model's `try_from` reads them.
+const SELECT_COLUMNS: str = "id, label, created_at, updated_at"
+
+priv fn tags_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.tag.Model> fails { gest.store.Error } {
+    let tags: Vec<gest.store.model.tag.Model> = []
+    for row in rows {
+        tags.push(gest.store.model.tag.Model.try_from(row)?)
+    }
+    tags
+}
+
+/// Return all tags ordered by label, attached or not.
+pub fn all(conn: gest.store.sqlite.Conn) -> Vec<gest.store.model.tag.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::all")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM tags ORDER BY label", [])?
+    tags_of(rows)?
+}
+
+/// Attach a tag to an entity. Creates the tag if it doesn't exist. Attaching a tag that is
+/// already attached is a no-op (`INSERT OR IGNORE`).
+///
+/// Returns the existing or newly created tag.
+pub fn attach(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    label: str,
+) -> gest.store.model.tag.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::attach")
+    let (tag, _) = insert_link(conn, entity_type, entity_id, label)?
+    tag
+}
+
+/// Attach a tag to an entity as part of a transaction, so that undo removes the link.
+///
+/// The `created` event on `entity_tags` is recorded only when the link is new, with the link's
+/// key columns as its `before_data`. A link that was already there is left out of the
+/// transaction, so undo keeps it.
+pub fn attach_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    label: str,
+) -> gest.store.model.tag.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::attach_recorded")
+    let (tag, inserted) = insert_link(conn, entity_type, entity_id, label)?
+    if inserted {
+        let key = gest.store.json_object([
+            gest.store.json_entry("entity_type", gest.store.json_str(entity_type.to_string())),
+            gest.store.json_entry("entity_id", gest.store.json_str(entity_id.to_string())),
+            gest.store.json_entry("tag_id", gest.store.json_str(tag.id.to_string())),
+        ])
+        gest.store.repo.transaction.record_event(conn, transaction_id, "entity_tags", tag.id.to_string(), "created", .Some(key))?
+    }
+    tag
+}
+
+/// Finds or creates the tag and inserts the link with `INSERT OR IGNORE`. Returns the tag, and
+/// whether a new link row was inserted.
+priv fn insert_link(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    label: str,
+) -> (gest.store.model.tag.Model, bool)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let tag = find_or_create(conn, label)?
+    let inserted = gest.store.repo.execute(
+        conn,
+        "INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.repo.text(entity_type.to_string()),
+            entity_id.to_value(),
+            tag.id.to_value(),
+            gest.store.repo.text(gest.chrono.DateTime.now().to_rfc3339()),
+        ],
+    )?
+    (tag, inserted > 0)
+}
+
+/// Return all distinct tags attached to entities of the given type, ordered by label.
+pub fn by_entity_type(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType) -> Vec<gest.store.model.tag.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::by_entity_type")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT DISTINCT t.id, t.label, t.created_at, t.updated_at FROM tags t INNER JOIN entity_tags et ON et.tag_id = t.id WHERE et.entity_type = ?1 ORDER BY t.label",
+        [gest.store.repo.text(entity_type.to_string())],
+    )?
+    tags_of(rows)?
+}
+
+/// Create a new tag with the given id, label and timestamps.
+///
+/// Returns the inserted tag as read back from the database, or an error when the insert fails
+/// (for example on a duplicate label) or the read fails.
+pub fn create(conn: gest.store.sqlite.Conn, tag: gest.store.model.tag.Model) -> gest.store.model.tag.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::create")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tags (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4)",
+        [
+            tag.id.to_value(),
+            gest.store.repo.text(tag.label),
+            gest.store.repo.text(tag.created_at.to_rfc3339()),
+            gest.store.repo.text(tag.updated_at.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, tag.id)?
+    let .Some(t) = found else {
+        fail gest.store.Error.InvalidValue { msg: "tag not found after insert" }
+    }
+    t
+}
+
+/// Detach a tag from an entity as part of a transaction, so that undo puts the link back.
+///
+/// The `deleted` event on `entity_tags` is recorded only when the link existed, with the whole
+/// row (including its `created_at`) as `before_data`. Does not delete the tag itself.
+///
+/// Returns `true` when a link was removed, `false` when no tag has that label or it was not
+/// attached.
+pub fn detach_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    label: str,
+) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::detach_recorded")
+    let found = find_by_label(conn, label)?
+    let .Some(tag) = found else {
+        return false
+    }
+    // Rust keeps `rows` on its row to the end: the DELETE and the event insert run inside its read
+    // transaction, so under another writer's lock they fail at once instead of waiting.
+    let rows = gest.store.repo.open_rows(
+        conn,
+        "SELECT created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value(), tag.id.to_value()],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    let .Some(row) = gest.store.repo.next_row(mut rows)? else {
+        return false
+    }
+    let created_at = gest.store.text_at(row, 0)?
+    if !detach(conn, entity_type, entity_id, label)? {
+        return false
+    }
+    let before = gest.store.json_object([
+        gest.store.json_entry("entity_type", gest.store.json_str(entity_type.to_string())),
+        gest.store.json_entry("entity_id", gest.store.json_str(entity_id.to_string())),
+        gest.store.json_entry("tag_id", gest.store.json_str(tag.id.to_string())),
+        gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+    ])
+    gest.store.repo.transaction.record_event(conn, transaction_id, "entity_tags", tag.id.to_string(), "deleted", .Some(before))?
+    true
+}
+
+/// Detach a tag from an entity. Does not delete the tag itself.
+///
+/// Returns `true` when a join row was removed, `false` when no tag has that label or it was not
+/// attached.
+pub fn detach(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    label: str,
+) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::detach")
+    let found = find_by_label(conn, label)?
+    let .Some(tag) = found else {
+        return false
+    }
+    let affected = gest.store.repo.execute(
+        conn,
+        "DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value(), tag.id.to_value()],
+    )?
+    affected > 0
+}
+
+/// Detach all tags from an entity. Does not delete the tags themselves. Returns the number of
+/// join rows removed.
+pub fn detach_all(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::detach_all")
+    gest.store.repo.execute(
+        conn,
+        "DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value()],
+    )?
+}
+
+/// Detach all tags from an entity as part of a transaction, so that undo puts them back.
+///
+/// Each removed link is recorded as a `deleted` event on `entity_tags`, with the whole row as its
+/// `before_data`. Does not delete the tags themselves. Returns the number of join rows removed.
+pub fn detach_all_recorded(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::detach_all_recorded")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value()],
+    )?
+    let links: Vec<(str, str)> = []
+    for row in rows {
+        links.push((gest.store.text_at(row, 0)?, gest.store.text_at(row, 1)?))
+    }
+    let removed = detach_all(conn, entity_type, entity_id)?
+    for link in links {
+        let before = gest.store.json_object([
+            gest.store.json_entry("entity_type", gest.store.json_str(entity_type.to_string())),
+            gest.store.json_entry("entity_id", gest.store.json_str(entity_id.to_string())),
+            gest.store.json_entry("tag_id", gest.store.json_str(link.0)),
+            gest.store.json_entry("created_at", gest.store.json_str(link.1)),
+        ])
+        gest.store.repo.transaction.record_event(conn, transaction_id, "entity_tags", link.0, "deleted", .Some(before))?
+    }
+    removed
+}
+
+/// Find a tag by its id: `None` when no tag has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.tag.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM tags WHERE id = ?1", [id.to_value()])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.tag.Model.try_from(rows[0])?)
+}
+
+/// Find a tag by its exact label: `None` when no tag has that label.
+pub fn find_by_label(conn: gest.store.sqlite.Conn, label: str) -> Option<gest.store.model.tag.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::find_by_label")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM tags WHERE label = ?1", [gest.store.repo.text(label)])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.tag.Model.try_from(rows[0])?)
+}
+
+/// Find an existing tag by label or create a new one.
+pub fn find_or_create(conn: gest.store.sqlite.Conn, label: str) -> gest.store.model.tag.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::find_or_create")
+    let existing = find_by_label(conn, label)?
+    if existing is .Some(t) {
+        return t
+    }
+    let tag = gest.store.model.tag.Model.new(label)
+    create(conn, tag)?
+}
+
+/// Return all tags attached to each of the given entities in a single query.
+///
+/// Entities with no tags are absent from the returned map. Within each entry the tags are ordered
+/// by label. An empty `entity_ids` returns an empty map without issuing a query. Fails when the
+/// query fails or a stored id does not parse.
+pub fn for_entities(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_ids: Vec<gest.store.model.primitives.id.Id>,
+) -> Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.tag.Model>>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::for_entities")
+    let map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.tag.Model>> = Map.new()
+    if entity_ids.is_empty() {
+        return map
+    }
+
+    let marks: Vec<str> = []
+    for i in 2..entity_ids.len() + 2 {
+        marks.push("?${i}")
+    }
+    let placeholders = std.text.join(marks, ", ")
+    let sql = "SELECT t.id, t.label, t.created_at, t.updated_at, et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = ?1 AND et.entity_id IN (${placeholders}) ORDER BY et.entity_id, t.label"
+
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(entity_type.to_string())]
+    for id in entity_ids {
+        params.push(id.to_value())
+    }
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let entity_id_str = gest.store.text_at(row, 4)?
+        let tag = gest.store.model.tag.Model.try_from(row)?
+        let entity_id = gest.store.parse_id(entity_id_str)?
+        map.push_entry(entity_id, tag)
+    }
+    map
+}
+
+/// Return all tag labels for a specific entity, ordered alphabetically.
+pub fn for_entity(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_id: gest.store.model.primitives.id.Id) -> Vec<str>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::tag::for_entity")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT t.label FROM tags t INNER JOIN entity_tags et ON et.tag_id = t.id WHERE et.entity_type = ?1 AND et.entity_id = ?2 ORDER BY t.label",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value()],
+    )?
+    let labels: Vec<str> = []
+    for row in rows {
+        labels.push(gest.store.text_at(row, 0)?)
+    }
+    labels
+}

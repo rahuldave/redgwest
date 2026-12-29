@@ -1,0 +1,269 @@
+namespace gest.pulldown_cmark
+
+// Differential tests of the pulldown-cmark port against the Rust crate: `VECTORS` (generated
+// by port/scripts/pulldown_cmark_vectors.py) holds each input with the Rust event stream, in
+// the format of port/scripts/pulldown_cmark_dump.rs.
+
+priv fn esc_bytes(s: str) -> str {
+    // `esc` walks bytes; multi-byte characters pass through unchanged because no UTF-8
+    // continuation byte equals an escaped ASCII byte. Rebuild through `Bytes` to keep them whole.
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '|' {
+            out.push_str("\\p")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn link_type_name(t: LinkType) -> str {
+    match t {
+        .Inline => "inline",
+        .Reference => "reference",
+        .ReferenceUnknown => "reference_unknown",
+        .Collapsed => "collapsed",
+        .CollapsedUnknown => "collapsed_unknown",
+        .Shortcut => "shortcut",
+        .ShortcutUnknown => "shortcut_unknown",
+        .Autolink => "autolink",
+        .Email => "email",
+        .WikiLink { has_pothole } => if has_pothole { "wiki1" } else { "wiki0" },
+    }
+}
+
+priv fn bq_name(k: Option<BlockQuoteKind>) -> str {
+    match k {
+        .None => "-",
+        .Some(.Note) => "note",
+        .Some(.Tip) => "tip",
+        .Some(.Important) => "important",
+        .Some(.Warning) => "warning",
+        .Some(.Caution) => "caution",
+    }
+}
+
+priv fn meta_name(k: MetadataBlockKind) -> str {
+    match k {
+        .YamlStyle => "yaml",
+        .PlusesStyle => "plus",
+    }
+}
+
+priv fn tag_name(t: Tag) -> str {
+    match t {
+        .Paragraph => "p",
+        .Heading { level, id, classes, attrs } => {
+            let s = "h${level}"
+            if id is .Some(i) {
+                s.push(" #${esc_bytes(i)}")
+            }
+            for c in classes {
+                s.push(" .${esc_bytes(c)}")
+            }
+            for a in attrs {
+                let v = match a.value {
+                    .Some(x) => esc_bytes(x),
+                    .None => "~",
+                }
+                s.push(" ${esc_bytes(a.key)}=${v}")
+            }
+            s
+        },
+        .BlockQuote { kind } => "quote ${bq_name(kind)}",
+        .CodeBlock { kind: .Indented } => "code indented",
+        .CodeBlock { kind: .Fenced { info } } => "code fenced ${esc_bytes(info)}",
+        .HtmlBlock => "htmlblock",
+        .List { start } => match start {
+            .Some(n) => "list ${n}",
+            .None => "list -",
+        },
+        .Item => "item",
+        .FootnoteDefinition { label } => "footdef ${esc_bytes(label)}",
+        .DefinitionList => "dl",
+        .DefinitionListTitle => "dt",
+        .DefinitionListDefinition => "dd",
+        .Table { alignments } => {
+            let s = "table "
+            for a in alignments {
+                s.push(match a {
+                    .None => "n",
+                    .Left => "l",
+                    .Center => "c",
+                    .Right => "r",
+                })
+            }
+            s
+        },
+        .TableHead => "thead",
+        .TableRow => "tr",
+        .TableCell => "td",
+        .Emphasis => "em",
+        .Strong => "strong",
+        .Strikethrough => "del",
+        .Superscript => "sup",
+        .Subscript => "sub",
+        .Link { link_type, dest_url, title, id } => "a ${link_type_name(link_type)} ${esc_bytes(dest_url)} ${esc_bytes(title)} ${esc_bytes(id)}",
+        .Image { link_type, dest_url, title, id } => "img ${link_type_name(link_type)} ${esc_bytes(dest_url)} ${esc_bytes(title)} ${esc_bytes(id)}",
+        .MetadataBlock { kind } => "meta ${meta_name(kind)}",
+    }
+}
+
+priv fn tag_end_name(t: TagEnd) -> str {
+    match t {
+        .Paragraph => "p",
+        .Heading { level } => "h${level}",
+        .BlockQuote { kind } => "quote ${bq_name(kind)}",
+        .CodeBlock => "code",
+        .HtmlBlock => "htmlblock",
+        .List { ordered } => if ordered { "list 1" } else { "list 0" },
+        .Item => "item",
+        .FootnoteDefinition => "footdef",
+        .DefinitionList => "dl",
+        .DefinitionListTitle => "dt",
+        .DefinitionListDefinition => "dd",
+        .Table => "table",
+        .TableHead => "thead",
+        .TableRow => "tr",
+        .TableCell => "td",
+        .Emphasis => "em",
+        .Strong => "strong",
+        .Strikethrough => "del",
+        .Superscript => "sup",
+        .Subscript => "sub",
+        .Link => "a",
+        .Image => "img",
+        .MetadataBlock { kind } => "meta ${meta_name(kind)}",
+    }
+}
+
+/// The events of `text` in the dumper's format.
+pub fn debug_events(text: str) -> str {
+    debug_events_ext(text, OPTIONS_ALL)
+}
+
+/// The events of `Parser::new_ext(text, options)` in the dumper's format.
+pub fn debug_events_ext(text: str, options: u32) -> str {
+    let parts: Vec<str> = []
+    for ev in parse_events_ext(text, options) {
+        parts.push(match ev {
+            .Start { tag } => "S ${tag_name(tag)}",
+            .End { tag } => "E ${tag_end_name(tag)}",
+            .Text { text: s } => "T ${esc_bytes(s)}",
+            .Code { text: s } => "C ${esc_bytes(s)}",
+            .InlineMath { text: s } => "M ${esc_bytes(s)}",
+            .DisplayMath { text: s } => "D ${esc_bytes(s)}",
+            .Html { text: s } => "H ${esc_bytes(s)}",
+            .InlineHtml { text: s } => "I ${esc_bytes(s)}",
+            .FootnoteReference { label } => "F ${esc_bytes(label)}",
+            .SoftBreak => "soft",
+            .HardBreak => "hard",
+            .Rule => "rule",
+            .TaskListMarker { checked } => if checked { "task 1" } else { "task 0" },
+        })
+    }
+    std.text.join(parts, "|")
+}
+
+test "extra::pulldown_cmark::events_match_the_crate" {
+    let failures: u64 = 0
+    let report = ""
+    for k in 0..VECTORS.len() {
+        let (input, want) = VECTORS[k]
+        let got = debug_events(input)
+        if got != want {
+            failures += 1
+            if failures <= 12 {
+                report.push("MISMATCH ${k}: ${esc_bytes(input)}\n  want ${want}\n  got  ${got}\n")
+            }
+        }
+    }
+    if failures > 0 {
+        report.push("${failures} of ${VECTORS.len()} differ")
+    }
+    assert report == ""
+}
+
+test "extra::pulldown_cmark::smart_punctuation_and_extensions" {
+    assert debug_events("*a* b") == "S p|S em|T a|E em|T  b|E p"
+    // Options::all() turns on smart punctuation, subscript and task lists.
+    assert debug_events("it's -- ok...") == "S p|T it|T \u{2019}|T s |T \u{2013}|T  ok|T \u{2026}|E p"
+    assert debug_events("~a~ ~~b~~") == "S p|S sub|T a|E sub|T  |S del|T b|E del|E p"
+    assert debug_events("- [x] t") == "S list -|S item|task 1|T t|E item|E list 0"
+}
+
+// Events and HTML under gest's web option set, the empty set, GFM footnotes, all() and random
+// sets, from the crate (port/scripts/pulldown_cmark_opts_vectors.py).
+test "extra::pulldown_cmark::options_and_html_match_the_crate" {
+    let failures: u64 = 0
+    let report = ""
+    for k in 0..OPTS_VECTORS.len() {
+        let (html, options, input, want) = OPTS_VECTORS[k]
+        let got = if html { render_html(input, options) } else { debug_events_ext(input, options) }
+        if got != want {
+            failures += 1
+            if failures <= 12 {
+                report.push("MISMATCH ${k} (html ${html}, options ${options}): ${esc_bytes(input)}\n  want ${esc_bytes(want)}\n  got  ${esc_bytes(got)}\n")
+            }
+        }
+    }
+    if failures > 0 {
+        report.push("${failures} of ${OPTS_VECTORS.len()} differ")
+    }
+    assert report == ""
+}
+
+// gest's web markdown (src/web/markdown.rs): tables, strikethrough and task lists only, so no
+// smart quotes, footnotes, math or heading attributes; raw HTML passes through.
+test "extra::pulldown_cmark::web_options_render_html" {
+    let web = ENABLE_TABLES | ENABLE_STRIKETHROUGH | ENABLE_TASKLISTS
+    assert web == 26
+    assert render_html("it's -- $$x$$ [^1] ~~d~~ ~s~", web) == "<p>it's -- $$x$$ [^1] <del>d</del> <del>s</del></p>\n"
+    assert render_html("- [x] a\n- [ ] b", web) == "<ul>\n<li><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\na</li>\n<li><input disabled=\"\" type=\"checkbox\"/>\nb</li>\n</ul>\n"
+    assert render_html("| a | b |\n|:-|-:|\n| 1 | 2 |", web) == "<table><thead><tr><th style=\"text-align: left\">a</th><th style=\"text-align: right\">b</th></tr></thead><tbody>\n<tr><td style=\"text-align: left\">1</td><td style=\"text-align: right\">2</td></tr>\n</tbody></table>\n"
+    assert render_html("<script>x</script>\n\n`__CSP_NONCE__`", web) == "<script>x</script>\n<p><code>__CSP_NONCE__</code></p>\n"
+    assert render_html("# h {#i}", web) == "<h1>h {#i}</h1>\n"
+    assert render_html("[a](<b c> \"t&\")", web) == "<p><a href=\"b%20c\" title=\"t&amp;\">a</a></p>\n"
+}
+
+// pulldown-cmark-escape's own tests (check_href_escape, check_attr_escape, check_body_escape).
+test "extra::pulldown_cmark::escapes_match_pulldown_cmark_escape" {
+    let a = std.bytes.Bytes.new()
+    escape_href(mut a, "&^_")
+    assert (a.to_str() ?? "") == "&amp;^_"
+    let b = std.bytes.Bytes.new()
+    escape_html(mut b, "&^\"'_")
+    assert (b.to_str() ?? "") == "&amp;^&quot;&#39;_"
+    let c = std.bytes.Bytes.new()
+    escape_html_body_text(mut c, "&^\"'_")
+    assert (c.to_str() ?? "") == "&amp;^\"'_"
+    let d = std.bytes.Bytes.new()
+    escape_href(mut d, "a b\u{E9}'<")
+    assert (d.to_str() ?? "") == "a%20b%C3%A9&#x27;%3C"
+}
+
+// Not in the Rust suite: inside `$..$` the crate tracks brace nesting only up to
+// MATH_BRACE_CONTEXT_MAX_NESTING (25); deeper `{` make the math span unmatched. Events from the
+// crate under Options::all().
+test "extra::pulldown_cmark::math_brace_nesting_stops_at_25" {
+    assert debug_events("$${{{{{{{{{{{{{{{{{{{{{{{{}}}{{{$$}}$$") == "S p|T $$|T {{{{{{{{{{{{{{{{{{{{{{{{}}}{{{|T $$|T }}|T $$|E p"
+}
+
+// Not in the Rust suite: two inputs that the crate renders and that a near miss in the port
+// would not. An image's alt text turns a soft break into a space, and a code span's closer must
+// lie after its opener. HTML from pulldown-cmark 0.13.6 under the web options (26).
+test "extra::pulldown_cmark::image_alt_soft_break_and_code_closer_order" {
+    let web = ENABLE_TABLES | ENABLE_STRIKETHROUGH | ENABLE_TASKLISTS
+    assert render_html("![a\nb](u)", web) == "<p><img src=\"u\" alt=\"a b\" /></p>\n"
+    assert render_html("`a``b``c```", web) == "<p>`a<code>b</code>c```</p>\n"
+}

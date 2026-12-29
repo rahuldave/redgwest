@@ -1,0 +1,6 @@
+cmd: gest iteration next <id40>
+cwd: <ROOT>/proj
+exit: 75
+--- stdout ---
+--- stderr ---
+ERROR no available tasks

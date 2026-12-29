@@ -1,0 +1,26 @@
+namespace gest.cmdline.commands.project
+
+// Port of src/cli/commands/project.rs: `gest project` with no subcommand shows the current
+// project. The subcommands live in cli/commands/project/*.blood; `dispatch` (cli.blood) logs
+// `project: entry` and routes each path.
+
+/// `Command::show`: the current project's ID and root, as a view or as JSON with `--json`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let json = m.leaf().flag("json")
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let found = match (try gest.store.repo.project.find_by_id(conn, project_id)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let .Some(project) = found else {
+        fail gest.cmdline.Error.NotFound { msg: "project not found: ${project_id.to_string()}" }
+    }
+    if json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(project.to_json()))?
+        return
+    }
+    let view = gest.ui.components.views.project_show.Component.new(project.id.short().clone(), project.root)
+    gest.cmdline.println(view.to_string())?
+}

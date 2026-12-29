@@ -1,0 +1,51 @@
+namespace gest.ui.components.views.search_results
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle's
+// `gest search`, piped.
+
+priv fn id_of(s: str) -> gest.store.model.primitives.id.Id {
+    gest.store.model.primitives.id.Id.from(s)
+}
+
+priv fn task(id: str, title: str, description: str) -> gest.store.model.task.Model {
+    let t = gest.chrono.DateTime.from_timestamp_nanos(0)
+    gest.store.model.task.Model {
+        assigned_to: .None, created_at: t, description: description.clone(), id: id_of(id), metadata: .Null,
+        priority: .None, project_id: id_of("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), resolved_at: .None,
+        status: .Open, title: title.clone(), updated_at: t,
+    }
+}
+
+priv fn artifact(id: str, title: str, body: str) -> gest.store.model.artifact.Model {
+    let t = gest.chrono.DateTime.from_timestamp_nanos(0)
+    gest.store.model.artifact.Model {
+        archived_at: .None, body: body.clone(), created_at: t, id: id_of(id), metadata: .Null,
+        project_id: id_of("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), title: title.clone(), updated_at: t,
+    }
+}
+
+priv fn plain(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { c.to_string() }
+}
+
+test "extra::search_results::matches_oracle" {
+    let t = task("ysnnwrnqmmmmmmmmmmmmmmmmmmmmmmmm", "My task", "")
+    assert plain(Component.new("task", [t], [], [], [1], [], [])) == "\n  found 1 result for 'task'\n\n  ────────────────────────────────── tasks (1) ───────────────────────────────────\n\n  task  ysnnwrnq  My task  open"
+    let a = artifact("oqkyvkovmmmmmmmmmmmmmmmmmmmmmmmm", "Spec doc", "body text")
+    assert plain(Component.new("body", [], [a], [], [], [1], []).expanded(true)) == "\n  found 1 result for 'body'\n\n  ──────────────────────────────── artifacts (1) ─────────────────────────────────\n\n  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ artifact oqkyvkov ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n  artifact  oqkyvkov  Spec doc\n\n    body text\n"
+}
+
+test "extra::search_results::empty_zip_and_plural" {
+    let empty = plain(Component.new("q", [], [], [], [], [], []))
+    let el = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { gest.ui.components.molecules.empty_list.Component.new("results").to_string() }
+    assert empty == "\n${el}"
+    // Two tasks but one prefix length: Rust's `zip` stops after the first; the count says 2.
+    let out = plain(Component.new("q", [task("llllllllllllllllllllllllllllllll", "A", "d"), task("nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "B", "")], [], [], [1], [], []))
+    assert out.contains("found 2 results for 'q'")
+    assert out.contains("tasks (2)")
+    assert out.contains("  task  llllllll  A  open")
+    assert !out.contains("nnnnnnnn")
+    // An empty description gives no body even when expanded.
+    let x = plain(Component.new("q", [task("pppppppppppppppppppppppppppppppp", "C", "")], [], [], [1], [], []).expanded(true))
+    assert x.ends_with("  task  pppppppp  C  open")
+}

@@ -1,0 +1,184 @@
+namespace gest.store.sync.entities.author
+
+// Port of src/store/sync/entities/author.rs: the author sync adapter, which writes
+// `.gest/author/<id>.yaml`. Authors are global (no `project_id`), so the adapter exports every
+// author row into whichever project's `.gest/` is being synced, as tags do.
+
+/// The on-disk shape of an author file (`AuthorFile`).
+@derive(Eq, Show)
+pub struct AuthorFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub name: str
+    pub email: Option<str>
+    pub author_type: gest.store.model.primitives.author_type.AuthorType
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `Serialize` for `AuthorFile`. `AuthorType` is `rename_all = "lowercase"`.
+pub fn AuthorFile.to_node(f: AuthorFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("name", gest.yaml_serde.str_node(f.name)))
+    gest.store.sync.entities.push_opt_str(mut fields, "email", f.email)
+    fields.push(gest.yaml_serde.field("author_type", gest.yaml_serde.str_node(f.author_type.to_string())))
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `AuthorType`'s derived `Deserialize` (`rename_all = "lowercase"`) through yaml_serde's
+/// `deserialize_enum`: a scalar names a unit variant exactly, or a tag (`!agent`) does.
+pub fn de_author_type(mut de: gest.yaml_serde.De) -> gest.store.model.primitives.author_type.AuthorType fails { gest.yaml_serde.Error } {
+    let i = de.de_unit_enum(["agent", "human"])?
+    if i == 0 { .Agent } else { .Human }
+}
+
+/// `Deserialize` for `AuthorFile`.
+pub fn AuthorFile.from_de(mut de: gest.yaml_serde.De) -> AuthorFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct AuthorFile")?
+    let r: Result<AuthorFile, gest.yaml_serde.Error> = try AuthorFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<AuthorFile>` on a loaded document.
+pub fn AuthorFile.decode(mut de: gest.yaml_serde.De) -> AuthorFile fails { gest.yaml_serde.Error } {
+    let f = AuthorFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `AuthorFile`.
+priv fn AuthorFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> AuthorFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "name", "email", "author_type", "created_at", "updated_at"]
+    let seen: Vec<str> = []
+    let f = AuthorFile {
+        deleted_at: .None,
+        id: gest.store.sync.entities.zero_id(),
+        name: "",
+        email: .None,
+        author_type: .Human,
+        created_at: gest.store.sync.entities.zero_time(),
+        updated_at: gest.store.sync.entities.zero_time(),
+    }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "name" {
+            f.name = de.de_string()?
+        } else if k == "email" {
+            f.email = de.de_opt_string()?
+        } else if k == "author_type" {
+            f.author_type = de_author_type(mut de)?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "name")?
+    gest.store.sync.entities.require(seen, "author_type")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml::read::<AuthorFile>`.
+pub fn read_file(path: str) -> Option<AuthorFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try AuthorFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every author file under `.gest/author/` into SQLite. Tombstoned files hard-delete the
+/// row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let _ = project_id
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.AUTHOR_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(dir, "yaml")? {
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for author ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM authors WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        upsert(conn, file)?
+    }
+}
+
+/// Export every author to `.gest/author/<id>.yaml`.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(conn, "SELECT id, name, email, author_type, created_at, updated_at FROM authors ORDER BY id", [])?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let name = gest.store.text_at(row, 1)?
+        let email = gest.store.opt_text_at(row, 2)
+        let author_type_str = gest.store.text_at(row, 3)?
+        let created_at_str = gest.store.text_at(row, 4)?
+        let updated_at_str = gest.store.text_at(row, 5)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let author_type = match (try gest.store.model.primitives.author_type.AuthorType.parse(author_type_str)) {
+            .Ok(t) => t,
+            .Err(e) => fail gest.store.sync.yaml_file.io_other(e.msg),
+        }
+        let created_at = gest.store.sync.entities.parse_dt(created_at_str)?
+        let updated_at = gest.store.sync.entities.parse_dt(updated_at_str)?
+        let file = AuthorFile { deleted_at: .None, id: id.clone(), name, email, author_type, created_at, updated_at }
+        let path = gest.store.sync.paths.author_path(gest_dir, id)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive.push(id.to_string())
+    }
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.AUTHOR_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, dir, "yaml", alive)?
+}
+
+priv fn upsert(conn: gest.store.sqlite.Conn, file: AuthorFile) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO authors (id, author_type, name, email, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET author_type = ?2, name = ?3, email = ?4, updated_at = ?6",
+        [
+            gest.store.sync.entities.text(file.id.to_string()),
+            gest.store.sync.entities.text(file.author_type.to_string()),
+            gest.store.sync.entities.text(file.name),
+            gest.store.sync.entities.opt_text(file.email),
+            gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+            gest.store.sync.entities.text(file.updated_at.to_rfc3339()),
+        ],
+    )?
+}

@@ -1,0 +1,42 @@
+namespace gest.cmdline.commands.project.unarchive
+
+// Port of src/cli/commands/project/unarchive.rs: restore an archived project to active status.
+
+/// `Command::call`: clear the archived flag on the project and print a workspace reattach hint.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("project unarchive: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = match (try gest.store.repo.resolve.resolve_id(conn, .Projects, raw_id)) {
+        .Ok(i) => i,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let project = match (try gest.store.repo.project.find_by_id(conn, id)) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => fail gest.cmdline.Error.NotFound { msg: "project ${raw_id} not found" },
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    match (try gest.store.repo.project.unarchive(conn, project.id)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let restored = match (try gest.store.repo.project.find_by_id(conn, project.id)) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => fail gest.cmdline.Error.NotFound { msg: "project ${project.id.short()} not found after unarchive" },
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let envelope = gest.ui.envelope.Envelope { entity: restored.to_json(), notes: .None, relationships: [], tags: [] }
+    let short_id = restored.id.short().clone()
+    output.print_envelope(envelope, short_id, { =>
+        let message = gest.ui.components.molecules.success_message.Component.new("unarchived project")
+            .id(short_id.clone())
+            .field("root", restored.root)
+        "${message.to_string()}\n\n  Workspace paths are not automatically restored \u{2014} run `gest project attach ${short_id}` to re-enable workspace discovery."
+    })?
+}

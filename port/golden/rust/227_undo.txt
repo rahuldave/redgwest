@@ -1,0 +1,8 @@
+cmd: gest undo
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  undone
+
+  command  task untag
+--- stderr ---

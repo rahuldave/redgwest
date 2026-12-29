@@ -1,0 +1,13 @@
+namespace gest.store.model
+
+// Port of src/store/model.rs: domain model types persisted by the store.
+//
+// Each namespace below defines a `Model` struct mirroring one database table, together with
+// `New`/`Patch`/`Filter` helper structs where applicable. `Model.try_from(row)` decodes a row
+// (the port of `TryFrom<Row>`); conversion errors surface through `gest.store.Error`. Rust
+// re-exports `author::Model as Author`, `project::Model as Project`,
+// `project_workspace::Model as ProjectWorkspace` and `tag::Model as Tag`; Blood has no re-exports,
+// so callers name `gest.store.model.author.Model` and so on.
+//
+// The Rust fields are private with `getset` getters (`task.title()`); the port makes the fields
+// public and callers read them directly (`task.title`).

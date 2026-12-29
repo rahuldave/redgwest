@@ -1,0 +1,236 @@
+namespace gest.logging
+
+// Port of src/logging.rs: the `LevelFilter` that config files and `GEST_LOG__LEVEL` name, and the
+// logger that writes themed, level-prefixed lines to stderr.
+//
+// Rust installs one global logger (`log::set_logger`) and calls the `log::debug!` family of macros
+// anywhere. Blood has no global state, so the logger is the `Logger` service: a root wires
+// `Logger.Stderr(max)` and code that logs lists `needs { gest.logging.Logger }` and calls
+// `gest.logging.debug(..)` and its siblings. Changing the level later (`log::set_max_level`) is a
+// nested `provide` with a new `Logger.Stderr`.
+
+/// Log level filter mirroring `log::LevelFilter` with serde and env-var support.
+///
+/// Defaults to `Warn`. Accepts both named strings (`"debug"`, `"info"`, ...) and numeric levels
+/// (`0`-`5`) when parsed from environment variables or config files.
+@derive(Copy, Eq, Show)
+pub enum LevelFilter {
+    /// Emit debug, info, warn, and error records.
+    Debug,
+    /// Emit error records only.
+    Error,
+    /// Emit info, warn, and error records.
+    Info,
+    /// Suppress all log output.
+    Off,
+    /// Emit every record, including trace-level diagnostics.
+    Trace,
+    /// Emit warn and error records (the default).
+    Warn,
+}
+
+/// The default level, `Warn`.
+pub fn LevelFilter.default() -> LevelFilter {
+    .Warn
+}
+
+/// The lowercase name serde writes (`rename_all = "lowercase"`).
+pub fn LevelFilter.name(l: LevelFilter) -> str {
+    match l {
+        .Debug => "debug",
+        .Error => "error",
+        .Info => "info",
+        .Off => "off",
+        .Trace => "trace",
+        .Warn => "warn",
+    }
+}
+
+/// Parse a `LevelFilter` from an environment variable string (`EnvarParser<LevelFilter>::parse`).
+///
+/// Accepts case-insensitive level names (`debug`, `INFO`, ...) or numeric values where `0` = Off
+/// and `5` = Trace, after trimming whitespace.
+pub fn LevelFilter.parse_env(varname: str, value: str) -> LevelFilter fails { gest.config.env.EnvarError } {
+    match std.text.ascii_lower_str(gest.config.env.rust_trim(value)) {
+        "debug" | "4" => .Debug,
+        "error" | "1" => .Error,
+        "info" | "3" => .Info,
+        "off" | "0" => .Off,
+        "trace" | "5" => .Trace,
+        "warn" | "2" => .Warn,
+        _ => fail gest.config.env.EnvarError.ParseError {
+            varname: varname.clone(),
+            typename: "gest::logging::LevelFilter",
+            value: value.clone(),
+            reason: "invalid log level: ${value}",
+        },
+    }
+}
+
+/// A log level as a config file or a `GEST_` variable writes it: a name in any case, or a number
+/// from 0 to 5.
+@derive(Eq, Show)
+pub enum RawLevel {
+    Name { name: str },
+    Number { number: i64 },
+}
+
+/// The error `TryFrom<RawLevel>` gives, a message.
+@derive(Eq, Show)
+pub struct LevelError {
+    pub msg: str
+}
+
+/// Read a `LevelFilter` with the same rules as the environment variable parser
+/// (`impl TryFrom<RawLevel> for LevelFilter`).
+pub fn LevelFilter.try_from_raw(raw: RawLevel) -> LevelFilter fails { LevelError } {
+    let text = match raw {
+        .Name { name } => name.clone(),
+        .Number { number } => "${number}",
+    }
+    let parsed: Option<LevelFilter> = try LevelFilter.parse_env("log level", text)
+    let .Some(level) = parsed else {
+        fail LevelError { msg: "invalid log level ${gest.io.debug_str(text)}: use off, error, warn, info, debug, trace or 0-5" }
+    }
+    level
+}
+
+/// Deserialize a level from a TOML value (`#[serde(try_from = "RawLevel")]`, `RawLevel` untagged).
+pub fn LevelFilter.from_value(v: toml.Value) -> LevelFilter fails { gest.config.serde.DeError } {
+    let raw = match v {
+        .Str { v: s } => RawLevel.Name { name: s.clone() },
+        .DateTime { raw: s, .. } => RawLevel.Name { name: s.clone() },
+        .Int { v: n } => RawLevel.Number { number: n },
+        _ => fail gest.config.serde.DeError.custom("data did not match any variant of untagged enum RawLevel"),
+    }
+    LevelFilter.try_from_raw(raw) catch {
+        LevelError { msg } => fail gest.config.serde.DeError.custom(msg),
+    }
+}
+
+/// Serialize a level: its lowercase name.
+pub fn LevelFilter.to_value(l: LevelFilter) -> toml.Value {
+    gest.config.serde.string(l.name())
+}
+
+/// The `log` crate's `LevelFilter`, ordered from `Off` to `Trace`.
+@derive(Copy, Eq, Show)
+pub enum LogLevelFilter {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// Convert to the `log` crate's native filter (`impl From<LevelFilter> for log::LevelFilter`).
+pub fn LogLevelFilter.from(level: LevelFilter) -> LogLevelFilter {
+    match level {
+        .Debug => .Debug,
+        .Error => .Error,
+        .Info => .Info,
+        .Off => .Off,
+        .Trace => .Trace,
+        .Warn => .Warn,
+    }
+}
+
+/// The filter's verbosity, 0 for `Off` to 5 for `Trace`.
+pub fn LogLevelFilter.rank(f: LogLevelFilter) -> u8 {
+    match f {
+        .Off => 0,
+        .Error => 1,
+        .Warn => 2,
+        .Info => 3,
+        .Debug => 4,
+        .Trace => 5,
+    }
+}
+
+/// The level of one record, `log::Level`.
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// The record's verbosity, 1 for `Error` to 5 for `Trace`.
+pub fn Level.rank(l: Level) -> u8 {
+    match l {
+        .Error => 1,
+        .Warn => 2,
+        .Info => 3,
+        .Debug => 4,
+        .Trace => 5,
+    }
+}
+
+/// The process logger (`log::set_logger` plus `log::set_max_level`).
+pub shareable service gest.logging.Logger {
+    /// Emit one record at `level` when the logger's level lets it through.
+    fn log(level: Level, msg: str);
+}
+
+/// The gest `Logger`: lines on stderr when `level` passes `max`, each prefixed with a fixed-width,
+/// theme-colored level tag (`DEBUG`, `WARN `). Output failures are ignored.
+pub layer Logger.Stderr(max: LogLevelFilter): Logger needs { std.sys.Stdio, gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    fn log(level: Level, msg: str) {
+        if level.rank() > max.rank() {
+            return
+        }
+        let line = "${prefix(level)} ${msg}\n"
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(line).view_of()) ?? ()
+    }
+}
+
+/// A logger that drops every record, for code run where nothing should be printed.
+pub layer Logger.Off: Logger {
+    fn log(_level: Level, _msg: str) {}
+}
+
+/// The level tag of a record, painted with the active theme's `log.*` token.
+pub fn prefix(level: Level) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    match level {
+        .Debug => gest.ui.yansi.paint("DEBUG", theme.log_debug()),
+        .Error => gest.ui.yansi.paint("ERROR", theme.log_error()),
+        .Info => gest.ui.yansi.paint("INFO ", theme.log_info()),
+        .Trace => gest.ui.yansi.paint("TRACE", theme.log_trace()),
+        .Warn => gest.ui.yansi.paint("WARN ", theme.log_warn()),
+    }
+}
+
+/// The max level to install the logger with (`init`): `Logger.Stderr(init(level))`. Rust's
+/// `init` also installs the logger, which in Blood is the root's `provide`.
+pub fn init(level: LevelFilter) -> LogLevelFilter {
+    LogLevelFilter.from(level)
+}
+
+/// `log::error!`.
+pub fn error(msg: str) needs { Logger } {
+    Logger.log(.Error, msg)
+}
+
+/// `log::warn!`.
+pub fn warn(msg: str) needs { Logger } {
+    Logger.log(.Warn, msg)
+}
+
+/// `log::info!`.
+pub fn info(msg: str) needs { Logger } {
+    Logger.log(.Info, msg)
+}
+
+/// `log::debug!`.
+pub fn debug(msg: str) needs { Logger } {
+    Logger.log(.Debug, msg)
+}
+
+/// `log::trace!`.
+pub fn trace(msg: str) needs { Logger } {
+    Logger.log(.Trace, msg)
+}

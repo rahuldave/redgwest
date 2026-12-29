@@ -1,0 +1,143 @@
+namespace gest.ui.components.molecules.banner
+
+// Port of src/ui/components/molecules/banner.rs: the start-up banner with gradient ASCII art and
+// optional author and version lines.
+
+/// ASCII block-art rows for the GEST logo.
+pub const ASCII_ART: [str; 6] = [
+    " \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}",
+    "\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D} \u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D}\u{255A}\u{2550}\u{2550}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{255D}",
+    "\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}   \u{2588}\u{2588}\u{2551}",
+    "\u{2588}\u{2588}\u{2551}   \u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{255D}  \u{255A}\u{2550}\u{2550}\u{2550}\u{2550}\u{2588}\u{2588}\u{2551}   \u{2588}\u{2588}\u{2551}",
+    "\u{255A}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255D}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}   \u{2588}\u{2588}\u{2551}",
+    " \u{255A}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D} \u{255A}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D}\u{255A}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255D}   \u{255A}\u{2550}\u{255D}",
+]
+
+/// Total number of rows in the ASCII art, used to compute gradient interpolation.
+pub const ROW_COUNT: u64 = 6
+
+/// `env!("CARGO_PKG_VERSION")`.
+pub const VERSION: str = "0.6.0"
+
+/// `env!("BUILD_DATE")`: `date +%Y-%m-%d` at build time. Blood has no build script;
+/// `port/scripts/build.sh` writes the value into `build_info.blood` before `blood build`.
+pub const BUILD_DATE: str = gest.ui.components.molecules.build_info.BUILD_DATE
+
+/// `env!("GIT_SHA")`: `git rev-parse --short HEAD` at build time, or `unknown`; see
+/// `BUILD_DATE`.
+pub const GIT_SHA: str = gest.ui.components.molecules.build_info.GIT_SHA
+
+/// Box-drawing characters rendered with the shadow color for depth effect: `╗ ╚ ╝ ╔ ║`.
+priv fn is_shadow_char(c: u32) -> bool {
+    c == 0x2557 || c == 0x255A || c == 0x255D || c == 0x2554 || c == 0x2551
+}
+
+/// Renders the application start-up banner with gradient ASCII art and optional author and
+/// version lines.
+@derive(Copy, Eq, Show)
+pub struct Component {
+    /// Whether to print the `by @aaronmallen` line under the art.
+    pub show_author: bool = false
+    /// Whether to print the version, platform, build date and git revision line.
+    pub show_version: bool = false
+}
+
+/// Create a banner with no optional lines enabled.
+pub fn Component.new() -> Component {
+    Component { show_author: false, show_version: false }
+}
+
+/// Enable the author attribution line beneath the ASCII art.
+pub fn Component.with_author(c: Component) -> Component {
+    Component { show_author: true, show_version: c.show_version }
+}
+
+/// Enable the version info line beneath the ASCII art.
+pub fn Component.with_version(c: Component) -> Component {
+    Component { show_author: c.show_author, show_version: true }
+}
+
+/// `std::env::consts::OS` and `ARCH`, joined by `-`, such as `macos-aarch64`.
+pub fn platform() -> str needs { std.sys.Env } {
+    let os = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "unknown",
+    }
+    let arch = match std.os.host_arch() {
+        .Some(.Aarch64) => "aarch64",
+        .Some(.X86_64) => "x86_64",
+        .None => "unknown",
+    }
+    "${os}-${arch}"
+}
+
+/// `Display`: six art rows joined by `\n`, every character its own painted span (shadow glyphs in
+/// the shadow color, the rest in the row's gradient color), then the optional lines.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, std.sys.Env } {
+    let theme = gest.ui.style.global()
+    let start = fg_color(theme.banner_gradient_start())
+    let end = fg_color(theme.banner_gradient_end())
+    let shadow_color = fg_color(theme.banner_shadow())
+
+    let out = ""
+    for i in 0..ROW_COUNT {
+        if i > 0 {
+            out.push("\n")
+        }
+        let t: f32 = if ROW_COUNT > 1 { i.to_f32() / (ROW_COUNT - 1).to_f32() } else { 0.0 }
+        let row_style = gest.ui.yansi.Style.new().fg(lerp_color(start, end, t))
+        let shadow_style = gest.ui.yansi.Style.new().fg(shadow_color)
+
+        let row = ASCII_ART[i]
+        let at: u64 = 0
+        while at < row.len() {
+            let d = std.text.decode_char(row, at)
+            let ch = row[at..at + d.len].clone()
+            let cp: u32 = d.c
+            if is_shadow_char(cp) {
+                out.push(gest.ui.yansi.paint(ch, shadow_style))
+            } else {
+                out.push(gest.ui.yansi.paint(ch, row_style))
+            }
+            at += d.len
+        }
+    }
+
+    if c.show_author {
+        out.push("\n")
+        out.push("                   by @${gest.ui.yansi.paint("aaronmallen", theme.banner_author())}")
+    }
+
+    if c.show_version {
+        out.push("\n")
+        out.push("\nv${VERSION} ${platform()} (${gest.ui.yansi.paint(BUILD_DATE, theme.banner_version_date())} revision ${gest.ui.yansi.paint(GIT_SHA, theme.banner_version_revision())})")
+    }
+    out
+}
+
+/// Extracts the foreground color from a style, defaulting to white.
+pub fn fg_color(style: gest.ui.yansi.Style) -> gest.ui.yansi.Color {
+    style.fg ?? .White
+}
+
+/// Rust's `x as u8` for an `f32`: truncate toward zero and saturate; NaN gives 0.
+priv fn f32_to_u8(x: f32) -> u8 {
+    x.to_u8()
+}
+
+/// Linearly interpolates between two RGB colors, truncating each channel. Falls back to `start`
+/// unless both colors are RGB.
+pub fn lerp_color(start: gest.ui.yansi.Color, end: gest.ui.yansi.Color, t: f32) -> gest.ui.yansi.Color {
+    if start is .Rgb { r: r1, g: g1, b: b1 } {
+        if end is .Rgb { r: r2, g: g2, b: b2 } {
+            return .Rgb {
+                r: f32_to_u8(r1.to_f32() + (r2.to_f32() - r1.to_f32()) * t),
+                g: f32_to_u8(g1.to_f32() + (g2.to_f32() - g1.to_f32()) * t),
+                b: f32_to_u8(b1.to_f32() + (b2.to_f32() - b1.to_f32()) * t),
+            }
+        }
+    }
+    start
+}

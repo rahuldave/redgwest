@@ -1,0 +1,42 @@
+namespace gest.web.request_log
+
+// Per-request access logging (src/web/request_log.rs): one `info` line per request after the
+// inner layers answer, `<METHOD> <path> <status> <elapsed>`. gest's default log level is `warn`,
+// so the line shows only with `-v`.
+
+/// The request half of `log_request`: what the line needs from the request, and the start time.
+@derive(Eq, Show)
+pub struct Start {
+    pub method: str
+    pub path: str
+    pub at_ns: u64
+}
+
+/// Note the method, the raw path (no query) and the monotonic start time.
+pub fn start(request: gest.web.axum.Request) -> Start needs { std.sys.Clock } {
+    Start { method: request.method.clone(), path: request.path.clone(), at_ns: std.sys.Clock.now() }
+}
+
+/// The response half of `log_request`: log the line.
+pub fn finish(s: Start, status: u16) needs { std.sys.Clock, gest.logging.Logger } {
+    let now = std.sys.Clock.now()
+    let elapsed = if now > s.at_ns { now - s.at_ns } else { 0 }
+    gest.logging.info("${s.method} ${s.path} ${status} ${format_duration(elapsed)}")
+}
+
+/// Render a duration given in nanoseconds: whole milliseconds under one second (`42ms`), else
+/// seconds with one decimal (`1.5s`), rounded as Rust's `{:.1}` rounds an `f64`.
+pub fn format_duration(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    if ms < 1000 {
+        return "${ms}ms"
+    }
+    "${format_secs_1(ns)}s"
+}
+
+/// `format!("{:.1}", ns as f64 / 1e9)`: Rust formats the exact binary value of the `f64`, rounding
+/// half to even at the decimal digit. `Duration::as_secs_f64` is `secs + nanos / 1e9`.
+pub fn format_secs_1(ns: u64) -> str {
+    let secs = (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1e9
+    std.text.fmt_f64_fixed_ties_even(secs, 1)
+}

@@ -1,0 +1,383 @@
+namespace gest.chrono
+
+// Port of the parts of the `chrono` 0.4.45 crate that gest uses for `DateTime<Utc>`:
+// `Utc::now()`, `DateTime::parse_from_rfc3339(..).with_timezone(&Utc)` with chrono's error texts,
+// `to_rfc3339()` (the `+00:00` form gest writes into the database) and the serde form (`Z`,
+// written in JSON output). Both forms print 0, 3, 6 or 9 fraction digits (`SecondsFormat::AutoSi`).
+
+/// An instant in UTC: seconds since 1970-01-01T00:00:00Z and a nanosecond part. Like chrono, a leap
+/// second is stored as second 59 with `nanos` of 1_000_000_000 or more.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTime {
+    pub secs: i64
+    pub nanos: u32
+}
+
+/// The kinds of `chrono::format::ParseError` that the RFC 3339 parser raises.
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    OutOfRange
+    Invalid
+    TooShort
+    TooLong
+}
+
+/// A failed parse, `chrono::ParseError`.
+@derive(Copy, Eq, Show)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+}
+
+/// chrono's display text of the error.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e.kind {
+        .OutOfRange => "input is out of range",
+        .Invalid => "input contains invalid characters",
+        .TooShort => "premature end of input",
+        .TooLong => "trailing input",
+    }
+}
+
+priv fn err(kind: ParseErrorKind) -> ParseError {
+    ParseError { kind }
+}
+
+/// `Utc::now()`.
+pub fn DateTime.now() -> DateTime needs { std.sys.Clock } {
+    DateTime.from_timestamp_nanos(std.time.wall_ns())
+}
+
+/// The instant `ns` nanoseconds after the epoch (`DateTime::from_timestamp_nanos`).
+pub fn DateTime.from_timestamp_nanos(ns: i64) -> DateTime {
+    let secs = ns / 1_000_000_000
+    let frac = ns % 1_000_000_000
+    if frac < 0 {
+        return DateTime { secs: secs - 1, nanos: (frac + 1_000_000_000).to_u32() }
+    }
+    DateTime { secs, nanos: frac.to_u32() }
+}
+
+/// `timestamp_nanos_opt`: nanoseconds since the epoch, a leap second counting as the second
+/// after it, or `.None` outside 1677-09-21T00:12:43.145224192Z..=2262-04-11T23:47:16.854775807Z.
+/// Like chrono, a negative second is shifted first, so `i64::MIN` itself is reachable.
+pub fn DateTime.timestamp_nanos_opt(d: DateTime) -> Option<i64> {
+    let ts = d.secs
+    let sub = d.nanos.to_i64()
+    if ts < 0 {
+        sub -= 1_000_000_000
+        ts += 1
+    }
+    let m: Option<i64> = try std.i64.checked_mul(ts, 1_000_000_000)
+    let .Some(x) = m else {
+        return .None
+    }
+    let r: Option<i64> = try std.i64.checked_add(x, sub)
+    r
+}
+
+/// chrono's deprecated `timestamp_nanos`: `timestamp_nanos_opt`, which panics ("value can not be
+/// represented in a timestamp with nanosecond precision.") outside its range; the port traps.
+/// gest 0.6.0 calls neither.
+pub fn DateTime.timestamp_nanos(d: DateTime) -> i64 {
+    let .Some(v) = d.timestamp_nanos_opt() else {
+        assert false
+        return 0
+    }
+    v
+}
+
+/// The ordering chrono's `Ord` gives: by second, then by nanosecond.
+pub fn DateTime.compare(a: DateTime, b: DateTime) -> Ordering {
+    if a.secs < b.secs {
+        return .Less
+    }
+    if a.secs > b.secs {
+        return .Greater
+    }
+    if a.nanos < b.nanos {
+        return .Less
+    }
+    if a.nanos > b.nanos {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Days since 1970-01-01 of the proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The `(year, month, day)` of `days` since 1970-01-01 (Hinnant's `civil_from_days`).
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+priv fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 => 31,
+        2 => if is_leap(year) { 29 } else { 28 },
+        3 => 31,
+        4 => 30,
+        5 => 31,
+        6 => 30,
+        7 => 31,
+        8 => 31,
+        9 => 30,
+        10 => 31,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn digit(s: str, i: u64) -> i64 fails { ParseError } {
+    let b = s.byte(i)
+    if b < '0' || b > '9' {
+        fail err(.Invalid)
+    }
+    (b - '0').to_i64()
+}
+
+priv fn byte_at(s: str, i: u64) -> Option<u8> {
+    if i < s.len() {
+        .Some(s.byte(i))
+    } else {
+        .None
+    }
+}
+
+/// `DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc))`: chrono's RFC 3339 parser,
+/// which also takes `t` or a space between date and time, any number of fraction digits (past nine
+/// they are skipped), `z` for `Z`, a leap second `:60`, and the minus sign U+2212 in the offset.
+pub fn parse_from_rfc3339(s: str) -> DateTime fails { ParseError } {
+    let n = s.len()
+    if n < 19 {
+        fail err(.TooShort)
+    }
+    let year = digit(s, 0)? * 1000 + digit(s, 1)? * 100 + digit(s, 2)? * 10 + digit(s, 3)?
+    if s.byte(4) != '-' {
+        fail err(.Invalid)
+    }
+    let month = digit(s, 5)? * 10 + digit(s, 6)?
+    if s.byte(7) != '-' {
+        fail err(.Invalid)
+    }
+    let day = digit(s, 8)? * 10 + digit(s, 9)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        fail err(.OutOfRange)
+    }
+    let sep = s.byte(10)
+    if sep != 't' && sep != 'T' && sep != ' ' {
+        fail err(.Invalid)
+    }
+    let hour = digit(s, 11)? * 10 + digit(s, 12)?
+    if s.byte(13) != ':' {
+        fail err(.Invalid)
+    }
+    let min = digit(s, 14)? * 10 + digit(s, 15)?
+    if s.byte(16) != ':' {
+        fail err(.Invalid)
+    }
+    let sec0 = digit(s, 17)? * 10 + digit(s, 18)?
+    let sec = if sec0 == 60 { 59 } else { sec0 }
+    let extra: i64 = if sec0 == 60 { 1_000_000_000 } else { 0 }
+    let pos: u64 = 19
+    let nano = extra
+    if byte_at(s, 19) == .Some('.') {
+        // scan::nanosecond: 1 to 9 digits, scaled to nanoseconds; further digits are skipped.
+        pos = 20
+        if pos >= n {
+            fail err(.TooShort)
+        }
+        let v: i64 = 0
+        let count: u64 = 0
+        while count < 9 && pos < n && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            v = v * 10 + (s.byte(pos) - '0').to_i64()
+            pos += 1
+            count += 1
+        }
+        if count == 0 {
+            fail err(.Invalid)
+        }
+        let scale: i64 = 1
+        let k = count
+        while k < 9 {
+            scale *= 10
+            k += 1
+        }
+        while pos < n && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            pos += 1
+        }
+        nano = extra + v * scale
+    }
+    if hour >= 24 || min >= 60 || sec >= 60 || (nano >= 1_000_000_000 && sec != 59) || nano >= 2_000_000_000 {
+        fail err(.OutOfRange)
+    }
+    let offset = timezone_offset(s, mut pos)?
+    if pos != n {
+        fail err(.TooLong)
+    }
+    if offset <= -86400 || offset >= 86400 {
+        fail err(.OutOfRange)
+    }
+    let local = days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec
+    DateTime { secs: local - offset, nanos: nano.to_u32() }
+}
+
+/// chrono's `scan::timezone_offset` with a mandatory `:`, `Z` allowed, minutes required and U+2212
+/// allowed. Advances `pos` past the offset and returns it in seconds east of UTC.
+priv fn timezone_offset(s: str, mut pos: u64) -> i64 fails { ParseError } {
+    let n = s.len()
+    if pos >= n {
+        fail err(.TooShort)
+    }
+    let first = s.byte(pos)
+    if first == 'Z' || first == 'z' {
+        pos += 1
+        return 0
+    }
+    let negative = if first == '+' {
+        pos += 1
+        false
+    } else if first == '-' {
+        pos += 1
+        true
+    } else if first == 0xE2 && pos + 2 < n && s.byte(pos + 1) == 0x88 && s.byte(pos + 2) == 0x92 {
+        pos += 3
+        true
+    } else {
+        fail err(.Invalid)
+    }
+    if n - pos < 2 {
+        fail err(.TooShort)
+    }
+    let h1 = s.byte(pos)
+    let h2 = s.byte(pos + 1)
+    if h1 < '0' || h1 > '9' || h2 < '0' || h2 > '9' {
+        fail err(.Invalid)
+    }
+    let hours = ((h1 - '0').to_i64()) * 10 + (h2 - '0').to_i64()
+    pos += 2
+    // consume_colon: scan::char(s, b':')
+    if pos >= n {
+        fail err(.TooShort)
+    }
+    if s.byte(pos) != ':' {
+        fail err(.Invalid)
+    }
+    pos += 1
+    if n - pos < 2 {
+        fail err(.TooShort)
+    }
+    let m1 = s.byte(pos)
+    let m2 = s.byte(pos + 1)
+    let minutes: i64 = if m1 >= '0' && m1 <= '5' && m2 >= '0' && m2 <= '9' {
+        ((m1 - '0').to_i64()) * 10 + (m2 - '0').to_i64()
+    } else if m1 >= '6' && m1 <= '9' && m2 >= '0' && m2 <= '9' {
+        fail err(.OutOfRange)
+    } else {
+        fail err(.Invalid)
+    }
+    pos += 2
+    let seconds = hours * 3600 + minutes * 60
+    if negative { -seconds } else { seconds }
+}
+
+priv fn push2(mut out: str, v: i64) {
+    if v < 10 {
+        out.push("0")
+    }
+    out.push("${v}")
+}
+
+priv fn pad(v: i64, width: u64) -> str {
+    let s = "${v}"
+    let out = ""
+    let k = s.len()
+    while k < width {
+        out.push("0")
+        k += 1
+    }
+    out.push(s)
+    out
+}
+
+/// chrono's `write_rfc3339` for UTC with `SecondsFormat::AutoSi`: `+00:00` at the end, or `Z` when
+/// `use_z` is set (the serde form).
+pub fn DateTime.format_rfc3339(d: DateTime, use_z: bool) -> str {
+    let days = if d.secs >= 0 { d.secs / 86400 } else { (d.secs - 86399) / 86400 }
+    let rem = d.secs - days * 86400
+    let (year, month, day) = civil_from_days(days)
+    let out = ""
+    if year >= 0 && year <= 9999 {
+        out.push(pad(year, 4))
+    } else if year < 0 {
+        out.push("-")
+        out.push(pad(-year, 4))
+    } else {
+        out.push("+")
+        out.push(pad(year, 4))
+    }
+    out.push("-")
+    push2(mut out, month)
+    out.push("-")
+    push2(mut out, day)
+    out.push("T")
+    let nano = d.nanos.to_i64()
+    let sec = rem % 60
+    if nano >= 1_000_000_000 {
+        sec += 1
+        nano -= 1_000_000_000
+    }
+    push2(mut out, rem / 3600)
+    out.push(":")
+    push2(mut out, (rem / 60) % 60)
+    out.push(":")
+    push2(mut out, sec)
+    if nano != 0 {
+        out.push(".")
+        if nano % 1_000_000 == 0 {
+            out.push(pad(nano / 1_000_000, 3))
+        } else if nano % 1000 == 0 {
+            out.push(pad(nano / 1000, 6))
+        } else {
+            out.push(pad(nano, 9))
+        }
+    }
+    if use_z {
+        out.push("Z")
+    } else {
+        out.push("+00:00")
+    }
+    out
+}
+
+/// `DateTime<Utc>::to_rfc3339()`: the form gest writes into the database, ending in `+00:00`.
+pub fn DateTime.to_rfc3339(d: DateTime) -> str {
+    d.format_rfc3339(false)
+}
+
+/// The text serde writes for a `DateTime<Utc>` (JSON output), ending in `Z`.
+pub fn DateTime.to_serde(d: DateTime) -> str {
+    d.format_rfc3339(true)
+}

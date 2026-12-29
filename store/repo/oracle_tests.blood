@@ -1,0 +1,665 @@
+namespace gest.store.repo
+
+// Differential tests of the WP05 repositories against the oracle (oracle/gest-rust, gest 0.6.0).
+//
+// 1. The oracle builds a base database (a project and two tasks), which is copied with
+//    `sqlite3 .backup`. The oracle then runs `tag add`, `task link`, `tag remove` and
+//    `task note add` on its database, and the port runs the same repository calls that those
+//    commands make (src/cli/commands/tag/{add,remove}.rs, task/link.rs, src/actions/note.rs) on
+//    the copy. Every table they touch must hold the same rows, in the same order, once fresh ids
+//    and timestamps are replaced by stable tokens.
+// 2. The oracle's database is copied again, the oracle runs `undo 4`, and the port runs what
+//    `gest undo` runs four times (`latest_undoable`, `missing_join_key`, `undo`) on the copy. The
+//    two databases must then be equal row for row, with only `undone_at` times allowed to differ.
+//
+// The oracle runs with HOME, XDG_* and GEST_CONFIG inside the test's temp dir. A test without the
+// oracle binary fails, or returns early under GEST_SKIP_ORACLE=1 (`gest.testing.oracle()`).
+
+/// The oracle's environment for a sandbox at `root`, as `KEY=VALUE` strings.
+priv fn oracle_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin",
+        "HOME=${root}/home",
+        "XDG_CONFIG_HOME=${root}/xdg/config",
+        "XDG_DATA_HOME=${root}/xdg/data",
+        "XDG_STATE_HOME=${root}/xdg/state",
+        "XDG_CACHE_HOME=${root}/xdg/cache",
+        "TMPDIR=${root}/tmp",
+        "GEST_CONFIG=${root}/xdg/config/gest/config.toml",
+        "NO_COLOR=1",
+    ]
+}
+
+/// Runs the oracle in `cwd` with the sandbox environment and returns its stdout.
+priv fn oracle(root: str, cwd: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("oracle/gest-rust")?)
+    let all: Vec<str> = ["--no-color", "--no-pager"]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(oracle_env(root))
+    cmd.timeout_ns = 60000000000
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// Runs `/usr/bin/sqlite3 db sql` and returns its stdout.
+priv fn sqlite3(db: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = [db.clone(), sql.clone()]
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// The `id` member of the JSON the oracle printed.
+priv fn json_id(text: str) -> str fails { gest.serde_json.Error } {
+    let v = gest.serde_json.from_str(text)?
+    match v.get("id") {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// One token per fresh id, so two databases that made the same rows compare equal.
+priv fn tokens(conn: gest.store.sqlite.Conn) -> Vec<(str, str)> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let out: Vec<(str, str)> = []
+    for row in query(conn, "SELECT id, label FROM tags ORDER BY rowid", [])? {
+        out.push((gest.store.text_at(row, 0)?, "<tag:${gest.store.text_at(row, 1)?}>"))
+    }
+    let tables: Vec<str> = ["relationships", "notes", "authors", "transactions", "transaction_events"]
+    for t in tables {
+        let n: u64 = 0
+        for row in query(conn, "SELECT id FROM ${t} ORDER BY rowid", [])? {
+            out.push((gest.store.text_at(row, 0)?, "<${t}:${n}>"))
+            n += 1
+        }
+    }
+    out
+}
+
+/// `before_data` with its `created_at` and `updated_at` values replaced by `T`.
+priv fn blank_times(text: str) -> str fails { gest.store.Error } {
+    let v = gest.store.parse_json(text)?
+    let .Object { entries } = v else {
+        return text.clone()
+    }
+    let out: Vec<gest.serde_json.Entry> = []
+    for e in entries {
+        if e.key == "created_at" || e.key == "updated_at" {
+            out.push(gest.serde_json.Entry { key: e.key.clone(), value: gest.serde_json.Value.String { s: "T" } })
+        } else {
+            out.push(e.clone())
+        }
+    }
+    gest.serde_json.to_string(gest.serde_json.Value.Object { entries: out })
+}
+
+/// Every row of the tables WP05 writes, in rowid order, with timestamps shown only as set or
+/// not set and fresh ids replaced by `tokens`.
+priv fn dump(conn: gest.store.sqlite.Conn) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let queries: Vec<str> = [
+        "SELECT 'projects', id, root, archived_at IS NULL FROM projects ORDER BY rowid",
+        "SELECT 'tasks', id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at IS NULL FROM tasks ORDER BY rowid",
+        "SELECT 'tags', id, label, created_at IS NULL, updated_at IS NULL FROM tags ORDER BY rowid",
+        "SELECT 'entity_tags', entity_id, entity_type, tag_id, created_at IS NULL FROM entity_tags ORDER BY rowid",
+        "SELECT 'relationships', id, rel_type, source_id, source_type, target_id, target_type, created_at IS NULL, updated_at IS NULL FROM relationships ORDER BY rowid",
+        "SELECT 'notes', id, entity_id, entity_type, author_id, body FROM notes ORDER BY rowid",
+        "SELECT 'authors', id, author_type, name, email FROM authors ORDER BY rowid",
+        "SELECT 'transactions', id, project_id, author_id, command, undone_at IS NULL FROM transactions ORDER BY rowid",
+        "SELECT 'transaction_events', id, transaction_id, event_type, row_id, table_name, semantic_type, old_value, new_value, before_data FROM transaction_events ORDER BY rowid",
+    ]
+    let map = tokens(conn)?
+    let lines: Vec<str> = []
+    for q in queries {
+        for row in query(conn, q, [])? {
+            let cells: Vec<str> = []
+            let last = row.len() - 1
+            for i in 0..row.len() {
+                let cell = match row[i] {
+                    .Text(s) => if q.contains("before_data") && i == last { blank_times(s)? } else { s.clone() },
+                    other => std.text.show(other),
+                }
+                cells.push(cell)
+            }
+            let line = std.text.join(cells, " | ")
+            for pair in map {
+                line = line.replace(pair.0, pair.1)
+            }
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+/// Opens a database file as `Db::connect` does.
+priv fn open_db(path: str) -> gest.store.sqlite.Conn needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try gest.store.sqlite.Conn.open(path)) {
+        .Ok(c) => c,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// The one project of a database.
+priv fn project_id(conn: gest.store.sqlite.Conn) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = query(conn, "SELECT id FROM projects", [])?
+    gest.store.parse_id(gest.store.text_at(rows[0], 0)?)?
+}
+
+/// What `gest tag add <id> <labels>` does (src/cli/commands/tag/add.rs).
+priv fn port_tag_add(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, raw_id: str, labels: Vec<str>)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let (entity_type, id) = gest.store.repo.resolve.resolve_entity(conn, raw_id)?
+    let tx = gest.store.repo.transaction.begin(conn, pid, "${entity_type.to_string()} tag")?
+    for label in labels {
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, entity_type, id, label)?
+    }
+}
+
+/// What `gest tag remove <id> <labels>` does (src/cli/commands/tag/remove.rs).
+priv fn port_tag_remove(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, raw_id: str, labels: Vec<str>)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let (entity_type, id) = gest.store.repo.resolve.resolve_entity(conn, raw_id)?
+    let tx = gest.store.repo.transaction.begin(conn, pid, "${entity_type.to_string()} untag")?
+    for label in labels {
+        let _ = gest.store.repo.tag.detach_recorded(conn, tx.id, entity_type, id, label)?
+    }
+}
+
+/// What `gest task link <id> <target> --rel <rel>` does (src/cli/commands/task/link.rs), up to
+/// the output.
+priv fn port_task_link(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, raw_id: str, raw_target: str, rel: gest.store.model.primitives.relationship_type.RelationshipType)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let source_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let target_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_target)?
+    let tx = gest.store.repo.transaction.begin(conn, pid, "task link")?
+    let r = gest.store.repo.relationship.create(conn, rel, .Task, source_id, .Task, target_id)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "relationships", r.id.to_string(), "created", .None)?
+}
+
+/// What `gest task note add <id> --body <body> --agent <agent>` does (src/actions/note.rs).
+priv fn port_note_add(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, raw_id: str, body: str, agent: str)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let parent_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let author = gest.store.repo.author.find_or_create(conn, agent, .None, .Agent)?
+    let new = gest.store.model.note.New { author_id: .Some(author.id.clone()), body: body.clone() }
+    let tx = gest.store.repo.transaction.begin(conn, pid, "task note add")?
+    let note = gest.store.repo.note.create(conn, .Task, parent_id, new)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "notes", note.id.to_string(), "created", .None)?
+}
+
+/// What one step of `gest undo` does (src/cli/commands/undo.rs) when every event has its key.
+priv fn port_undo_step(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let latest = gest.store.repo.transaction.latest_undoable(conn, pid)?
+    let .Some(tx) = latest else {
+        return ""
+    }
+    assert gest.store.repo.transaction.missing_join_key(conn, tx.id)? == .None
+    gest.store.repo.transaction.undo(conn, tx.id)?
+}
+
+test "extra::oracle and port write the same rows for tag, link, untag and note, and undo them alike" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The oracle runs offline (golden.sh's proxy variables); without it the test fails (skips under GEST_SKIP_ORACLE=1).
+        assert gest.testing.proxy_pairs().len() == 5
+        if gest.testing.oracle()? is .None {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-wp05-oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let copy = "${root}/port.db"
+        let before_undo = "${root}/port-undo.db"
+
+        let _ = oracle(root, project_dir, ["init"])?
+        let a = json_id(oracle(root, project_dir, ["task", "create", "Alpha", "--json"])?)?
+        let b = json_id(oracle(root, project_dir, ["task", "create", "Beta", "--json"])?)?
+        let a8 = a[0..8].clone()
+        let b8 = b[0..8].clone()
+        let _ = sqlite3(db, ".backup '${copy}'")?
+
+        // The oracle's commands, then the same repository calls on the copy.
+        let _ = oracle(root, project_dir, ["tag", "add", a8.clone(), "urgent", "Later", "urgent"])?
+        let _ = oracle(root, project_dir, ["task", "link", a8.clone(), b8.clone(), "--rel", "blocks"])?
+        let _ = oracle(root, project_dir, ["tag", "remove", a8.clone(), "urgent", "later"])?
+        let _ = oracle(root, project_dir, ["task", "note", "add", a8.clone(), "--body", "hello", "--agent", "bot"])?
+
+        let conn = open_db(copy)?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = project_id(conn)?
+        port_tag_add(conn, pid, a8, ["urgent", "Later"])?
+        port_task_link(conn, pid, a8, b8, .Blocks)?
+        port_tag_remove(conn, pid, a8, ["urgent", "later"])?
+        port_note_add(conn, pid, a8, "hello", "bot")?
+
+        let theirs_conn = open_db(db)?
+        defer gest.store.sqlite.Conn.close(move theirs_conn)
+        let theirs = dump(theirs_conn)?
+        let ours = dump(conn)?
+        assert theirs.len() > 20
+        assert ours == theirs
+
+        // The port reads the oracle's rows as the oracle shows them.
+        let shown = gest.serde_json.from_str(oracle(root, project_dir, ["task", "show", a8.clone(), "--json"])?)?
+        let ro = open_db(db)?
+        defer gest.store.sqlite.Conn.close(move ro)
+        let a_id = gest.store.parse_id(a)?
+        let labels = gest.store.repo.tag.for_entity(ro, .Task, a_id)?
+        let shown_tags: Vec<str> = match shown.get("tags") {
+            .Some(.Array { items }) => [t.as_str() ?? "?" for t in items],
+            _ => [],
+        }
+        assert labels == shown_tags
+        let notes = gest.store.repo.note.for_entity(ro, .Task, a_id)?
+        assert notes.len() == 1 && notes[0].body == "hello"
+        let rels = gest.store.repo.relationship.for_entity(ro, .Task, a_id)?
+        assert rels.len() == 1 && rels[0].rel_type == .Blocks
+
+        // `undo 4` by the oracle and four undo steps by the port, from the same database.
+        let _ = sqlite3(db, ".backup '${before_undo}'")?
+        let _ = oracle(root, project_dir, ["undo", "4"])?
+        let uc = open_db(before_undo)?
+        defer gest.store.sqlite.Conn.close(move uc)
+        let commands: Vec<str> = []
+        for _ in 0..4 {
+            commands.push(port_undo_step(uc, pid)?)
+        }
+        let want: Vec<str> = ["task note add", "task untag", "task link", "task tag"]
+        assert commands == want
+        let after_theirs = dump(ro)?
+        let after_ours = dump(uc)?
+        assert after_ours == after_theirs
+    }
+}
+
+/// Parses a JSON literal written in a test.
+priv fn json(text: str) -> gest.serde_json.Value {
+    match (try gest.serde_json.from_str(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            gest.serde_json.Value.Null
+        }
+    }
+}
+
+test "extra::oracle and port undo hand-made journal entries alike" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The oracle runs offline (golden.sh's proxy variables); without it the test fails (skips under GEST_SKIP_ORACLE=1).
+        assert gest.testing.proxy_pairs().len() == 5
+        if gest.testing.oracle()? is .None {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-wp05-oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let copy = "${root}/port.db"
+
+        let _ = oracle(root, project_dir, ["init"])?
+        let a = json_id(oracle(root, project_dir, ["task", "create", "Alpha", "--json"])?)?
+        let b = json_id(oracle(root, project_dir, ["task", "create", "Beta", "--json"])?)?
+        let _ = oracle(root, project_dir, ["tag", "add", a[0..8].clone(), "urgent"])?
+
+        {
+            let conn = open_db(db)?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let pid = project_id(conn)?
+            let tag = gest.store.repo.tag.find_by_label(conn, "urgent")?
+            let .Some(t) = tag else {
+                assert false
+                return
+            }
+            let gone = gest.store.model.primitives.id.Id.new()
+
+            let t1 = gest.store.repo.transaction.begin(conn, pid, "t1")?
+            gest.store.repo.transaction.record_event(conn, t1.id, "tasks", a, "modified", .Some(json(
+                "{\"metadata\": {\"z\": [1, 2.5, null], \"a\": \"\\u00e9\"}, \"priority\": 3, \"description\": true, \"title\": \"Old\", \"assigned_to\": null, \"id\": \"${a}\"}",
+            )))?
+            let t2 = gest.store.repo.transaction.begin(conn, pid, "t2")?
+            gest.store.repo.transaction.record_event(conn, t2.id, "tasks", gone.to_string(), "deleted", .Some(json(
+                "{\"id\": \"${gone.to_string()}\", \"project_id\": \"${pid.to_string()}\", \"title\": \"Back\", \"metadata\": \"{\\\"k\\\":1}\", \"priority\": 2, \"assigned_to\": null, \"created_at\": \"2024-01-01T00:00:00+00:00\", \"updated_at\": \"2024-01-02T00:00:00Z\", \"status\": \"done\", \"description\": \"d\", \"resolved_at\": null}",
+            )))?
+            let t3 = gest.store.repo.transaction.begin(conn, pid, "t3")?
+            gest.store.repo.transaction.record_event(conn, t3.id, "entity_tags", t.id.to_string(), "modified", .Some(json(
+                "{\"entity_type\": \"task\", \"entity_id\": \"${a}\", \"tag_id\": \"${t.id.to_string()}\", \"created_at\": \"2001-01-01T00:00:00+00:00\"}",
+            )))?
+            let t4 = gest.store.repo.transaction.begin(conn, pid, "t4")?
+            gest.store.repo.transaction.record_event(conn, t4.id, "tasks", b, "renamed", .None)?
+            gest.store.repo.transaction.record_event(conn, t4.id, "tasks", b, "created", .None)?
+            gest.store.repo.transaction.record_event(conn, t4.id, "tasks", a, "modified", .None)?
+            let t5 = gest.store.repo.transaction.begin(conn, pid, "t5")?
+            gest.store.repo.transaction.record_semantic_event(conn, t5.id, "tasks", a, "modified", .Some(json("{\"metadata\": null, \"priority\": null}")), .Some("priority-change"), .Some("1"), .Some("2"))?
+        }
+        let _ = sqlite3(db, ".backup '${copy}'")?
+
+        let _ = oracle(root, project_dir, ["undo", "5"])?
+
+        let ours = open_db(copy)?
+        defer gest.store.sqlite.Conn.close(move ours)
+        let pid = project_id(ours)?
+        let commands: Vec<str> = []
+        for _ in 0..5 {
+            commands.push(port_undo_step(ours, pid)?)
+        }
+        let want: Vec<str> = ["t5", "t4", "t3", "t2", "t1"]
+        assert commands == want
+
+        let theirs = open_db(db)?
+        defer gest.store.sqlite.Conn.close(move theirs)
+        let their_rows = dump(theirs)?
+        let our_rows = dump(ours)?
+        assert our_rows == their_rows
+        // The raw values, not only their text, agree too.
+        let sql = "SELECT id, title, metadata, priority, typeof(priority), description, typeof(description), status, created_at, updated_at FROM tasks ORDER BY rowid"
+        assert query(ours, sql, [])? == query(theirs, sql, [])?
+        let tags_sql = "SELECT entity_id, tag_id, created_at FROM entity_tags ORDER BY rowid"
+        assert query(ours, tags_sql, [])? == query(theirs, tags_sql, [])?
+    }
+}
+
+/// Runs the oracle and returns its whole output, whatever its exit status.
+priv fn oracle_output(root: str, cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("oracle/gest-rust")?)
+    let all: Vec<str> = ["--no-color", "--no-pager"]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(oracle_env(root))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60000000000
+    std.sys.Process.run_status(cmd)?
+}
+
+/// One step of `gest undo` (src/cli/commands/undo.rs) with its skip branch: the command text of
+/// the undone transaction, or the WARN message of a skipped one, after a `!`.
+priv fn port_undo_or_skip(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let latest = gest.store.repo.transaction.latest_undoable(conn, pid)?
+    let .Some(tx) = latest else {
+        return ""
+    }
+    if gest.store.repo.transaction.missing_join_key(conn, tx.id)? is .Some(reason) {
+        gest.store.repo.transaction.mark_skipped(conn, tx.id)?
+        return "!skipped ${tx.id.short()} (${tx.command}): it cannot be undone, because gest recorded it in an older format (${reason}); its changes stay"
+    }
+    gest.store.repo.transaction.undo(conn, tx.id)?
+}
+
+// A legacy journal: one transaction whose older event has a `created_at` that is not a timestamp
+// and whose newer event is a keyless `entity_tags` create. Rust reads the events newest first and
+// stops at the keyless one, so `undo` skips the transaction with a WARN and undoes the one before.
+test "extra::oracle and port skip a legacy transaction whose older event does not decode" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The oracle runs offline (golden.sh's proxy variables); without it the test fails (skips under GEST_SKIP_ORACLE=1).
+        assert gest.testing.proxy_pairs().len() == 5
+        if gest.testing.oracle()? is .None {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-wp05-oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let copy = "${root}/port.db"
+
+        let _ = oracle(root, project_dir, ["init"])?
+        let a = json_id(oracle(root, project_dir, ["task", "create", "Alpha", "--json"])?)?
+        let _ = oracle(root, project_dir, ["tag", "add", a[0..8].clone(), "t1"])?
+        {
+            let conn = open_db(db)?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let pid = project_id(conn)?
+            let tx = gest.store.model.primitives.id.Id.new()
+            let _ = execute(conn, "INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 'legacy', strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '+1 hour'))", [tx.to_value(), pid.to_value()])?
+            let _ = execute(conn, "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, created_at) VALUES (?1, ?2, '{\"title\":\"Z\"}', 'modified', ?3, 'tasks', 'not a timestamp')", [gest.store.model.primitives.id.Id.new().to_value(), tx.to_value(), text(a)])?
+            let _ = execute(conn, "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, created_at) VALUES (?1, ?2, NULL, 'created', 'x', 'entity_tags', '2026-01-01T00:00:00+00:00')", [gest.store.model.primitives.id.Id.new().to_value(), tx.to_value()])?
+        }
+        let _ = sqlite3(db, ".backup '${copy}'")?
+
+        let o = oracle_output(root, project_dir, ["undo"])?
+        let ok = o.status == std.sys.Exit.Code { code: 0 }
+        assert ok
+
+        let ours = open_db(copy)?
+        defer gest.store.sqlite.Conn.close(move ours)
+        let pid = project_id(ours)?
+        let warn = port_undo_or_skip(ours, pid)?
+        assert warn.starts_with("!skipped ")
+        assert warn.ends_with("(legacy): it cannot be undone, because gest recorded it in an older format (entity_tags created event has no entity_type); its changes stay")
+        assert o.stderr.contains("WARN  ${warn[1..warn.len()]}\n")
+        assert port_undo_or_skip(ours, pid)? == "task tag"
+        assert o.stdout.contains("task tag")
+
+        let theirs = open_db(db)?
+        defer gest.store.sqlite.Conn.close(move theirs)
+        assert dump(ours)? == dump(theirs)?
+    }
+}
+
+// `task note add` without `--agent` takes the author from git (src/actions/note.rs): a human
+// author with the `user.email` of git, made by `find_or_create`. A second note by the same
+// identity reuses the row.
+test "extra::oracle and port make the same author from a git identity with an email" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The oracle runs offline (golden.sh's proxy variables); without it the test fails (skips under GEST_SKIP_ORACLE=1).
+        assert gest.testing.proxy_pairs().len() == 5
+        if gest.testing.oracle()? is .None {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-wp05-oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let copy = "${root}/port.db"
+        std.sys.Fs.make_dir_all("${root}/home")?
+        std.sys.write_text("${root}/home/.gitconfig", "[user]\n\tname = Ann Example\n\temail = ann@example.com\n")?
+
+        let _ = oracle(root, project_dir, ["init"])?
+        let a = json_id(oracle(root, project_dir, ["task", "create", "Alpha", "--json"])?)?
+        let a8 = a[0..8].clone()
+        let _ = sqlite3(db, ".backup '${copy}'")?
+        let _ = oracle(root, project_dir, ["task", "note", "add", a8.clone(), "--body", "one"])?
+        let _ = oracle(root, project_dir, ["task", "note", "add", a8.clone(), "--body", "two"])?
+
+        let conn = open_db(copy)?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = project_id(conn)?
+        provide { std.sys.Env.Fixed(gest.testing.env(root)?) } {
+            let ga = gest.io.git.resolve_author_or_env()
+            assert ga == .Some(gest.io.git.GitAuthor { name: "Ann Example", email: .Some("ann@example.com") })
+            let .Some(g) = ga else {
+                return
+            }
+            let bodies: Vec<str> = ["one", "two"]
+            for body in bodies {
+                let parent_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, a8)?
+                let author = gest.store.repo.author.find_or_create(conn, g.name, g.email, .Human)?
+                let new = gest.store.model.note.New { author_id: .Some(author.id.clone()), body: body.clone() }
+                let tx = gest.store.repo.transaction.begin(conn, pid, "task note add")?
+                let note = gest.store.repo.note.create(conn, .Task, parent_id, new)?
+                gest.store.repo.transaction.record_event(conn, tx.id, "notes", note.id.to_string(), "created", .None)?
+            }
+        }
+
+        let theirs = open_db(db)?
+        defer gest.store.sqlite.Conn.close(move theirs)
+        let authors_sql = "SELECT author_type, name, email, typeof(email) FROM authors ORDER BY rowid"
+        let their_authors = query(theirs, authors_sql, [])?
+        assert their_authors.len() == 1
+        assert query(conn, authors_sql, [])? == their_authors
+        assert dump(conn)? == dump(theirs)?
+    }
+}
+
+/// Runs `/bin/sleep secs`.
+priv fn pause(secs: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sleep")
+    cmd.args = [secs.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The one integer that `sql` reads from the database at `db`, or -1.
+priv fn int_of(db: str, sql: str) -> i64 needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let c = open_db(db)?
+    defer gest.store.sqlite.Conn.close(move c)
+    let rows = query(c, sql, [])?
+    match rows[0][0] {
+        .Int(n) => n,
+        _ => -1,
+    }
+}
+
+/// Starts the oracle with `args`, waits until `ready` reads `want` from `db` and three seconds
+/// more, so the oracle is inside the slow trigger of its next statement, then kills it with
+/// SIGKILL. Returns whether `ready` reached `want` within 120 s.
+priv fn kill_oracle_inside_trigger(root: str, cwd: str, db: str, args: Vec<str>, ready: str, want: i64) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, gest.store.sqlite.Lite }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(std.sys.Fs.resolve("oracle/gest-rust")?)
+    let all: Vec<str> = ["--no-color", "--no-pager"]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(oracle_env(root))
+    let child = std.sys.spawn_stdin(cmd)?
+    let deadline = std.sys.Clock.now() + 120000000000
+    let reached = false
+    while !reached && std.sys.Clock.now() < deadline {
+        let n: Option<i64> = try int_of(db, ready)
+        reached = n == .Some(want)
+        if !reached {
+            let _: Option<()> = try pause("0.05")
+        }
+    }
+    if reached {
+        let _: Option<()> = try pause("3")
+    }
+    let kill = std.sys.command("/bin/kill")
+    kill.args = ["-9", "${child.pid()}"]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(kill)
+    std.sys.PipeChild.abort(move child)
+    reached
+}
+
+/// Every row `dump` compares, after the kill-point objects are dropped.
+priv fn dump_without_kill_point(db: str) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let c = open_db(db)?
+    defer gest.store.sqlite.Conn.close(move c)
+    c_exec(c, "DROP TRIGGER IF EXISTS gest_kill_point")?
+    c_exec(c, "DROP TABLE IF EXISTS gest_slow")?
+    dump(c)?
+}
+
+priv fn c_exec(c: gest.store.sqlite.Conn, sql: str) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let _ = execute(c, sql, [])?
+}
+
+/// Puts a kill point on `table`: `body` runs when an insert brings its row count to `at`.
+priv fn kill_point(db: str, table: str, at: i64, body: str) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let c = open_db(db)?
+    defer gest.store.sqlite.Conn.close(move c)
+    c_exec(c, "DROP TRIGGER IF EXISTS gest_kill_point")?
+    c_exec(c, "CREATE TRIGGER gest_kill_point AFTER INSERT ON ${table} WHEN (SELECT count(*) FROM ${table}) = ${at} BEGIN ${body}; END")?
+}
+
+/// A slow body: a three-way cross join of 1000 rows, about a billion steps.
+priv fn slow_body(db: str) -> str needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let c = open_db(db)?
+    defer gest.store.sqlite.Conn.close(move c)
+    c_exec(c, "CREATE TABLE IF NOT EXISTS gest_slow (x)")?
+    c_exec(c, "DELETE FROM gest_slow")?
+    for i in 0..1000 {
+        let _ = execute(c, "INSERT INTO gest_slow (x) VALUES (?1)", [gest.store.sqlite.Val.Int(i.to_i64())])?
+    }
+    "SELECT count(*) FROM gest_slow a, gest_slow b, gest_slow c"
+}
+
+// kill -9 in the middle of `tag add` and of `task note add`. Each statement of these commands
+// commits on its own (no BEGIN), so a kill leaves every statement before the one that runs. The
+// oracle is killed inside a slow trigger on its N-th insert; the port's repository calls meet a
+// trigger that aborts the same insert, which stops them at the same point. The rows must agree.
+@timeout(secs: 600)
+test "extra::oracle killed with SIGKILL mid tag add and mid note add leaves the rows the port leaves when stopped there" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The oracle runs offline (golden.sh's proxy variables); without it the test fails (skips under GEST_SKIP_ORACLE=1).
+        assert gest.testing.proxy_pairs().len() == 5
+        if gest.testing.oracle()? is .None {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("gest-wp05-oracle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let project_dir = gest.testing.make_dirs(root)?
+        let db = "${root}/xdg/data/gest/gest.db"
+        let copy = "${root}/port.db"
+
+        let _ = oracle(root, project_dir, ["init"])?
+        let a = json_id(oracle(root, project_dir, ["task", "create", "Alpha", "--json"])?)?
+        let a8 = a[0..8].clone()
+        let slow = slow_body(db)?
+
+        // tag add: the second label's entity_tags insert is the kill point.
+        kill_point(db, "entity_tags", 2, slow)?
+        let _ = sqlite3(db, ".backup '${copy}'")?
+        kill_point(copy, "entity_tags", 2, "SELECT RAISE(ABORT, 'kill point')")?
+        let reached = kill_oracle_inside_trigger(root, project_dir, db, ["tag", "add", a8.clone(), "one", "two", "three"], "SELECT count(*) FROM entity_tags", 1)?
+        assert reached
+        {
+            let conn = open_db(copy)?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let pid = project_id(conn)?
+            let r: Option<()> = try port_tag_add(conn, pid, a8, ["one", "two", "three"])
+            assert r.is_none()
+        }
+        let theirs = dump_without_kill_point(db)?
+        let ours = dump_without_kill_point(copy)?
+        assert int_of(db, "SELECT count(*) FROM entity_tags")? == 1
+        assert int_of(db, "SELECT count(*) FROM tags")? == 2
+        assert ours == theirs
+
+        // note add: the note insert is the kill point, after the author and transaction rows.
+        let notes_before = int_of(db, "SELECT count(*) FROM notes")?
+        let slow2 = slow_body(db)?
+        kill_point(db, "notes", notes_before + 1, slow2)?
+        let _ = sqlite3(db, ".backup '${copy}'")?
+        kill_point(copy, "notes", notes_before + 1, "SELECT RAISE(ABORT, 'kill point')")?
+        let reached2 = kill_oracle_inside_trigger(root, project_dir, db, ["task", "note", "add", a8.clone(), "--body", "hi", "--agent", "bot"], "SELECT count(*) FROM transactions WHERE command = 'task note add'", 1)?
+        assert reached2
+        {
+            let conn = open_db(copy)?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let pid = project_id(conn)?
+            let r: Option<()> = try port_note_add(conn, pid, a8, "hi", "bot")
+            assert r.is_none()
+        }
+        let theirs2 = dump_without_kill_point(db)?
+        let ours2 = dump_without_kill_point(copy)?
+        assert int_of(db, "SELECT count(*) FROM notes")? == notes_before
+        assert int_of(db, "SELECT count(*) FROM authors WHERE name = 'bot'")? == 1
+        assert ours2 == theirs2
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok\n"
+    }
+}

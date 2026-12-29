@@ -1,0 +1,66 @@
+namespace gest.cmdline.commands.project.delete
+
+// Port of src/cli/commands/project/delete.rs: delete a project and all of its owned entities.
+// A hard delete that writes tombstone files and is not reversible with `gest undo`.
+
+/// `Command::call`: confirm, then cascade-delete the project and everything it owns.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("project delete: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let yes = args.flag("yes")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = match (try gest.store.repo.resolve.resolve_id(conn, .Projects, raw_id)) {
+        .Ok(i) => i,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let project = match (try gest.store.repo.project.find_by_id(conn, id)) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => fail gest.cmdline.Error.NotFound { msg: "project ${id.short()} not found" },
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let counts = match (try owned_counts(conn, id)) {
+        .Ok(c) => c,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let target = "project ${id.short()} (${project.root}). This will delete ${counts.0} tasks, ${counts.1} iterations, ${counts.2} artifacts, and all associated notes, tags, and relationships. This cannot be undone"
+    if !gest.cmdline.prompt.confirm_destructive("delete", target, yes)? {
+        gest.logging.info("project delete: aborted by user")
+        return
+    }
+
+    let deleted_at = gest.chrono.DateTime.now()
+    let summary = match (try gest.store.repo.project.delete(conn, id, context.gest_dir, deleted_at)) {
+        .Ok(s) => s,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let envelope = gest.ui.envelope.Envelope { entity: project.to_json(), notes: .None, relationships: [], tags: [] }
+    let short_id = project.id.short().clone()
+    output.print_envelope(envelope, short_id, { =>
+        gest.logging.info("deleted project")
+        gest.ui.components.molecules.success_message.Component.new("deleted project")
+            .id(short_id.clone())
+            .field("root", project.root)
+            .field("tasks", "${summary.tasks}")
+            .field("iterations", "${summary.iterations}")
+            .field("artifacts", "${summary.artifacts}")
+            .field("notes", "${summary.notes}")
+            .field("tags", "${summary.tags}")
+            .field("relationships", "${summary.relationships}")
+            .to_string()
+    })?
+}
+
+/// `count_owned` for tasks, iterations and artifacts, in that order.
+priv fn owned_counts(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> (u64, u64, u64) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let tasks = gest.store.repo.project.count_owned(conn, .Tasks, id)?
+    let iterations = gest.store.repo.project.count_owned(conn, .Iterations, id)?
+    let artifacts = gest.store.repo.project.count_owned(conn, .Artifacts, id)?
+    (tasks, iterations, artifacts)
+}

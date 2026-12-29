@@ -1,0 +1,127 @@
+namespace gest.store.model.transaction
+
+// Port of src/store/model/transaction.rs: the `transactions` and `transaction_events` tables,
+// which record each command and its row changes for undo. `Model` is one recorded command.
+// `Event` is one row change within it.
+
+/// A recorded command execution for undo support.
+@derive(Eq, Show)
+pub struct Model {
+    /// Author who ran the command, if known.
+    pub author_id: Option<gest.store.model.primitives.id.Id>
+    /// Rendered command line as executed.
+    pub command: str
+    /// When the transaction was recorded.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Project the command ran against.
+    pub project_id: gest.store.model.primitives.id.Id
+    /// When the transaction was undone, or `None` if still in effect.
+    pub undone_at: Option<gest.chrono.DateTime>
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `project_id`, `author_id`, `command`, `undone_at`,
+/// `created_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let project_id = gest.store.text_at(row, 1)?
+    let author_id = gest.store.opt_text_at(row, 2)
+    let command = gest.store.text_at(row, 3)?
+    let undone_at = gest.store.opt_text_at(row, 4)
+    let created_at = gest.store.text_at(row, 5)?
+
+    let author_id = gest.store.parse_opt_id(author_id)?
+    let created_at = gest.store.parse_time(created_at)?
+    let id = gest.store.parse_id(id)?
+    let project_id = gest.store.parse_id(project_id)?
+    let undone_at = gest.store.parse_opt_time(undone_at)?
+
+    Model { author_id, command, created_at, id, project_id, undone_at }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("author_id", gest.store.json_opt_id(m.author_id)),
+        gest.store.json_entry("command", gest.store.json_str(m.command)),
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("project_id", gest.store.json_str(m.project_id.to_string())),
+        gest.store.json_entry("undone_at", gest.store.json_opt_time(m.undone_at)),
+    ])
+}
+
+/// A single change recorded within a transaction for undo replay.
+@derive(Eq, Show)
+pub struct Event {
+    /// Full JSON snapshot of the affected row before the change, when captured.
+    pub before_data: Option<gest.serde_json.Value>
+    /// When the event was recorded.
+    pub created_at: gest.chrono.DateTime
+    /// Kind of change (e.g. `insert`, `update`, `delete`).
+    pub event_type: str
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Serialized post-change value for single-field updates, when applicable.
+    pub new_value: Option<str>
+    /// Serialized pre-change value for single-field updates, when applicable.
+    pub old_value: Option<str>
+    /// Primary key of the affected row.
+    pub row_id: str
+    /// Optional domain-level column name the change targets.
+    pub semantic_type: Option<str>
+    /// Name of the affected table.
+    pub table_name: str
+    /// Transaction this event belongs to.
+    pub transaction_id: gest.store.model.primitives.id.Id
+}
+
+/// Converts a database row into an `Event`.
+///
+/// Expects columns in order: `id`, `transaction_id`, `before_data`, `event_type`, `row_id`,
+/// `table_name`, `semantic_type`, `old_value`, `new_value`, `created_at`.
+pub fn Event.try_from(row: Vec<gest.store.sqlite.Val>) -> Event fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let transaction_id = gest.store.text_at(row, 1)?
+    let before_data = gest.store.opt_text_at(row, 2)
+    let event_type = gest.store.text_at(row, 3)?
+    let row_id = gest.store.text_at(row, 4)?
+    let table_name = gest.store.text_at(row, 5)?
+    let semantic_type = gest.store.opt_text_at(row, 6)
+    let old_value = gest.store.opt_text_at(row, 7)
+    let new_value = gest.store.opt_text_at(row, 8)
+    let created_at = gest.store.text_at(row, 9)?
+
+    let before_data: Option<gest.serde_json.Value> = match before_data {
+        .Some(s) => .Some(gest.store.parse_json(s)?),
+        .None => .None,
+    }
+    let created_at = gest.store.parse_time(created_at)?
+    let id = gest.store.parse_id(id)?
+    let transaction_id = gest.store.parse_id(transaction_id)?
+
+    Event { before_data, created_at, event_type, id, new_value, old_value, row_id, semantic_type, table_name, transaction_id }
+}
+
+/// `serde_json::to_value(&event)`.
+pub fn Event.to_json(e: Event) -> gest.serde_json.Value {
+    let before: gest.serde_json.Value = match e.before_data {
+        .Some(v) => v.clone(),
+        .None => gest.serde_json.Value.Null,
+    }
+    gest.store.json_object([
+        gest.store.json_entry("before_data", before),
+        gest.store.json_entry("created_at", gest.store.json_time(e.created_at)),
+        gest.store.json_entry("event_type", gest.store.json_str(e.event_type)),
+        gest.store.json_entry("id", gest.store.json_str(e.id.to_string())),
+        gest.store.json_entry("new_value", gest.store.json_opt_str(e.new_value)),
+        gest.store.json_entry("old_value", gest.store.json_opt_str(e.old_value)),
+        gest.store.json_entry("row_id", gest.store.json_str(e.row_id)),
+        gest.store.json_entry("semantic_type", gest.store.json_opt_str(e.semantic_type)),
+        gest.store.json_entry("table_name", gest.store.json_str(e.table_name)),
+        gest.store.json_entry("transaction_id", gest.store.json_str(e.transaction_id.to_string())),
+    ])
+}

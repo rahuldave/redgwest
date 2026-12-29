@@ -1,0 +1,78 @@
+namespace gest.store.migration
+
+// Port of src/store/migration.rs: sequential schema migrations for the application database.
+//
+// Each migration is defined in its own namespace (`gest.store.migration.m00001_*`, ...) and
+// registered in `migrations()`. `run` applies any migrations that have not yet been recorded in
+// the `_migrations` tracking table. Like the Rust runner it opens no transaction: each statement of
+// a batch commits on its own, and the `_migrations` insert is a separate statement.
+
+/// A single versioned schema migration.
+@derive(Eq, Show)
+pub struct Migration {
+    /// Human-readable name for logging.
+    pub name: str
+    /// SQL statements to execute when applying this migration.
+    pub sql: str
+    /// Monotonically increasing version number.
+    pub version: i64
+}
+
+/// All registered migrations, in the order they must be applied (`MIGRATIONS`).
+pub fn migrations() -> Vec<Migration> {
+    [
+        gest.store.migration.m00001_create_projects.MIGRATION,
+        gest.store.migration.m00002_create_project_workspaces.MIGRATION,
+        gest.store.migration.m00003_create_authors.MIGRATION,
+        gest.store.migration.m00004_create_tasks.MIGRATION,
+        gest.store.migration.m00005_create_artifacts.MIGRATION,
+        gest.store.migration.m00006_create_iterations.MIGRATION,
+        gest.store.migration.m00007_create_tags.MIGRATION,
+        gest.store.migration.m00008_create_entity_tags.MIGRATION,
+        gest.store.migration.m00009_create_notes.MIGRATION,
+        gest.store.migration.m00010_create_relationships.MIGRATION,
+        gest.store.migration.m00011_create_iteration_tasks.MIGRATION,
+        gest.store.migration.m00012_create_transactions.MIGRATION,
+        gest.store.migration.m00013_create_transaction_events.MIGRATION,
+        gest.store.migration.m00014_create_sync_digests.MIGRATION,
+        gest.store.migration.m00015_add_projects_archived_at.MIGRATION,
+    ]
+}
+
+/// The `_migrations` table, created when missing. The text is the Rust literal, whitespace
+/// included, because SQLite keeps it in `sqlite_master`.
+pub const CREATE_MIGRATIONS_TABLE: str = "CREATE TABLE IF NOT EXISTS _migrations (\n        version INTEGER PRIMARY KEY,\n        name    TEXT NOT NULL,\n        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))\n      )"
+
+/// `{:04}` of a version number.
+priv fn pad4(v: i64) -> str {
+    let s = "${v}"
+    let out = ""
+    let k = s.len()
+    while k < 4 {
+        out.push("0")
+        k += 1
+    }
+    out.push(s)
+    out
+}
+
+/// Run all pending migrations against the given connection.
+///
+/// Creates the internal `_migrations` table if it does not yet exist, then applies each migration
+/// whose version has not been recorded. The first SQLite error stops the run.
+pub fn run(conn: gest.store.sqlite.Conn) needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.sqlite.SqlError } {
+    let _ = conn.execute(CREATE_MIGRATIONS_TABLE, [])?
+    for migration in migrations() {
+        let rows = conn.query("SELECT 1 FROM _migrations WHERE version = ?1", [gest.store.sqlite.Val.Int(migration.version)])?
+        let already_applied = !rows.is_empty()
+        if already_applied {
+            continue
+        }
+        gest.logging.info("applying migration v${pad4(migration.version)}: ${migration.name}")
+        conn.exec_batch(migration.sql)?
+        let _ = conn.execute(
+            "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+            [gest.store.sqlite.Val.Int(migration.version), gest.store.sqlite.Val.Text(migration.name.clone())],
+        )?
+    }
+}

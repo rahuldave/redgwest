@@ -1,0 +1,44 @@
+namespace gest.ui.components.molecules.update_notice
+
+// Port of the tests in src/ui/components/molecules/update_notice.rs (rendered with
+// `to_string()` under the switch the Rust harness leaves on).
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { c.to_string() }
+}
+
+test "gest::ui::components::molecules::update_notice::tests::it_renders_the_new_version" {
+    let output = render(Component.new("9.9.9"))
+    assert output.contains("9.9.9")
+}
+
+test "gest::ui::components::molecules::update_notice::tests::it_renders_the_update_message" {
+    let output = render(Component.new("9.9.9"))
+    assert output.contains("a newer version is available")
+}
+
+test "gest::ui::components::molecules::update_notice::tests::it_renders_the_upgrade_hint" {
+    let output = render(Component.new("9.9.9"))
+    assert output.contains("gest self-update")
+}
+
+// Not in the Rust suite: the plain bytes from port/output.md, and the small molecules with no
+// Rust tests (empty list, error message, grouped list).
+test "extra::update_notice::plain_bytes_and_small_molecules" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        assert Component.new("1.2.3").to_string() == "a newer version is available 1.2.3\nrun gest self-update to upgrade"
+        assert gest.ui.components.molecules.empty_list.Component.new("tasks").to_string() == "  no tasks"
+        assert gest.ui.components.molecules.error_message.Component.new("boom").to_string() == "ERROR boom"
+        let list = gest.ui.components.molecules.grouped_list.Component.new("tasks", "2 tasks")
+        assert list.to_string() == "tasks  2 tasks"
+        let full = gest.ui.components.molecules.grouped_list.Component.new("tasks", "2 tasks").row("a").row("b")
+        assert full.to_string() == "tasks  2 tasks\n\na\nb"
+    }
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let theme = gest.ui.style.global()
+        let muted = theme.muted().prefix()
+        assert gest.ui.components.molecules.empty_list.Component.new("tasks").to_string() == "  ${muted}no tasks\x1b[0m"
+        let err = theme.error().prefix()
+        assert gest.ui.components.molecules.error_message.Component.new("x").to_string() == "${err}ERROR\x1b[0m x"
+    }
+}

@@ -1,0 +1,8 @@
+cmd: gest task list
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+tasks  1 task
+
+○  <id46>  [P2]  Local task  ○ open  #local
+--- stderr ---

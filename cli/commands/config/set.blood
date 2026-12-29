@@ -1,0 +1,126 @@
+namespace gest.cmdline.commands.config.set
+
+// Port of src/cli/commands/config/set.rs: `gest config set <key> <value> [-g]` writes one value
+// into the project's config file (or the global one with `-g`). The file is read as a plain TOML
+// table, the value is set at the dot path, and the table is written back with
+// `toml::to_string_pretty`: keys sorted, comments and layout dropped. The merged settings are not
+// checked here; a value that does not fit them fails the next command's config load.
+
+/// `Command::call`: set `key` to `value` in the scoped config file and print what was written.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let _ = context
+    let args = m.leaf()
+    let key = args.one("key") ?? ""
+    let raw_value = args.one("value") ?? ""
+    let global = args.flag("global")
+    let scope_label = if global { "global" } else { "project" }
+    let config_path = if global { resolve_global_config_path()? } else { resolve_project_config_path()? }
+
+    let root = if gest.config.loader.is_file(config_path) {
+        let content = match (try gest.rust_fs.read_to_string(config_path)) {
+            .Ok(.Some(text)) => text,
+            .Ok(.None) => fail gest.cmdline.Error.Io { msg: gest.io.INVALID_UTF8_MESSAGE },
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+        match (try gest.config.serde.parse(content)) {
+            .Ok(t) => t,
+            .Err(e) => fail gest.cmdline.Error.Config { err: gest.config.Error.Parse { msg: e.message } },
+        }
+    } else {
+        gest.config.serde.table()
+    }
+
+    root = set_dot_path(move root, key, parse_scalar(raw_value))
+
+    if gest.path_parent(config_path) is .Some(parent) {
+        match (try gest.rust_fs.create_dir_all(parent)) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+    }
+
+    let content = gest.config.serde.to_string_pretty(root)
+    match (try gest.rust_fs.write_str(config_path, content)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_io(e),
+    }
+
+    let message = gest.ui.components.molecules.success_message.Component.new("set config")
+        .field("scope", scope_label)
+        .field("key", key)
+        .field("value", raw_value)
+        .field("path", config_path)
+    gest.cmdline.println(message.to_string())?
+}
+
+/// Parse `s` as `true`/`false`, then an `i64`, then a finite `f64` (Rust's `str::parse`
+/// grammar), else keep it as a string.
+pub fn parse_scalar(s: str) -> toml.Value {
+    if s == "true" {
+        return toml.Value.Bool { v: true }
+    }
+    if s == "false" {
+        return toml.Value.Bool { v: false }
+    }
+    if gest.store.meta.parse_rust_i64(s) is .Some(n) {
+        return toml.Value.Int { v: n }
+    }
+    if gest.store.meta.parse_rust_f64(s) is .Some(x) {
+        if std.f64.is_finite(x) {
+            return toml.Value.Float { v: x }
+        }
+    }
+    gest.config.serde.string(s)
+}
+
+/// `$GEST_CONFIG`, else `<XDG config home>/gest/config.toml`; `XDGDirNotFound("config")` when
+/// neither resolves.
+pub fn resolve_global_config_path() -> str needs { std.sys.Env } fails { gest.cmdline.Error } {
+    match (try gest.config.loader.global_config_path()) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.Config { err: e },
+    }
+}
+
+/// The nearest existing `.gest.toml` or `.config/gest.toml` from the current directory upward
+/// (`.gest.toml` first in each directory), else `<cwd>/.gest.toml`.
+pub fn resolve_project_config_path() -> str needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    let cwd = gest.cmdline.commands.init.current_dir()?
+    resolve_project_config_path_in(cwd)
+}
+
+/// `resolve_project_config_path` with `cwd` as the current directory.
+pub fn resolve_project_config_path_in(cwd: str) -> str needs { std.sys.Fs } {
+    let ancestor: Option<str> = .Some(cwd.clone())
+    while ancestor is .Some(dir) {
+        let gest_toml = gest.config.dirs.join(dir, ".gest.toml")
+        if gest.config.loader.is_file(gest_toml) {
+            return gest_toml
+        }
+        let nested = gest.config.dirs.join(dir, ".config/gest.toml")
+        if gest.config.loader.is_file(nested) {
+            return nested
+        }
+        ancestor = gest.path_parent(dir)
+    }
+    gest.config.dirs.join(cwd, ".gest.toml")
+}
+
+/// Set `value` at the dot path `key` in `root`, making (or replacing with) a table at each
+/// intermediate segment. Segments are split at every `.`, so `a..b` has an empty middle key.
+pub fn set_dot_path(move root: toml.Value, key: str, move value: toml.Value) -> toml.Value {
+    let segments = key.split(".")
+    set_at(move root, segments, 0, move value)
+}
+
+priv fn set_at(move t: toml.Value, segments: Vec<str>, i: u64, move value: toml.Value) -> toml.Value {
+    if i + 1 == segments.len() {
+        return gest.config.serde.insert(move t, segments[i], move value)
+    }
+    let child = match gest.config.serde.get(t, segments[i]) {
+        .Some(c) => if gest.config.serde.is_table(c) { c } else { gest.config.serde.table() },
+        .None => gest.config.serde.table(),
+    }
+    let updated = set_at(move child, segments, i + 1, move value)
+    gest.config.serde.insert(move t, segments[i], move updated)
+}

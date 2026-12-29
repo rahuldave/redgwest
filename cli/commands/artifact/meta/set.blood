@@ -1,0 +1,13 @@
+namespace gest.cmdline.commands.artifact.meta.set
+
+// Port of src/cli/commands/artifact/meta/set.rs: `gest artifact meta set <id> <path> <value>
+// [--as-json]`.
+
+/// Set the metadata value at the dot path `path`, through the shared meta action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let path = args.one("path") ?? ""
+    let value = args.one("value") ?? ""
+    gest.actions.meta.set(context, .Artifact, id, path, value, args.flag("as_json"), gest.ui.json_output.Flags.from_level(args))?
+}

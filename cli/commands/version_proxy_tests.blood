@@ -1,0 +1,106 @@
+namespace gest.cmdline.commands.version
+
+// Proxy environments against hyper-util 0.1.21's `Matcher`, http 1.5's `Uri` and
+// rustls-pki-types' `ServerName`. cli/commands/version_proxy_cases.tsv comes from
+// port/scripts/wp07_ref (the reference program `rref proxy` and proxygen.py); see its README.
+
+priv fn pc_hex(h: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(h) ?? 0
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Base64 with padding, as `Proxy-Authorization: Basic` carries it.
+priv fn pc_base64(b: Vec<u8>) -> str {
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let n = b.len() - i
+        let v: u64 = (b[i].to_u64() << 16) | (if n > 1 { b[i + 1].to_u64() << 8 } else { 0 }) | (if n > 2 { b[i + 2].to_u64() } else { 0 })
+        out.push_byte(abc.byte((v >> 18) & 63))
+        out.push_byte(abc.byte((v >> 12) & 63))
+        out.push_byte(if n > 1 { abc.byte((v >> 6) & 63) } else { '=' })
+        out.push_byte(if n > 2 { abc.byte(v & 63) } else { '=' })
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// The `Proxy-Authorization` curl sends for the proxy URL `u` it is given: the user part
+/// percent-decoded, in Basic. "-" without a user part.
+priv fn pc_auth(u: str) -> str {
+    let b = std.bytes.of_str(u)
+    let at: Option<u64> = .None
+    for k in 0..b.len() {
+        if b[k] == '@' {
+            at = .Some(k)
+        }
+    }
+    let .Some(end) = at else { return "-" }
+    let start: u64 = 0
+    for k in 0..b.len() - 2 {
+        if b[k] == ':' && b[k + 1] == '/' && b[k + 2] == '/' {
+            start = k + 3
+            break
+        }
+    }
+    "Basic ${pc_base64(gest.rust_url.percent_decode(b.slice(start, end)))}"
+}
+
+/// What the port does for one environment, in the TSV's words: the log lines, the decision and
+/// what curl gets.
+priv fn pc_port(dst: str) -> (Vec<str>, str, str) needs { std.sys.Env } {
+    let .Some(d) = gest.uri.parse(dst) else { return ([], "bad dst", "") }
+    let host = gest.uri.host(d.authority ?? "")
+    let p = Matcher.from_env().intercept_uri(d)
+    let lines = connection_log(host, p)
+    let .Some(i) = p else { return (lines, "direct", "") }
+    if i.scheme != "http" && i.scheme != "https" {
+        return (lines, if i.curl_url().is_none() { "fail_scheme" } else { "curl for a socks proxy" }, "")
+    }
+    let .Some(u) = i.curl_url() else { return (lines, "fail_name", "") }
+    // curl is asked for exactly `scheme://user:pass@host:port`, through `<dst scheme>_proxy`.
+    let env = curl_env_for(d.scheme ?? "", p)
+    let want_var = "${d.scheme ?? ""}_proxy=${u}"
+    if !env.contains(want_var) {
+        return (lines, "curl env lacks ${want_var}", "")
+    }
+    (lines, "connect", "${i.scheme} ${i.host()} ${i.port()} ${pc_auth(u)}")
+}
+
+@timeout(secs: 900)
+test "extra::version::proxy_environments_match_hyper_util" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("cli/commands/version_proxy_cases.tsv")? }
+    let bad: u64 = 0
+    let n: u64 = 0
+    for line in text.lines() {
+        let f = line.split("\t")
+        n += 1
+        let env = std.sys.EnvMap.empty()
+        let dst = ""
+        for kv in pc_hex(f[0]).split("\n") {
+            let eq: Option<u64> = try kv.find("=")
+            let .Some(k) = eq else { continue }
+            if kv[0..k] == "_DST" {
+                dst = kv[k + 1..kv.len()].clone()
+            } else {
+                env = env.set(kv[0..k].clone(), kv[k + 1..kv.len()].clone())?
+            }
+        }
+        let want: Vec<str> = [pc_hex(f[1])]
+        if pc_hex(f[2]) != "" {
+            want.push(pc_hex(f[2]))
+        }
+        let (lines, decision, conn) = provide { std.sys.Env.Fixed(env) } { pc_port(dst) }
+        if lines != want || decision != pc_hex(f[3]) || conn != pc_hex(f[4]) {
+            bad += 1
+            if bad < 20 {
+                let _ = dbg("env=${gest.io.debug_str(pc_hex(f[0]))} want=${want} ${pc_hex(f[3])} ${pc_hex(f[4])} got=${lines} ${decision} ${conn}")
+            }
+        }
+    }
+    let _ = dbg("cases=${n} differences=${bad}")
+    assert n >= 2000
+    assert bad == 0
+}

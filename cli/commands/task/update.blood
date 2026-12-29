@@ -1,0 +1,148 @@
+namespace gest.cmdline.commands.task.update
+
+// Port of src/cli/commands/task/update.rs: `gest task update <id>` (alias `edit`) changes a
+// task's fields, replaces its tags (`--tag`) and moves its phase (`--phase`). The arguments are
+// declared in cli/app.blood (`cmd_task_update`).
+
+/// What the store part of an update gives the printer.
+priv struct Updated {
+    envelope: gest.ui.envelope.Envelope
+    prefix_len: u64
+    task: gest.store.model.task.Model
+}
+
+/// Apply the field changes to the task, replace its tags when `--tag` is given, and set its
+/// phase when `--phase` is given, all within one recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task update: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let raw_id = args.one("id") ?? ""
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = gest.cmdline.commands.task.create.lift(try gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id))?
+    let found = gest.cmdline.commands.task.create.lift(try gest.store.repo.task.find_by_id(conn, id))?
+    let .Some(before_task) = found else {
+        fail gest.cmdline.Error.NotFound { msg: "task not found: ${raw_id}" }
+    }
+    let tx = gest.cmdline.commands.task.create.lift(try gest.store.repo.transaction.begin(conn, project_id, "task update"))?
+
+    let pairs = args.many("metadata")
+    let blobs = args.many("metadata_json")
+    let metadata: Option<gest.serde_json.Value> = if pairs.is_empty() && blobs.is_empty() {
+        .None
+    } else {
+        gest.cmdline.meta_args.build_metadata(.Some(before_task.metadata.clone()), pairs, blobs)?
+    }
+
+    let priority: Option<Option<u8>> = match args.number("priority") {
+        .Some(p) => .Some(.Some(p.to_u8())),
+        .None => .None,
+    }
+    let status: Option<gest.store.model.primitives.task_status.TaskStatus> = match args.one("status") {
+        .Some(s) => {
+            let r: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(s)
+            r
+        },
+        .None => .None,
+    }
+    let phase: Option<u32> = match args.number("phase") {
+        .Some(p) => .Some(p.to_u32()),
+        .None => .None,
+    }
+
+    let done = gest.cmdline.commands.task.create.lift(try store_part(
+        conn,
+        project_id,
+        tx.id,
+        id,
+        before_task,
+        args.one("assigned_to"),
+        args.one("description"),
+        metadata,
+        priority,
+        status,
+        args.one("title"),
+        args.many("tag"),
+        phase,
+    ))?
+
+    let short_id = done.task.id.short().clone()
+    let title = done.task.title.clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("updated task")
+        gest.ui.components.molecules.success_message.Component.new("updated task")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("title", title.clone())
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    tx_id: gest.store.model.primitives.id.Id,
+    id: gest.store.model.primitives.id.Id,
+    before_task: gest.store.model.task.Model,
+    assigned_name: Option<str>,
+    description: Option<str>,
+    metadata: Option<gest.serde_json.Value>,
+    priority: Option<Option<u8>>,
+    status: Option<gest.store.model.primitives.task_status.TaskStatus>,
+    title: Option<str>,
+    tags: Vec<str>,
+    phase: Option<u32>,
+) -> Updated needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    // Resolve assigned_to
+    let assigned_to: Option<Option<gest.store.model.primitives.id.Id>> = .None
+    if assigned_name is .Some(name) {
+        let author = gest.store.repo.author.find_or_create(conn, name, .None, .Human)?
+        assigned_to = .Some(.Some(author.id.clone()))
+    }
+
+    let patch = gest.store.model.task.Patch { assigned_to, description: description.clone(), metadata: metadata.clone(), priority, status, title: title.clone() }
+
+    let task = gest.store.repo.task.update(conn, id, patch)?
+
+    gest.store.repo.task.record_update(conn, tx_id, before_task, task)?
+
+    // Replace all tags if --tag was specified
+    if !tags.is_empty() {
+        let _ = gest.store.repo.tag.detach_all_recorded(conn, tx_id, .Task, id)?
+        for label in gest.cmdline.tag_arg.normalize_tags(tags) {
+            let _ = gest.store.repo.tag.attach_recorded(conn, tx_id, .Task, id, label)?
+        }
+    }
+
+    // Update phase if specified
+    if phase is .Some(new_phase) {
+        let old_phase = gest.store.repo.iteration.task_phase(conn, id)?
+        gest.store.repo.iteration.update_task_phase_recorded(conn, tx_id, id, new_phase)?
+        // Only record a timeline-facing phase-change when the task is actually tracked in an
+        // iteration and the phase moved.
+        if old_phase is .Some(old) {
+            if old != new_phase {
+                gest.store.repo.transaction.record_semantic_event(
+                    conn,
+                    tx_id,
+                    "iteration_tasks",
+                    id.to_string(),
+                    "modified",
+                    .None,
+                    .Some("phase-change"),
+                    .Some("${old}"),
+                    .Some("${new_phase}"),
+                )?
+            }
+        }
+    }
+
+    let envelope = gest.ui.envelope.load_one(conn, .Task, task.id, task.to_json(), true)?
+
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(task.id.to_string()) ?? 1
+    Updated { envelope, prefix_len, task }
+}

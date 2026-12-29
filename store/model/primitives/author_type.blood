@@ -1,0 +1,35 @@
+namespace gest.store.model.primitives.author_type
+
+// Port of src/store/model/primitives/author_type.rs: whether an author is a human or an agent.
+
+/// The type of author that performed an action.
+@derive(Copy, Eq, Hash, Show)
+pub enum AuthorType {
+    /// An automated agent such as an LLM or CI bot.
+    Agent
+    /// A human author (the default).
+    Human
+}
+
+/// `AuthorType::default()`.
+pub fn AuthorType.default() -> AuthorType {
+    .Human
+}
+
+/// `Display`; serde writes the same lowercase name.
+pub fn AuthorType.to_string(t: AuthorType) -> str {
+    match t {
+        .Agent => "agent",
+        .Human => "human",
+    }
+}
+
+/// `FromStr`: case-insensitive.
+pub fn AuthorType.parse(s: str) -> AuthorType fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "agent" => .Agent,
+        "human" => .Human,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid author type: ${other}" },
+    }
+}

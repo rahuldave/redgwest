@@ -1,0 +1,56 @@
+namespace gest.web.handlers.avatar
+
+// Local avatar proxy (src/web/handlers/avatar.rs): serves author avatars from the on-disk cache,
+// fetching from Gravatar on a miss, so the page never loads an image from another origin.
+
+/// Browser cache lifetime for avatars: 7 days.
+pub const CACHE_CONTROL_MAX_AGE: str = "public, max-age=604800"
+
+/// The longest hash accepted.
+pub const MAX_HASH_LEN: u64 = 64
+
+/// `GET /avatars/{hash}` with the `Path` extractor's answer for an undecodable hash.
+pub fn avatar_get_response(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let hash = match (try gest.web.axum.path_param(request)) {
+        .Ok(h) => h,
+        .Err(r) => return r.into_response(),
+    }
+    match (try avatar_get(state, hash)) {
+        .Ok(r) => r,
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// The avatar for `hash`: 1 to 64 ASCII hex digits, else `BadRequest` (`invalid avatar hash:
+/// "<hash>"`, Rust's `{:?}`); the cached or fetched bytes with their type and a 7-day
+/// `cache-control`; a cache failure is `Internal`.
+pub fn avatar_get(state: gest.web.state.AppState, hash: str) -> gest.web.axum.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    if hash.is_empty() || hash.len() > MAX_HASH_LEN || !all_hex(hash) {
+        fail gest.web.Error.BadRequest { msg: "invalid avatar hash: ${gest.rust_debug.debug_str(hash)}" }
+    }
+    let cache = state.avatar_cache()
+    let got = try cache.get_or_fetch(hash)
+    let (bytes, mime) = match got {
+        .Ok(pair) => pair,
+        .Err(e) => fail gest.web.Error.from_store(e),
+    }
+    let r = gest.web.axum.Response { status: 200, body: .Full { bytes } }
+    r.headers.insert("content-type", mime)
+    r.headers.insert("cache-control", CACHE_CONTROL_MAX_AGE)
+    r
+}
+
+priv fn all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return false
+        }
+    }
+    true
+}

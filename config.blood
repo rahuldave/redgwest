@@ -1,0 +1,110 @@
+namespace gest.config
+
+// Port of src/config.rs: layered configuration loading and typed settings for the gest CLI.
+//
+// Settings are merged from a global config file, per-directory config files walked from
+// filesystem root down to `$CWD`, and `GEST_`-prefixed environment variables (highest
+// precedence). Rust re-exports `loader::{active_global_config_path, active_project_config_paths,
+// load}`; Blood has no re-exports, so callers name `gest.config.loader`.
+//
+// Blood namespaces of the submodules: `gest.config.colors`, `database`, `env`, `loader`,
+// `log_settings` (Rust `config::log`), `pager`, `serve`, `storage`; plus the crate ports
+// `gest.config.serde` (toml + serde behaviour) and `gest.config.dirs` (dir_spec).
+
+/// Errors that can occur when loading configuration.
+@derive(Eq, Show)
+pub enum Error {
+    /// A config file contained invalid TOML, or a value that does not fit the settings. `msg` is
+    /// the `toml::de::Error` text, shown as it is (`#[error(transparent)]`).
+    Parse { msg: str },
+    /// An I/O error occurred while reading a config file; `msg` is the `io::Error` text.
+    Read { msg: str },
+    /// `database.url` (or `database.host`) is set, but this build cannot connect to a remote database.
+    RemoteDatabaseUnsupported,
+    /// The XDG base directory could not be resolved (e.g. `$HOME` is unset).
+    XDGDirNotFound { what: str },
+}
+
+/// The error's display text.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Parse { msg } => msg.clone(),
+        .Read { msg } => msg.clone(),
+        .RemoteDatabaseUnsupported => "database.url is set, but remote databases are not supported in this build of gest. Remove `url` and `host` from the [database] table of your config, and unset GEST_DATABASE__URL",
+        .XDGDirNotFound { what } => "could not resolve user's ${what} directory",
+    }
+}
+
+/// Gest configuration settings, merged from global and per-directory config files.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Settings for color and style customization (`[colors]` table).
+    pub colors: gest.config.colors.Settings = gest.config.colors.Settings {}
+    /// Settings for database connectivity (`[database]` table).
+    pub database: gest.config.database.Settings = gest.config.database.Settings.default()
+    /// Settings for log output (`[log]` table).
+    pub log: gest.config.log_settings.Settings = gest.config.log_settings.Settings.default()
+    /// Settings for the pager helper (`[pager]` table).
+    pub pager: gest.config.pager.Settings = gest.config.pager.Settings.default()
+    /// Settings for the built-in web dashboard (`[serve]` table).
+    pub serve: gest.config.serve.Settings = gest.config.serve.Settings.default()
+    /// Settings for data storage locations (`[storage]` table).
+    pub storage: gest.config.storage.Settings = gest.config.storage.Settings.default()
+}
+
+/// The defaults of every table.
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// Deserialize settings from a table (`Value::try_into::<Settings>`, `#[serde(default)]`).
+/// Members are read in table order and unknown members are ignored. Warnings that the `[colors]`
+/// deserializer prints go to `warnings`.
+pub fn Settings.from_value(v: toml.Value, mut warnings: Vec<str>) -> Settings fails { gest.config.serde.DeError } {
+    let entries = gest.config.serde.de_table(v, "struct Settings")?
+    let s = Settings {}
+    for e in entries {
+        match e.key {
+            "colors" => s.colors = match (try gest.config.colors.Settings.from_value(e.value, mut warnings)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("colors"),
+            },
+            "database" => s.database = match (try gest.config.database.Settings.from_value(e.value)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("database"),
+            },
+            "log" => s.log = match (try gest.config.log_settings.Settings.from_value(e.value)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("log"),
+            },
+            "pager" => s.pager = match (try gest.config.pager.Settings.from_value(e.value)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("pager"),
+            },
+            "serve" => s.serve = match (try gest.config.serve.Settings.from_value(e.value)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("serve"),
+            },
+            "storage" => s.storage = match (try gest.config.storage.Settings.from_value(e.value)) {
+                .Ok(x) => x,
+                .Err(err) => fail err.under("storage"),
+            },
+            _ => {},
+        }
+    }
+    s
+}
+
+/// Serialize settings, tables in field order (what `toml::to_string` walks). For
+/// `Value::try_from(settings)`, whose tables are sorted, pass the result to
+/// `gest.config.serde.sorted`.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    toml.Value.Table { entries: [
+        toml.Entry { key: "colors", value: s.colors.to_value() },
+        toml.Entry { key: "database", value: s.database.to_value() },
+        toml.Entry { key: "log", value: s.log.to_value() },
+        toml.Entry { key: "pager", value: s.pager.to_value() },
+        toml.Entry { key: "serve", value: s.serve.to_value() },
+        toml.Entry { key: "storage", value: s.storage.to_value() },
+    ] }
+}

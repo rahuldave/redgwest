@@ -1,0 +1,10 @@
+cmd: gest iteration add <id49> <id46> -p 1
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  ✓  added task to iteration
+
+  task       <id46>
+  iteration  <id49>
+  phase      1
+--- stderr ---

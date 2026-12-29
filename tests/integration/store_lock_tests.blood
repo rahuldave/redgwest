@@ -1,0 +1,397 @@
+namespace gest_itest
+
+// Differential tests of how a command meets another writer's lock (WP09 review finding 4, and
+// item (b) of the WP07 report). libsql's `Rows` keeps its statement open, and gest's sync
+// adapters write while it is: the project upsert, `sync_*_tags`, each `write_all` loop. SQLite
+// calls no busy handler for a connection that holds a read transaction, so those writes fail at
+// once with `database is locked`, where a plain write waits the 5 s busy timeout. Each test runs
+// the port and the oracle in sandboxes made like port/scripts/golden.sh's, in local mode.
+
+priv fn sl_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${root}/home", "USER=golden", "LANG=C.UTF-8", "TZ=UTC", "TERM=dumb",
+        "XDG_CONFIG_HOME=${root}/home/.config", "XDG_DATA_HOME=${root}/home/.local/share",
+        "XDG_STATE_HOME=${root}/home/.local/state", "XDG_CACHE_HOME=${root}/home/.cache", "TMPDIR=${root}/tmp",
+        "HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+        "EDITOR=false", "NO_COLOR=1",
+    ]
+}
+
+/// Runs `/bin/sh -c script sh args...` in `root/proj` with the sandbox environment.
+priv fn sl_sh(root: str, script: str, args: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.cwd = "${root}/proj"
+    cmd.env = .Some(sl_env(root))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+/// `bin args` in `root/proj`, stdin from /dev/null.
+priv fn sl_run(bin: str, root: str, args: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [bin.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    sl_sh(root, "exec \"$$@\" < /dev/null", argv)?
+}
+
+/// A local project (`init --local`, a tagged task, an artifact, an iteration) made by `bin` in
+/// `base/name`. Returns the sandbox root, resolved, and the task's id.
+priv fn sl_project(bin: str, base: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${base}/${name}"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${dir}/${d}")?
+    }
+    let root = sl_sh(dir, "pwd -P | sed 's#/proj$$##'", [])?.stdout.trim()
+    assert sl_run(bin, root, ["init", "--local"])?.code == 0
+    let id = sl_run(bin, root, ["task", "create", "seed", "-d", "x", "--tag", "a,b", "-q"])?.stdout.trim()
+    assert sl_run(bin, root, ["artifact", "create", "seedart", "-b", "y", "-q"])?.code == 0
+    assert sl_run(bin, root, ["iteration", "create", "seedit", "-q"])?.code == 0
+    (root, id)
+}
+
+/// Starts `sqlite3` holding `BEGIN IMMEDIATE` on the project's database for `secs` seconds in the
+/// background, and returns once it holds the lock. It touches `root/held-done` when it lets go.
+priv fn sl_hold(root: str, secs: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "rm -f \"$$1/held\" \"$$1/held-done\"; ( printf 'BEGIN IMMEDIATE;\\n.shell touch \"%s/held\"; sleep %s\\nROLLBACK;\\n.shell touch \"%s/held-done\"\\n' \"$$1\" \"$$2\" \"$$1\" | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 & i=0; while [ ! -e \"$$1/held\" ] && [ $$i -lt 400 ]; do sleep 0.05; i=$$((i+1)); done; sleep 0.3"
+    let _ = sl_sh(root, script, [root.clone(), "${secs}"])?
+}
+
+/// Waits (at most 30 s) until the holder of `sl_hold` let go.
+priv fn sl_unhold(root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = sl_sh(root, "i=0; while [ ! -e \"$$1/held-done\" ] && [ $$i -lt 600 ]; do sleep 0.05; i=$$((i+1)); done", [root.clone()])?
+}
+
+/// `text` with each 32-letter and 8-letter id as ID.
+priv fn sl_mask(root: str, text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    sl_sh(root, "printf %s \"$$1\" | sed -E 's/[k-z]{32}/ID/g; s/[k-z]{8}/ID/g'", [text.clone()])?.stdout
+}
+
+// With the lock held for 8 s, the oracle's sync import fails at once (its project upsert writes
+// inside the open SELECT) and the command's own write waits 5 s and fails: exit 74 after about
+// 5 s. The port used to wait 5 s in the import too, then got the lock and created the artifact
+// (exit 0 after about 7 s).
+@timeout(secs: 300)
+test "extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let cmds: Vec<Vec<str>> = [
+            ["artifact", "create", "L", "-b", "x", "-q"],
+            ["task", "tag", "@T", "z"],
+            ["undo"],
+            ["task", "list"],
+        ]
+        let n: u64 = 0
+        for args in cmds {
+            let got: Vec<(u8, str, u64)> = []
+            for side in ["oracle", "port"] {
+                let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
+                let (root, id) = sl_project(bin, base, "${side}-${n}")?
+                let argv: Vec<str> = [if a == "@T" { id.clone() } else { a.clone() } for a in args]
+                sl_hold(root, 8)?
+                let t0 = std.sys.Clock.now()
+                let r = sl_run(bin, root, argv)?
+                let ms = (std.sys.Clock.now() - t0) / 1000000
+                sl_unhold(root)?
+                got.push((r.code, sl_mask(root, r.stderr)?, ms))
+            }
+            let (oc, oe, oms) = got[0].clone()
+            let (pc, pe, pms) = got[1].clone()
+            assert pc == oc
+            assert pe == oe
+            // The same wait, to within 1.5 s: about 5 s for a write, at once for a read.
+            assert pms + 1500 > oms && oms + 1500 > pms
+            n += 1
+        }
+    }
+}
+
+// 16 `task tag` runs at once on one task, in rounds. In both binaries the sync import and export
+// meet each other's locks inside an open statement and fail at once with a WARN line, and the
+// runs still exit 0. Tags get lost in this race on both sides (an import puts back the task file
+// that an earlier run's export had not yet rewritten); only links between the task and its tags
+// may go, never the task or a tag definition. Before the fix the port waited in those writes
+// instead, and printed no WARN line.
+@timeout(secs: 600)
+test "extra::store::sixteen_concurrent_tag_runs_warn_and_lose_only_what_the_oracle_loses" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        // The third line: gest writes a sidecar file with `fs::write` (create or truncate, then
+        // write), so an import that reads the file in between sees it empty and fails with
+        // `missing field `id``. Both binaries print that for an empty file. Beside 8 busy
+        // processes it showed in 2 of 140 rounds of the port and 0 of 140 of the oracle.
+        let allowed: Vec<str> = [
+            "WARN  sync import failed: SQLite failure: `database is locked`",
+            "WARN  sync export failed: SQLite failure: `database is locked`",
+            "WARN  sync import failed: missing field `id`",
+        ]
+        let rounds: u64 = 4
+        for side in ["oracle", "port"] {
+            let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
+            let import_warns: u64 = 0
+            let others: Vec<str> = []
+            for k in 0..rounds {
+                let (root, short) = sl_project(bin, base, "${side}-${k}")?
+                // The full id names the task file and the `entity_tags` rows. `-q` prints the
+                // short one, which matched neither, so the file check below compared two empty
+                // strings.
+                let id = sl_sh(root, "/usr/bin/sqlite3 .gest/gest.db \"SELECT id FROM tasks\"", [])?.stdout.trim()
+                assert id.len() == 32 && id.starts_with(short)
+                // Each run's exit status, waited for by pid: `jobs -p` leaves out a job that has
+                // already ended, so a run that failed fast went uncounted.
+                let script = "bin=$$1; id=$$2; pids=; i=0; while [ $$i -lt 16 ]; do \"$$bin\" task tag \"$$id\" t$$i < /dev/null > /dev/null 2> \"err$$i\" & pids=\"$$pids $$!\"; i=$$((i+1)); done; fails=0; for j in $$pids; do wait $$j || fails=$$((fails+1)); done; echo $$fails; cat err*; rm -f err*"
+                let r = sl_sh(root, script, [bin.clone(), id.clone()])?
+                let lines = r.stdout.lines()
+                // Every row but the task's tag links is still there, and the task file lists the
+                // task's tags as the database has them.
+                let q = sl_sh(root, "/usr/bin/sqlite3 .gest/gest.db \"SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM tags WHERE label LIKE 't%'), (SELECT group_concat(label, ',') FROM (SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = '$$1' AND t.label LIKE 't%' ORDER BY t.label))\"; sed -n 's/^- \\(t[0-9]*\\)$$/\\1/p' \".gest/task/$$1.yaml\" | sort | paste -sd, -", [id.clone()])?
+                let out = q.stdout.lines()
+                let file_tags = if out.len() > 1 { out[1].clone() } else { "" }
+                let ok = lines.len() > 0 && lines[0] == "0" && out.len() >= 1 && out[0] == "1|16|${file_tags}"
+                if !ok {
+                    std.sys.Stdio.eprintln("${side} round ${k}: runs ${r.stdout}\nquery ${q.stdout}${q.stderr}")
+                }
+                // No run failed.
+                assert lines.len() > 0 && lines[0] == "0"
+                for l in lines.slice(1, lines.len()) {
+                    if l == allowed[0] {
+                        import_warns += 1
+                    } else if !allowed.contains(l) {
+                        others.push(l.clone())
+                    }
+                }
+                assert out.len() >= 1
+                let cols = out[0].split("|")
+                assert cols.len() == 3 && cols[0] == "1" && cols[1] == "16"
+                assert cols[2] == file_tags
+            }
+            if !others.is_empty() {
+                std.sys.Stdio.eprintln("${side}: other stderr lines: ${std.text.join(others, " | ")}")
+            }
+            assert others == []
+            // The import fails at once in both: at least one WARN in 64 runs (the oracle printed
+            // one in about 70% of the runs, and so does the port).
+            assert import_warns > 0
+        }
+    }
+}
+
+// ---- Round 8 review, finding 1: each `write_all` loop writes inside its open statement.
+//
+// An edit made on the database side makes the next export rewrite that table's files and record
+// the new digests inside the loop's `Rows`. With the lock held for 8 s, the sync import's first
+// write waits the 5 s busy timeout and fails, and the export then runs while the lock is still
+// held. In both binaries the digest write inside the open statement fails at once, so `task list`
+// prints both WARN lines. A loop that read all its rows first would wait instead, get the lock at
+// 8 s, and print only the import's WARN line.
+
+/// Holds `BEGIN IMMEDIATE` on `$2/proj/.gest/gest.db` for 8 s for each pair `bin root` of the
+/// arguments, all at once, and runs `bin task list` in each `root/proj` while its lock is held.
+/// Each root gets `code` and `err` files. Each holder ends on its own after 8 s, and the script
+/// waits for every job before it returns.
+priv const SL_HELD_LIST: str = r#"while [ $# -gt 1 ]; do
+  bin=$1; root=$2; shift 2
+  (
+    cd "$root/proj" || exit 1
+    export HOME="$root/home" XDG_CONFIG_HOME="$root/home/.config" XDG_DATA_HOME="$root/home/.local/share"
+    export XDG_STATE_HOME="$root/home/.local/state" XDG_CACHE_HOME="$root/home/.cache" TMPDIR="$root/tmp"
+    rm -f held
+    ( printf 'BEGIN IMMEDIATE;\n.shell touch held\n.shell sleep 8\nROLLBACK;\n' | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 &
+    h=$!
+    i=0; while [ ! -e held ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+    sleep 0.3
+    "$bin" task list < /dev/null > /dev/null 2> "$root/err"; echo $? > "$root/code"
+    wait $h
+  ) &
+done
+wait
+"#
+
+/// A local project with every kind of row an export writes: a tagged task with a note, a second
+/// task it blocks, an artifact and an iteration. Returns the resolved sandbox root.
+priv fn sl_rich_project(bin: str, base: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${base}/${name}"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${dir}/${d}")?
+    }
+    // An author for the note, as `git config user.name` gives it.
+    std.sys.write_text("${dir}/home/.gitconfig", "[user]\n\tname = Lock Tester\n\temail = lock@example.com\n")?
+    let root = sl_sh(dir, "pwd -P | sed 's#/proj$$##'", [])?.stdout.trim()
+    assert sl_run(bin, root, ["init", "--local"])?.code == 0
+    let t0 = sl_run(bin, root, ["task", "create", "t0", "-d", "x", "--tag", "a", "-q"])?.stdout.trim()
+    assert sl_run(bin, root, ["task", "note", "add", t0.clone(), "-b", "n"])?.code == 0
+    assert sl_run(bin, root, ["artifact", "create", "A", "-b", "b", "-q"])?.code == 0
+    assert sl_run(bin, root, ["iteration", "create", "I", "-q"])?.code == 0
+    let t1 = sl_run(bin, root, ["task", "create", "t1", "-d", "x", "-q"])?.stdout.trim()
+    assert sl_run(bin, root, ["task", "link", t0, t1, "--rel", "blocks"])?.code == 0
+    assert sl_run(bin, root, ["task", "list"])?.code == 0
+    root
+}
+
+@timeout(secs: 600)
+test "extra::store::each_export_loop_records_digests_inside_its_open_statement_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        // One edit per `write_all` loop: project, authors, tasks, task notes (`write_notes`),
+        // artifacts, iterations, relationships and events.
+        let edits: Vec<(str, str)> = [
+            ("project", "UPDATE projects SET updated_at = '2020-01-01T00:00:00Z'"),
+            ("author", "UPDATE authors SET name = 'Other'"),
+            ("task", "UPDATE tasks SET title = 'edited'"),
+            ("note", "UPDATE notes SET body = 'edited'"),
+            ("artifact", "UPDATE artifacts SET title = 'edited'"),
+            ("iteration", "UPDATE iterations SET title = 'edited'"),
+            ("relationship", "UPDATE relationships SET rel_type = 'relates-to'"),
+            ("event", "UPDATE transaction_events SET new_value = 'zz' WHERE semantic_type IS NOT NULL"),
+        ]
+        let jobs: Vec<str> = []
+        let roots: Vec<(str, str, str)> = []
+        for (name, sql) in edits {
+            for side in ["oracle", "port"] {
+                let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
+                let root = sl_rich_project(bin, base, "${side}-${name}")?
+                let changed = sl_sh(root, "/usr/bin/sqlite3 .gest/gest.db \"$$1; SELECT changes();\"", [sql.clone()])?
+                // The edit changed a row, so the export has something to write.
+                assert changed.code == 0 && changed.stdout.trim() != "0"
+                jobs.push(bin.clone())
+                jobs.push(root.clone())
+                roots.push((name.clone(), side.clone(), root.clone()))
+            }
+        }
+        std.sys.Fs.make_dir_all("${base}/proj")?
+        let held = sl_sh(base, SL_HELD_LIST, jobs)?
+        assert held.code == 0
+        let got: Vec<str> = []
+        let want: Vec<str> = []
+        for (name, side, root) in roots {
+            let code = std.sys.Fs.read_text("${root}/code")?.trim()
+            let err = std.sys.Fs.read_text("${root}/err")?
+            let line = "${name}: exit ${code}\n${err}"
+            if side == "oracle" {
+                // The oracle prints both WARN lines in every case.
+                assert err.contains("sync import failed") && err.contains("sync export failed")
+                want.push(line)
+            } else {
+                got.push(line)
+            }
+        }
+        std.r#test.expect(std.text.join(got, "--\n"), std.text.join(want, "--\n"))
+    }
+}
+
+// Finding 1 also names `sync_tags`: the import attaches each tag of a task file inside the open
+// `SELECT id FROM tags` statement. A held lock cannot reach that write (the DELETE before it
+// waits for the lock first), so a helper takes the lock in the middle of the loop: it watches the
+// task's tag links being written again and grabs the lock between two of gest's writes, then
+// holds it 3 s. The next attach fails at once in both binaries, so `task list` prints both WARN
+// lines in about 0.5 s. A loop that read the lookup to its end first would wait for the lock and
+// print nothing.
+priv const SL_GRAB_PY: str = r#"import sqlite3, sys, time
+db, n, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+c = sqlite3.connect(db, timeout=0, isolation_level=None)
+open(out + ".ready", "w").close()
+grabbed = -1
+end = time.time() + 60
+while time.time() < end:
+    k = c.execute("SELECT count(*) FROM entity_tags").fetchone()[0]
+    if 20 < k < n - 20:
+        while time.time() < end:
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError:
+                pass
+        grabbed = c.execute("SELECT count(*) FROM entity_tags").fetchone()[0]
+        time.sleep(3)
+        c.execute("ROLLBACK")
+        break
+open(out, "w").write(str(grabbed))
+"#
+
+/// Runs the grab helper (`python db n out`) and `bin task list` in `root/proj`, and prints the
+/// exit code, then gest's stderr. The helper ends on its own within 60 s; the script kills it on
+/// any way out and waits for it.
+priv const SL_GRAB_RUN: str = r#"py=$1; bin=$2; root=$3; n=$4; script=$5
+cd "$root/proj" || exit 1
+rm -f "$root/grab" "$root/grab.ready"
+"$py" -c "$script" .gest/gest.db "$n" "$root/grab" &
+h=$!
+trap 'kill $h 2>/dev/null; wait $h 2>/dev/null' EXIT
+i=0; while [ ! -e "$root/grab.ready" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+"$bin" task list < /dev/null > /dev/null 2> "$root/err"; echo "exit $?"
+wait $h
+trap - EXIT
+echo "grabbed $(cat "$root/grab" 2>/dev/null)"
+cat "$root/err"
+"#
+
+@timeout(secs: 600)
+test "extra::store::sync_tags_attaches_inside_the_open_tag_lookup_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gsl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.path()
+        let n: u64 = 1500
+        let labels: Vec<str> = []
+        for i in 0..n {
+            labels.push("t${i}")
+        }
+        let got: Vec<str> = []
+        for side in ["oracle", "port"] {
+            let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
+            let dir = "${base}/${side}"
+            for d in ["home", "proj", "tmp"] {
+                std.sys.Fs.make_dir_all("${dir}/${d}")?
+            }
+            let root = sl_sh(dir, "pwd -P | sed 's#/proj$$##'", [])?.stdout.trim()
+            assert sl_run(bin, root, ["init", "--local"])?.code == 0
+            assert sl_run(bin, root, ["task", "create", "many", "-d", "x", "--tag", std.text.join(labels, ","), "-q"])?.code == 0
+            let r = sl_sh(root, SL_GRAB_RUN, [py.clone(), bin.clone(), root.clone(), "${n}", SL_GRAB_PY])?
+            let lines = r.stdout.lines()
+            assert lines.len() >= 2
+            // The helper took the lock in the middle of the loop.
+            assert lines[1].starts_with("grabbed ") && lines[1] != "grabbed -1"
+            let k = std.num.parse_u64(lines[1]["grabbed ".len()..].clone()) ?? 0
+            assert k > 0 && k < n
+            let rest: Vec<str> = [lines[0].clone()]
+            for l in lines.slice(2, lines.len()) {
+                rest.push(l.clone())
+            }
+            got.push(std.text.join(rest, "\n"))
+        }
+        assert got[0].contains("sync import failed")
+        std.r#test.expect(got[1].clone(), got[0].clone())
+    }
+}

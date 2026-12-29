@@ -1,0 +1,172 @@
+namespace gest.web.templates.tasks.edit
+
+/// Generated from templates/tasks/edit.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls render_base.
+pub fn render_edit(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskEditCtx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_edit_block_title(mut b_title, ctx)
+    let b_nav_tasks = gest.web.templates.Html {}
+    render_edit_block_nav_tasks(mut b_nav_tasks, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_edit_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .Some(b_nav_tasks.out), .None, .None, .None, .None, .Some(b_content.out))
+}
+
+priv fn render_edit_block_title(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskEditCtx) {
+    h.raw(r#"Edit "#)
+    h.text("${ctx.task.title}")
+    h.raw(r#" -- gest"#)
+}
+
+priv fn render_edit_block_nav_tasks(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskEditCtx) {
+    h.raw(r#"class="active""#)
+}
+
+priv fn render_edit_block_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.task.TaskEditCtx) needs { gest.web.nonce.Markers } {
+    h.raw(r#"
+<h1 class="section-heading">Edit Task</h1>
+<div class="summary">
+  <a href="/tasks/"#)
+    h.text("${ctx.task.id.to_string()}")
+    h.raw(r#"">&larr; back to task</a>
+</div>
+
+"#)
+    if ctx.error is .Some(err) {
+        h.raw(r#"
+<div class="term" style="border-color: var(--error); margin-bottom: 16px;">
+  <div class="term-body">
+    <span class="c-error">"#)
+        h.text("${err}")
+        h.raw(r#"</span>
+  </div>
+</div>
+"#)
+    }
+    h.raw(r#"
+
+<div class="term">
+  <div class="term-bar"><span class="term-title">edit task "#)
+    h.text("${ctx.task.id.short()}")
+    h.raw(r#"</span></div>
+  <div class="term-body">
+    <form method="post" action="/tasks/"#)
+    h.text("${ctx.task.id.to_string()}")
+    h.raw(r#"">
+      <input type="hidden" name="_csrf" value=""#)
+    h.text("${gest.web.csrf.csrf_token_placeholder()}")
+    h.raw(r#"">
+      <div class="form-group">
+        <label for="title">Title</label>
+        <input class="form-input" type="text" id="title" name="title" required autofocus value=""#)
+    h.text("${ctx.title}")
+    h.raw(r#"">
+      </div>
+      <div class="form-group md-preview-container">
+        <label for="description">Description</label>
+        <button type="button" class="btn md-preview-btn md-preview-toggle" data-target="description">Preview</button>
+        <textarea class="form-textarea" id="description" name="description" placeholder="Markdown supported...">"#)
+    h.text("${ctx.description}")
+    h.raw(r#"</textarea>
+        <div id="description-preview" class="md-preview md-content"></div>
+      </div>
+      <div class="form-group">
+        <label for="status">Status</label>
+        <select class="form-select" id="status" name="status">
+          <option value="open""#)
+    if ctx.task.status.to_string() == "open" {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">Open</option>
+          <option value="in-progress""#)
+    if ctx.task.status.to_string() == "in-progress" {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">In Progress</option>
+          <option value="done""#)
+    if ctx.task.status.to_string() == "done" {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">Done</option>
+          <option value="cancelled""#)
+    if ctx.task.status.to_string() == "cancelled" {
+        h.raw(r#" selected"#)
+    }
+    h.raw(r#">Cancelled</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="priority">Priority</label>
+        <select class="form-select" id="priority" name="priority">
+          "#)
+    for option in ctx.priority_options {
+        h.raw(r#"
+          <option value=""#)
+        h.text("${option.value}")
+        h.raw(r#"""#)
+        if option.selected {
+            h.raw(r#" selected"#)
+        }
+        h.raw(r#">"#)
+        h.text("${option.label}")
+        h.raw(r#"</option>
+          "#)
+    }
+    h.raw(r#"
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="tags">Tags (comma-separated)</label>
+        <input class="form-input" type="text" id="tags" name="tags" placeholder="e.g. backend, urgent, bug" value=""#)
+    h.text("${ctx.tags}")
+    h.raw(r#"">
+      </div>
+      <div class="form-group">
+        <button type="button" id="rel-toggle" class="btn" aria-expanded="false" aria-controls="rel-modal">Relationships</button>
+        <div id="rel-modal" class="rel-modal" role="dialog" aria-label="Add relationship">
+          <div class="rel-types">
+            <button type="button" class="rel-type-btn" data-rel="relates-to">relates to</button>
+            <button type="button" class="rel-type-btn" data-rel="blocks">blocks</button>
+            <button type="button" class="rel-type-btn" data-rel="blocked-by">blocked by</button>
+            <button type="button" class="rel-type-btn" data-rel="parent-of">parent of</button>
+            <button type="button" class="rel-type-btn" data-rel="child-of">child of</button>
+          </div>
+          <input type="text" class="form-input rel-search-input" placeholder="Search tasks and artifacts..." aria-label="Search tasks and artifacts">
+          <div class="rel-results"></div>
+          <div class="rel-pending">
+            "#)
+    for link in ctx.existing_links {
+        h.raw(r#"
+            <div class="rel-pending-item">
+              <span class="c-pewter">"#)
+        h.text("${link.rel}")
+        h.raw(r#"</span>
+              <span class="c-azure">"#)
+        h.text("${link.ref_}")
+        h.raw(r#"</span>
+              <button type="button" class="rel-remove">&times;</button>
+              <input type="hidden" name="link_rel[]" value=""#)
+        h.text("${link.rel}")
+        h.raw(r#"">
+              <input type="hidden" name="link_ref[]" value=""#)
+        h.text("${link.ref_}")
+        h.raw(r#"">
+            </div>
+            "#)
+    }
+    h.raw(r#"
+          </div>
+          <div class="rel-hidden-inputs"></div>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">Save Changes</button>
+        <a class="btn" href="/tasks/"#)
+    h.text("${ctx.task.id.to_string()}")
+    h.raw(r#"">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+"#)
+}

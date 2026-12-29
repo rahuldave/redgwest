@@ -1,0 +1,234 @@
+namespace gest_itest
+
+// Helpers for the WP08 command tests (task, tag, search, undo). Every name starts with `w8` so
+// that it cannot collide with the helpers other packages add to this namespace.
+//
+// Every helper runs the port, never the Rust oracle: a test may run the oracle only to compare
+// its answer with the port's (wp08_oracle_tests.blood).
+
+/// Run `args` with the port (`run`).
+pub fn GestCmd.w8(g: GestCmd, move args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    g.run(args)?
+}
+
+/// `w8`, failing with the command's stderr unless it exits 0 (Rust: `.assert().success()`).
+pub fn GestCmd.w8_ok(g: GestCmd, move args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let what = std.text.join(args, " ")
+    let r = g.w8(args)?
+    if r.code != 0 {
+        fail StepFailed { what, stderr: r.stderr }
+    }
+    r
+}
+
+/// The stdout of `args`, which must succeed (the Rust tests' `stdout_of`).
+pub fn GestCmd.w8_out(g: GestCmd, move args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    g.w8_ok(args)?.stdout
+}
+
+/// The id a create command printed (`extract_id_from_create_output`).
+priv fn GestCmd.w8_create(g: GestCmd, move args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    let what = std.text.join(args, " ")
+    let r = g.w8_ok(args)?
+    match extract_id_from_create_output(r.stdout) {
+        .Some(id) => id,
+        .None => fail NoId { what, stdout: r.stdout },
+    }
+}
+
+/// `create_artifact`: `gest artifact create <title> --body <body>`; the short id.
+pub fn GestCmd.w8_artifact(g: GestCmd, title: str, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    g.w8_create(["artifact", "create", title.clone(), "--body", body.clone()])?
+}
+
+/// `create_iteration`: `gest iteration create <title>`; the short id.
+pub fn GestCmd.w8_iteration(g: GestCmd, title: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    g.w8_create(["iteration", "create", title.clone()])?
+}
+
+/// `attach_tag`: `gest <entity> tag <id> <label>`.
+pub fn GestCmd.w8_attach(g: GestCmd, entity: str, id: str, label: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let _ = g.w8_ok([entity.clone(), "tag", id.clone(), label.clone()])?
+}
+
+/// `add_note`: `gest task note add <task> -b <body> --quiet`; the note's short id.
+pub fn GestCmd.w8_note(g: GestCmd, task_id: str, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    g.w8_out(["task", "note", "add", task_id.clone(), "-b", body.clone(), "--quiet"])?.trim()
+}
+
+/// `sql`: one query with sqlite3 on the project's database; its trimmed stdout.
+pub fn GestCmd.w8_sql(g: GestCmd, query: str) -> str needs { std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = [g.db_path(), query.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let ok = o.status == std.sys.Exit.Code { code: 0 }
+    if !ok {
+        fail StepFailed { what: "sqlite3 ${query}", stderr: o.stderr }
+    }
+    o.stdout.trim()
+}
+
+/// `run` with `extra` variables added, and without `NO_COLOR` when `color` is set (Rust:
+/// `raw_cmd().env(..)`).
+pub fn GestCmd.w8_run_env(g: GestCmd, move args: Vec<str>, extra: Vec<str>, color: bool) -> Run needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for e in child_env(g) {
+        if !(color && e == "NO_COLOR=1") {
+            env.push(e.clone())
+        }
+    }
+    for e in extra {
+        env.push(e.clone())
+    }
+    let cmd = std.sys.command(g.bin.clone())
+    cmd.args = args
+    cmd.cwd = g.dir.clone()
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+/// The task's tag labels from `task show --json`, sorted (the Rust tests' `task_tags`).
+pub fn GestCmd.w8_task_tags(g: GestCmd, id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let show = g.w8_out(["task", "show", id.clone(), "--json"])?
+    let tags = w8_json_strs(show, ["tags"])
+    tags.sort()
+    tags
+}
+
+/// The task's title from `task show --json` (the Rust tests' `task_title`).
+pub fn GestCmd.w8_task_title(g: GestCmd, id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let show = g.w8_out(["task", "show", id.clone(), "--json"])?
+    w8_json_str(show, ["title"]) ?? ""
+}
+
+// ---- JSON reading, for the Rust tests' `serde_json::from_str` checks. A path is a list of
+// object keys and array indexes (decimal); a missing step gives `.None`.
+
+/// The value at `path` in `src`, `.None` when `src` is not JSON or a step is missing.
+pub fn w8_json(src: str, path: Vec<str>) -> Option<std.json.Value> {
+    let doc: Option<std.json.Value> = try std.json.decode<std.json.Value>(src)
+    let .Some(v) = doc else {
+        return .None
+    }
+    let cur = v
+    for k in path {
+        let next: Option<std.json.Value> = match cur {
+            .List { .. } => {
+                let i: Option<u64> = try std.num.parse_u64(k)
+                match i {
+                    .Some(n) => {
+                        let e: Option<std.json.Value> = try cur.at(n)
+                        e
+                    },
+                    .None => .None,
+                }
+            },
+            .Object { .. } => {
+                let e: Option<std.json.Value> = try cur.get(k)
+                e
+            },
+            _ => .None,
+        }
+        let .Some(n) = next else {
+            return .None
+        }
+        cur = n
+    }
+    .Some(cur)
+}
+
+/// Whether `src` is one JSON document (with surrounding whitespace).
+pub fn w8_is_json(src: str) -> bool {
+    let doc: Option<std.json.Value> = try std.json.decode<std.json.Value>(src)
+    doc is .Some(_)
+}
+
+/// The string at `path`, `.None` when absent or not a string.
+pub fn w8_json_str(src: str, path: Vec<str>) -> Option<str> {
+    match w8_json(src, path) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+/// The JSON text of the value at `path` (such as `1`, `null` or `"x"`), `.None` when absent.
+pub fn w8_json_raw(src: str, path: Vec<str>) -> Option<str> {
+    match w8_json(src, path) {
+        .Some(v) => .Some(std.json.encode(v)),
+        .None => .None,
+    }
+}
+
+/// The length of the array at `path`, `.None` when absent or not an array.
+pub fn w8_json_len(src: str, path: Vec<str>) -> Option<u64> {
+    match w8_json(src, path) {
+        .Some(.List { items }) => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+/// The strings of the array at `path`; empty when absent.
+pub fn w8_json_strs(src: str, path: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = w8_json_len(src, path) ?? 0
+    for i in 0..n {
+        let p = path.clone()
+        p.push("${i}")
+        if w8_json_str(src, p) is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Whether the value at `path` exists.
+pub fn w8_json_has(src: str, path: Vec<str>) -> bool {
+    w8_json(src, path) is .Some(_)
+}
+
+/// A fresh project in the temp dir `t`, made with the port's `gest init` (Rust:
+/// `GestCmd::new()`).
+pub fn w8_project(t: std.r#test.TempDir) -> GestCmd needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, InitFailed, NotIsolated } {
+    let dir = t.path()
+    check_isolated(dir)?
+    for d in [".gest", ".gest-data", ".gest-state"] {
+        std.sys.Fs.create_dir("${dir}/${d}")?
+    }
+    let g = GestCmd { bin: gest_bin()?, dir: dir.clone() }
+    let r = g.w8(["init"])?
+    if r.code != 0 {
+        fail InitFailed { stderr: r.stderr }
+    }
+    g
+}
+
+/// The number of non-overlapping occurrences of `needle` in `s` (Rust: `matches(..).count()`).
+pub fn w8_count(s: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        let hit = true
+        for k in 0..needle.len() {
+            if s.byte(i + k) != needle.byte(k) {
+                hit = false
+                break
+            }
+        }
+        if hit {
+            n += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    n
+}

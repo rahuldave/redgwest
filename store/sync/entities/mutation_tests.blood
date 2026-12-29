@@ -1,0 +1,186 @@
+namespace gest.store.sync.entities
+
+// Tests that kill the mutants the WP03 review left alive (finding 7). Most are re-imports after a
+// hand edit: export the rows, change one value in the file, import, and check that the row took
+// the new value (an upsert that forgets a column keeps the old one).
+
+priv fn tx(s: str) -> gest.store.sqlite.Val {
+    gest.store.sqlite.Val.Text(s.clone())
+}
+
+priv fn one_text(conn: gest.store.sqlite.Conn, sql: str, id: gest.store.model.primitives.id.Id) -> str needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = gest.store.sync.entities.testing.rows(conn, sql, [tx(id.to_string())])?
+    assert rows.len() == 1
+    gest.store.text_at(rows[0], 0)?
+}
+
+/// Replace `from` with `to` in the file at `path`; the file must hold `from`.
+priv fn edit(path: str, from: str, to: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    let text = gest.store.sync.entities.testing.read(path)?
+    assert text.contains(from)
+    gest.store.sync.entities.testing.write(path, text.replace(from, to))?
+}
+
+priv fn new_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, extra_cols: str, extra_vals: str) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at${extra_cols}) VALUES (?1, ?2, 't', 'open', '2026-04-08T00:00:00Z', '2026-04-08T00:00:00Z'${extra_vals})",
+        [tx(id.to_string()), tx(pid.to_string())],
+    )?
+    id
+}
+
+test "extra::sync::mutation priority 255 is exported and read back" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = new_task(conn, pid, ", priority", ", 255")?
+        gest.store.sync.entities.task.write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.task_path(gest_dir, id)
+        assert gest.store.sync.entities.testing.read(path)?.contains("\npriority: 255\n")
+        execute(conn, "UPDATE tasks SET priority = 1", [])?
+        gest.store.sync.entities.task.read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT priority FROM tasks WHERE id = ?1", [tx(id.to_string())])?
+        assert gest.store.i64_at(rows[0], 0)? == 255
+        // 256 does not fit `u8`, so the column is left out of the file.
+        execute(conn, "UPDATE tasks SET priority = 256", [])?
+        execute(conn, "DELETE FROM sync_digests", [])?
+        gest.store.sync.entities.task.write_all(conn, pid, gest_dir)?
+        assert !gest.store.sync.entities.testing.read(path)?.contains("priority")
+    }
+}
+
+test "extra::sync::mutation a task file without a title fails with missing field" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/t.yaml"
+        gest.store.sync.entities.testing.write(path, "id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\nstatus: open\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n")?
+        let r: Result<Option<gest.store.sync.entities.task.TaskFile>, gest.store.Error> = try gest.store.sync.entities.task.read_file(path)
+        assert r == .Err(gest.store.Error.Yaml { msg: "missing field `title`" })
+    }
+}
+
+test "extra::sync::mutation September events go to the 2026-09 shard" {
+    let t = gest.store.sync.entities.testing.utc(2026, 9, 30, 23, 59, 59)
+    assert gest.store.sync.paths.event_shard(t) == "2026-09"
+    assert gest.store.sync.paths.event_shard(gest.store.sync.entities.testing.utc(2026, 10, 1, 0, 0, 0)) == "2026-10"
+    assert gest.store.sync.paths.event_shard(gest.store.sync.entities.testing.utc(2026, 1, 1, 0, 0, 0)) == "2026-01"
+}
+
+test "extra::sync::mutation re-import after editing an author's name" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO authors (id, name, email, author_type, created_at, updated_at) VALUES (?1, 'Old Name', 'a@b.c', 'human', '2026-04-08T00:00:00Z', '2026-04-08T00:00:00Z')", [tx(id.to_string())])?
+        gest.store.sync.entities.author.write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.author_path(gest_dir, id)
+        edit(path, "name: Old Name", "name: New Name")?
+        edit(path, "email: a@b.c", "email: x@y.z")?
+        edit(path, "author_type: human", "author_type: agent")?
+        edit(path, "updated_at: 2026-04-08T00:00:00Z", "updated_at: 2026-05-01T00:00:00Z")?
+        gest.store.sync.entities.author.read_all(conn, pid, gest_dir)?
+        assert one_text(conn, "SELECT name || '|' || email || '|' || author_type || '|' || updated_at FROM authors WHERE id = ?1", id)? == "New Name|x@y.z|agent|2026-05-01T00:00:00+00:00"
+    }
+}
+
+test "extra::sync::mutation re-import after editing a task and its note" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = new_task(conn, pid, "", "")?
+        let note_id = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO notes (id, entity_id, entity_type, body, created_at, updated_at) VALUES (?1, ?2, 'task', 'old body', '2026-04-08T00:00:00Z', '2026-04-08T00:00:00Z')", [tx(note_id.to_string()), tx(id.to_string())])?
+        // Two tags in the database; the file will keep only one.
+        for label in ["keep", "drop"] {
+            let tag_id = gest.store.model.primitives.id.Id.new()
+            execute(conn, "INSERT INTO tags (id, label) VALUES (?1, ?2)", [tx(tag_id.to_string()), tx(label)])?
+            execute(conn, "INSERT INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('task', ?1, ?2)", [tx(id.to_string()), tx(tag_id.to_string())])?
+        }
+        gest.store.sync.entities.task.write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.task_path(gest_dir, id)
+        edit(path, "- drop\n", "")?
+        edit(path, "title: t\n", "title: edited\n")?
+        edit(path, "status: open\n", "status: done\n")?
+        let note_path = gest.store.sync.paths.task_note_path(gest_dir, note_id)
+        edit(note_path, "body: old body", "body: new body")?
+        edit(note_path, "updated_at: 2026-04-08T00:00:00Z", "updated_at: 2026-06-01T00:00:00Z")?
+        gest.store.sync.entities.task.read_all(conn, pid, gest_dir)?
+        assert one_text(conn, "SELECT title || '|' || status FROM tasks WHERE id = ?1", id)? == "edited|done"
+        assert one_text(conn, "SELECT body || '|' || updated_at FROM notes WHERE id = ?1", note_id)? == "new body|2026-06-01T00:00:00+00:00"
+        let tags = gest.store.sync.entities.testing.rows(conn, "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_id = ?1", [tx(id.to_string())])?
+        assert tags.len() == 1
+        assert gest.store.text_at(tags[0], 0)? == "keep"
+    }
+}
+
+test "extra::sync::mutation re-import after editing a relationship's type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = new_task(conn, pid, "", "")?
+        let b = new_task(conn, pid, "", "")?
+        let rel_id = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, 'blocks', ?2, 'task', ?3, 'task')", [tx(rel_id.to_string()), tx(a.to_string()), tx(b.to_string())])?
+        gest.store.sync.entities.relationship.write_all(conn, pid, gest_dir)?
+        edit(gest.store.sync.paths.relationship_path(gest_dir, rel_id), "rel_type: blocks", "rel_type: relates-to")?
+        gest.store.sync.entities.relationship.read_all(conn, pid, gest_dir)?
+        assert one_text(conn, "SELECT rel_type FROM relationships WHERE id = ?1", rel_id)? == "relates-to"
+    }
+}
+
+test "extra::sync::mutation re-import leaves an existing event as it is" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx_id = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 'test', '2026-09-08T12:00:00Z')", [tx(tx_id.to_string()), tx(pid.to_string())])?
+        let ev = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO transaction_events (id, transaction_id, created_at, event_type, row_id, table_name, semantic_type, old_value, new_value) VALUES (?1, ?2, '2026-09-08T12:00:00+00:00', 'modified', 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk', 'tasks', 'status-change', 'open', 'done')", [tx(ev.to_string()), tx(tx_id.to_string())])?
+        gest.store.sync.entities.event.write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.event_path(gest_dir, ev, gest.store.sync.entities.testing.utc(2026, 9, 8, 12, 0, 0))
+        assert path.contains("/event/2026-09/")
+        edit(path, "new_value: done", "new_value: cancelled")?
+        gest.store.sync.entities.event.read_all(conn, pid, gest_dir)?
+        // `ON CONFLICT(id) DO NOTHING`: the row keeps its value and its transaction.
+        assert one_text(conn, "SELECT new_value || '|' || transaction_id FROM transaction_events WHERE id = ?1", ev)? == "done|${tx_id.to_string()}"
+    }
+}
+
+test "extra::sync::mutation a NULL metadata column reads as an empty object" {
+    assert text_or_empty_object([gest.store.sqlite.Val.Null], 0) == "{}"
+    assert text_or_empty_object([tx("{\"a\":1}")], 0) == "{\"a\":1}"
+}
+
+test "extra::sync::mutation a task listed in two phases keeps the first" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-mut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = new_task(conn, pid, "", "")?
+        let it = gest.store.model.primitives.id.Id.new()
+        execute(conn, "INSERT INTO iterations (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, 'i', 'active', '2026-04-08T00:00:00Z', '2026-04-08T00:00:00Z')", [tx(it.to_string()), tx(pid.to_string())])?
+        execute(conn, "INSERT INTO iteration_tasks (iteration_id, task_id, phase) VALUES (?1, ?2, 1)", [tx(it.to_string()), tx(task.to_string())])?
+        gest.store.sync.entities.iteration.write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.iteration_path(gest_dir, it)
+        let t = task.to_string()
+        edit(path, "- phase: 1\n  tasks:\n  - ${t}\n", "- phase: 2\n  tasks:\n  - ${t}\n- phase: 5\n  tasks:\n  - ${t}\n")?
+        gest.store.sync.entities.iteration.read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT phase FROM iteration_tasks WHERE iteration_id = ?1", [tx(it.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.i64_at(rows[0], 0)? == 2
+    }
+}

@@ -1,0 +1,11 @@
+cmd: gest iteration next <id33>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id           <id37>
+  title        Phase one B
+  status       open
+  phase        1
+  priority     1
+  assigned to  -
+--- stderr ---

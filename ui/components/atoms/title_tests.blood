@@ -1,0 +1,49 @@
+namespace gest.ui.components.atoms.title
+
+// Port of the tests in src/ui/components/atoms/title.rs.
+
+priv fn plain() -> gest.ui.yansi.Style {
+    gest.ui.yansi.Style.new()
+}
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "gest::ui::components::atoms::title::tests::it_pads_to_minimum_width" {
+    let title = Component.new("hi", plain()).pad_to(10)
+    let out = render(title)
+    assert out.len() == 10
+}
+
+test "gest::ui::components::atoms::title::tests::it_truncates_then_pads" {
+    let title = Component.new("very long title", plain()).max_width(6).pad_to(10)
+    let out = render(title)
+    // 5 chars + ellipsis = 6 visible, padded to 10
+    assert gest.ui.components.molecules.row.display_width(out) == 10
+}
+
+test "gest::ui::components::atoms::title::tests::it_truncates_with_ellipsis" {
+    let title = Component.new("long title text here", plain()).max_width(6)
+    let out = render(title)
+    assert out.starts_with("long ")
+    assert out.contains("\u{2026}")
+}
+
+// Not in the Rust suite: the cut counts characters while the test counts columns, the pad sits
+// outside the painted span, the visible width ignores escapes already in the text, and a width
+// of 0 keeps only the ellipsis.
+test "extra::title::cut_and_pad_edges" {
+    assert render(Component.new("abcdef", plain()).max_width(6)) == "abcdef"
+    assert render(Component.new("abcdefg", plain()).max_width(6)) == "abcde\u{2026}"
+    assert render(Component.new("abc", plain()).max_width(0)) == "\u{2026}"
+    assert render(Component.new("", plain()).max_width(0)) == ""
+    // Four CJK characters are 8 columns; max 5 keeps 4 characters, still 8 columns, plus `…`.
+    assert render(Component.new("\u{4E00}\u{4E01}\u{4E02}\u{4E03}\u{4E04}", plain()).max_width(5)) == "\u{4E00}\u{4E01}\u{4E02}\u{4E03}\u{2026}"
+    assert render(Component.new("\u{4E00}", plain()).pad_to(4)) == "\u{4E00}  "
+    provide { gest.ui.yansi.Switch.On } {
+        let red = gest.ui.yansi.Style.new().fg(.Red)
+        assert Component.new("ab", red).pad_to(4).to_string() == "\x1b[31mab\x1b[0m  "
+        assert Component.new("\x1b[1mab\x1b[0m", plain()).pad_to(3).to_string() == "\x1b[1mab\x1b[0m "
+    }
+}

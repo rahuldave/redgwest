@@ -1,0 +1,6 @@
+cmd: gest task note delete <id21> --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  deleted note  <id21>
+--- stderr ---

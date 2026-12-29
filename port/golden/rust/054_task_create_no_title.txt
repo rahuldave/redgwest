@@ -1,0 +1,6 @@
+cmd: gest task create
+cwd: <ROOT>/proj
+exit: 64
+--- stdout ---
+--- stderr ---
+ERROR no title provided and no # heading found in stdin

@@ -1,0 +1,56 @@
+namespace gest.cmdline.commands.artifact.show
+
+// Port of src/cli/commands/artifact/show.rs: `gest artifact show <id>` prints an artifact's
+// detail view through the pager, or its envelope under `--json` / its short id under `--quiet`.
+
+/// Resolve the artifact and render its detail view (with tags, body and notes).
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact show: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Artifacts, raw_id))?
+    let artifact = st(try gest.store.repo.artifact.find_required_by_id(conn, id))?
+
+    let short_id = artifact.id.short().clone()
+    if output.json || output.quiet {
+        let envelope = st(try gest.ui.envelope.load_one(conn, .Artifact, artifact.id, artifact.to_json(), true))?
+        output.print_envelope(envelope, short_id, { => "" })?
+        return
+    }
+
+    let id_str = artifact.id.to_string()
+    let prefix_lens = st(try gest.store.repo.artifact.prefix_lengths(conn, project_id, [id_str]))?
+    let prefix_len = prefix_lens[0]
+
+    let tags = st(try gest.store.repo.tag.for_entity(conn, .Artifact, artifact.id))?
+    let notes = st(try gest.store.repo.note.for_entity(conn, .Artifact, artifact.id))?
+
+    let view = gest.ui.components.views.artifact_detail.Component.new(short_id, artifact.title).id_prefix_len(prefix_len)
+    if artifact.is_archived() {
+        view = view.archived()
+    }
+    if !tags.is_empty() {
+        view = view.tags(tags)
+    }
+    if !artifact.body.is_empty() {
+        view = view.body(artifact.body)
+    }
+    for note in notes {
+        view = view.note(note.id.short().clone(), note.body)
+    }
+
+    gest.io.pager.page(view.to_string(), context)?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

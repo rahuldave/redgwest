@@ -1,0 +1,389 @@
+namespace gest.cmdline.values
+
+// clap's value parsers for the Rust field types gest uses (clap_builder builder/value_parser.rs)
+// and gest's own `value_parser` functions. Each returns the typed value the Rust field holds,
+// written as text in one canonical form (PORTING.md "Read the arguments"): a number in decimal
+// (`+5` and `005` give `5`), a priority as its number, a status, relationship or entity type as
+// its `Display` name (`IN_PROGRESS` gives `in-progress`), an IP address as `IpAddr`'s
+// `Display`, a tag trimmed, a `ValueEnum` as its value name, any other text unchanged.
+
+/// Why a value was refused; the parser turns it into clap's message.
+@derive(Eq, Show)
+pub enum Bad {
+    /// clap `Error::invalid_value`: not one of `good` (empty `bad`: "a value is required").
+    Invalid { bad: str, good: Vec<str> }
+    /// clap `Error::value_validation`: the parser's own message.
+    Validation { source: str }
+}
+
+pub struct BadValue {
+    pub why: Bad
+}
+
+/// Runs the value parser `k` on `raw`.
+pub fn parse(k: gest.cmdline.spec.Kind, raw: str) -> str fails { BadValue } {
+    match k {
+        .Str => raw.clone(),
+        .Count => raw.clone(),
+        .Bool => {
+            if raw == "true" || raw == "false" {
+                return raw.clone()
+            }
+            fail BadValue { why: .Invalid { bad: raw.clone(), good: ["true", "false"] } }
+        },
+        .PathBuf => {
+            if raw.is_empty() {
+                fail BadValue { why: .Invalid { bad: "", good: [] } }
+            }
+            raw.clone()
+        },
+        .Ranged { min, max } => {
+            let v = parse_i64(raw)?
+            if v < min || v > max {
+                fail BadValue { why: .Validation { source: "${v} is not in ${min}..=${max}" } }
+            }
+            "${v}"
+        },
+        .U64 => {
+            let v = parse_u64(raw)?
+            "${v}"
+        },
+        .Usize => {
+            let v = parse_u64(raw)?
+            "${v}"
+        },
+        .Choice { values } => {
+            if values.contains(raw) {
+                return raw.clone()
+            }
+            fail BadValue { why: .Invalid { bad: raw.clone(), good: values.clone() } }
+        },
+        .Priority => priority(raw)?,
+        .TrimTag => gest.cmdline.style.trim(raw),
+        .TaskStatus => {
+            let r: Result<gest.store.model.primitives.task_status.TaskStatus, gest.store.model.primitives.Invalid> = try gest.store.model.primitives.task_status.TaskStatus.parse(raw)
+            match r {
+                .Ok(v) => v.to_string(),
+                .Err(e) => fail BadValue { why: .Validation { source: e.msg.clone() } },
+            }
+        },
+        .IterationStatus => {
+            let r: Result<gest.store.model.primitives.iteration_status.IterationStatus, gest.store.model.primitives.Invalid> = try gest.store.model.primitives.iteration_status.IterationStatus.parse(raw)
+            match r {
+                .Ok(v) => v.to_string(),
+                .Err(e) => fail BadValue { why: .Validation { source: e.msg.clone() } },
+            }
+        },
+        .RelationshipType => {
+            let r: Result<gest.store.model.primitives.relationship_type.RelationshipType, gest.store.model.primitives.Invalid> = try gest.store.model.primitives.relationship_type.RelationshipType.parse(raw)
+            match r {
+                .Ok(v) => v.to_string(),
+                .Err(e) => fail BadValue { why: .Validation { source: e.msg.clone() } },
+            }
+        },
+        .EntityType => {
+            let r: Result<gest.store.model.primitives.entity_type.EntityType, gest.store.model.primitives.Invalid> = try gest.store.model.primitives.entity_type.EntityType.parse(raw)
+            match r {
+                .Ok(v) => v.to_string(),
+                .Err(e) => fail BadValue { why: .Validation { source: e.msg.clone() } },
+            }
+        },
+        .IpAddr => {
+            let .Some(shown) = ip_addr(raw) else {
+                fail BadValue { why: .Validation { source: "invalid IP address syntax" } }
+            }
+            shown
+        },
+    }
+}
+
+/// `parse_priority` (src/cli/commands/task/priority.rs): a priority name in any case, else a
+/// `u8` from 0 to 4.
+pub fn priority(raw: str) -> str fails { BadValue } {
+    let lower = gest.store.model.primitives.lowercase(raw)
+    let named = match lower {
+        "critical" => "0",
+        "high" => "1",
+        "medium" => "2",
+        "low" => "3",
+        "lowest" => "4",
+        _ => "",
+    }
+    if !named.is_empty() {
+        return named
+    }
+    let r: Result<u64, BadValue> = try parse_u64(raw)
+    if r is .Ok(v) {
+        if v <= 4 {
+            return "${v}"
+        }
+    }
+    fail BadValue { why: .Validation { source: "invalid priority `${raw}` (accepted: 0-4, critical, high, medium, low, lowest)" } }
+}
+
+/// Rust `str::parse::<i64>` with its `ParseIntError` messages.
+pub fn parse_i64(s: str) -> i64 fails { BadValue } {
+    if s.is_empty() {
+        fail BadValue { why: .Validation { source: "cannot parse integer from empty string" } }
+    }
+    let neg = s.byte(0) == '-'
+    let start: u64 = if s.byte(0) == '+' || neg { 1 } else { 0 }
+    if start == s.len() {
+        fail BadValue { why: .Validation { source: "invalid digit found in string" } }
+    }
+    // One pass, as `from_str_radix`: the first bad digit or the first overflow decides.
+    let mag: u64 = 0
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail BadValue { why: .Validation { source: "invalid digit found in string" } }
+        }
+        let d = (b - '0').to_u64()
+        if mag > (limit - d) / 10 {
+            if neg {
+                fail BadValue { why: .Validation { source: "number too small to fit in target type" } }
+            }
+            fail BadValue { why: .Validation { source: "number too large to fit in target type" } }
+        }
+        mag = mag * 10 + d
+    }
+    if neg {
+        if mag == 9223372036854775808 {
+            return std.i64.MIN
+        }
+        return 0 - mag.to_i64()
+    }
+    mag.to_i64()
+}
+
+/// Rust `str::parse::<u64>` (and `usize` on 64-bit targets) with its `ParseIntError` messages:
+/// a `+` may lead, a `-` may not.
+pub fn parse_u64(s: str) -> u64 fails { BadValue } {
+    if s.is_empty() {
+        fail BadValue { why: .Validation { source: "cannot parse integer from empty string" } }
+    }
+    let start: u64 = if s.byte(0) == '+' { 1 } else { 0 }
+    if start == s.len() {
+        fail BadValue { why: .Validation { source: "invalid digit found in string" } }
+    }
+    let v: u64 = 0
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail BadValue { why: .Validation { source: "invalid digit found in string" } }
+        }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            fail BadValue { why: .Validation { source: "number too large to fit in target type" } }
+        }
+        v = v * 10 + d
+    }
+    v
+}
+
+// ---- `std::net::IpAddr::from_str` (core::net::parser): an IPv4 address, else an IPv6 one, and
+// nothing after it; and `IpAddr`'s `Display`, the text a command body receives.
+
+/// Whether `s` parses as Rust's `IpAddr`.
+pub fn is_ip_addr(s: str) -> bool {
+    ip_addr(s).is_some()
+}
+
+/// `IpAddr::from_str(s)` then `to_string()`: the address in Rust's canonical form (`::1` for
+/// `0:0:0:0:0:0:0:1`, `::ffff:1.2.3.4` for an IPv4-mapped one), or `.None` when `s` is none.
+pub fn ip_addr(s: str) -> Option<str> {
+    let v4 = read_ipv4(s, 0)
+    if v4 is .Some((end, octets)) {
+        if end == s.len() {
+            return .Some(show_ipv4(octets))
+        }
+        return .None
+    }
+    let v6 = read_ipv6(s, 0)
+    if v6 is .Some((end, segs)) {
+        if end == s.len() {
+            return .Some(show_ipv6(segs))
+        }
+    }
+    .None
+}
+
+priv fn show_ipv4(o: Vec<u64>) -> str {
+    "${o[0]}.${o[1]}.${o[2]}.${o[3]}"
+}
+
+/// `Ipv6Addr`'s `Display`: an IPv4-mapped address as `::ffff:a.b.c.d`; else the groups in lower
+/// hex, the first longest run of two or more zero groups written `::`.
+priv fn show_ipv6(g: Vec<u64>) -> str {
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff {
+        return "::ffff:${show_ipv4([g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256])}"
+    }
+    let best_start: u64 = 0
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8 {
+        if g[i] == 0 {
+            if cur_len == 0 {
+                cur_start = i
+            }
+            cur_len += 1
+            if cur_len > best_len {
+                best_len = cur_len
+                best_start = cur_start
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    if best_len > 1 {
+        return "${hex_groups(g, 0, best_start)}::${hex_groups(g, best_start + best_len, 8)}"
+    }
+    hex_groups(g, 0, 8)
+}
+
+priv fn hex_groups(g: Vec<u64>, from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..to {
+        parts.push(lower_hex(g[i]))
+    }
+    std.text.join(parts, ":")
+}
+
+priv fn lower_hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    let out = ""
+    let x = v
+    while x > 0 {
+        let d = x % 16
+        out = "${digits[d..d + 1]}${out}"
+        x = x / 16
+    }
+    out
+}
+
+/// `read_number(radix, max_digits, allow_zero_prefix)`: the end and value of the number at `at`,
+/// or `.None` when there is no digit, too many digits, a refused leading zero, or the value
+/// overflows `max`.
+priv fn read_number(s: str, at: u64, radix: u64, max_digits: u64, allow_zero_prefix: bool, max: u64) -> Option<(u64, u64)> {
+    let i = at
+    let v: u64 = 0
+    let count: u64 = 0
+    let leading_zero = at < s.len() && s.byte(at) == '0'
+    while i < s.len() {
+        let d = digit(s.byte(i), radix)
+        let .Some(dv) = d else {
+            break
+        }
+        v = v * radix + dv
+        if v > max {
+            return .None
+        }
+        count += 1
+        if count > max_digits {
+            return .None
+        }
+        i += 1
+    }
+    if count == 0 {
+        return .None
+    }
+    if !allow_zero_prefix && leading_zero && count > 1 {
+        return .None
+    }
+    .Some((i, v))
+}
+
+priv fn digit(b: u8, radix: u64) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if radix == 16 {
+        if b >= 'a' && b <= 'f' {
+            return .Some((b - 'a').to_u64() + 10)
+        }
+        if b >= 'A' && b <= 'F' {
+            return .Some((b - 'A').to_u64() + 10)
+        }
+    }
+    .None
+}
+
+/// `read_ipv4_addr`: four decimal octets joined by dots; the end and the octets, or `.None`.
+priv fn read_ipv4(s: str, at: u64) -> Option<(u64, Vec<u64>)> {
+    let i = at
+    let octets: Vec<u64> = []
+    for k in 0..4 {
+        if k > 0 {
+            if i >= s.len() || s.byte(i) != '.' {
+                return .None
+            }
+            i += 1
+        }
+        let .Some((end, v)) = read_number(s, i, 10, 3, false, 255) else {
+            return .None
+        }
+        octets.push(v)
+        i = end
+    }
+    .Some((i, octets))
+}
+
+/// `read_groups`: up to `limit` groups (`:`-separated hex groups, the last two of which may be an
+/// IPv4 address). Returns the end, the groups read and whether an IPv4 address ended them.
+priv fn read_groups(s: str, at: u64, limit: u64) -> (u64, Vec<u64>, bool) {
+    let i = at
+    let groups: Vec<u64> = []
+    for k in 0..limit {
+        if k + 1 < limit {
+            let sep_ok = k == 0 || (i < s.len() && s.byte(i) == ':')
+            if sep_ok {
+                let start = if k == 0 { i } else { i + 1 }
+                if read_ipv4(s, start) is .Some((end, o)) {
+                    groups.push(o[0] * 256 + o[1])
+                    groups.push(o[2] * 256 + o[3])
+                    return (end, groups, true)
+                }
+            }
+        }
+        let sep_ok = k == 0 || (i < s.len() && s.byte(i) == ':')
+        if !sep_ok {
+            return (i, groups, false)
+        }
+        let start = if k == 0 { i } else { i + 1 }
+        let .Some((end, v)) = read_number(s, start, 16, 4, true, 65535) else {
+            return (i, groups, false)
+        }
+        groups.push(v)
+        i = end
+    }
+    (i, groups, false)
+}
+
+/// `read_ipv6_addr`: the end and the eight groups, or `.None`.
+priv fn read_ipv6(s: str, at: u64) -> Option<(u64, Vec<u64>)> {
+    let (head_end, head, head_ipv4) = read_groups(s, at, 8)
+    if head.len() == 8 {
+        return .Some((head_end, head))
+    }
+    if head_ipv4 {
+        return .None
+    }
+    if head_end + 1 >= s.len() || s.byte(head_end) != ':' || s.byte(head_end + 1) != ':' {
+        return .None
+    }
+    let limit = 8 - (head.len() + 1)
+    let (tail_end, tail, _tail_ipv4) = read_groups(s, head_end + 2, limit)
+    let all = head.clone()
+    for _ in 0..8 - head.len() - tail.len() {
+        all.push(0)
+    }
+    for t in tail {
+        all.push(t)
+    }
+    .Some((tail_end, all))
+}

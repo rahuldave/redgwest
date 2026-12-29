@@ -1,0 +1,16 @@
+namespace gest.ui.components.molecules.phase_header
+
+// Port of the test in src/ui/components/molecules/phase_header.rs.
+
+test "gest::ui::components::molecules::phase_header::tests::it_renders_icon_label_and_separator" {
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { Component.new(2).to_string() }
+    assert out.contains("\u{25C6}")
+    assert out.contains("Phase 2")
+    assert out.contains("\u{2500}\u{2500}")
+}
+
+// Not in the Rust suite: the exact plain bytes.
+test "extra::phase_header::plain_bytes" {
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { Component.new(10).to_string() }
+    assert out == "\u{25C6}  Phase 10  \u{2500}\u{2500}"
+}

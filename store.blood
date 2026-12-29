@@ -1,0 +1,486 @@
+namespace gest.store
+
+// Port of src/store.rs: SQLite-backed store, connection management, migrations, models and repos.
+//
+// The store opens a per-user database (a local file; a configured remote URL is refused), runs
+// schema migrations at startup, and the repo namespaces translate between domain models and rows.
+// When a project has been resolved, `Db.configure_sync` wires in import and export against the
+// project's `.gest/` directory (WP03 fills `gest.store.sync`).
+//
+// libsql and tokio become the synchronous libsqlite3 wrapper `gest.store.sqlite`. The Rust `Db` is
+// shared through an `Arc` and guards its state with an `AtomicBool`, a `OnceLock` and a tokio
+// mutex; the port runs on one thread, so `Db` is a plain value that callers pass as `mut`.
+
+/// Errors that can occur anywhere in the store subsystem (`store::Error`). `message` gives the
+/// Display text of each variant.
+@derive(Eq, Show)
+pub enum Error {
+    /// An id prefix matched multiple entities.
+    Ambiguous { prefix: str, count: u64 }
+    /// A configuration value (such as the resolved data directory) could not be read.
+    Config { err: gest.config.Error }
+    /// The underlying database driver returned an error. `message` is libsql's Display text, such
+    /// as ``SQLite failure: `no such table: x` ``; `code` is SQLite's extended result code, or 0.
+    Database { code: i32, message: str }
+    /// The given id prefix is invalid.
+    InvalidPrefix { msg: str }
+    /// A column value or row field could not be parsed into the expected domain type.
+    InvalidValue { msg: str }
+    /// A filesystem I/O error occurred; `msg` is Rust's `io::Error` text.
+    Io { kind: std.sys.IoKind, msg: str }
+    /// The requested entity could not be found.
+    NotFound { what: str }
+    /// No undoable transaction was available.
+    NothingToUndo
+    /// Not a Rust error: a panic on the store's path, such as `Id::from` on a sidecar's malformed
+    /// id, at `location` (`file:line:col`) with message `payload`. Every caller passes it up
+    /// (a sync import does not log it as a warning), and the root prints the panic text
+    /// (`gest.io.panic_text`) and exits 101.
+    Panic { location: str, payload: str }
+    /// A JSON serialization error while encoding or decoding payloads.
+    Serialization { msg: str }
+    /// A YAML serialization error while reading or writing the `.gest/` directory.
+    Yaml { msg: str }
+}
+
+/// The error's Display text, as `thiserror` writes it.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Ambiguous { prefix, count } => "ambiguous id prefix '${prefix}': matches ${count} entities",
+        .Config { err } => err.message(),
+        .Database { message, .. } => message.clone(),
+        .InvalidPrefix { msg } => msg.clone(),
+        .InvalidValue { msg } => "invalid value: ${msg}",
+        .Io { msg, .. } => msg.clone(),
+        .NotFound { what } => "not found: ${what}",
+        .NothingToUndo => "nothing to undo",
+        .Panic { payload, .. } => payload.clone(),
+        .Serialization { msg } => msg.clone(),
+        .Yaml { msg } => msg.clone(),
+    }
+}
+
+/// `Error::Database` from a failed SQLite call, worded as the libsql error it stands for
+/// (`SqliteFailure`, `ConnectionFailed` or `ExecuteReturnedRows`).
+pub fn Error.from_sql(e: gest.store.sqlite.SqlError) -> Error {
+    if e.kind == .Panic {
+        return Error.Panic { location: e.location.clone(), payload: e.message.clone() }
+    }
+    Error.Database { code: e.code, message: e.display() }
+}
+
+/// `Error::Io` from a failed file operation.
+pub fn Error.from_io(e: std.sys.IoError) -> Error {
+    Error.Io { kind: e.kind, msg: gest.io.io_error_message(e) }
+}
+
+/// `Error::Config`.
+pub fn Error.from_config(e: gest.config.Error) -> Error {
+    Error.Config { err: e.clone() }
+}
+
+/// `Error::InvalidValue` from a primitive's parse error (`.map_err(Error::InvalidValue)`).
+pub fn Error.invalid(e: gest.store.model.primitives.Invalid) -> Error {
+    Error.InvalidValue { msg: e.msg.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading row values, as libsql's `Row::get` does.
+
+/// libsql's `Error::NullValue`, raised when a NULL is read as a non-`Option` type.
+priv fn null_value() -> Error {
+    Error.Database { code: 0, message: "Null value" }
+}
+
+/// `row.get::<String>(i)`. A NULL fails with `Null value`; a value of another storage class makes
+/// libsql panic (`unreachable!`), and the port traps.
+pub fn text_at(row: Vec<gest.store.sqlite.Val>, i: u64) -> str fails { Error } {
+    match row[i] {
+        .Text(s) => s.clone(),
+        .Null => fail null_value(),
+        _ => {
+            assert false
+            ""
+        },
+    }
+}
+
+/// `row.get::<Option<String>>(i)`.
+pub fn opt_text_at(row: Vec<gest.store.sqlite.Val>, i: u64) -> Option<str> {
+    match row[i] {
+        .Text(s) => .Some(s.clone()),
+        .Null => .None,
+        _ => {
+            assert false
+            .None
+        },
+    }
+}
+
+/// `row.get::<i64>(i)`.
+pub fn i64_at(row: Vec<gest.store.sqlite.Val>, i: u64) -> i64 fails { Error } {
+    match row[i] {
+        .Int(v) => v,
+        .Null => fail null_value(),
+        _ => {
+            assert false
+            0
+        },
+    }
+}
+
+/// `row.get::<Option<i64>>(i)`.
+pub fn opt_i64_at(row: Vec<gest.store.sqlite.Val>, i: u64) -> Option<i64> {
+    match row[i] {
+        .Int(v) => .Some(v),
+        .Null => .None,
+        _ => {
+            assert false
+            .None
+        },
+    }
+}
+
+/// `DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)).map_err(|e| Error::InvalidValue(e.to_string()))`.
+pub fn parse_time(s: str) -> gest.chrono.DateTime fails { Error } {
+    match (try gest.chrono.parse_from_rfc3339(s)) {
+        .Ok(t) => t,
+        .Err(e) => fail Error.InvalidValue { msg: e.message() },
+    }
+}
+
+/// `parse_time` over an optional column.
+pub fn parse_opt_time(s: Option<str>) -> Option<gest.chrono.DateTime> fails { Error } {
+    match s {
+        .Some(x) => .Some(parse_time(x)?),
+        .None => .None,
+    }
+}
+
+/// `s.parse::<Id>().map_err(Error::InvalidValue)`.
+pub fn parse_id(s: str) -> gest.store.model.primitives.id.Id fails { Error } {
+    match (try gest.store.model.primitives.id.Id.parse(s)) {
+        .Ok(id) => id,
+        .Err(e) => fail Error.invalid(e),
+    }
+}
+
+/// `parse_id` over an optional column.
+pub fn parse_opt_id(s: Option<str>) -> Option<gest.store.model.primitives.id.Id> fails { Error } {
+    match s {
+        .Some(x) => .Some(parse_id(x)?),
+        .None => .None,
+    }
+}
+
+/// `serde_json::from_str::<Value>(s).map_err(|e| Error::InvalidValue(e.to_string()))`.
+pub fn parse_json(s: str) -> gest.serde_json.Value fails { Error } {
+    match (try gest.serde_json.from_str(s)) {
+        .Ok(v) => v,
+        .Err(e) => fail Error.InvalidValue { msg: e.message() },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Db
+
+/// Sync context set after project resolution: `(project_id, gest_dir)`.
+@derive(Eq, Show)
+pub struct SyncCtx {
+    pub project_id: gest.store.model.primitives.id.Id
+    pub gest_dir: str
+}
+
+/// The database handle (`Db`) with optional transparent sync. It names the database file; each
+/// `connect` opens a new connection to it.
+@derive(Eq, Show)
+pub struct Db {
+    /// Whether the database is a file-backed local SQLite database.
+    priv file_backed: bool
+    /// Whether the initial sync import has already run this process.
+    priv imported: bool = false
+    /// The database file every connection is opened from.
+    priv path: str
+    /// Sync context set after project resolution.
+    priv sync_ctx: Option<SyncCtx> = .None
+}
+
+/// The database file this handle opens.
+pub fn Db.path(db: Db) -> str {
+    db.path.clone()
+}
+
+/// Obtain a new connection to the underlying database.
+///
+/// Each connection waits up to 5 s (`BUSY_TIMEOUT`) for a lock that another connection holds,
+/// switches a file database to WAL, and turns on `PRAGMA foreign_keys` so that `REFERENCES`
+/// constraints are enforced (`gest.store.sqlite.Conn.open` runs these steps).
+pub fn Db.connect(db: Db) -> gest.store.sqlite.Conn needs { gest.store.sqlite.Lite } fails { Error } {
+    let c = match (try gest.store.sqlite.Conn.open(db.path)) {
+        .Ok(c) => c,
+        .Err(e) => fail Error.from_sql(e),
+    }
+    // libsql's trace lines for Rust's `conn.query("PRAGMA journal_mode = WAL", ())` (file-backed
+    // only) and `conn.execute("PRAGMA foreign_keys = ON", ())`; `Conn.open` ran both.
+    if db.file_backed {
+        gest.store.sqlite.trace("preparing `PRAGMA journal_mode = WAL`")
+        gest.store.sqlite.trace("query for prepared statement")
+    }
+    gest.store.sqlite.trace("executing `PRAGMA foreign_keys = ON`")
+    c
+}
+
+/// Configure transparent sync with a `.gest/` directory.
+///
+/// Must be called after project resolution and before the first `import_if_needed()` call.
+/// Subsequent calls are no-ops.
+pub fn Db.configure_sync(mut db: Db, project_id: gest.store.model.primitives.id.Id, gest_dir: str) {
+    if db.sync_ctx.is_none() {
+        db.sync_ctx = .Some(SyncCtx { project_id: project_id.clone(), gest_dir: gest_dir.clone() })
+    }
+}
+
+/// Run the sync import if configured and not yet imported this process.
+///
+/// Safe to call multiple times (only the first call actually imports). Fails only when a
+/// connection cannot be opened; a failed import is logged as a warning.
+pub fn Db.import_if_needed(mut db: Db) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let .Some(ctx) = db.sync_ctx.clone() else {
+        return
+    }
+    if db.imported {
+        return
+    }
+    db.imported = true
+    let conn = db.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let r: Result<(), Error> = try gest.store.sync.import(conn, ctx.project_id, ctx.gest_dir)
+    if r is .Err(e) {
+        // A panic unwinds past Rust's `if let Err(e)` warning.
+        if e is .Panic { .. } {
+            fail e
+        }
+        gest.logging.warn("sync import failed: ${e.message()}")
+    }
+}
+
+/// Run the sync export if configured.
+///
+/// Called at application exit to flush database changes back to `.gest/`, and by `gest serve`
+/// after each web write. Fails only when a connection cannot be opened; a failed export is logged
+/// as a warning. Rust serializes exports with a mutex; the port runs one at a time on its thread.
+pub fn Db.export_if_needed(db: Db) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(ctx) = db.sync_ctx.clone() else {
+        return
+    }
+    let conn = db.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let r: Result<(), Error> = try gest.store.sync.export(conn, ctx.project_id, ctx.gest_dir)
+    if r is .Err(e) {
+        gest.logging.warn("sync export failed: ${e.message()}")
+    }
+}
+
+/// The lock `gest serve` holds around each web write (Rust: the `tokio::sync::Mutex<()>` inside
+/// `Db`). Blood has no state in a `Db` value, so the mutex lives in the service a root provides:
+/// `gest serve` wires `WebWriteLock.Mutex` once, so every request handler shares it.
+pub shareable service gest.store.WebWriteLock {
+    /// Wait until the lock is free, then take it.
+    fn acquire();
+    /// Give the lock back.
+    fn release();
+}
+
+/// A real mutex: `acquire` waits (polling every millisecond, as no task may block another's
+/// wake-up here) while another holder has it. A second `acquire` by the holder waits for ever,
+/// as Rust's non-reentrant tokio mutex does.
+pub layer WebWriteLock.Mutex: WebWriteLock {
+    let held: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn acquire() {
+        while !web_lock_try_take(held) {
+            let f = std.sync.WaitFlag.new()
+            let _ = f.wait_timeout(1_000_000)
+            f.close()
+        }
+    }
+    fn release() {
+        std.sync.Shared.with_mutex<bool, ()>(held, |mut h: bool| {
+            h = false
+        })
+    }
+}
+
+priv fn web_lock_try_take(held: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(held, |mut h: bool| {
+        if h {
+            false
+        } else {
+            h = true
+            true
+        }
+    })
+}
+
+/// The guard `Db.web_write_lock` returns; `release` it when the write and its export are done
+/// (Rust drops the `MutexGuard`).
+@derive(Eq, Show)
+pub struct WebWriteGuard {}
+
+/// Take the lock that `gest serve` holds around each web write.
+pub fn Db.web_write_lock(db: Db) -> WebWriteGuard needs { WebWriteLock } {
+    let _ = db.file_backed
+    WebWriteLock.acquire()
+    WebWriteGuard {}
+}
+
+/// Drop the guard: the lock is free again.
+pub fn WebWriteGuard.release(_g: WebWriteGuard) needs { WebWriteLock } {
+    WebWriteLock.release()
+}
+
+/// Import `.gest/` into the database now, if sync is configured, and return any error.
+pub fn Db.import_now(db: Db) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let .Some(ctx) = db.sync_ctx.clone() else {
+        return
+    }
+    let conn = db.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    gest.store.sync.import(conn, ctx.project_id, ctx.gest_dir)?
+}
+
+/// Export the database to `.gest/` now, if sync is configured, and return any error. The caller
+/// must hold `Db.web_write_lock`.
+pub fn Db.export_now(db: Db) needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(ctx) = db.sync_ctx.clone() else {
+        return
+    }
+    let conn = db.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    gest.store.sync.export(conn, ctx.project_id, ctx.gest_dir)?
+}
+
+/// Open a write transaction on `conn` with `BEGIN IMMEDIATE`.
+///
+/// `IMMEDIATE` takes the write lock before the first statement, waiting up to the busy timeout for
+/// another writer. A deferred `BEGIN` that reads first must upgrade its lock later, and in WAL
+/// mode that upgrade fails at once with `SQLITE_BUSY` when another connection has written.
+pub fn begin_write(conn: gest.store.sqlite.Conn) needs { gest.store.sqlite.Lite } fails { Error } {
+    match (try conn.begin_write()) {
+        .Ok(_) => {},
+        .Err(e) => fail Error.from_sql(e),
+    }
+}
+
+/// Open (or create) the database described by `settings` (Rust: `#[cfg(test)]`).
+pub fn open(settings: gest.config.Settings) -> Db
+    needs { gest.store.sqlite.Lite, std.sys.Env, std.sys.Fs, gest.logging.Logger }
+    fails { Error }
+{
+    open_with_gest_dir(settings, .None)?
+}
+
+/// Open (or create) the database, optionally preferring a project-local `.gest` directory when no
+/// explicit data-dir override was configured.
+///
+/// A configured `database.url` is refused with `RemoteDatabaseUnsupported`. Otherwise the local
+/// `gest.db` lives in the data-dir override, else in `gest_dir`, else in the default data
+/// directory. The chosen directory is created if missing. Pending migrations run before the handle
+/// is returned.
+pub fn open_with_gest_dir(settings: gest.config.Settings, gest_dir: Option<str>) -> Db
+    needs { gest.store.sqlite.Lite, std.sys.Env, std.sys.Fs, gest.logging.Logger }
+    fails { Error }
+{
+    if settings.database.url().is_some() {
+        fail Error.from_config(gest.config.Error.RemoteDatabaseUnsupported)
+    }
+    let db_dir: str = if settings.storage.data_dir_override() is .Some(d) {
+        d
+    } else if gest_dir is .Some(g) {
+        g.clone()
+    } else {
+        match (try settings.storage.data_dir()) {
+            .Ok(d) => d,
+            .Err(e) => fail Error.from_config(e),
+        }
+    }
+    // `std::fs::create_dir_all(&db_dir)?` (`gest.rust_fs`).
+    match (try gest.rust_fs.create_dir_all(db_dir)) {
+        .Ok(_) => {},
+        .Err(e) => fail Error.from_io(e),
+    }
+    let path = gest.config.dirs.join(db_dir, "gest.db")
+    gest.logging.debug("opening local database at ${path}")
+    let store = Db { file_backed: true, path }
+    let conn = store.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try gest.store.migration.run(conn)) {
+        .Ok(_) => {},
+        .Err(e) => fail Error.from_sql(e),
+    }
+    store
+}
+
+/// Open a temporary local database at `<dir>/gest-test.db` and run the migrations. Rust's
+/// `open_temp` (`#[cfg(test)]`) makes the temp dir itself and returns it; the port takes the
+/// directory, so the caller owns the `std.r#test.TempDir`.
+pub fn open_temp(dir: str) -> Db needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { Error } {
+    let store = Db { file_backed: true, path: "${dir}/gest-test.db" }
+    let conn = store.connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try gest.store.migration.run(conn)) {
+        .Ok(_) => {},
+        .Err(e) => fail Error.from_sql(e),
+    }
+    store
+}
+
+// ---------------------------------------------------------------------------------------------
+// serde: how `serde_json::to_value` writes the model fields.
+
+/// An object built from `(key, value)` pairs; the keys end up sorted, as in `serde_json::Map`.
+pub fn json_object(move pairs: Vec<gest.serde_json.Entry>) -> gest.serde_json.Value {
+    let entries: Vec<gest.serde_json.Entry> = []
+    for e in move pairs {
+        let _ = gest.serde_json.map_insert(mut entries, e.key, e.value)
+    }
+    gest.serde_json.Value.Object { entries }
+}
+
+/// One member for `json_object`.
+pub fn json_entry(key: str, move value: gest.serde_json.Value) -> gest.serde_json.Entry {
+    gest.serde_json.Entry { key: key.clone(), value }
+}
+
+/// A string member value.
+pub fn json_str(s: str) -> gest.serde_json.Value {
+    gest.serde_json.Value.String { s: s.clone() }
+}
+
+/// An `Option<String>` member value.
+pub fn json_opt_str(s: Option<str>) -> gest.serde_json.Value {
+    match s {
+        .Some(x) => json_str(x),
+        .None => gest.serde_json.Value.Null,
+    }
+}
+
+/// A `DateTime<Utc>` member value: chrono's serde form, ending in `Z`.
+pub fn json_time(t: gest.chrono.DateTime) -> gest.serde_json.Value {
+    json_str(t.to_serde())
+}
+
+/// An `Option<DateTime<Utc>>` member value.
+pub fn json_opt_time(t: Option<gest.chrono.DateTime>) -> gest.serde_json.Value {
+    match t {
+        .Some(x) => json_time(x),
+        .None => gest.serde_json.Value.Null,
+    }
+}
+
+/// An `Option<Id>` member value.
+pub fn json_opt_id(id: Option<gest.store.model.primitives.id.Id>) -> gest.serde_json.Value {
+    match id {
+        .Some(x) => json_str(x.to_string()),
+        .None => gest.serde_json.Value.Null,
+    }
+}

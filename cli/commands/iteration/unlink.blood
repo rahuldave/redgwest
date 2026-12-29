@@ -1,0 +1,106 @@
+namespace gest.cmdline.commands.iteration.unlink
+
+// Port of src/cli/commands/iteration/unlink.rs: `gest iteration unlink <id> <target> [--rel REL]
+// [--artifact]` removes one relationship (and, between two iterations, its inverse) in a
+// recorded transaction, so undo restores both.
+
+/// What the store part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    source_id: gest.store.model.primitives.id.Id
+    target_id: gest.store.model.primitives.id.Id
+    rel: gest.store.model.primitives.relationship_type.RelationshipType
+    prefix_len: u64
+}
+
+/// Remove the relationship between the iteration and the target. With no match it fails with
+/// `Error::NotFound`; with several, with `Error::Argument` that asks for `--rel`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration unlink: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let target = args.one("target") ?? ""
+    let artifact = args.flag("artifact")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let rel: Option<gest.store.model.primitives.relationship_type.RelationshipType> = match args.one("rel") {
+        .Some(r) => {
+            let parsed: Option<gest.store.model.primitives.relationship_type.RelationshipType> = try gest.store.model.primitives.relationship_type.RelationshipType.parse(r)
+            parsed
+        },
+        .None => .None,
+    }
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let source_id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let target_type: gest.store.model.primitives.entity_type.EntityType = if artifact { .Artifact } else { .Iteration }
+    let target_table: gest.store.repo.resolve.Table = if artifact { .Artifacts } else { .Iterations }
+    let target_id = st(try gest.store.repo.resolve.resolve_id(conn, target_table, target))?
+
+    let matches = st(try gest.store.repo.relationship.find_by_endpoints(conn, .Iteration, source_id, target_type, target_id, rel))?
+    if matches.is_empty() {
+        let suffix = match rel {
+            .Some(r) => " with rel-type ${r.to_string()}",
+            .None => "",
+        }
+        fail gest.cmdline.Error.NotFound { msg: "no relationship found between ${source_id.short()} and ${target_id.short()}${suffix}" }
+    }
+    if matches.len() > 1 {
+        let rels = std.text.join([r.rel_type.to_string() for r in matches], ", ")
+        fail gest.cmdline.Error.Argument { msg: "multiple relationships found between ${source_id.short()} and ${target_id.short()}; specify --rel <type> to disambiguate (${rels})" }
+    }
+    let matched = matches[0].clone()
+
+    let done = st(try store_part(conn, project_id, source_id, target_id, target_type, matched))?
+    let short_id = done.source_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("unlinked iteration")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("rel", done.rel.to_string())
+            .field("target", done.target_id.short().clone())
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    source_id: gest.store.model.primitives.id.Id,
+    target_id: gest.store.model.primitives.id.Id,
+    target_type: gest.store.model.primitives.entity_type.EntityType,
+    matched: gest.store.model.relationship.Model,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let reciprocal: Option<gest.store.model.relationship.Model> = .None
+    if target_type == .Iteration {
+        let rows = gest.store.repo.relationship.find_by_endpoints(conn, .Iteration, target_id, .Iteration, source_id, .Some(matched.rel_type.inverse()))?
+        reciprocal = rows.get_cloned(0)
+    }
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration unlink")?
+    record_and_delete(conn, tx.id, matched)?
+    if reciprocal is .Some(inverse) {
+        record_and_delete(conn, tx.id, inverse)?
+    }
+
+    let iteration = gest.store.repo.iteration.find_required_by_id(conn, source_id)?
+    let prefix_len = gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string())?
+    let envelope = gest.ui.envelope.load_one(conn, .Iteration, source_id, iteration.to_json(), true)?
+    Done { envelope, source_id: source_id.clone(), target_id: target_id.clone(), rel: matched.rel_type, prefix_len }
+}
+
+/// Record the relationship's deletion (its row as the audit payload), then delete it.
+priv fn record_and_delete(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id, rel: gest.store.model.relationship.Model) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let payload = gest.store.repo.relationship.relationship_audit_payload(rel)
+    gest.store.repo.transaction.record_event(conn, transaction_id, "relationships", rel.id.to_string(), "deleted", .Some(payload))?
+    let _ = gest.store.repo.relationship.delete(conn, rel.id)?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

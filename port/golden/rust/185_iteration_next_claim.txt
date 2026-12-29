@@ -1,0 +1,11 @@
+cmd: gest iteration next <id33> --claim --agent bot
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id           <id37>
+  title        Phase one B
+  status       in-progress
+  phase        1
+  priority     1
+  assigned to  <id39>
+--- stderr ---

@@ -1,0 +1,31 @@
+namespace gest.ui.markdown
+
+// Differential test against the Rust oracle: `CORPUS` (ui/markdown/corpus_tests.blood, made by
+// port/scripts/markdown_corpus.py) holds what `gest task show` prints for each description.
+
+/// The description body as `task show` prints it at the piped width of 80: the markdown
+/// rendered at 78 columns, split by `str::lines`, joined with newlines.
+priv fn shown(desc: str) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    std.text.join(gest.ui.markdown.render.rust_lines(render(desc, 78)), "\n")
+}
+
+test "extra::markdown::corpus_matches_oracle" {
+    let report = ""
+    let failures: u64 = 0
+    for k in 0..CORPUS.len() {
+        let (desc, plain, ansi) = CORPUS[k]
+        let got_plain = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { shown(desc) }
+        let got_ansi = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { shown(desc) }
+        if got_plain != plain || got_ansi != ansi {
+            failures += 1
+            if failures <= 6 {
+                report.push("MISMATCH ${k}: ${desc}\n  want ${plain}\n  got  ${got_plain}\n  want ${ansi}\n  got  ${got_ansi}\n")
+            }
+        }
+    }
+    if failures > 0 {
+        report.push("${failures} of ${CORPUS.len()} differ")
+    }
+    assert CORPUS.len() >= 80
+    assert report == ""
+}

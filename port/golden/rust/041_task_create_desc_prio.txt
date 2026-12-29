@@ -1,0 +1,6 @@
+cmd: gest task create Design\ the\ schema -d Tables\ and\ keys -p high -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id3>
+--- stderr ---

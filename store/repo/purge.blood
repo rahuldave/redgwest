@@ -1,0 +1,299 @@
+namespace gest.store.repo.purge
+
+// Port of src/store/repo/purge.rs: read-only selectors that enumerate entities eligible for
+// purge.
+//
+// Each function returns a count plus the list of eligible ids or paths, scoped to either a single
+// project or all projects. Functions are side-effect-free: no writes, no file modifications.
+// Suitable for use by `--dry-run`. The SQL is the Rust SQL, word for word.
+
+/// Scope for purge selectors: either a single project or all projects.
+@derive(Eq, Show)
+pub enum Scope {
+    /// Restrict to all projects.
+    AllProjects
+    /// Restrict to a single project.
+    Project { id: gest.store.model.primitives.id.Id }
+}
+
+/// Terminal tasks grouped by status.
+@derive(Eq, Show)
+pub struct TerminalTasks {
+    /// Number of tasks in the `cancelled` state.
+    pub cancelled: u64
+    /// Number of tasks in the `done` state.
+    pub done: u64
+    /// IDs of all terminal tasks.
+    pub ids: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// Total number of terminal tasks: `cancelled + done`.
+pub fn TerminalTasks.total(t: TerminalTasks) -> u64 {
+    t.cancelled + t.done
+}
+
+/// Terminal iterations grouped by status.
+@derive(Eq, Show)
+pub struct TerminalIterations {
+    /// Number of iterations in the `cancelled` state.
+    pub cancelled: u64
+    /// Number of iterations in the `completed` state.
+    pub completed: u64
+    /// IDs of all terminal iterations.
+    pub ids: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// Total number of terminal iterations: `cancelled + completed`.
+pub fn TerminalIterations.total(t: TerminalIterations) -> u64 {
+    t.cancelled + t.completed
+}
+
+/// Archived artifacts.
+@derive(Eq, Show)
+pub struct ArchivedArtifacts {
+    pub count: u64
+    pub ids: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// Archived projects.
+@derive(Eq, Show)
+pub struct ArchivedProjects {
+    pub count: u64
+    pub ids: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// Relationship rows whose source or target no longer resolves to a live entity.
+@derive(Eq, Show)
+pub struct DanglingRelationships {
+    pub count: u64
+    pub ids: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// On-disk tombstone files with no matching DB row.
+@derive(Eq, Show)
+pub struct OrphanTombstones {
+    pub count: u64
+    /// Filesystem paths of all orphan tombstone files.
+    pub paths: Vec<str>
+}
+
+priv fn query(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> Vec<Vec<gest.store.sqlite.Val>> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try conn.query(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `id.parse().map_err(Error::InvalidValue)`.
+priv fn parse_id(s: str) -> gest.store.model.primitives.id.Id fails { gest.store.Error } {
+    gest.store.parse_id(s)?
+}
+
+/// The `(sql, params)` pair of a scoped selector.
+priv fn scoped(conn: gest.store.sqlite.Conn, scope: Scope, all_sql: str, project_sql: str) -> Vec<Vec<gest.store.sqlite.Val>> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match scope {
+        .AllProjects => query(conn, all_sql, [])?,
+        .Project { id } => query(conn, project_sql, [gest.store.sqlite.Val.Text(id.to_string())])?,
+    }
+}
+
+/// Return tasks in terminal status (`done` or `cancelled`).
+pub fn terminal_tasks(conn: gest.store.sqlite.Conn, scope: Scope) -> TerminalTasks needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    gest.logging.debug("repo::purge::terminal_tasks")
+    let rows = scoped(
+        conn,
+        scope,
+        "SELECT id, status FROM tasks WHERE status IN ('done', 'cancelled')",
+        "SELECT id, status FROM tasks WHERE project_id = ?1 AND status IN ('done', 'cancelled')",
+    )?
+    let result = TerminalTasks { cancelled: 0, done: 0, ids: [] }
+    for row in rows {
+        let id = gest.store.text_at(row, 0)?
+        let status = gest.store.text_at(row, 1)?
+        let id = parse_id(id)?
+        if status == "cancelled" {
+            result.cancelled += 1
+        } else if status == "done" {
+            result.done += 1
+        }
+        result.ids.push(id)
+    }
+    result
+}
+
+/// Return iterations in terminal status (`completed` or `cancelled`).
+pub fn terminal_iterations(conn: gest.store.sqlite.Conn, scope: Scope) -> TerminalIterations needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    gest.logging.debug("repo::purge::terminal_iterations")
+    let rows = scoped(
+        conn,
+        scope,
+        "SELECT id, status FROM iterations WHERE status IN ('completed', 'cancelled')",
+        "SELECT id, status FROM iterations WHERE project_id = ?1 AND status IN ('completed', 'cancelled')",
+    )?
+    let result = TerminalIterations { cancelled: 0, completed: 0, ids: [] }
+    for row in rows {
+        let id = gest.store.text_at(row, 0)?
+        let status = gest.store.text_at(row, 1)?
+        let id = parse_id(id)?
+        if status == "cancelled" {
+            result.cancelled += 1
+        } else if status == "completed" {
+            result.completed += 1
+        }
+        result.ids.push(id)
+    }
+    result
+}
+
+/// Return artifacts with `archived_at IS NOT NULL`.
+pub fn archived_artifacts(conn: gest.store.sqlite.Conn, scope: Scope) -> ArchivedArtifacts needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    gest.logging.debug("repo::purge::archived_artifacts")
+    let rows = scoped(
+        conn,
+        scope,
+        "SELECT id FROM artifacts WHERE archived_at IS NOT NULL",
+        "SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NOT NULL",
+    )?
+    let result = ArchivedArtifacts { count: 0, ids: [] }
+    for row in rows {
+        let id = parse_id(gest.store.text_at(row, 0)?)?
+        result.ids.push(id)
+        result.count += 1
+    }
+    result
+}
+
+/// Return projects with `archived_at IS NOT NULL`. With a project scope, that project is the only
+/// one that can match.
+pub fn archived_projects(conn: gest.store.sqlite.Conn, scope: Scope) -> ArchivedProjects needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    gest.logging.debug("repo::purge::archived_projects")
+    let rows = scoped(
+        conn,
+        scope,
+        "SELECT id FROM projects WHERE archived_at IS NOT NULL",
+        "SELECT id FROM projects WHERE id = ?1 AND archived_at IS NOT NULL",
+    )?
+    let result = ArchivedProjects { count: 0, ids: [] }
+    for row in rows {
+        let id = parse_id(gest.store.text_at(row, 0)?)?
+        result.ids.push(id)
+        result.count += 1
+    }
+    result
+}
+
+/// Return relationship rows whose `source_id` or `target_id` no longer resolves to a live entity
+/// (task, iteration or artifact) in the DB. For one project, only relationships with an endpoint
+/// in that project, or with neither endpoint left anywhere, count. As in Rust, the project id is
+/// written into the SQL text.
+pub fn dangling_relationships(conn: gest.store.sqlite.Conn, scope: Scope) -> DanglingRelationships needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    gest.logging.debug("repo::purge::dangling_relationships")
+    // A relationship is dangling if either endpoint no longer exists in its respective table. We
+    // check the three tables a relationship can point at: tasks, iterations and artifacts, the
+    // variants of EntityType. For Project scope we limit to relationships that touch at least one
+    // entity owned by the project.
+    let sql: str = match scope {
+        .AllProjects => "SELECT r.id FROM relationships r WHERE NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id AND r.source_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id AND r.source_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND r.source_type = 'artifact' ) OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.target_id AND r.target_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id AND r.target_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND r.target_type = 'artifact' )",
+        .Project { id } => {
+            let pid = id.to_string()
+            "SELECT r.id FROM relationships r WHERE ( NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id AND r.source_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id AND r.source_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND r.source_type = 'artifact' ) OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.target_id AND r.target_type = 'task' UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id AND r.target_type = 'iteration' UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND r.target_type = 'artifact' ) ) AND ( EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.source_id AND t.project_id = '${pid}') OR EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.target_id AND t.project_id = '${pid}') OR EXISTS (SELECT 1 FROM iterations i WHERE i.id = r.source_id AND i.project_id = '${pid}') OR EXISTS (SELECT 1 FROM iterations i WHERE i.id = r.target_id AND i.project_id = '${pid}') OR EXISTS (SELECT 1 FROM artifacts a WHERE a.id = r.source_id AND a.project_id = '${pid}') OR EXISTS (SELECT 1 FROM artifacts a WHERE a.id = r.target_id AND a.project_id = '${pid}') OR NOT EXISTS ( SELECT 1 FROM tasks t WHERE t.id = r.source_id UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.source_id UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.source_id UNION ALL SELECT 1 FROM tasks t WHERE t.id = r.target_id UNION ALL SELECT 1 FROM iterations i WHERE i.id = r.target_id UNION ALL SELECT 1 FROM artifacts a WHERE a.id = r.target_id ) )"
+        },
+    }
+    let rows = query(conn, sql, [])?
+    let result = DanglingRelationships { count: 0, ids: [] }
+    for row in rows {
+        let id = parse_id(gest.store.text_at(row, 0)?)?
+        result.ids.push(id)
+        result.count += 1
+    }
+    result
+}
+
+/// Return on-disk tombstone files (files that mention `deleted_at`) that have no matching DB row.
+///
+/// Scans the task and iteration folders (`.yaml`) and the artifact folder (`.md`) of each
+/// project's `.gest/` directory, not recursively, and checks whether the entity named by the file
+/// stem still has a row. `gest_dirs` pairs each project id with its `.gest/` path; a project scope
+/// picks its own entries. Files are visited in name order (Rust's `read_dir` order is the
+/// filesystem's).
+pub fn orphan_tombstones(conn: gest.store.sqlite.Conn, scope: Scope, gest_dirs: Vec<(gest.store.model.primitives.id.Id, str)>)
+    -> OrphanTombstones
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::purge::orphan_tombstones")
+    let result = OrphanTombstones { count: 0, paths: [] }
+    for (project_id, gest_dir) in gest_dirs {
+        let picked = match scope {
+            .AllProjects => true,
+            .Project { id } => project_id == id,
+        }
+        if picked {
+            collect_orphan_tombstones_in_dir(conn, gest_dir, mut result)?
+        }
+    }
+    result
+}
+
+/// Add the orphan tombstones of one `.gest/` directory's tasks, iterations and artifacts.
+priv fn collect_orphan_tombstones_in_dir(conn: gest.store.sqlite.Conn, gest_dir: str, mut result: OrphanTombstones) needs { gest.store.sqlite.Lite, std.sys.Fs } fails { gest.store.Error } {
+    // Check task tombstones
+    scan_tombstones(conn, gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR), "yaml", "tasks", true, mut result)?
+    // Check iteration tombstones
+    scan_tombstones(conn, gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ITERATION_DIR), "yaml", "iterations", true, mut result)?
+    // Check artifact tombstones (markdown with frontmatter)
+    scan_tombstones(conn, gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ARTIFACT_DIR), "md", "artifacts", false, mut result)?
+}
+
+/// `scan_yaml_tombstones` (`skip_notes`) and `scan_artifact_tombstones`: add each file of `dir`
+/// with `extension` that mentions `deleted_at`, whose stem is an id with no row in `table`. A
+/// missing `dir` adds nothing; a stem that is not an id is skipped.
+priv fn scan_tombstones(conn: gest.store.sqlite.Conn, dir: str, extension: str, table: str, skip_notes: bool, mut result: OrphanTombstones)
+    needs { gest.store.sqlite.Lite, std.sys.Fs }
+    fails { gest.store.Error }
+{
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es,
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return
+            }
+            fail gest.store.Error.from_io(e)
+        },
+    }
+    for entry in entries {
+        let path = gest.store.sync.paths.join(dir, entry.name)
+        if gest.store.sync.paths.extension(path) != .Some(extension.clone()) {
+            continue
+        }
+        // Skip notes subdirectory
+        if skip_notes {
+            let parent = gest.store.sync.paths.parent(path) ?? ""
+            if gest.store.sync.paths.file_name(parent) == .Some(gest.store.sync.paths.NOTES_DIR) {
+                continue
+            }
+        }
+        let raw = gest.store.sync.yaml_file.read_to_string(path)?
+        if !raw.contains("deleted_at") {
+            continue
+        }
+        // Extract ID from filename (strip the extension)
+        let .Some(id_str) = gest.store.sync.paths.file_stem(path) else {
+            continue
+        }
+        let parsed: Option<gest.store.model.primitives.id.Id> = try gest.store.model.primitives.id.Id.parse(id_str)
+        let .Some(id) = parsed else {
+            continue
+        }
+        if !entity_exists_in_table(conn, table, id)? {
+            result.paths.push(path)
+            result.count += 1
+        }
+    }
+}
+
+/// Whether `table` (put into the SQL as is) has a row with this id.
+priv fn entity_exists_in_table(conn: gest.store.sqlite.Conn, table: str, id: gest.store.model.primitives.id.Id) -> bool needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let sql = "SELECT 1 FROM ${table} WHERE id = ?1 LIMIT 1"
+    !query(conn, sql, [gest.store.sqlite.Val.Text(id.to_string())])?.is_empty()
+}

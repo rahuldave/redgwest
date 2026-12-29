@@ -1,0 +1,72 @@
+namespace gest.config.pager
+
+// Port of src/config/pager.rs: pager-related configuration (`[pager]` table).
+
+/// Settings from the `[pager]` configuration table.
+///
+/// Controls whether and how gest pipes long output through a pager program. Wiring into the pager
+/// helper is intentionally deferred: this struct only defines the schema, defaults, and serde
+/// plumbing so the values can be read and written via `gest config get` / `gest config set`.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Optional pager command override (e.g. `"less -FR"`).
+    ///
+    /// An empty string is treated as "unset" by `Settings.command`, so users can disable an
+    /// inherited value from a less-specific config file by writing `pager.command = ""`. This
+    /// mirrors the convention used by the `PAGER` environment variable.
+    priv command: Option<str> = .None
+    /// Whether the pager is enabled. Defaults to `true`. When `false`, gest should print long
+    /// output directly to stdout without spawning a pager process.
+    pub enabled: bool = true
+}
+
+/// The default settings: no command, enabled.
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// Settings with the raw `command` value and `enabled`.
+pub fn Settings.new(command: Option<str>, enabled: bool) -> Settings {
+    Settings { command: command.clone(), enabled }
+}
+
+/// The configured pager command, if any. Returns `None` when the value is unset _or_ set to an
+/// empty string. The empty-string case lets users explicitly clear an inherited value via
+/// `gest config set pager.command ""`.
+pub fn Settings.command(s: Settings) -> Option<str> {
+    match s.command {
+        .Some(c) => if c.is_empty() { .None } else { .Some(c.clone()) },
+        .None => .None,
+    }
+}
+
+/// Deserialize the `[pager]` table.
+pub fn Settings.from_value(v: toml.Value) -> Settings fails { gest.config.serde.DeError } {
+    let f = gest.config.serde.de_struct(v, "struct Settings", ["command", "enabled"])?
+    let s = Settings {}
+    for e in f.entries {
+        if e.key == "command" {
+            s.command = match (try gest.config.serde.de_string(e.value)) {
+                .Ok(c) => .Some(c),
+                .Err(err) => fail f.under(err, "command"),
+            }
+        } else if e.key == "enabled" {
+            s.enabled = match (try gest.config.serde.de_bool(e.value)) {
+                .Ok(b) => b,
+                .Err(err) => fail f.under(err, "enabled"),
+            }
+        }
+    }
+    f.end()?
+    s
+}
+
+/// Serialize the `[pager]` table; `command` is left out when unset.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    if s.command is .Some(c) {
+        entries.push(toml.Entry { key: "command", value: gest.config.serde.string(c) })
+    }
+    entries.push(toml.Entry { key: "enabled", value: toml.Value.Bool { v: s.enabled } })
+    toml.Value.Table { entries }
+}

@@ -1,0 +1,5 @@
+namespace gest.ui.components.atoms
+
+// Port of src/ui/components/atoms.rs. Atomic UI components. Rust re-exports each atom's
+// `Component` under its name (`Id`, `Label`, ...); Blood has no re-exports, so callers name
+// `gest.ui.components.atoms.id.Component` and so on.

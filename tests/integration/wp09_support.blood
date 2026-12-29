@@ -1,0 +1,316 @@
+namespace gest_itest
+
+// Helpers for the WP09 (artifact and iteration) command tests.
+//
+// `run_ported` runs a command of any package with the port. No helper runs the Rust oracle in
+// place of the port: a test may run the oracle only to compare its answer with the port's
+// (wp09_oracle_tests.blood).
+//
+// The JSON helpers read stdout with `std.json.Cursor` and give owned values: a document that is
+// not valid JSON fails the test, as Rust's `serde_json::from_str(..).expect(..)` does.
+
+/// `g.cmd().args(args).output()` for a command of any package, run with the port.
+pub fn GestCmd.run_ported(g: GestCmd, move args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    g.run(args)?
+}
+
+/// Like `run_raw` (no `NO_COLOR`), with `extra` variables added, such as `CLICOLOR_FORCE=1`.
+pub fn GestCmd.run_raw_env(g: GestCmd, move args: Vec<str>, extra: Vec<str>) -> Run needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for e in child_env(g) {
+        if e != "NO_COLOR=1" {
+            env.push(e.clone())
+        }
+    }
+    for e in extra {
+        env.push(e.clone())
+    }
+    let cmd = std.sys.command(g.bin.clone())
+    cmd.args = args
+    cmd.cwd = g.dir.clone()
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+/// Run `args`; fail with the stderr unless it exits 0 (assert_cmd `.assert().success()`).
+pub fn GestCmd.ok(g: GestCmd, move args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let what = std.text.join(args, " ")
+    let r = g.run_ported(args)?
+    if r.code != 0 {
+        fail StepFailed { what, stderr: r.stderr }
+    }
+    r
+}
+
+/// The kind of the JSON document `doc` (Rust: `serde_json::from_str::<Value>(doc).expect(..)`).
+pub fn w9_kind(doc: str) -> std.json.Kind fails { std.json.Bad, std.Malformed } {
+    let b = std.bytes.of_str(trim_ws(doc))
+    std.json.Cursor.new(b.view_of()).kind()?
+}
+
+/// A JSON document that should be an array is something else (Rust: `as_array().expect(..)`).
+@derive(Show)
+pub struct NotArray {
+    pub doc: str
+}
+
+/// The raw text of every element of the JSON array `doc`.
+pub fn w9_elements(doc: str) -> Vec<str> fails { std.json.Bad, std.Malformed, NotArray } {
+    let b = std.bytes.of_str(trim_ws(doc))
+    let c = std.json.Cursor.new(b.view_of())
+    if c.kind()? != .Array {
+        fail NotArray { doc: doc.clone() }
+    }
+    let out: Vec<str> = []
+    loop {
+        let .Some(e) = c.next_elem()? else {
+            break
+        }
+        out.push(std.text.from_utf8_slice(e.raw()?)?)
+    }
+    out
+}
+
+/// The raw text of member `key` of the JSON object `doc`, or `None` when it has no such member
+/// (Rust: `json.get(key)`).
+pub fn w9_get(doc: str, key: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let b = std.bytes.of_str(trim_ws(doc))
+    let c = std.json.Cursor.new(b.view_of())
+    if c.kind()? != .Object {
+        return .None
+    }
+    let .Some(f) = c.get_field(key)? else {
+        return .None
+    }
+    .Some(std.text.from_utf8_slice(f.raw()?)?)
+}
+
+/// Member `key` of `doc` as a string, or `None` when it is absent or not a string
+/// (Rust: `json[key].as_str()`).
+pub fn w9_get_str(doc: str, key: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let .Some(raw) = w9_get(doc, key)? else {
+        return .None
+    }
+    w9_as_str(raw)?
+}
+
+/// The JSON value `raw` as a string, or `None` when it is not one.
+pub fn w9_as_str(raw: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    if c.kind()? != .Str {
+        return .None
+    }
+    .Some(c.as_str()?)
+}
+
+/// `doc` without leading and trailing ASCII whitespace.
+priv fn trim_ws(doc: str) -> str {
+    let s: u64 = 0
+    let e = doc.len()
+    while s < e && is_whitespace(doc.byte(s).to_u32()) {
+        s += 1
+    }
+    while e > s && is_whitespace(doc.byte(e - 1).to_u32()) {
+        e -= 1
+    }
+    doc[s..e].clone()
+}
+
+// ---- Setup helpers that run commands of other packages (through `run_ported`, the port). Each is the
+// Rust helper of the same name without the prefix.
+
+/// `create_task`: `gest task create <title>`; the new task's short ID.
+pub fn GestCmd.w9_create_task(g: GestCmd, title: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    let r = g.ok(["task", "create", title.clone()])?
+    match extract_id_from_create_output(r.stdout) {
+        .Some(id) => id,
+        .None => fail NoId { what: "task create", stdout: r.stdout },
+    }
+}
+
+/// `create_iteration_with_phases`, creating its tasks through `w9_create_task`.
+pub fn GestCmd.w9_create_iteration_with_phases(g: GestCmd, title: str, phases: Vec<Vec<str>>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    let iter_id = g.create_iteration(title)?
+    let i: u64 = 0
+    for titles in phases {
+        let phase = "${i + 1}"
+        for task_title in titles {
+            let task_id = g.w9_create_task(task_title)?
+            let _ = g.ok(["iteration", "add", iter_id.clone(), task_id, "--phase", phase.clone()])?
+        }
+        i += 1
+    }
+    iter_id
+}
+
+/// `complete_task`: `gest task complete <id>`.
+pub fn GestCmd.w9_complete_task(g: GestCmd, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let _ = g.ok(["task", "complete", id.clone()])?
+}
+
+/// `link_task`: `gest task link <task_id> <target_id> --target-type <type> --rel <rel>`.
+pub fn GestCmd.w9_link_task(g: GestCmd, task_id: str, target_id: str, target_type: str, rel: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let _ = g.ok(["task", "link", task_id.clone(), target_id.clone(), "--target-type", target_type.clone(), "--rel", rel.clone()])?
+}
+
+/// `add_note_and_get_id`: `gest artifact note add <id> -b <body> --quiet`; the printed note ID.
+pub fn w9_add_note(g: GestCmd, artifact_id: str, body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    trim_ws(g.ok(["artifact", "note", "add", artifact_id.clone(), "-b", body.clone(), "--quiet"])?.stdout)
+}
+
+/// `read_meta`: `gest <entity> meta get <id> <path> --raw`, trimmed; fails unless it exits 0.
+pub fn w9_read_meta(g: GestCmd, entity: str, id: str, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    trim_ws(g.ok([entity.clone(), "meta", "get", id.clone(), path.clone(), "--raw"])?.stdout)
+}
+
+/// The path of the first file in `dir` whose name starts with `prefix` and ends with `ext`.
+pub fn w9_find_file(dir: str, prefix: str, ext: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(prefix) && e.name.ends_with(ext) {
+            return .Some("${dir}/${e.name}")
+        }
+    }
+    .None
+}
+
+/// `ndjson`: one `{"task":..}` line per pair; phase 0 leaves the phase out.
+pub fn w9_ndjson(records: Vec<(str, u32)>) -> str {
+    let out = ""
+    for r in records {
+        let (task, phase) = r
+        if phase == 0 {
+            out.push("{\"task\":\"${task}\"}\n")
+        } else {
+            out.push("{\"task\":\"${task}\",\"phase\":${phase}}\n")
+        }
+    }
+    out
+}
+
+/// `graph`: `gest iteration graph <id>` with NO_COLOR=1 (it must exit 0), IDs normalized.
+pub fn w9_graph(g: GestCmd, iter_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    w9_normalize_ids(g.ok(["iteration", "graph", iter_id.clone()])?.stdout)
+}
+
+priv fn w9_id_char(c: std.text.Char) -> bool {
+    c >= 'k' && c <= 'z'
+}
+
+/// `normalize_ids`: every run of exactly 8 characters `k`..=`z` (not touching another such
+/// character) replaced by `[ID]`, over chars as Rust's helper does.
+pub fn w9_normalize_ids(s: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        chars.push(d.c)
+        starts.push(i)
+        i += d.len
+    }
+    starts.push(s.len())
+    let out = ""
+    let k: u64 = 0
+    while k < chars.len() {
+        if k + 8 <= chars.len() {
+            let all = true
+            for j in k..k + 8 {
+                if !w9_id_char(chars[j]) {
+                    all = false
+                }
+            }
+            let before_ok = k == 0 || !w9_id_char(chars[k - 1])
+            let after_ok = k + 8 >= chars.len() || !w9_id_char(chars[k + 8])
+            if all && before_ok && after_ok {
+                out.push("[ID]")
+                k += 8
+                continue
+            }
+        }
+        out.push(s[starts[k]..starts[k + 1]].clone())
+        k += 1
+    }
+    out
+}
+
+/// insta's file-snapshot comparison: equal after `trim_end` and CRLF to LF, or equal in the
+/// legacy form, which also drops leading newlines.
+pub fn w9_snapshot_matches(actual: str, expected: str) -> bool {
+    let a = w9_trim_end(actual.replace("\r\n", "\n"))
+    let b = w9_trim_end(expected.replace("\r\n", "\n"))
+    a == b || w9_trim_start_newlines(a) == w9_trim_start_newlines(b)
+}
+
+priv fn w9_trim_end(s: str) -> str {
+    let e = s.len()
+    while e > 0 && is_whitespace(s.byte(e - 1).to_u32()) {
+        e -= 1
+    }
+    s[0..e].clone()
+}
+
+priv fn w9_trim_start_newlines(s: str) -> str {
+    let b: u64 = 0
+    while b < s.len() && (s.byte(b) == '\n' || s.byte(b) == '\r') {
+        b += 1
+    }
+    s[b..s.len()].clone()
+}
+
+/// `create_iterations`: iterations `Sprint 0`.. `Sprint {count-1}`; their short IDs.
+pub fn w9_create_iterations(g: GestCmd, count: u64) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, StepFailed, NoId } {
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push(g.create_iteration("Sprint ${i}")?)
+    }
+    out
+}
+
+/// `list_raw`: `gest iteration list [--all]` with CLICOLOR_FORCE=1 (it must exit 0); raw stdout.
+pub fn w9_list_raw(g: GestCmd, all: bool) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let args: Vec<str> = ["iteration", "list"]
+    if all {
+        args.push("--all")
+    }
+    let r = g.run_raw_env(args, ["CLICOLOR_FORCE=1"])?
+    if r.code != 0 {
+        fail StepFailed { what: "iteration list", stderr: r.stderr }
+    }
+    r.stdout
+}
+
+/// `relationships_for`: the raw `relationships` entries of `gest iteration show <id> --json`.
+pub fn w9_relationships_for(g: GestCmd, id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed, std.json.Bad, std.Malformed, NotArray } {
+    let r = g.ok(["iteration", "show", id.clone(), "--json"])?
+    w9_elements(w9_get(r.stdout, "relationships")? ?? "")?
+}
+
+/// Whether one of `rels` has `rel_type == rel` and a `target_id` starting with `target`.
+pub fn w9_has_rel(rels: Vec<str>, rel: str, target: str) -> bool fails { std.json.Bad, std.Malformed } {
+    for r in rels {
+        let t = w9_get_str(r, "target_id")? ?? ""
+        if w9_get_str(r, "rel_type")? == .Some(rel.clone()) && t.starts_with(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// `s.to_lowercase()` for the ASCII letters of `s` (the messages compared are ASCII).
+pub fn w9_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            b[i] = b[i] + 32
+        }
+    }
+    std.text.from_utf8(b) ?? ""
+}

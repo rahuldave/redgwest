@@ -1,0 +1,118 @@
+namespace gest.cmdline.commands.iteration.advance
+
+// Port of src/cli/commands/iteration/advance.rs: `gest iteration advance <id> [--force]` checks
+// that the active phase (the lowest phase with a task that is not terminal) is done and names the
+// next phase. It changes nothing in the store.
+
+/// Validate the active phase and report the advance to the next phase. `--force` advances past
+/// a phase that still has open tasks.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration advance: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let force = args.flag("force")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let iteration = st(try gest.store.repo.iteration.find_required_by_id(conn, id))?
+
+    if iteration.status.is_terminal() {
+        fail gest.cmdline.Error.InvalidState { msg: "iteration ${id.short()} is ${iteration.status.to_string()}, not active" }
+    }
+
+    let tasks = st(try gest.store.repo.iteration.tasks_with_phase(conn, id))?
+    if tasks.is_empty() {
+        fail gest.cmdline.Error.InvalidState { msg: "iteration ${id.short()} has no tasks" }
+    }
+
+    // Active phase = lowest phase number where any task has a non-terminal status
+    let active_phase: Option<u32> = .None
+    let max_phase: u32 = 0
+    for t in tasks {
+        if t.phase > max_phase {
+            max_phase = t.phase
+        }
+        if non_terminal(t.status) {
+            active_phase = match active_phase {
+                .Some(p) => .Some(if t.phase < p { t.phase } else { p }),
+                .None => .Some(t.phase),
+            }
+        }
+    }
+
+    let prefix_len = st(try gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string()))?
+
+    let .Some(phase) = active_phase else {
+        // All tasks in all phases are terminal
+        fail gest.cmdline.Error.InvalidState { msg: "iteration ${id.short()} is already complete: all tasks in all phases are terminal" }
+    }
+
+    // Count non-terminal tasks in the active phase
+    let non_terminal_count: u64 = 0
+    for t in tasks {
+        if t.phase == phase && non_terminal(t.status) {
+            non_terminal_count += 1
+        }
+    }
+    if non_terminal_count > 0 && !force {
+        fail gest.cmdline.Error.InvalidState { msg: "phase ${phase} has ${non_terminal_count} non-terminal task(s); use --force to advance anyway" }
+    }
+
+    // Determine the next phase (next higher phase number that exists)
+    let next_phase: Option<u32> = .None
+    for t in tasks {
+        if t.phase > phase {
+            next_phase = match next_phase {
+                .Some(p) => .Some(if t.phase < p { t.phase } else { p }),
+                .None => .Some(t.phase),
+            }
+        }
+    }
+    let short_id = id.short().clone()
+    let envelope = st(try gest.ui.envelope.load_one(conn, .Iteration, id, iteration.to_json(), true))?
+    match next_phase {
+        .Some(next) => {
+            output.print_envelope(envelope, short_id, { =>
+                gest.ui.components.molecules.success_message.Component.new("advanced iteration")
+                    .id(short_id.clone())
+                    .prefix_len(prefix_len)
+                    .field("title", iteration.title)
+                    .field("from phase", "${phase}")
+                    .field("to phase", "${next}")
+                    .to_string()
+            })?
+        },
+        .None => {
+            if phase == max_phase {
+                fail gest.cmdline.Error.InvalidState { msg: "iteration ${id.short()} is on the last phase (${phase}) with non-terminal tasks; complete remaining tasks to finish the iteration" }
+            }
+            output.print_envelope(envelope, short_id, { =>
+                gest.ui.components.molecules.success_message.Component.new("all phases complete")
+                    .id(short_id.clone())
+                    .prefix_len(prefix_len)
+                    .field("title", iteration.title)
+                    .to_string()
+            })?
+        },
+    }
+}
+
+/// `status.parse::<TaskStatus>().map(|s| !s.is_terminal()).unwrap_or(false)`.
+priv fn non_terminal(status: str) -> bool {
+    let parsed: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(status)
+    match parsed {
+        .Some(s) => !s.is_terminal(),
+        .None => false,
+    }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

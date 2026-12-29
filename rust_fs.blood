@@ -1,0 +1,88 @@
+namespace gest.rust_fs
+
+// The `std::fs` calls whose exact behaviour gest's files depend on, with Rust's semantics.
+//
+// Blood's `std.sys.Fs.write` saves atomically: it writes a temporary file, syncs it and renames
+// it over the target. Rust's `fs::write` does none of that: it opens the path with
+// `O_WRONLY | O_CREAT | O_TRUNC` and mode 0o666 (masked by the umask), writes, and closes. The
+// differences show: a read-only file fails `Permission denied (os error 13)` instead of being
+// replaced, a symlink is written through instead of being replaced by a file, a new file gets
+// 0644 under umask 022 instead of 0600, an existing file keeps its mode, owner and inode, and a
+// crash leaves a truncated or partial file, never a stray temporary file. The rename and the
+// sync also cost a large share of an export's time.
+//
+// Errors are `std.sys.IoError`; `gest.io.io_error_message` gives Rust's Display text for them.
+// gest 0.6.0 has no atomic write (no `tempfile::persist`, no `fs::rename`), so every file it
+// writes should go through `write` here.
+
+/// `fs::write(path, bytes)`: open-create-truncate with mode 0o666 & !umask, write, close.
+pub fn write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    let c: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    r?
+    // Rust's `File` drop ignores the result of `close`.
+    let _ = c
+}
+
+/// `fs::write(path, text)`.
+pub fn write_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write(path, std.bytes.of_str(text))?
+}
+
+/// `fs::create_dir_all(path)` (`DirBuilder::create_dir_all`): `mkdir(path, 0o777)`; on
+/// `NotFound` make the parent first and try again. A `mkdir` that fails while `path` is a
+/// directory (or a symlink to one) succeeds. Anything else in the way gives the
+/// errno `mkdir` gave: `File exists` for a file at `path`, `Not a directory` for a file above it.
+pub fn create_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() {
+        return
+    }
+    let first: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, 0o777)
+    let e = match first {
+        .Ok(_) => return,
+        .Err(e) => e,
+    }
+    if e.kind != .NotFound {
+        if is_dir(path) {
+            return
+        }
+        fail e
+    }
+    match gest.store.sync.paths.parent(path) {
+        .Some(p) => create_dir_all(p)?,
+        // Rust: `failed to create whole tree` (ErrorKind::Uncategorized); only `/` gets here.
+        .None => fail std.sys.IoError { kind: .Other { code: 0 }, path: path.clone() },
+    }
+    let second: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, 0o777)
+    if second is .Err(e2) {
+        if !is_dir(path) {
+            fail e2
+        }
+    }
+}
+
+/// `fs::remove_file(path)`: `unlink`, which never removes a directory: macOS refuses one with
+/// `Operation not permitted (os error 1)` and Linux with `Is a directory (os error 21)`.
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(s) && s.kind == .Dir {
+        let code: i32 = if std.os.linux() { 21 } else { 1 }
+        fail std.sys.IoError { kind: if std.os.linux() { .IsDir } else { .Other { code } }, path: path.clone() }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+/// `fs::read_to_string(path)`: the bytes, which must be UTF-8. `None` for a file that is not:
+/// Rust fails it with `stream did not contain valid UTF-8` (`gest.io.INVALID_UTF8_MESSAGE`).
+pub fn read_to_string(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    text
+}
+
+/// `Path::is_dir`: follows symlinks; any error reads as `false`.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st is .Some(s) && s.kind == .Dir
+}

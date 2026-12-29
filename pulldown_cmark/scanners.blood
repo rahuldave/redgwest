@@ -1,0 +1,1297 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/scanners.rs (and the two lookups of src/puncttable.rs and
+// src/entities.rs). Byte slices stand for Rust's `&[u8]`; an index past a slice's end reads as
+// "no byte", as `bytes.get(i)` does.
+
+/// Block-level HTML tag names (CommonMark HTML block type 6), sorted.
+pub const HTML_TAGS: [str; 62] = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center",
+    "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu",
+    "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+]
+
+/// `puncttable::is_ascii_punctuation`.
+pub fn is_ascii_punctuation(c: u8) -> bool {
+    c < 128 && (PUNCT_MASKS_ASCII[(c / 16).to_u64()] & (1 << (c & 15).to_u16())) != 0
+}
+
+/// `puncttable::is_punctuation`.
+pub fn is_punctuation(cp: u32) -> bool {
+    if cp < 128 {
+        return is_ascii_punctuation(cp.to_u8())
+    }
+    if cp > 0x1FBCA {
+        return false
+    }
+    let high: u16 = (cp / 16).to_u16()
+    let lo: u64 = 0
+    let hi: u64 = PUNCT_TAB.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if PUNCT_TAB[mid] == high {
+            return (PUNCT_MASKS[mid] & (1 << (cp & 15).to_u16())) != 0
+        }
+        if PUNCT_TAB[mid] < high { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Compare two byte strings the way `<[u8]>::cmp` does: -1, 0 or 1.
+pub fn cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+/// `entities::get_entity`: the text of a named entity, by binary search.
+pub fn get_entity(name: [u8]) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = ENTITY_NAMES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = cmp_bytes(std.bytes.of_str(ENTITY_NAMES[mid]), name)
+        if c == 0 {
+            return .Some(ENTITY_VALUES[mid].clone())
+        }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// A byte, or `.None` past the end: `bytes.get(i).copied()`.
+pub fn byte_at(bytes: [u8], i: u64) -> Option<u8> {
+    if i < bytes.len() { .Some(bytes[i]) } else { .None }
+}
+
+/// Whether `bytes[i]` exists and equals `c`.
+pub fn byte_is(bytes: [u8], i: u64, c: u8) -> bool {
+    i < bytes.len() && bytes[i] == c
+}
+
+/// The cursor over the start of a line that container scanning moves along.
+@derive(Copy, Eq, Show)
+pub struct LineStart {
+    pub ix: u64 = 0
+    pub tab_start: u64 = 0
+    pub spaces_remaining: u64 = 0
+    pub min_hrule_offset: u64 = 0
+}
+
+pub fn LineStart.new() -> LineStart {
+    LineStart { ix: 0, tab_start: 0, spaces_remaining: 0, min_hrule_offset: 0 }
+}
+
+pub fn LineStart.scan_space(mut ls: LineStart, bytes: [u8], n_space: u64) -> bool {
+    ls.scan_space_inner(bytes, n_space) == 0
+}
+
+pub fn LineStart.scan_space_upto(mut ls: LineStart, bytes: [u8], n_space: u64) -> u64 {
+    n_space - ls.scan_space_inner(bytes, n_space)
+}
+
+priv fn LineStart.scan_space_inner(mut ls: LineStart, bytes: [u8], n: u64) -> u64 {
+    let n_space = n
+    let n_from_remaining = std.num.min(ls.spaces_remaining, n_space)
+    ls.spaces_remaining -= n_from_remaining
+    n_space -= n_from_remaining
+    while n_space > 0 && ls.ix < bytes.len() {
+        let b = bytes[ls.ix]
+        if b == ' ' {
+            ls.ix += 1
+            n_space -= 1
+        } else if b == '\t' {
+            let spaces = 4 - (ls.ix - ls.tab_start) % 4
+            ls.ix += 1
+            ls.tab_start = ls.ix
+            let k = std.num.min(spaces, n_space)
+            n_space -= k
+            ls.spaces_remaining = spaces - k
+        } else {
+            break
+        }
+    }
+    n_space
+}
+
+pub fn LineStart.scan_all_space(mut ls: LineStart, bytes: [u8]) {
+    ls.spaces_remaining = 0
+    while ls.ix < bytes.len() && (bytes[ls.ix] == ' ' || bytes[ls.ix] == '\t') {
+        ls.ix += 1
+    }
+}
+
+pub fn LineStart.is_at_eol(ls: LineStart, bytes: [u8]) -> bool {
+    if ls.ix < bytes.len() {
+        let c = bytes[ls.ix]
+        c == '\r' || c == '\n'
+    } else {
+        true
+    }
+}
+
+priv fn LineStart.scan_ch(mut ls: LineStart, bytes: [u8], c: u8) -> bool {
+    if ls.ix < bytes.len() && bytes[ls.ix] == c {
+        ls.ix += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn LineStart.scan_case_insensitive(mut ls: LineStart, bytes: [u8], tag: str) -> bool {
+    if bytes.len() - ls.ix < tag.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if ascii_lower(bytes[ls.ix + i]) != ascii_lower(tag.byte(i)) {
+            return false
+        }
+    }
+    ls.ix += tag.len()
+    true
+}
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn LineStart.scan_blockquote_tag(mut ls: LineStart, bytes: [u8]) -> Option<BlockQuoteKind> {
+    let saved_ix = ls.ix
+    let tag: Option<BlockQuoteKind> = .None
+    if ls.scan_ch(bytes, '[') && ls.scan_ch(bytes, '!') {
+        let t: Option<BlockQuoteKind> = if ls.scan_case_insensitive(bytes, "note") {
+            .Some(.Note)
+        } else if ls.scan_case_insensitive(bytes, "tip") {
+            .Some(.Tip)
+        } else if ls.scan_case_insensitive(bytes, "important") {
+            .Some(.Important)
+        } else if ls.scan_case_insensitive(bytes, "warning") {
+            .Some(.Warning)
+        } else if ls.scan_case_insensitive(bytes, "caution") {
+            .Some(.Caution)
+        } else {
+            .None
+        }
+        if t is .Some(_) && ls.scan_ch(bytes, ']') {
+            if scan_blank_line(bytes[ls.ix..]) is .Some(nl) {
+                ls.ix += nl
+                tag = t
+            }
+        }
+    }
+    if tag is .None {
+        ls.ix = saved_ix
+    }
+    tag
+}
+
+pub fn LineStart.scan_blockquote_marker(mut ls: LineStart, bytes: [u8]) -> bool {
+    if ls.scan_ch(bytes, '>') {
+        let _ = ls.scan_space(bytes, 1)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn LineStart.scan_definition_list_definition_marker_with_indent(mut ls: LineStart, bytes: [u8], indent: u64) -> Option<u64> {
+    let save = ls
+    if ls.scan_ch(bytes, ':') {
+        let save2 = ls
+        if ls.scan_space(bytes, 5) {
+            ls = save2
+            .Some(indent + 1 + ls.scan_space_upto(bytes, 1))
+        } else {
+            ls = save2
+            .Some(indent + 1 + ls.scan_space_upto(bytes, 5))
+        }
+    } else {
+        ls = save
+        .None
+    }
+}
+
+/// `(marker byte, start number, indent)`.
+pub fn LineStart.scan_list_marker_with_indent(mut ls: LineStart, bytes: [u8], indent: u64) -> Option<(u8, u64, u64)> {
+    let save = ls
+    if ls.ix < bytes.len() {
+        let c = bytes[ls.ix]
+        if c == '-' || c == '+' || c == '*' {
+            if ls.ix >= ls.min_hrule_offset {
+                match scan_hrule(bytes[ls.ix..]) {
+                    .Err(min_offset) => ls.min_hrule_offset = min_offset,
+                    .Ok(_) => {
+                        ls = save
+                        return .None
+                    },
+                }
+            }
+            ls.ix += 1
+            if ls.scan_space(bytes, 1) || ls.is_at_eol(bytes) {
+                return ls.finish_list_marker(bytes, c, 0, indent + 2)
+            }
+        } else if c >= '0' && c <= '9' {
+            let start_ix = ls.ix
+            let ix = ls.ix + 1
+            let val: u64 = (c - '0').to_u64()
+            while ix < bytes.len() && ix - start_ix < 10 {
+                let d = bytes[ix]
+                ix += 1
+                if d >= '0' && d <= '9' {
+                    val = val * 10 + (d - '0').to_u64()
+                } else if d == ')' || d == '.' {
+                    ls.ix = ix
+                    if ls.scan_space(bytes, 1) || ls.is_at_eol(bytes) {
+                        return ls.finish_list_marker(bytes, d, val, indent + 1 + ix - start_ix)
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    ls = save
+    .None
+}
+
+priv fn LineStart.finish_list_marker(mut ls: LineStart, bytes: [u8], c: u8, start: u64, indent0: u64) -> Option<(u8, u64, u64)> {
+    let indent = indent0
+    let save = ls
+    if scan_blank_line(bytes[ls.ix..]) is .Some(_) {
+        return .Some((c, start, indent))
+    }
+    let post_indent = ls.scan_space_upto(bytes, 4)
+    if post_indent < 4 {
+        indent += post_indent
+    } else {
+        ls = save
+    }
+    .Some((c, start, indent))
+}
+
+pub fn LineStart.scan_task_list_marker(mut ls: LineStart, bytes: [u8]) -> Option<bool> {
+    let save = ls
+    let _ = ls.scan_space_upto(bytes, 3)
+    if !ls.scan_ch(bytes, '[') {
+        ls = save
+        return .None
+    }
+    let is_checked = if ls.ix < bytes.len() && is_ascii_whitespace_no_nl(bytes[ls.ix]) {
+        ls.ix += 1
+        false
+    } else if ls.ix < bytes.len() && (bytes[ls.ix] == 'x' || bytes[ls.ix] == 'X') {
+        ls.ix += 1
+        true
+    } else {
+        ls = save
+        return .None
+    }
+    if !ls.scan_ch(bytes, ']') {
+        ls = save
+        return .None
+    }
+    if !(ls.ix < bytes.len() && is_ascii_whitespace(bytes[ls.ix])) {
+        ls = save
+        return .None
+    }
+    .Some(is_checked)
+}
+
+pub fn LineStart.bytes_scanned(ls: LineStart) -> u64 {
+    ls.ix
+}
+
+pub fn LineStart.remaining_space(ls: LineStart) -> u64 {
+    ls.spaces_remaining
+}
+
+pub fn is_ascii_whitespace(c: u8) -> bool {
+    (c >= 0x09 && c <= 0x0d) || c == ' '
+}
+
+pub fn is_ascii_whitespace_no_nl(c: u8) -> bool {
+    c == '\t' || c == 0x0b || c == 0x0c || c == ' '
+}
+
+pub fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_ascii_alphanumeric(c: u8) -> bool {
+    (c >= '0' && c <= '9') || is_ascii_alpha(c)
+}
+
+pub fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_letterdigitdash(c: u8) -> bool {
+    c == '-' || is_ascii_alphanumeric(c)
+}
+
+priv fn is_valid_unquoted_attr_value_char(c: u8) -> bool {
+    !(c == '\'' || c == '"' || c == ' ' || c == '=' || c == '>' || c == '<' || c == '`' || c == '\n' || c == '\r')
+}
+
+pub fn scan_ch(data: [u8], c: u8) -> u64 {
+    if !data.is_empty() && data[0] == c { 1 } else { 0 }
+}
+
+pub fn scan_ch_repeat(data: [u8], c: u8) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && data[i] == c {
+        i += 1
+    }
+    i
+}
+
+pub fn scan_whitespace_no_nl(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && is_ascii_whitespace_no_nl(data[i]) {
+        i += 1
+    }
+    i
+}
+
+pub fn scan_while_alphanumeric(data: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && is_ascii_alphanumeric(data[i]) {
+        i += 1
+    }
+    i
+}
+
+pub fn scan_eol(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return .Some(0)
+    }
+    if bytes[0] == '\n' {
+        return .Some(1)
+    }
+    if bytes[0] == '\r' {
+        return if bytes.len() > 1 && bytes[1] == '\n' { .Some(2) } else { .Some(1) }
+    }
+    .None
+}
+
+pub fn scan_blank_line(bytes: [u8]) -> Option<u64> {
+    let i = scan_whitespace_no_nl(bytes)
+    match scan_eol(bytes[i..]) {
+        .Some(n) => .Some(i + n),
+        .None => .None,
+    }
+}
+
+pub fn scan_nextline(bytes: [u8]) -> u64 {
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            return i + 1
+        }
+    }
+    bytes.len()
+}
+
+/// Index of the first `c` in `bytes`, `memchr`.
+pub fn memchr(c: u8, bytes: [u8]) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == c {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn scan_closing_code_fence(bytes: [u8], fence_char: u8, n_fence_char: u64) -> Option<u64> {
+    if bytes.is_empty() {
+        return .Some(0)
+    }
+    let i: u64 = 0
+    let found = scan_ch_repeat(bytes, fence_char)
+    if found < n_fence_char {
+        return .None
+    }
+    i += found
+    i += scan_ch_repeat(bytes[i..], ' ')
+    match scan_eol(bytes[i..]) {
+        .Some(_) => .Some(i),
+        .None => .None,
+    }
+}
+
+pub fn scan_closing_metadata_block(bytes: [u8], fence_char: u8) -> Option<u64> {
+    let i: u64 = 0
+    let found = scan_ch_repeat(bytes, fence_char)
+    if found != 3 {
+        if fence_char == '-' {
+            found = scan_ch_repeat(bytes, '.')
+            if found != 3 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    i += found
+    i += scan_ch_repeat(bytes[i..], ' ')
+    match scan_eol(bytes[i..]) {
+        .Some(_) => .Some(i),
+        .None => .None,
+    }
+}
+
+/// `(offset, spaces)`.
+pub fn calc_indent(text: [u8], max: u64) -> (u64, u64) {
+    let spaces: u64 = 0
+    let offset: u64 = 0
+    for i in 0..text.len() {
+        offset = i
+        let b = text[i]
+        if b == ' ' {
+            spaces += 1
+            if spaces == max {
+                break
+            }
+        } else if b == '\t' {
+            let new_spaces = spaces + 4 - (spaces & 3)
+            if new_spaces > max {
+                break
+            }
+            spaces = new_spaces
+        } else {
+            break
+        }
+    }
+    (offset, spaces)
+}
+
+/// `Ok(n)` for a thematic break `n` bytes long, `Err(offset)` otherwise.
+pub fn scan_hrule(bytes: [u8]) -> Result<u64, u64> {
+    if bytes.len() < 3 {
+        return .Err(0)
+    }
+    let c = bytes[0]
+    if !(c == '*' || c == '-' || c == '_') {
+        return .Err(0)
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            i += scan_eol(bytes[i..]) ?? 0
+            break
+        } else if b == c {
+            n += 1
+        } else if b == ' ' || b == '\t' {
+        } else {
+            return .Err(i)
+        }
+        i += 1
+    }
+    if n >= 3 { .Ok(i) } else { .Err(i) }
+}
+
+/// The ATX heading level, 1 to 6.
+pub fn scan_atx_heading(data: [u8]) -> Option<u8> {
+    let level = scan_ch_repeat(data, '#')
+    let ok = if level < data.len() { is_ascii_whitespace(data[level]) } else { true }
+    if ok && level >= 1 && level <= 6 { .Some(level.to_u8()) } else { .None }
+}
+
+/// `(bytes, level)` of a setext underline.
+pub fn scan_setext_heading(data: [u8]) -> Option<(u64, u8)> {
+    if data.is_empty() {
+        return .None
+    }
+    let c = data[0]
+    let level: u8 = if c == '=' { 1 } else if c == '-' { 2 } else { return .None }
+    let i = 1 + scan_ch_repeat(data[1..], c)
+    let .Some(n) = scan_blank_line(data[i..]) else { return .None }
+    .Some((i + n, level))
+}
+
+pub fn scan_table_head(data: [u8]) -> (u64, Vec<Alignment>) {
+    let (i0, spaces) = calc_indent(data, 4)
+    let i = i0
+    let none: Vec<Alignment> = []
+    if spaces > 3 || i == data.len() {
+        return (0, none)
+    }
+    let cols: Vec<Alignment> = []
+    let active_col: Alignment = .None
+    let start_col = true
+    let found_pipe = false
+    let found_hyphen = false
+    let found_hyphen_in_col = false
+    if data[i] == '|' {
+        i += 1
+        found_pipe = true
+    }
+    let n = data.len() - i
+    for _k in 0..n {
+        if scan_eol(data[i..]) is .Some(e) {
+            i += e
+            break
+        }
+        let c = data[i]
+        if c == ' ' {
+        } else if c == ':' {
+            active_col = if start_col && active_col == .None {
+                .Left
+            } else if !start_col && active_col == .Left {
+                .Center
+            } else if !start_col && active_col == .None {
+                .Right
+            } else {
+                active_col
+            }
+            start_col = false
+        } else if c == '-' {
+            start_col = false
+            found_hyphen = true
+            found_hyphen_in_col = true
+        } else if c == '|' {
+            start_col = true
+            found_pipe = true
+            cols.push(active_col)
+            active_col = .None
+            if !found_hyphen_in_col {
+                return (0, none)
+            }
+            found_hyphen_in_col = false
+        } else {
+            return (0, none)
+        }
+        i += 1
+    }
+    if !start_col {
+        cols.push(active_col)
+    }
+    if !found_pipe || !found_hyphen {
+        return (0, none)
+    }
+    (i, cols)
+}
+
+/// `(fence length, fence byte)`.
+pub fn scan_code_fence(data: [u8]) -> Option<(u64, u8)> {
+    if data.is_empty() {
+        return .None
+    }
+    let c = data[0]
+    if !(c == '`' || c == '~') {
+        return .None
+    }
+    let i = 1 + scan_ch_repeat(data[1..], c)
+    if i >= 3 {
+        if c == '`' {
+            let suffix = data[i..]
+            let next_line = i + scan_nextline(suffix)
+            if memchr('`', suffix[0..next_line - i]) is .Some(_) {
+                return .None
+            }
+        }
+        .Some((i, c))
+    } else {
+        .None
+    }
+}
+
+/// `(fence length, fence byte)` of a metadata block opener whose block closes.
+pub fn scan_metadata_block(data: [u8], yaml_style_enabled: bool, pluses_style_enabled: bool) -> Option<(u64, u8)> {
+    if !(yaml_style_enabled || pluses_style_enabled) || data.is_empty() {
+        return .None
+    }
+    let c = data[0]
+    if !((c == '-' && yaml_style_enabled) || (c == '+' && pluses_style_enabled)) {
+        return .None
+    }
+    let i = 1 + scan_ch_repeat(data[1..], c)
+    let next_line = scan_nextline(data[i..])
+    for k in i..i + next_line {
+        if !is_ascii_whitespace_rust(data[k]) {
+            return .None
+        }
+    }
+    if i == 3 {
+        let j = i
+        let first_line = true
+        while j < data.len() {
+            j += scan_nextline(data[j..])
+            let closed = scan_closing_metadata_block(data[j..], c) is .Some(_)
+            if first_line {
+                if closed || scan_blank_line(data[j..]) is .Some(_) {
+                    return .None
+                }
+                first_line = false
+            }
+            if closed {
+                return .Some((i, c))
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+/// `u8::is_ascii_whitespace`: space, `\t`, `\n`, form feed and `\r`, but not vertical tab.
+pub fn is_ascii_whitespace_rust(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == 0x0c || c == '\r'
+}
+
+pub fn scan_blockquote_start(data: [u8]) -> Option<u64> {
+    if byte_is(data, 0, '>') {
+        .Some(if byte_is(data, 1, ' ') { 2 } else { 1 })
+    } else {
+        .None
+    }
+}
+
+/// `(bytes, marker, start, indent)` of a list item marker.
+pub fn scan_listitem(bytes: [u8]) -> Option<(u64, u8, u64, u64)> {
+    if bytes.is_empty() {
+        return .None
+    }
+    let c = bytes[0]
+    let w: u64 = 0
+    let start: u64 = 0
+    if c == '-' || c == '+' || c == '*' {
+        w = 1
+    } else if c >= '0' && c <= '9' {
+        let (length, st) = parse_decimal(bytes, 9)
+        if length >= bytes.len() {
+            return .None
+        }
+        c = bytes[length]
+        if !(c == '.' || c == ')') {
+            return .None
+        }
+        w = length + 1
+        start = st
+    } else {
+        return .None
+    }
+    let (pn, pi) = calc_indent(bytes[w..], 5)
+    let postn = pn
+    let postindent = pi
+    if postindent == 0 {
+        if scan_eol(bytes[w..]) is .None {
+            return .None
+        }
+        postindent += 1
+    } else if postindent > 4 {
+        postn = 1
+        postindent = 1
+    }
+    if scan_blank_line(bytes[w..]) is .Some(_) {
+        postn = 0
+        postindent = 1
+    }
+    .Some((w + postn, c, start, w + postindent))
+}
+
+/// `(digits, value)`, stopping before overflow.
+priv fn parse_decimal(bytes: [u8], limit: u64) -> (u64, u64) {
+    let count: u64 = 0
+    let acc: u64 = 0
+    while count < limit && count < bytes.len() && is_ascii_digit(bytes[count]) {
+        let digit = (bytes[count] - '0').to_u64()
+        if acc > (18446744073709551615 - digit) / 10 {
+            return (count, acc)
+        }
+        acc = acc * 10 + digit
+        count += 1
+    }
+    (count, acc)
+}
+
+priv fn parse_hex(bytes: [u8], limit: u64) -> (u64, u64) {
+    let count: u64 = 0
+    let acc: u64 = 0
+    while count < limit && count < bytes.len() {
+        let c = bytes[count]
+        let digit: u64 = if is_ascii_digit(c) {
+            (c - '0').to_u64()
+        } else {
+            let l = c | 0x20
+            if l >= 'a' && l <= 'f' { (l - 'a' + 10).to_u64() } else { return (count, acc) }
+        }
+        acc = acc * 16 + digit
+        count += 1
+    }
+    (count, acc)
+}
+
+/// The UTF-8 text of one scalar value.
+pub fn char_to_str(cp: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    b.to_str() ?? "\u{FFFD}"
+}
+
+/// `(bytes, value)` of an entity or numeric character reference; `(0, .None)` when there is none.
+pub fn scan_entity(bytes: [u8]) -> (u64, Option<str>) {
+    let end: u64 = 1
+    if byte_is(bytes, end, '#') {
+        end += 1
+        let (bytecount, codepoint) = if end < bytes.len() && (bytes[end] | 0x20) == 'x' {
+            end += 1
+            parse_hex(bytes[end..], 6)
+        } else {
+            parse_decimal(bytes[end..], 7)
+        }
+        end += bytecount
+        if bytecount == 0 || !byte_is(bytes, end, ';') {
+            return (0, .None)
+        }
+        let valid = codepoint != 0 && codepoint <= 0x10FFFF && !(codepoint >= 0xD800 && codepoint <= 0xDFFF)
+        let text = if valid { char_to_str(codepoint.to_u32()) } else { "\u{FFFD}" }
+        return (end + 1, .Some(text))
+    }
+    end += scan_while_alphanumeric(bytes[end..])
+    if byte_is(bytes, end, ';') {
+        if get_entity(bytes[1..end]) is .Some(value) {
+            return (end + 1, .Some(value))
+        }
+    }
+    (0, .None)
+}
+
+/// `(index after the pipe, text before it)`.
+pub fn scan_wikilink_pipe(data: str, start_ix: u64, len: u64) -> Option<(u64, str)> {
+    let end_ix = std.num.min(start_ix + len, data.len())
+    let i = start_ix
+    while i < end_ix {
+        if data.byte(i) == '|' {
+            return .Some((i + 1, data[start_ix..i].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `(bytes, destination text)` of a link destination at `start_ix`.
+///
+/// `all` is the bytes of `data`; both are views of the whole text, so a call copies nothing.
+pub fn scan_link_dest(data: str, all: [u8], start_ix: u64, max_next: u64) -> Option<(u64, str)> {
+    let bytes = all[start_ix..]
+    let i = scan_ch(bytes, '<')
+    if i != 0 {
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == '\n' || b == '\r' || b == '<' {
+                return .None
+            }
+            if b == '>' {
+                return .Some((i + 1, data[start_ix + 1..start_ix + i].clone()))
+            }
+            if b == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+                i += 1
+            }
+            i += 1
+        }
+        .None
+    } else {
+        let nest: u64 = 0
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b <= 0x20 {
+                break
+            }
+            if b == '(' {
+                if nest > max_next {
+                    return .None
+                }
+                nest += 1
+            } else if b == ')' {
+                if nest == 0 {
+                    break
+                }
+                nest -= 1
+            } else if b == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+                i += 1
+            }
+            i += 1
+        }
+        if nest != 0 {
+            return .None
+        }
+        .Some((i, data[start_ix..start_ix + i].clone()))
+    }
+}
+
+priv fn scan_attribute_name(data: [u8]) -> Option<u64> {
+    if data.is_empty() {
+        return .None
+    }
+    let c = data[0]
+    if is_ascii_alpha(c) || c == '_' || c == ':' {
+        let i: u64 = 1
+        while i < data.len() {
+            let d = data[i]
+            if !(is_ascii_alphanumeric(d) || d == '_' || d == '.' || d == ':' || d == '-') {
+                break
+            }
+            i += 1
+        }
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+/// The newline handler of the HTML scanners: Rust passes `None` or a closure over the tree that
+/// skips container prefixes. `.None` here is Rust's `None`.
+pub enum NewlineHandler {
+    None
+    SkipContainers
+}
+
+/// Run the handler on the bytes after a newline: how many bytes of container prefix to skip,
+/// or `.None` when there is no handler (the scan fails).
+priv fn run_handler(h: NewlineHandler, tree: Tree, bytes: [u8]) -> Option<u64> {
+    match h {
+        .None => .None,
+        .SkipContainers => .Some(skip_container_prefixes(tree, bytes)),
+    }
+}
+
+priv fn scan_attribute(data: [u8], ix0: u64, h: NewlineHandler, tree: Tree, mut buffer: std.bytes.Bytes, mut buffer_ix: u64) -> Option<u64> {
+    let ix = ix0
+    let .Some(n) = scan_attribute_name(data[ix..]) else { return .None }
+    ix += n
+    let ix_after_attribute = ix
+    let .Some(w) = scan_whitespace_with_newline_handler_without_buffer(data, ix, h, tree) else { return .None }
+    ix = w
+    if byte_is(data, ix, '=') {
+        let .Some(w2) = scan_whitespace_with_newline_handler(data, ix_after_attribute, h, tree, mut buffer, mut buffer_ix) else { return .None }
+        ix = w2 + 1
+        let .Some(w3) = scan_whitespace_with_newline_handler(data, ix, h, tree, mut buffer, mut buffer_ix) else { return .None }
+        ix = w3
+        let .Some(v) = scan_attribute_value(data, ix, h, tree, mut buffer, mut buffer_ix) else { return .None }
+        .Some(v)
+    } else {
+        .Some(ix_after_attribute)
+    }
+}
+
+priv fn scan_whitespace_with_newline_handler(data: [u8], i0: u64, h: NewlineHandler, tree: Tree, mut buffer: std.bytes.Bytes, mut buffer_ix: u64) -> Option<u64> {
+    let i = i0
+    while i < data.len() {
+        if !is_ascii_whitespace(data[i]) {
+            return .Some(i)
+        }
+        if scan_eol(data[i..]) is .Some(eol_bytes) {
+            i += eol_bytes
+            let .Some(skipped) = run_handler(h, tree, data[i..]) else { return .None }
+            if skipped > 0 {
+                buffer.push_bytes(data[buffer_ix..i])
+                buffer_ix = i + skipped
+            }
+            i += skipped
+        } else {
+            i += 1
+        }
+    }
+    .Some(i)
+}
+
+priv fn scan_whitespace_with_newline_handler_without_buffer(data: [u8], i0: u64, h: NewlineHandler, tree: Tree) -> Option<u64> {
+    let i = i0
+    while i < data.len() {
+        if !is_ascii_whitespace(data[i]) {
+            return .Some(i)
+        }
+        if scan_eol(data[i..]) is .Some(eol_bytes) {
+            i += eol_bytes
+            let .Some(skipped) = run_handler(h, tree, data[i..]) else { return .None }
+            i += skipped
+        } else {
+            i += 1
+        }
+    }
+    .Some(i)
+}
+
+priv fn scan_attribute_value(data: [u8], i0: u64, h: NewlineHandler, tree: Tree, mut buffer: std.bytes.Bytes, mut buffer_ix: u64) -> Option<u64> {
+    let i = i0
+    if i >= data.len() {
+        return .None
+    }
+    let b = data[i]
+    if b == '"' || b == '\'' {
+        i += 1
+        while i < data.len() {
+            if data[i] == b {
+                return .Some(i + 1)
+            }
+            if scan_eol(data[i..]) is .Some(eol_bytes) {
+                i += eol_bytes
+                let .Some(skipped) = run_handler(h, tree, data[i..]) else { return .None }
+                if skipped > 0 {
+                    buffer.push_bytes(data[buffer_ix..i])
+                    buffer_ix = i + skipped
+                }
+                i += skipped
+            } else {
+                i += 1
+            }
+        }
+        return .None
+    }
+    if b == ' ' || b == '=' || b == '>' || b == '<' || b == '`' || b == '\n' || b == '\r' {
+        return .None
+    }
+    while i < data.len() && is_valid_unquoted_attr_value_char(data[i]) {
+        i += 1
+    }
+    .Some(i)
+}
+
+/// `unescape`: drop backslashes before ASCII punctuation (and `\\|` in tables), decode
+/// entities, and drop `\r`.
+pub fn unescape(input: str, is_in_table: bool) -> str {
+    let all = std.bytes.of_str(input)
+    let bytes = all.view_of()
+    let result = std.bytes.Bytes.new()
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if is_in_table && b == '\\' && i + 2 < bytes.len() && bytes[i + 1] == '\\' && bytes[i + 2] == '|' {
+            result.push_bytes(bytes[mark..i])
+            mark = i + 2
+            i += 3
+        } else if b == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            result.push_bytes(bytes[mark..i])
+            mark = i + 1
+            i += 2
+        } else if b == '&' {
+            match scan_entity(bytes[i..]) {
+                (n, .Some(value)) => {
+                    result.push_bytes(bytes[mark..i])
+                    result.push_str(value)
+                    i += n
+                    mark = i
+                },
+                _ => i += 1,
+            }
+        } else if b == '\r' {
+            result.push_bytes(bytes[mark..i])
+            i += 1
+            mark = i
+        } else {
+            i += 1
+        }
+    }
+    if mark == 0 {
+        input.clone()
+    } else {
+        result.push_bytes(bytes[mark..])
+        result.to_str() ?? ""
+    }
+}
+
+pub fn starts_html_block_type_6(data: [u8]) -> bool {
+    let i = scan_ch(data, '/')
+    let tail = data[i..]
+    let n = scan_while_alphanumeric(tail)
+    if !is_html_tag(tail[0..n]) {
+        return false
+    }
+    let rest = tail[n..]
+    rest.is_empty() || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n' || rest[0] == '>' || (rest.len() >= 2 && rest[0] == '/' && rest[1] == '>')
+}
+
+/// `is_html_tag`: the binary search of `HTML_TAGS` with Rust's comparator (lowercasing the
+/// tag's bytes with `| 0x20`, comparing only the common prefix, then lengths).
+priv fn is_html_tag(tag: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = HTML_TAGS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let probe = HTML_TAGS[mid]
+        let ord: i32 = 0
+        let n = std.num.min(probe.len(), tag.len())
+        for k in 0..n {
+            let a = probe.byte(k)
+            let b = tag[k] | 0x20
+            if a < b { ord = -1; break }
+            if a > b { ord = 1; break }
+        }
+        if ord == 0 {
+            ord = if probe.len() < tag.len() { -1 } else if probe.len() > tag.len() { 1 } else { 0 }
+        }
+        if ord == 0 {
+            return true
+        }
+        if ord < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+pub fn scan_html_type_7(data: [u8]) -> Option<u64> {
+    let empty = Tree.with_capacity(1)
+    let .Some((_span, i)) = scan_html_block_inner(data, .None, empty) else { return .None }
+    let .Some(_) = scan_blank_line(data[i..]) else { return .None }
+    .Some(i)
+}
+
+/// `(rewritten bytes when container prefixes were skipped, bytes scanned)`.
+pub fn scan_html_block_inner(data: [u8], h: NewlineHandler, tree: Tree) -> Option<(std.bytes.Bytes, u64)> {
+    let buffer = std.bytes.Bytes.new()
+    let last_buf_index: u64 = 0
+    let close_tag_bytes = scan_ch(data[1..], '/')
+    let l: u64 = 0
+    while 1 + close_tag_bytes + l < data.len() && is_ascii_alpha(data[1 + close_tag_bytes + l]) {
+        l += 1
+    }
+    if l == 0 {
+        return .None
+    }
+    let i = 1 + close_tag_bytes + l
+    while i < data.len() && is_ascii_letterdigitdash(data[i]) {
+        i += 1
+    }
+    if close_tag_bytes == 0 {
+        loop {
+            let old_i = i
+            loop {
+                i += scan_whitespace_no_nl(data[i..])
+                if scan_eol(data[i..]) is .Some(eol_bytes) {
+                    if eol_bytes == 0 {
+                        return .None
+                    }
+                    i += eol_bytes
+                    let .Some(skipped) = run_handler(h, tree, data[i..]) else { return .None }
+                    if skipped > 0 {
+                        buffer.push_bytes(data[last_buf_index..i])
+                        i += skipped
+                        last_buf_index = i
+                    }
+                } else {
+                    break
+                }
+            }
+            if byte_is(data, i, '/') || byte_is(data, i, '>') {
+                break
+            }
+            if old_i == i {
+                return .None
+            }
+            let .Some(ni) = scan_attribute(data, i, h, tree, mut buffer, mut last_buf_index) else { return .None }
+            i = ni
+        }
+    }
+    i += scan_whitespace_no_nl(data[i..])
+    if close_tag_bytes == 0 {
+        i += scan_ch(data[i..], '/')
+    }
+    if !byte_is(data, i, '>') {
+        .None
+    } else {
+        i += 1
+        if !buffer.is_empty() {
+            buffer.push_bytes(data[last_buf_index..i])
+        }
+        .Some((buffer, i))
+    }
+}
+
+/// `(end index, uri, link type)` of an autolink starting at `start_ix` (after the `<`).
+/// `all` is the bytes of `text`.
+pub fn scan_autolink(text: str, all: [u8], start_ix: u64) -> Option<(u64, str, LinkType)> {
+    if scan_uri(text, all, start_ix) is .Some((n, uri)) {
+        return .Some((n, uri, .Autolink))
+    }
+    if scan_email(text, all, start_ix) is .Some((n, uri)) {
+        return .Some((n, uri, .Email))
+    }
+    .None
+}
+
+priv fn scan_uri(text: str, all: [u8], start_ix: u64) -> Option<(u64, str)> {
+    let bytes = all[start_ix..]
+    if bytes.is_empty() || !is_ascii_alpha(bytes[0]) {
+        return .None
+    }
+    let i: u64 = 1
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if is_ascii_alphanumeric(c) || c == '.' || c == '-' || c == '+' {
+        } else if c == ':' {
+            break
+        } else {
+            return .None
+        }
+    }
+    if !(i >= 3 && i <= 33) {
+        return .None
+    }
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '>' {
+            return .Some((start_ix + i + 1, text[start_ix..start_ix + i].clone()))
+        }
+        if b <= ' ' || b == '<' {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_email(text: str, all: [u8], start_ix: u64) -> Option<(u64, str)> {
+    let bytes = all[start_ix..]
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if is_ascii_alphanumeric(c) || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '/' || c == '=' || c == '?' || c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~' || c == '-' {
+        } else if c == '@' && i > 1 {
+            break
+        } else {
+            return .None
+        }
+    }
+    loop {
+        let label_start_ix = i
+        let fresh_label = true
+        while i < bytes.len() {
+            let c = bytes[i]
+            if is_ascii_alphanumeric(c) {
+            } else if c == '-' && fresh_label {
+                return .None
+            } else if c == '-' {
+            } else {
+                break
+            }
+            fresh_label = false
+            i += 1
+        }
+        if i == label_start_ix || i - label_start_ix > 63 || bytes[i - 1] == '-' {
+            return .None
+        }
+        if !byte_is(bytes, i, '.') {
+            break
+        }
+        i += 1
+    }
+    if !byte_is(bytes, i, '>') {
+        return .None
+    }
+    .Some((start_ix + i + 1, text[start_ix..start_ix + i].clone()))
+}
+
+/// Positions past which a failed scan of that HTML construct need not be retried.
+@derive(Copy, Eq, Show)
+pub struct HtmlScanGuard {
+    pub cdata: u64 = 0
+    pub processing: u64 = 0
+    pub declaration: u64 = 0
+    pub comment: u64 = 0
+}
+
+pub fn scan_inline_html_comment(bytes: [u8], ix0: u64, mut guard: HtmlScanGuard) -> Option<u64> {
+    let ix = ix0
+    if ix >= bytes.len() {
+        return .None
+    }
+    let c = bytes[ix]
+    ix += 1
+    if c == '-' && ix > guard.comment {
+        if ix >= bytes.len() {
+            return .None
+        }
+        if bytes[ix] != '-' {
+            return .None
+        }
+        ix -= 1
+        while memchr('-', bytes[ix..]) is .Some(x) {
+            ix += x + 1
+            guard.comment = ix
+            if byte_is(bytes, ix, '-') && byte_is(bytes, ix + 1, '>') {
+                return .Some(ix + 2)
+            }
+        }
+        return .None
+    }
+    if c == '[' && starts_with(bytes[ix..], "CDATA[") && ix > guard.cdata {
+        ix += 6
+        ix = match memchr(']', bytes[ix..]) {
+            .Some(x) => ix + x,
+            .None => bytes.len(),
+        }
+        let close_brackets = scan_ch_repeat(bytes[ix..], ']')
+        ix += close_brackets
+        if close_brackets == 0 || !byte_is(bytes, ix, '>') {
+            guard.cdata = ix
+            return .None
+        }
+        return .Some(ix + 1)
+    }
+    if is_ascii_alpha(c) && ix > guard.declaration {
+        ix = match memchr('>', bytes[ix..]) {
+            .Some(x) => ix + x,
+            .None => bytes.len(),
+        }
+        if !byte_is(bytes, ix, '>') {
+            guard.declaration = ix
+            return .None
+        }
+        return .Some(ix + 1)
+    }
+    .None
+}
+
+pub fn scan_inline_html_processing(bytes: [u8], ix0: u64, mut guard: HtmlScanGuard) -> Option<u64> {
+    let ix = ix0
+    if ix <= guard.processing {
+        return .None
+    }
+    while memchr('?', bytes[ix..]) is .Some(offset) {
+        ix += offset + 1
+        if byte_is(bytes, ix, '>') {
+            return .Some(ix + 1)
+        }
+    }
+    guard.processing = ix
+    .None
+}
+
+pub fn starts_with(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}

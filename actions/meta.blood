@@ -1,0 +1,172 @@
+namespace gest.actions.meta
+
+// Port of src/actions/meta.rs: the `meta` subcommands (bare, get, set, unset) of every kind with
+// metadata (artifact, iteration, task).
+
+/// `<kind> meta <id>`: print all metadata, as JSON (`--json`), as `key=value` lines (`--raw`), or
+/// as a field list (`(no metadata)` when empty).
+pub fn bare(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let model = match (try find(conn, kind, raw_id)) {
+        .Ok(m) => m,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let metadata = model.metadata()
+    output.print_raw_or(metadata, { => render_raw(metadata) }, { => render_normal(metadata) })?
+}
+
+/// `<kind> meta <id> <path>`: print the value at the dot path; `MetaKeyNotFound` when absent.
+pub fn get(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, path: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let model = match (try find(conn, kind, raw_id)) {
+        .Ok(m) => m,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let .Some(value) = gest.store.meta.resolve_path(model.metadata(), path) else {
+        fail gest.cmdline.Error.MetaKeyNotFound { key: path.clone() }
+    }
+    let entries: Vec<gest.serde_json.Entry> = []
+    let _ = gest.serde_json.map_insert(mut entries, path, value.clone())
+    let wrapped = gest.serde_json.Value.Object { entries }
+    output.print_raw_or(
+        wrapped,
+        { => gest.store.meta.format_meta_value(value) },
+        { => gest.ui.components.views.meta_get.Component.new(gest.store.meta.format_meta_value(value)).to_string() },
+    )?
+}
+
+/// `<kind> meta <id> <path> <value>`: set the value (a JSON value with `as_json`, else inferred
+/// by `parse_scalar`) at the dot path in a transaction `<kind> meta set`, then print the entity.
+/// A path too deep fails with `MetaKeyNotFound`; invalid JSON fails with `Serialize`.
+pub fn set(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, path: str, value: str, as_json: bool, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let (id, model) = match (try resolve_and_find(conn, kind, raw_id)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let parsed = if as_json {
+        match (try gest.serde_json.from_str(value)) {
+            .Ok(v) => v,
+            .Err(e) => fail gest.cmdline.Error.from_json(e),
+        }
+    } else {
+        gest.store.meta.parse_scalar(value)
+    }
+
+    let metadata = model.metadata()
+    if !metadata.is_object() {
+        metadata = gest.serde_json.Value.object()
+    }
+    if !gest.store.meta.set_path(mut metadata, path, parsed) {
+        fail gest.cmdline.Error.MetaKeyNotFound { key: path.clone() }
+    }
+
+    let envelope = match (try write(conn, project_id, kind, id, model, metadata, "set")) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let short_id = id.short().clone()
+    output.print_envelope(envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("set metadata")
+            .id(short_id.clone())
+            .field("path", path)
+            .to_string()
+    })?
+}
+
+/// `<kind> meta unset <id> <path>`: remove the value at the dot path in a transaction
+/// `<kind> meta unset`, then print the entity; `MetaKeyNotFound` when absent.
+pub fn unset(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, path: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let (id, model) = match (try resolve_and_find(conn, kind, raw_id)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let metadata = model.metadata()
+    if !gest.store.meta.unset_path(mut metadata, path) {
+        fail gest.cmdline.Error.MetaKeyNotFound { key: path.clone() }
+    }
+
+    let envelope = match (try write(conn, project_id, kind, id, model, metadata, "unset")) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let short_id = id.short().clone()
+    output.print_envelope(envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("unset metadata")
+            .id(short_id.clone())
+            .field("path", path)
+            .to_string()
+    })?
+}
+
+priv fn find(conn: gest.store.sqlite.Conn, kind: gest.actions.Entity, raw_id: str) -> gest.actions.Model needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)?
+    kind.find_by_id(conn, id)?
+}
+
+priv fn resolve_and_find(conn: gest.store.sqlite.Conn, kind: gest.actions.Entity, raw_id: str) -> (gest.store.model.primitives.id.Id, gest.actions.Model) needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)?
+    let model = kind.find_by_id(conn, id)?
+    (id, model)
+}
+
+/// The store steps that `set` and `unset` (`verb`) share: the transaction, the update, the event
+/// and the envelope of the entity as stored.
+priv fn write(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    kind: gest.actions.Entity,
+    id: gest.store.model.primitives.id.Id,
+    model: gest.actions.Model,
+    metadata: gest.serde_json.Value,
+    verb: str,
+) -> gest.ui.envelope.Envelope needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let before = model.to_json()
+    let event_table = kind.event_table()
+    // `event_table.trim_end_matches('s')`: "tasks" -> "task".
+    let label = "${trim_end_s(event_table)} meta ${verb}"
+    let tx = gest.store.repo.transaction.begin(conn, project_id, label)?
+    let _ = kind.update_metadata(conn, id, metadata)?
+    gest.store.repo.transaction.record_event(conn, tx.id, event_table, id.to_string(), "modified", .Some(before))?
+    let updated = kind.find_by_id(conn, id)?
+    gest.ui.envelope.load_one(conn, kind.entity_type(), id, updated.to_json(), true)?
+}
+
+priv fn trim_end_s(s: str) -> str {
+    let j = s.len()
+    while j > 0 && s.byte(j - 1) == 's' {
+        j -= 1
+    }
+    s[0..j].clone()
+}
+
+/// The field list of all metadata as dot paths, or `(no metadata)`.
+pub fn render_normal(metadata: gest.serde_json.Value) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let pairs = gest.store.meta.flatten_dot_paths(metadata)
+    if pairs.is_empty() {
+        return "(no metadata)"
+    }
+    let list = gest.ui.components.molecules.field_list.Component.new()
+    for (path, value) in pairs {
+        list = list.field(path, value)
+    }
+    list.to_string()
+}
+
+/// All metadata as `path=value` lines.
+pub fn render_raw(metadata: gest.serde_json.Value) -> str {
+    let lines: Vec<str> = []
+    for (k, v) in gest.store.meta.flatten_dot_paths(metadata) {
+        lines.push("${k}=${v}")
+    }
+    std.text.join(lines, "\n")
+}

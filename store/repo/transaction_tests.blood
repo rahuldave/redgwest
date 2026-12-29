@@ -1,0 +1,1423 @@
+namespace gest.store.repo.transaction
+
+// Port of the tests in src/store/repo/transaction.rs. Rust's `setup()` makes a temp store with one
+// project; `gest.store.testing.setup_project_db` does the same in a caller-owned temp dir.
+// `serde_json::json!({..})` becomes `gest.store.json_object([..])`, which builds the same sorted
+// object.
+
+priv fn jstr(s: str) -> gest.serde_json.Value {
+    gest.store.json_str(s)
+}
+
+priv fn jkv(k: str, move v: gest.serde_json.Value) -> gest.serde_json.Entry {
+    gest.store.json_entry(k, v)
+}
+
+/// Parse a JSON literal, as `json!` would build it.
+priv fn json(text: str) -> gest.serde_json.Value {
+    match (try gest.serde_json.from_str(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            gest.serde_json.Value.Null
+        }
+    }
+}
+
+/// Begin a transaction and record one event in it, so it counts as an undo step.
+priv fn begin_with_event(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, command: str) -> gest.store.model.transaction.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let tx = begin(conn, pid, command)?
+    record_event(conn, tx.id, "tasks", "row", "modified", .None)?
+    tx
+}
+
+/// `SELECT semantic_type, old_value, new_value` of the transaction's (first) event.
+priv fn semantic_row(conn: gest.store.sqlite.Conn, tx_id: gest.store.model.primitives.id.Id) -> (Option<str>, Option<str>, Option<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1",
+        [tx_id.to_value()],
+    )?
+    let row = rows[0].clone()
+    (gest.store.opt_text_at(row, 0), gest.store.opt_text_at(row, 1), gest.store.opt_text_at(row, 2))
+}
+
+/// Inserts a task and an iteration, and returns their ids.
+priv fn task_and_iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) -> (gest.store.model.primitives.id.Id, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.model.primitives.id.Id.new()
+    let iteration_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, 'T')", [task_id.to_value(), pid.to_value()])?
+    let _ = gest.store.repo.execute(conn, "INSERT INTO iterations (id, project_id, title) VALUES (?1, ?2, 'I')", [iteration_id.to_value(), pid.to_value()])?
+    (task_id, iteration_id)
+}
+
+/// The single integer a `SELECT COUNT(*) ..` returns.
+priv fn count(conn: gest.store.sqlite.Conn, sql: str, params: Vec<str>) -> i64 needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let vals: Vec<gest.store.sqlite.Val> = []
+    for p in params {
+        vals.push(gest.store.sqlite.Val.Text(p.clone()))
+    }
+    let rows = gest.store.repo.query(conn, sql, vals.view_of())?
+    gest.store.i64_at(rows[0], 0)?
+}
+
+/// Inserts a task with the given title and returns its id.
+priv fn insert_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)", [id.to_value(), pid.to_value(), .Text(title.clone())])?
+    id
+}
+
+priv fn task_exists(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> bool needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [id.to_string()])? == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// begin
+
+test "gest::store::repo::transaction::tests::begin_fn::it_creates_a_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task create")?
+
+        assert tx.command == "task create"
+        assert tx.undone_at.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// latest_undoable
+
+test "gest::store::repo::transaction::tests::latest_undoable_fn::it_returns_most_recent" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = begin_with_event(conn, pid, "first")?
+        let second = begin_with_event(conn, pid, "second")?
+
+        let latest = latest_undoable(conn, pid)?
+
+        assert latest is .Some(l) && l.id == second.id
+    }
+}
+
+test "gest::store::repo::transaction::tests::latest_undoable_fn::it_skips_a_transaction_that_changed_nothing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let changed = begin_with_event(conn, pid, "changed")?
+        let _ = begin(conn, pid, "changed nothing")?
+
+        let latest = latest_undoable(conn, pid)?
+
+        assert latest is .Some(l) && l.id == changed.id
+    }
+}
+
+test "gest::store::repo::transaction::tests::latest_undoable_fn::it_returns_none_when_empty" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let latest = latest_undoable(conn, pid)?
+
+        assert latest.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// missing_join_key
+
+test "gest::store::repo::transaction::tests::missing_join_key_fn::it_names_a_join_table_create_recorded_without_its_key" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "task tag")?
+        record_event(conn, tx.id, "entity_tags", "some-tag-id", "created", .None)?
+
+        let reason = missing_join_key(conn, tx.id)?
+
+        assert reason == .Some("entity_tags created event has no entity_type")
+    }
+}
+
+test "gest::store::repo::transaction::tests::missing_join_key_fn::it_names_a_join_table_modify_that_writes_a_column_without_its_key" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "task update")?
+        let before = json("{\"phase\": 2}")
+        record_event(conn, tx.id, "iteration_tasks", "x", "modified", .Some(before))?
+
+        let reason = missing_join_key(conn, tx.id)?
+
+        assert reason == .Some("iteration_tasks modified event has no iteration_id")
+    }
+}
+
+test "gest::store::repo::transaction::tests::missing_join_key_fn::it_accepts_events_that_carry_their_key_or_need_none" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "mixed")?
+        let key = json("{\"iteration_id\": \"i\", \"task_id\": \"t\"}")
+        record_event(conn, tx.id, "iteration_tasks", "x", "created", .Some(key))?
+        record_event(conn, tx.id, "iteration_tasks", "x", "modified", .None)?
+        record_event(conn, tx.id, "tasks", "t", "created", .None)?
+
+        assert missing_join_key(conn, tx.id)? == .None
+    }
+}
+
+test "gest::store::repo::transaction::tests::missing_join_key_fn::it_leaves_an_unknown_table_for_undo_to_report" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "odd")?
+        record_event(conn, tx.id, "no_such_table", "x", "created", .None)?
+
+        assert missing_join_key(conn, tx.id)? == .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// mark_skipped
+
+test "gest::store::repo::transaction::tests::mark_skipped_fn::it_takes_the_transaction_off_the_undo_stack_and_keeps_its_rows" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let older = begin_with_event(conn, pid, "older")?
+        let newer = begin_with_event(conn, pid, "newer")?
+
+        mark_skipped(conn, newer.id)?
+
+        let latest = latest_undoable(conn, pid)?
+        assert latest is .Some(l) && l.id == older.id
+        let events = count(conn, "SELECT COUNT(*) FROM transaction_events WHERE transaction_id = ?1", [newer.id.to_string()])?
+        // the skipped transaction's events are kept
+        assert events == 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// record_event
+
+test "gest::store::repo::transaction::tests::record_event_fn::it_leaves_semantic_fields_null_for_plain_record_event" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task update")?
+        record_event(conn, tx.id, "tasks", "abc", "modified", .None)?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .None
+        assert old == .None
+        assert new == .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// record_semantic_event
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_archived_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "artifact archive")?
+        record_semantic_event(conn, tx.id, "artifacts", "abc", "modified", .None, .Some("archived"), .None, .None)?
+
+        let (semantic, _, _) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("archived")
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_cancelled_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task cancel")?
+        record_semantic_event(conn, tx.id, "tasks", "abc", "modified", .None, .Some("cancelled"), .Some("open"), .Some("cancelled"))?
+
+        let (semantic, _, _) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("cancelled")
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_completed_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task complete")?
+        record_semantic_event(conn, tx.id, "tasks", "abc", "modified", .None, .Some("completed"), .Some("open"), .Some("done"))?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("completed")
+        assert old == .Some("open")
+        assert new == .Some("done")
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_created_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task create")?
+        record_semantic_event(conn, tx.id, "tasks", "abc", "created", .None, .Some("created"), .None, .None)?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("created")
+        assert old == .None
+        assert new == .None
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_phase_change_with_old_and_new_values" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task update")?
+        record_semantic_event(conn, tx.id, "iteration_tasks", "abc", "modified", .None, .Some("phase-change"), .Some("1"), .Some("2"))?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("phase-change")
+        assert old == .Some("1")
+        assert new == .Some("2")
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_priority_change_with_old_and_new_values" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task update")?
+        record_semantic_event(conn, tx.id, "tasks", "abc", "modified", .None, .Some("priority-change"), .Some("2"), .Some("1"))?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("priority-change")
+        assert old == .Some("2")
+        assert new == .Some("1")
+    }
+}
+
+test "gest::store::repo::transaction::tests::record_semantic_event_fn::it_persists_status_change_with_old_and_new_values" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task update")?
+        record_semantic_event(conn, tx.id, "tasks", "abc", "modified", .None, .Some("status-change"), .Some("open"), .Some("in-progress"))?
+
+        let (semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("status-change")
+        assert old == .Some("open")
+        assert new == .Some("in-progress")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// undo
+
+test "gest::store::repo::transaction::tests::undo_fn::it_undoes_a_new_tag_link_and_keeps_the_same_tag_on_other_entities" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, other_id) = task_and_iteration(conn, pid)?
+        let _ = gest.store.repo.tag.attach(conn, .Iteration, other_id, "urgent")?
+
+        let tx = begin(conn, pid, "task tag")?
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, task_id, "urgent")?
+        let _ = undo(conn, tx.id)?
+
+        let sql = "SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1"
+        assert count(conn, sql, [task_id.to_string()])? == 0
+        assert count(conn, sql, [other_id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_keeps_a_tag_link_that_was_there_before_the_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, _) = task_and_iteration(conn, pid)?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task_id, "urgent")?
+
+        let tx = begin(conn, pid, "task tag")?
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, task_id, "urgent")?
+        let _ = undo(conn, tx.id)?
+
+        let sql = "SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1"
+        assert count(conn, sql, [task_id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_undoes_adding_a_task_to_an_iteration_and_keeps_its_other_iterations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        let (_, other_iteration) = task_and_iteration(conn, pid)?
+        gest.store.repo.iteration.add_task(conn, other_iteration, task_id, 1)?
+
+        let tx = begin(conn, pid, "iteration add")?
+        gest.store.repo.iteration.add_task_recorded(conn, tx.id, iteration_id, task_id, 1)?
+        let _ = undo(conn, tx.id)?
+
+        let sql = "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2"
+        assert count(conn, sql, [iteration_id.to_string(), task_id.to_string()])? == 0
+        assert count(conn, sql, [other_iteration.to_string(), task_id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_keeps_a_task_that_was_in_the_iteration_before_the_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        gest.store.repo.iteration.add_task(conn, iteration_id, task_id, 1)?
+
+        let tx = begin(conn, pid, "iteration add")?
+        gest.store.repo.iteration.add_task_recorded(conn, tx.id, iteration_id, task_id, 2)?
+        let _ = undo(conn, tx.id)?
+
+        let sql = "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2"
+        assert count(conn, sql, [iteration_id.to_string(), task_id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_replays_events_in_reverse_insertion_order_even_when_the_clock_stepped_back" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, _) = task_and_iteration(conn, pid)?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task_id, "a")?
+
+        // A tag update drops the link and adds it again; the clock steps back between the two events.
+        let tx = begin(conn, pid, "task update")?
+        let _ = gest.store.repo.tag.detach_all_recorded(conn, tx.id, .Task, task_id)?
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, task_id, "a")?
+        let _ = gest.store.repo.execute(
+            conn,
+            "UPDATE transaction_events SET created_at = '2000-01-01T00:00:00+00:00' WHERE transaction_id = ?1 AND event_type = 'created'",
+            [tx.id.to_value()],
+        )?
+        let _ = undo(conn, tx.id)?
+
+        let sql = "SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1"
+        assert count(conn, sql, [task_id.to_string()])? == 1
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_refuses_a_join_table_modify_recorded_without_its_key" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task update")?
+        let before = json("{ \"phase\": 1 }")
+        record_event(conn, tx.id, "iteration_tasks", "some-task-id", "modified", .Some(before))?
+        let err = try undo(conn, tx.id)
+
+        assert err is .Err(gest.store.Error.InvalidValue { msg }) && msg.contains("iteration_tasks") && msg.contains("key")
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_refuses_a_join_table_create_recorded_without_its_key" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = begin(conn, pid, "task tag")?
+        record_event(conn, tx.id, "entity_tags", "some-tag-id", "created", .None)?
+        let err = try undo(conn, tx.id)
+
+        assert err is .Err(gest.store.Error.InvalidValue { msg }) && msg.contains("entity_tags") && msg.contains("key")
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_restores_null_metadata_as_json_text" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Sync import can store a task's metadata as the JSON text `null`; the model then loads it
+        // as JSON null. `metadata` is TEXT NOT NULL.
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title, metadata) VALUES (?1, ?2, 'Task', '{\"a\":1}')",
+            [task_id.to_value(), pid.to_value()],
+        )?
+
+        let tx = begin(conn, pid, "task update")?
+        let before = gest.store.json_object([
+            jkv("id", jstr(task_id.to_string())),
+            jkv("metadata", gest.serde_json.Value.Null),
+            jkv("title", jstr("Task")),
+        ])
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(before))?
+
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT metadata FROM tasks WHERE id = ?1", [task_id.to_value()])?
+        assert gest.store.text_at(rows[0], 0)? == "null"
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_restores_a_null_column_as_null_and_not_as_the_next_columns_value" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title, description, priority) VALUES (?1, ?2, 'New title', 'new desc', 1)",
+            [task_id.to_value(), pid.to_value()],
+        )?
+
+        // `priority` sorts between `description` and `title`. The null must restore SQL NULL, not
+        // take the parameter of the column after it.
+        let tx = begin(conn, pid, "task update")?
+        let before = gest.store.json_object([
+            jkv("description", jstr("old desc")),
+            jkv("id", jstr(task_id.to_string())),
+            jkv("priority", gest.serde_json.Value.Null),
+            jkv("title", jstr("Old title")),
+        ])
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(before))?
+
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT title, description, priority FROM tasks WHERE id = ?1", [task_id.to_value()])?
+        let row = rows[0].clone()
+        assert gest.store.text_at(row, 0)? == "Old title"
+        assert gest.store.text_at(row, 1)? == "old desc"
+        assert row[2] == gest.store.sqlite.Val.Null
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_undoes_a_create_by_deleting" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Create a task
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)",
+            [task_id.to_value(), pid.to_value(), .Text("Undo me")],
+        )?
+
+        // Record the transaction
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+
+        // Undo it
+        let cmd = undo(conn, tx.id)?
+        assert cmd == "task create"
+
+        // Task should be gone
+        let rows = gest.store.repo.query(conn, "SELECT id FROM tasks WHERE id = ?1", [task_id.to_value()])?
+        assert rows.is_empty()
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_errors_when_before_data_contains_unknown_column_for_deleted_event" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Hand-craft a `deleted` event whose `before_data` names a column that does not exist on
+        // `tasks`. The allowlist must reject it before any SQL is rendered.
+        let tx = begin(conn, pid, "task delete")?
+        let bogus = json("{\"id\": \"abc\", \"title\": \"Task\", \"not_a_real_column\": \"value\"}")
+        record_event(conn, tx.id, "tasks", "abc", "deleted", .Some(bogus))?
+
+        let err = try undo(conn, tx.id)
+        let .Err(e) = err else {
+            assert false
+            return
+        }
+        let msg = e.message()
+        assert msg.contains("unknown column")
+        assert msg.contains("not_a_real_column")
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_rolls_back_every_replayed_event_when_a_later_one_fails" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, 'Keep me')",
+            [task_id.to_value(), pid.to_value()],
+        )?
+
+        // Undo replays the newest event first: it deletes the task, then fails on the older event.
+        let tx = begin(conn, pid, "task create")?
+        let bogus = json("{ \"id\": \"abc\", \"not_a_real_column\": \"value\" }")
+        record_event(conn, tx.id, "tasks", "abc", "deleted", .Some(bogus))?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+
+        let r = try undo(conn, tx.id)
+        assert r.is_err()
+
+        assert count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [task_id.to_string()])? == 1
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_undoes_inside_a_callers_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Gone")?
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "BEGIN", [])?
+        let _ = undo(conn, tx.id)?
+        // undo must not end the caller's transaction
+        assert !conn.is_autocommit()
+        let _ = gest.store.repo.execute(conn, "COMMIT", [])?
+
+        assert !task_exists(conn, task_id)?
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_rolls_back_only_the_undo_when_it_fails_inside_a_callers_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let undone = insert_task(conn, pid, "Keep me")?
+        let tx = begin(conn, pid, "task create")?
+        let bogus = json("{ \"id\": \"abc\", \"not_a_real_column\": \"value\" }")
+        record_event(conn, tx.id, "tasks", "abc", "deleted", .Some(bogus))?
+        record_event(conn, tx.id, "tasks", undone.to_string(), "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "BEGIN", [])?
+        let callers = insert_task(conn, pid, "Caller's work")?
+        let r = try undo(conn, tx.id)
+        assert r.is_err()
+        // a failed undo must not end the caller's transaction
+        assert !conn.is_autocommit()
+        let _ = gest.store.repo.execute(conn, "COMMIT", [])?
+
+        assert task_exists(conn, undone)?
+        assert task_exists(conn, callers)?
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_rolls_back_the_undo_when_its_commit_fails" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Planned")?
+        let iteration_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(conn, "INSERT INTO iterations (id, project_id, title) VALUES (?1, ?2, 'I')", [iteration_id.to_value(), pid.to_value()])?
+        gest.store.repo.iteration.add_task(conn, iteration_id, task_id, 1)?
+        // The event deletes a task that iteration_tasks still references. With deferred foreign
+        // keys the violation surfaces at COMMIT, so the commit fails after the replay succeeded.
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+        let _ = gest.store.repo.execute(conn, "PRAGMA defer_foreign_keys = ON", [])?
+
+        let err = try undo(conn, tx.id)
+
+        assert err is .Err(e) && e.message().contains("FOREIGN KEY")
+        // a failed commit must not leave a transaction open
+        assert conn.is_autocommit()
+        assert task_exists(conn, task_id)?
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_errors_when_before_data_contains_unknown_column_for_modified_event" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Insert a task so the row exists even though the replay is expected to bail before
+        // issuing any UPDATE.
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)",
+            [task_id.to_value(), pid.to_value(), .Text("Task")],
+        )?
+
+        let tx = begin(conn, pid, "task update")?
+        let before = gest.store.json_object([
+            jkv("id", jstr(task_id.to_string())),
+            jkv("not_a_real_column", jstr("value")),
+        ])
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(before))?
+
+        let err = try undo(conn, tx.id)
+        let .Err(e) = err else {
+            assert false
+            return
+        }
+        let msg = e.message()
+        assert msg.contains("unknown column")
+        assert msg.contains("not_a_real_column")
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_errors_when_table_name_is_not_in_the_allowlist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Record an event against a `table_name` outside the closed allowlist. Undo must refuse to
+        // interpolate it into dynamic SQL.
+        let tx = begin(conn, pid, "mystery op")?
+        record_event(conn, tx.id, "not_a_real_table", "abc", "created", .None)?
+
+        let err = try undo(conn, tx.id)
+        let .Err(e) = err else {
+            assert false
+            return
+        }
+        let msg = e.message()
+        assert msg.contains("unknown table")
+        assert msg.contains("not_a_real_table")
+    }
+}
+
+test "gest::store::repo::transaction::tests::undo_fn::it_undoes_a_semantic_modified_event_via_before_data" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Insert a task in the `open` state
+        let task_id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, 'open')",
+            [task_id.to_value(), pid.to_value(), .Text("Task")],
+        )?
+
+        // Capture before state, mutate, record semantic modified event
+        let before = gest.store.json_object([
+            jkv("id", jstr(task_id.to_string())),
+            jkv("status", jstr("open")),
+            jkv("title", jstr("Task")),
+        ])
+        let _ = gest.store.repo.execute(conn, "UPDATE tasks SET status = 'in-progress' WHERE id = ?1", [task_id.to_value()])?
+
+        let tx = begin(conn, pid, "task claim")?
+        record_semantic_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(before), .Some("status-change"), .Some("open"), .Some("in-progress"))?
+
+        // Undo should restore status to "open" from before_data, ignoring the semantic fields.
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT status FROM tasks WHERE id = ?1", [task_id.to_value()])?
+        assert gest.store.text_at(rows[0], 0)? == "open"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+/// The SQL `add_task` and `add_task_recorded` (src/store/repo/iteration.rs) issue, written out so
+/// the extra tests below pin the statements themselves.
+priv fn add_task_sql(conn: gest.store.sqlite.Conn, tx_id: Option<gest.store.model.primitives.id.Id>, iteration_id: gest.store.model.primitives.id.Id, task_id: gest.store.model.primitives.id.Id, phase: i64)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let inserted = gest.store.repo.execute(
+        conn,
+        "INSERT OR IGNORE INTO iteration_tasks (iteration_id, task_id, phase, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [iteration_id.to_value(), task_id.to_value(), .Int(phase), .Text(gest.chrono.DateTime.now().to_rfc3339())],
+    )?
+    if inserted > 0 && tx_id is .Some(t) {
+        let key = gest.store.json_object([jkv("iteration_id", jstr(iteration_id.to_string())), jkv("task_id", jstr(task_id.to_string()))])
+        record_event(conn, t, "iteration_tasks", task_id.to_string(), "created", .Some(key))?
+    }
+}
+
+test "extra::undo removes only the iteration_tasks row its event names" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        let (_, other_iteration) = task_and_iteration(conn, pid)?
+        add_task_sql(conn, .None, other_iteration, task_id, 1)?
+
+        let tx = begin(conn, pid, "iteration add")?
+        add_task_sql(conn, .Some(tx.id.clone()), iteration_id, task_id, 1)?
+        assert undo(conn, tx.id)? == "iteration add"
+
+        let sql = "SELECT COUNT(*) FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2"
+        assert count(conn, sql, [iteration_id.to_string(), task_id.to_string()])? == 0
+        assert count(conn, sql, [other_iteration.to_string(), task_id.to_string()])? == 1
+    }
+}
+
+test "extra::undo keeps an iteration_tasks row that was there before" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        add_task_sql(conn, .None, iteration_id, task_id, 1)?
+
+        let tx = begin(conn, pid, "iteration add")?
+        add_task_sql(conn, .Some(tx.id.clone()), iteration_id, task_id, 2)?
+        // Nothing was recorded, so the transaction is no undo step, but undo by id still runs.
+        assert latest_undoable(conn, pid)? == .None
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT phase FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2", [iteration_id.to_value(), task_id.to_value()])?
+        assert rows.len() == 1
+        assert rows[0][0] == gest.store.sqlite.Val.Int(1)
+    }
+}
+
+test "extra::undo rolls back when its commit fails on a deferred foreign key" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        add_task_sql(conn, .None, iteration_id, task_id, 1)?
+        // The event deletes a task that iteration_tasks still references. With deferred foreign
+        // keys the violation surfaces at COMMIT, so the commit fails after the replay succeeded.
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+        let _ = gest.store.repo.execute(conn, "PRAGMA defer_foreign_keys = ON", [])?
+
+        let err = try undo(conn, tx.id)
+
+        assert err is .Err(e) && e.message() == "SQLite failure: `FOREIGN KEY constraint failed`"
+        assert conn.is_autocommit()
+        assert task_exists(conn, task_id)?
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+test "extra::undo of an unknown transaction fails NothingToUndo and leaves no transaction open" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let err = try undo(conn, gest.store.model.primitives.id.Id.new())
+
+        assert err is .Err(gest.store.Error.NothingToUndo)
+        assert conn.is_autocommit()
+    }
+}
+
+test "extra::undo inside a caller's transaction releases its savepoint after a failure" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "mystery op")?
+        record_event(conn, tx.id, "not_a_real_table", "abc", "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "BEGIN", [])?
+        let r = try undo(conn, tx.id)
+        assert r.is_err()
+        // The savepoint is gone, so a ROLLBACK TO it fails, and the caller's transaction is open.
+        let again = try gest.store.repo.execute(conn, "ROLLBACK TO gest_undo", [])
+        assert again is .Err(e) && e.message().contains("no such savepoint")
+        assert !conn.is_autocommit()
+        let _ = gest.store.repo.execute(conn, "ROLLBACK", [])?
+    }
+}
+
+test "extra::undo inside a caller's transaction releases its savepoint after success" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Gone")?
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "BEGIN", [])?
+        let _ = undo(conn, tx.id)?
+        let again = try gest.store.repo.execute(conn, "ROLLBACK TO gest_undo", [])
+        assert again.is_err()
+        // The caller's rollback takes the undo with it.
+        let _ = gest.store.repo.execute(conn, "ROLLBACK", [])?
+        assert task_exists(conn, task_id)?
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+test "extra::undo skips unknown event types, replays an undone transaction again and marks it undone" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Stays")?
+        let tx = begin(conn, pid, "odd")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "renamed", .None)?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "CREATED", .None)?
+
+        assert undo(conn, tx.id)? == "odd"
+        assert task_exists(conn, task_id)?
+        let first = find_by_id(conn, tx.id)?
+        assert first is .Some(t) && t.undone_at.is_some()
+        // Rust's replay does not look at undone_at: a second undo by id runs again.
+        assert undo(conn, tx.id)? == "odd"
+        assert latest_undoable(conn, pid)? == .None
+    }
+}
+
+test "extra::a modified event changes nothing without an object or without columns to write" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Same")?
+        let tx = begin(conn, pid, "task update")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(json("\"text\"")))?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(json("[1, 2]")))?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(json("{}")))?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(json("{\"id\": \"zzzz\"}")))?
+        // A join-table event that names only its key columns writes nothing and needs no key check.
+        record_event(conn, tx.id, "iteration_tasks", "x", "modified", .Some(json("{\"task_id\": \"t\"}")))?
+        assert missing_join_key(conn, tx.id)? == .None
+
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT id, title FROM tasks", [])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 0)? == task_id.to_string()
+        assert gest.store.text_at(rows[0], 1)? == "Same"
+    }
+}
+
+test "extra::a modified event writes JSON as text, a number as text, and other values raw" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "New")?
+        let tx = begin(conn, pid, "task update")?
+        let before = json("{\"metadata\": {\"z\": [1, 2.5, null], \"a\": \"\\u00e9\"}, \"priority\": 3, \"description\": true, \"title\": \"Old\", \"assigned_to\": null}")
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "modified", .Some(before))?
+
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(
+            conn,
+            "SELECT metadata, priority, typeof(priority), description, typeof(description), title, assigned_to FROM tasks WHERE id = ?1",
+            [task_id.to_value()],
+        )?
+        let row = rows[0].clone()
+        // serde_json's compact text with sorted keys; `é` stays as UTF-8.
+        assert gest.store.text_at(row, 0)? == "{\"a\":\"\u{e9}\",\"z\":[1,2.5,null]}"
+        // `3` is bound as the text "3"; the INTEGER column converts it.
+        assert row[1] == gest.store.sqlite.Val.Int(3)
+        assert gest.store.text_at(row, 2)? == "integer"
+        assert gest.store.text_at(row, 3)? == "true"
+        assert gest.store.text_at(row, 4)? == "text"
+        assert gest.store.text_at(row, 5)? == "Old"
+        assert row[6] == gest.store.sqlite.Val.Null
+    }
+}
+
+test "extra::a deleted event re-inserts the raw row once, and INSERT OR IGNORE keeps an existing row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gone = gest.store.model.primitives.id.Id.new()
+        let kept = insert_task(conn, pid, "Kept title")?
+        let tx = begin(conn, pid, "task delete")?
+        let raw = gest.store.json_object([
+            jkv("id", jstr(gone.to_string())),
+            jkv("project_id", jstr(pid.to_string())),
+            jkv("title", jstr("Back")),
+            jkv("metadata", jstr("{\"k\":1}")),
+            jkv("priority", json("2")),
+            jkv("assigned_to", gest.serde_json.Value.Null),
+            jkv("created_at", jstr("2024-01-01T00:00:00+00:00")),
+        ])
+        record_event(conn, tx.id, "tasks", gone.to_string(), "deleted", .Some(raw))?
+        let dup = gest.store.json_object([
+            jkv("id", jstr(kept.to_string())),
+            jkv("project_id", jstr(pid.to_string())),
+            jkv("title", jstr("Other title")),
+        ])
+        record_event(conn, tx.id, "tasks", kept.to_string(), "deleted", .Some(dup))?
+
+        let _ = undo(conn, tx.id)?
+
+        let rows = gest.store.repo.query(conn, "SELECT title, metadata, priority, assigned_to, created_at FROM tasks WHERE id = ?1", [gone.to_value()])?
+        assert rows.len() == 1
+        let row = rows[0].clone()
+        assert gest.store.text_at(row, 0)? == "Back"
+        assert gest.store.text_at(row, 1)? == "{\"k\":1}"
+        assert row[2] == gest.store.sqlite.Val.Int(2)
+        assert row[3] == gest.store.sqlite.Val.Null
+        assert gest.store.text_at(row, 4)? == "2024-01-01T00:00:00+00:00"
+        let k = gest.store.repo.query(conn, "SELECT title FROM tasks WHERE id = ?1", [kept.to_value()])?
+        assert gest.store.text_at(k[0], 0)? == "Kept title"
+    }
+}
+
+test "extra::a deleted event with an empty object fails on the SQL Rust renders" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "task delete")?
+        record_event(conn, tx.id, "tasks", "x", "deleted", .Some(json("{}")))?
+
+        let err = try undo(conn, tx.id)
+
+        // `INSERT OR IGNORE INTO tasks () VALUES ()` is a syntax error.
+        assert err is .Err(gest.store.Error.Database { message, .. }) && message.contains("syntax error")
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+test "extra::a modified join-table event updates the row its key names" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (task_id, iteration_id) = task_and_iteration(conn, pid)?
+        let (other_task, _) = task_and_iteration(conn, pid)?
+        add_task_sql(conn, .None, iteration_id, task_id, 3)?
+        add_task_sql(conn, .None, iteration_id, other_task, 3)?
+        let tx = begin(conn, pid, "task update")?
+        let before = gest.store.json_object([
+            jkv("iteration_id", jstr(iteration_id.to_string())),
+            jkv("phase", json("1")),
+            jkv("task_id", jstr(task_id.to_string())),
+        ])
+        record_event(conn, tx.id, "iteration_tasks", task_id.to_string(), "modified", .Some(before))?
+
+        let _ = undo(conn, tx.id)?
+
+        let phase = gest.store.repo.query(conn, "SELECT task_id, phase FROM iteration_tasks ORDER BY phase", [])?
+        assert phase.len() == 2
+        assert gest.store.text_at(phase[0], 0)? == task_id.to_string()
+        assert phase[0][1] == gest.store.sqlite.Val.Int(1)
+        assert phase[1][1] == gest.store.sqlite.Val.Int(3)
+    }
+}
+
+test "extra::undo error texts match Rust's Display" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let t1 = begin(conn, pid, "a")?
+        record_event(conn, t1.id, "Tasks", "x", "created", .None)?
+        let e1 = try undo(conn, t1.id)
+        assert e1 is .Err(e) && e.message() == "invalid value: unknown table in transaction_events: Tasks"
+
+        let t2 = begin(conn, pid, "b")?
+        record_event(conn, t2.id, "entity_tags", "x", "created", .Some(json("{\"entity_type\": \"task\", \"entity_id\": \"e\"}")))?
+        let e2 = try undo(conn, t2.id)
+        assert e2 is .Err(e) && e.message() == "invalid value: cannot undo a created row in entity_tags: the event was recorded without its key column tag_id"
+
+        let t3 = begin(conn, pid, "c")?
+        record_event(conn, t3.id, "iteration_tasks", "x", "modified", .Some(json("{\"phase\": 2, \"task_id\": \"t\"}")))?
+        let e3 = try undo(conn, t3.id)
+        assert e3 is .Err(e) && e.message() == "invalid value: cannot undo a modified row in iteration_tasks: the event was recorded without its key column iteration_id"
+
+        let t4 = begin(conn, pid, "d")?
+        record_event(conn, t4.id, "notes", "x", "modified", .Some(json("{\"zzz\": 1, \"body\": \"b\"}")))?
+        let e4 = try undo(conn, t4.id)
+        assert e4 is .Err(e) && e.message() == "invalid value: unknown column in before_data for table notes: zzz"
+    }
+}
+
+test "extra::missing_join_key reports the newest bad event and treats a non-string key as missing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "mixed")?
+        record_event(conn, tx.id, "entity_tags", "a", "created", .None)?
+        record_event(conn, tx.id, "iteration_tasks", "b", "created", .Some(json("{\"iteration_id\": \"i\", \"task_id\": 7}")))?
+        record_event(conn, tx.id, "entity_tags", "c", "deleted", .None)?
+
+        assert missing_join_key(conn, tx.id)? == .Some("iteration_tasks created event has no task_id")
+
+        let other = begin(conn, pid, "modified")?
+        record_event(conn, other.id, "entity_tags", "a", "modified", .Some(json("{\"created_at\": \"x\", \"entity_type\": \"task\", \"tag_id\": \"t\"}")))?
+        assert missing_join_key(conn, other.id)? == .Some("entity_tags modified event has no entity_id")
+    }
+}
+
+test "extra::latest_undoable orders by created_at, not insertion, and skips undone and other projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let other_project = gest.store.model.project.Model.new("/tmp/other")
+        let _ = gest.store.repo.execute(conn, "INSERT INTO projects (id, root) VALUES (?1, ?2)", [other_project.id.to_value(), .Text("/tmp/other")])?
+
+        let older = begin_with_event(conn, pid, "older")?
+        let newer = begin_with_event(conn, pid, "newer")?
+        let _ = begin_with_event(conn, other_project.id, "elsewhere")?
+        // Move `newer` back in time: created_at decides, not rowid.
+        let _ = gest.store.repo.execute(conn, "UPDATE transactions SET created_at = '2000-01-01T00:00:00+00:00' WHERE id = ?1", [newer.id.to_value()])?
+        assert latest_undoable(conn, pid)? is .Some(l) && l.id == older.id
+
+        mark_skipped(conn, older.id)?
+        assert latest_undoable(conn, pid)? is .Some(l) && l.id == newer.id
+        // mark_skipped leaves an undone_at that is already set alone.
+        let before = find_by_id(conn, older.id)?
+        mark_skipped(conn, older.id)?
+        assert find_by_id(conn, older.id)? == before
+    }
+}
+
+test "extra::begin_with_author and find_by_id round-trip the transaction row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let author = gest.store.repo.author.find_or_create(conn, "bot", .None, .Agent)?
+
+        let tx = begin_with_author(conn, pid, "task create", .Some(author.id.clone()))?
+
+        assert tx.author_id == .Some(author.id)
+        assert tx.project_id == pid
+        assert find_by_id(conn, tx.id)? == .Some(tx.clone())
+        assert find_by_id(conn, gest.store.model.primitives.id.Id.new())? == .None
+        let rows = gest.store.repo.query(conn, "SELECT created_at FROM transactions WHERE id = ?1", [tx.id.to_value()])?
+        // chrono's to_rfc3339 form, as Rust writes it.
+        assert gest.store.text_at(rows[0], 0)?.ends_with("+00:00")
+    }
+}
+
+test "extra::record_event stores before_data as compact JSON and the given columns" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "x")?
+        record_event(conn, tx.id, "tasks", "row-1", "deleted", .Some(json("{\"b\": [1, {\"d\": null, \"c\": 1.0}], \"a\": \"q\\\"\"}")))?
+        record_event(conn, tx.id, "tasks", "row-2", "created", .None)?
+
+        let rows = gest.store.repo.query(conn, "SELECT transaction_id, before_data, event_type, row_id, table_name FROM transaction_events ORDER BY rowid", [])?
+        assert rows.len() == 2
+        assert gest.store.text_at(rows[0], 0)? == tx.id.to_string()
+        assert gest.store.text_at(rows[0], 1)? == "{\"a\":\"q\\\"\",\"b\":[1,{\"c\":1.0,\"d\":null}]}"
+        assert gest.store.text_at(rows[0], 2)? == "deleted"
+        assert gest.store.text_at(rows[0], 3)? == "row-1"
+        assert gest.store.text_at(rows[0], 4)? == "tasks"
+        assert rows[1][1] == gest.store.sqlite.Val.Null
+    }
+}
+
+test "extra::semantic_events_for_row keeps semantic events of live transactions, oldest first, with the author" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let author = gest.store.repo.author.find_or_create(conn, "Ann", .Some("a@x"), .Human)?
+        let row = gest.store.model.primitives.id.Id.new()
+
+        let t1 = begin_with_author(conn, pid, "task create", .Some(author.id.clone()))?
+        record_semantic_event(conn, t1.id, "tasks", row.to_string(), "created", .None, .Some("created"), .None, .None)?
+        let t2 = begin(conn, pid, "task update")?
+        record_semantic_event(conn, t2.id, "tasks", row.to_string(), "modified", .None, .Some("status-change"), .Some("open"), .Some("done"))?
+        record_event(conn, t2.id, "tasks", row.to_string(), "modified", .None)?
+        record_semantic_event(conn, t2.id, "artifacts", row.to_string(), "modified", .None, .Some("archived"), .None, .None)?
+        let t3 = begin(conn, pid, "task update")?
+        record_semantic_event(conn, t3.id, "tasks", row.to_string(), "modified", .None, .Some("priority-change"), .Some("1"), .Some("2"))?
+        mark_skipped(conn, t3.id)?
+        // Put the status change first in time.
+        let _ = gest.store.repo.execute(conn, "UPDATE transaction_events SET created_at = '2000-01-01T00:00:00+00:00' WHERE semantic_type = 'status-change'", [])?
+
+        let events = semantic_events_for_row(conn, "tasks", row)?
+
+        assert events.len() == 2
+        assert events[0].semantic_type == "status-change"
+        assert events[0].old_value == .Some("open") && events[0].new_value == .Some("done")
+        assert events[0].author_id == .None
+        assert events[0].created_at.to_rfc3339() == "2000-01-01T00:00:00+00:00"
+        assert events[1].semantic_type == "created"
+        assert events[1].author_id == .Some(author.id)
+        assert events[1].row_id == row.to_string() && events[1].table_name == "tasks"
+    }
+}
+
+// Rust decodes the events row by row, newest first, and returns at the first keyless one, so an
+// older event that does not decode is never read.
+test "extra::transaction::missing_join_key_returns_before_decoding_an_older_bad_event" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "legacy")?
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, created_at) VALUES (?1, ?2, '{\"title\":\"Z\"}', 'modified', 't', 'tasks', 'not a timestamp')",
+            [gest.store.model.primitives.id.Id.new().to_value(), tx.id.to_value()],
+        )?
+        record_event(conn, tx.id, "entity_tags", "x", "created", .None)?
+
+        assert missing_join_key(conn, tx.id)? == .Some("entity_tags created event has no entity_type")
+    }
+}
+
+// The other way round, the bad event is newest and is read first: the decode error comes out.
+test "extra::transaction::missing_join_key_fails_on_a_newest_event_that_does_not_decode" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "legacy")?
+        record_event(conn, tx.id, "entity_tags", "x", "created", .None)?
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, created_at) VALUES (?1, ?2, '{\"title\":\"Z\"}', 'modified', 't', 'tasks', 'not a timestamp')",
+            [gest.store.model.primitives.id.Id.new().to_value(), tx.id.to_value()],
+        )?
+
+        let r = try missing_join_key(conn, tx.id)
+        assert r is .Err(_)
+    }
+}
+
+// undo inside a caller's SAVEPOINT (not BEGIN): it nests `gest_undo` under the caller's savepoint,
+// and on success leaves the caller's savepoint open, so the caller can still roll it all back.
+test "extra::undo inside a caller's savepoint nests its own and keeps the caller's open" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Gone")?
+        let tx = begin(conn, pid, "task create")?
+        record_event(conn, tx.id, "tasks", task_id.to_string(), "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "SAVEPOINT caller", [])?
+        let callers = insert_task(conn, pid, "Caller's work")?
+        assert undo(conn, tx.id)? == "task create"
+        assert !conn.is_autocommit()
+        assert !task_exists(conn, task_id)?
+        // The caller's savepoint is still there; rolling back to it takes the undo and the
+        // caller's work with it.
+        let _ = gest.store.repo.execute(conn, "ROLLBACK TO caller", [])?
+        let _ = gest.store.repo.execute(conn, "RELEASE caller", [])?
+        assert conn.is_autocommit()
+        assert task_exists(conn, task_id)?
+        assert !task_exists(conn, callers)?
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+// A failed undo inside a caller's SAVEPOINT rolls back only the undo: the caller's rows and its
+// savepoint stay, and releasing the caller's savepoint commits its work.
+test "extra::undo failing inside a caller's savepoint keeps the caller's work and savepoint" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let undone = insert_task(conn, pid, "Keep me")?
+        let tx = begin(conn, pid, "task create")?
+        let bogus = json("{ \"id\": \"abc\", \"not_a_real_column\": \"value\" }")
+        record_event(conn, tx.id, "tasks", "abc", "deleted", .Some(bogus))?
+        record_event(conn, tx.id, "tasks", undone.to_string(), "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "SAVEPOINT caller", [])?
+        let callers = insert_task(conn, pid, "Caller's work")?
+        let r = try undo(conn, tx.id)
+        assert r.is_err()
+        assert !conn.is_autocommit()
+        // gest_undo is gone and the caller's savepoint is the open one.
+        let again = try gest.store.repo.execute(conn, "ROLLBACK TO gest_undo", [])
+        assert again is .Err(e) && e.message().contains("no such savepoint")
+        let _ = gest.store.repo.execute(conn, "RELEASE caller", [])?
+        assert conn.is_autocommit()
+        assert task_exists(conn, undone)?
+        assert task_exists(conn, callers)?
+        let back = find_by_id(conn, tx.id)?
+        assert back is .Some(t) && t.undone_at.is_none()
+    }
+}
+
+// A caller whose own savepoint is named gest_undo: the undo's savepoint of the same name is the
+// inner one, so ROLLBACK TO and RELEASE after a failure touch only it.
+test "extra::undo failing inside a caller's savepoint of the same name leaves the caller's" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "mystery op")?
+        record_event(conn, tx.id, "not_a_real_table", "abc", "created", .None)?
+
+        let _ = gest.store.repo.execute(conn, "BEGIN", [])?
+        let _ = gest.store.repo.execute(conn, "SAVEPOINT gest_undo", [])?
+        let callers = insert_task(conn, pid, "Caller's work")?
+        let r = try undo(conn, tx.id)
+        assert r.is_err()
+        assert task_exists(conn, callers)?
+        // The caller's gest_undo is still open: rolling back to it drops the caller's row.
+        let _ = gest.store.repo.execute(conn, "ROLLBACK TO gest_undo", [])?
+        assert !task_exists(conn, callers)?
+        let _ = gest.store.repo.execute(conn, "COMMIT", [])?
+        assert conn.is_autocommit()
+    }
+}
+
+// Rust steps the rows: an older event whose text is not UTF-8 is never read once a newer event
+// lacks its key. Reading every row first fails the whole query with code 20 instead.
+test "extra::transaction::missing_join_key_never_reads_an_older_event_with_bad_utf8" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx = begin(conn, pid, "legacy")?
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, created_at) VALUES (?1, ?2, CAST(X'7bff7d' AS TEXT), 'modified', 't', 'tasks', '2026-01-01T00:00:00+00:00')",
+            [gest.store.model.primitives.id.Id.new().to_value(), tx.id.to_value()],
+        )?
+        record_event(conn, tx.id, "entity_tags", "x", "created", .None)?
+
+        assert missing_join_key(conn, tx.id)? == .Some("entity_tags created event has no entity_type")
+    }
+}

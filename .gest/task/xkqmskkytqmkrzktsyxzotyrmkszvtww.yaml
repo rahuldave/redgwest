@@ -1,0 +1,12 @@
+id: xkqmskkytqmkrzktsyxzotyrmkszvtww
+title: 'Scout: Blood feasibility spike and porting handbook (PORTING.md)'
+status: done
+description: Prove SQLite, HTTP server, templates, CLI parsing and process-spawning tests in Blood 0.0.19.
+tags:
+- port
+metadata:
+  github:
+    issue: 2
+created_at: 2026-12-28T04:23:04.252394Z
+updated_at: 2026-12-28T04:35:30.011091Z
+resolved_at: 2026-12-28T04:35:30.011091Z

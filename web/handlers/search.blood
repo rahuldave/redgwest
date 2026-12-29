@@ -1,0 +1,97 @@
+namespace gest.web.handlers.search
+
+// Search handlers (src/web/handlers/search.rs): the search page and the JSON search API.
+
+/// `GET /api/search?q=`: matching tasks, then artifacts, then iterations, as a JSON array of
+/// `{"id","type","short_id","title"}`. An empty or missing `q` gives `[]`; a store failure gives
+/// 500 with `[]` and an error log line.
+pub fn api_search(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["q"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let query = params[0].clone() ?? ""
+    if query.is_empty() {
+        return gest.web.axum.Response.json(200, "[]")
+    }
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            gest.logging.error("api search connect failed: ${e.message()}")
+            return gest.web.axum.Response.json(500, "[]")
+        },
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let parsed = gest.store.search_query.parse(query)
+    let results = match (try gest.store.repo.search.query(conn, state.project_id(), parsed, true)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            gest.logging.error("api search failed: ${e.message()}")
+            return gest.web.axum.Response.json(500, "[]")
+        },
+    }
+    let out = "["
+    let first = true
+    for t in results.tasks {
+        push_item(mut out, mut first, t.id, "task", t.title)
+    }
+    for a in results.artifacts {
+        push_item(mut out, mut first, a.id, "artifact", a.title)
+    }
+    for i in results.iterations {
+        push_item(mut out, mut first, i.id, "iteration", i.title)
+    }
+    out.push("]")
+    gest.web.axum.Response.json(200, out)
+}
+
+priv fn push_item(mut out: str, mut first: bool, id: gest.store.model.primitives.id.Id, kind: str, title: str) {
+    if !first {
+        out.push(",")
+    }
+    first = false
+    out.push("{\"id\":")
+    gest.serde_json.quote(mut out, id.to_string())
+    out.push(",\"type\":")
+    gest.serde_json.quote(mut out, kind)
+    out.push(",\"short_id\":")
+    gest.serde_json.quote(mut out, id.short())
+    out.push(",\"title\":")
+    gest.serde_json.quote(mut out, title)
+    out.push("}")
+}
+
+/// `GET /search?q=`: the search page; no query searches nothing.
+pub fn search(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["q"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try search_page(state, params[0].clone() ?? "")) {
+        .Ok(html) => gest.web.axum.Response.html(200, html),
+        .Err(e) => gest.web.Error.from_store(e).into_response(),
+    }
+}
+
+priv fn search_page(state: gest.web.state.AppState, query: str) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+    fails { gest.store.Error }
+{
+    let conn = state.store().connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let ctx = gest.web.templates.search.Ctx { artifacts: [], iterations: [], query: query.clone(), tasks: [] }
+    if !query.is_empty() {
+        let parsed = gest.store.search_query.parse(query)
+        let results = gest.store.repo.search.query(conn, state.project_id(), parsed, true)?
+        ctx.tasks = results.tasks.clone()
+        ctx.artifacts = results.artifacts.clone()
+        ctx.iterations = results.iterations.clone()
+    }
+    let h = gest.web.templates.Html {}
+    gest.web.templates.search.render_search(mut h, ctx)
+    h.out
+}

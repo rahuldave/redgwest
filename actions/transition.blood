@@ -1,0 +1,87 @@
+namespace gest.actions.transition
+
+// Port of src/actions/transition.rs: the status-transition pipeline that the task and iteration
+// lifecycle commands share (`task cancel`, `iteration complete`, ...). It runs the six steps the
+// commands would repeat: resolve, load the before-snapshot, begin a transaction, patch, record the
+// event, print the envelope. `HasStatus` is `gest.actions.Status` and the `Status` arms of
+// `gest.actions.Model` and `gest.actions.Entity` (see actions.blood).
+
+/// What the store part of a transition gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    id: gest.store.model.primitives.id.Id
+    prefix_len: u64
+    title: str
+}
+
+/// Transition `raw_id` (an ID or a unique prefix of it) of kind `kind` to `new_status` inside a
+/// recorded transaction, then print the JSON envelope or a success message (by `output`).
+///
+/// `action` is the transaction description (`"task cancel"`), `semantic_type` the timeline label
+/// (`"cancelled"`, `"status-change"`), and `success_label` the phrase shown on success
+/// (`"cancelled task"`), which is also logged at info level in the normal output mode.
+pub fn transition_status(
+    context: gest.AppContext,
+    kind: gest.actions.Entity,
+    raw_id: str,
+    new_status: gest.actions.Status,
+    action: str,
+    semantic_type: str,
+    success_label: str,
+    output: gest.ui.json_output.Flags,
+) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let entity_name = kind.entity_type().to_string()
+    gest.logging.debug("${entity_name} transition: entry")
+
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let done = match (try store_part(conn, project_id, kind, raw_id, new_status, action, semantic_type)) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info(success_label)
+        gest.ui.components.molecules.success_message.Component.new(success_label)
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("title", done.title)
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    kind: gest.actions.Entity,
+    raw_id: str,
+    new_status: gest.actions.Status,
+    action: str,
+    semantic_type: str,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)?
+
+    let before_model = kind.find_by_id(conn, id)?
+    let before_status = before_model.status()
+    let before_value = before_model.to_json()
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, action)?
+    let model = kind.update_status(conn, id, new_status)?
+    gest.store.repo.transaction.record_semantic_event(
+        conn,
+        tx.id,
+        kind.event_table(),
+        id.to_string(),
+        "modified",
+        .Some(before_value),
+        .Some(semantic_type.clone()),
+        .Some(before_status.to_string()),
+        .Some(model.status().to_string()),
+    )?
+
+    let envelope = gest.ui.envelope.load_one(conn, kind.entity_type(), id, model.to_json(), true)?
+    let prefix_len = kind.prefix_length(conn, project_id, id.to_string())?
+    Done { envelope, id: id.clone(), prefix_len, title: model.title() }
+}

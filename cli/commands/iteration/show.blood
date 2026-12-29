@@ -1,0 +1,51 @@
+namespace gest.cmdline.commands.iteration.show
+
+// Port of src/cli/commands/iteration/show.rs: `gest iteration show <id>` prints an iteration's
+// detail view (phase count and task counts) through the pager, or its envelope under `--json`
+// and its short id under `--quiet`.
+
+/// Resolve the iteration and render its detail view.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration show: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let iteration = st(try gest.store.repo.iteration.find_required_by_id(conn, id))?
+    let short_id = iteration.id.short().clone()
+
+    if output.json || output.quiet {
+        let envelope = st(try gest.ui.envelope.load_one(conn, .Iteration, id, iteration.to_json(), true))?
+        output.print_envelope(envelope, short_id, { => "" })?
+        return
+    }
+
+    let max = st(try gest.store.repo.iteration.max_phase(conn, iteration.id))?
+    let phase_count: u64 = match max {
+        .Some(top) => top.to_u64() + 1,
+        .None => 0,
+    }
+    let status_counts = st(try gest.store.repo.iteration.task_status_counts(conn, iteration.id))?
+    let counts = gest.ui.components.views.iteration_detail.TaskCounts {
+        blocked: status_counts.cancelled.to_u64(),
+        done: status_counts.done.to_u64(),
+        in_progress: status_counts.in_progress.to_u64(),
+        open: status_counts.open.to_u64(),
+        total: status_counts.total.to_u64(),
+    }
+    let prefix_len = st(try gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string()))?
+    let view = gest.ui.components.views.iteration_detail.Component.new(short_id, iteration.title, phase_count, counts).prefix_len(prefix_len)
+    gest.io.pager.page(view.to_string(), context)?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

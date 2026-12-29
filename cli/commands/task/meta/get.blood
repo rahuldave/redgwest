@@ -1,0 +1,9 @@
+namespace gest.cmdline.commands.task.meta.get
+
+// Port of src/cli/commands/task/meta/get.rs: `gest task meta get <id> <path>`.
+
+/// Resolve the task and print the metadata value at the given dot-path.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    gest.actions.meta.get(context, .Task, args.one("id") ?? "", args.one("path") ?? "", gest.ui.json_output.Flags.from_level(args))?
+}

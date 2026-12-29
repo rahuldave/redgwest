@@ -1,0 +1,14 @@
+namespace gest.store.model.project_workspace
+
+// Port of the tests in src/store/model/project_workspace.rs.
+
+test "gest::store::model::project_workspace::tests::new::it_sets_timestamps_to_now" {
+    provide { std.sys.Host } {
+        let before = gest.chrono.DateTime.now()
+        let workspace = Model.new("/tmp/test", gest.store.model.primitives.id.Id.new())
+        let after = gest.chrono.DateTime.now()
+
+        assert workspace.created_at >= before && workspace.created_at <= after
+        assert workspace.created_at == workspace.updated_at
+    }
+}

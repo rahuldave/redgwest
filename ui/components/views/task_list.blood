@@ -1,0 +1,79 @@
+namespace gest.ui.components.views.task_list
+
+// Port of src/ui/components/views/task_list.rs: the task list, or an empty-list message.
+
+pub struct TaskEntry {
+    pub blocked_by: Option<str>
+    pub blocked_by_prefix_len: Option<u64>
+    pub blocking: bool
+    pub id: str
+    pub prefix_len: u64
+    pub priority: Option<u8>
+    pub status: str
+    pub tags: Vec<str>
+    pub title: str
+}
+
+pub struct Component {
+    pub entries: Vec<TaskEntry>
+}
+
+pub fn Component.new(entries: Vec<TaskEntry>) -> Component {
+    Component { entries: entries.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    if c.entries.is_empty() {
+        return gest.ui.components.molecules.empty_list.Component.new("tasks").to_string()
+    }
+    let theme = gest.ui.style.global()
+    let count = c.entries.len()
+    let summary = "${count} ${if count == 1 { "task" } else { "tasks" }}"
+    let grid = gest.ui.components.molecules.grid.Component.new().spacing(2)
+    for entry in c.entries {
+        let is_blocked = entry.blocked_by is .Some(_)
+        let icon = if is_blocked {
+            gest.ui.components.atoms.icon.Component.blocked()
+        } else {
+            gest.ui.components.atoms.icon.Component.status(entry.status)
+        }
+        let id = gest.ui.components.atoms.id.Component.new(entry.id).prefix_len(entry.prefix_len).to_string()
+        let priority_str = match entry.priority {
+            .Some(p) => gest.ui.components.atoms.badge.Component.new("[P${p}]", theme.task_list_priority()).to_string(),
+            .None => "",
+        }
+        let title_style = if entry.status == "cancelled" { theme.task_list_title_cancelled() } else { theme.task_list_title() }
+        let title = gest.ui.components.atoms.title.Component.new(entry.title, title_style).to_string()
+        let badge_status = if is_blocked { "blocked" } else { entry.status.clone() }
+        let status_badge = gest.ui.components.molecules.status_badge.Component.new(badge_status).to_string()
+        let tag_str = if !entry.tags.is_empty() {
+            gest.ui.components.atoms.tag.Component.new(entry.tags, theme.tag()).to_string()
+        } else {
+            ""
+        }
+        let blocked_by_ids: Vec<str> = match entry.blocked_by {
+            .Some(b) => [b.clone()],
+            .None => [],
+        }
+        let blocked_by_pl = entry.blocked_by_prefix_len ?? entry.prefix_len
+        let indicators_str = gest.ui.components.molecules.indicators.Component.new()
+            .blocking(entry.blocking)
+            .blocked_by(blocked_by_ids)
+            .prefix_len(blocked_by_pl)
+            .to_string()
+        let row = gest.ui.components.molecules.row.Component.new()
+            .col(gest.ui.components.atoms.column.Component.natural(icon.to_string()))
+            .col(gest.ui.components.atoms.column.Component.natural(id))
+            .col(gest.ui.components.atoms.column.Component.natural(priority_str))
+            .col(gest.ui.components.atoms.column.Component.natural(title))
+            .col(gest.ui.components.atoms.column.Component.natural(status_badge))
+        if !indicators_str.is_empty() {
+            row = row.col(gest.ui.components.atoms.column.Component.natural(indicators_str))
+        }
+        if !tag_str.is_empty() {
+            row = row.col(gest.ui.components.atoms.column.Component.natural(tag_str))
+        }
+        grid.push(row)
+    }
+    gest.ui.components.molecules.grouped_list.Component.new("tasks", summary).row(grid.to_string()).to_string()
+}

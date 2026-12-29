@@ -1,0 +1,36 @@
+namespace gest.web.sse
+
+// Server-Sent Events endpoint for live reload (src/web/sse.rs).
+//
+// Rust subscribes each `/events` stream to the reload broadcast channel and maps every item,
+// lag errors included, to `event: ping` / `data: reload`, with axum's default keep-alive (a
+// `:` comment after 15 s without an event). The response here only marks the body as a stream;
+// `gest.web.server` keeps the connection, writes one `PING` chunk per reload signal and a
+// `KEEP_ALIVE` chunk after each idle `KEEP_ALIVE_NS`.
+
+/// One reload event as axum's `Event::default().event("ping").data("reload")` writes it.
+pub const PING: str = "event: ping\ndata: reload\n\n"
+
+/// axum's default keep-alive comment (`KeepAlive::default()`: empty text).
+pub const KEEP_ALIVE: str = ":\n\n"
+
+/// axum's default keep-alive interval: 15 s.
+pub const KEEP_ALIVE_NS: u64 = 15_000_000_000
+
+/// The capacity of Rust's reload broadcast channel. A stream more than this many signals behind
+/// first yields one `Lagged` error, which also maps to a ping, then the last 16 signals.
+pub const CHANNEL_CAPACITY: u64 = 16
+
+/// `GET /events`: the stream response, `text/event-stream` and `no-cache`.
+pub fn events() -> gest.web.axum.Response {
+    let r = gest.web.axum.Response { status: 200, body: .Stream }
+    r.headers.insert("content-type", "text/event-stream")
+    r.headers.insert("cache-control", "no-cache")
+    r
+}
+
+/// How many pings a stream writes for `missed` signals it had not yet read: all of them up to
+/// the channel capacity, else one for the lag and then the last 16.
+pub fn pings_for(missed: u64) -> u64 {
+    if missed <= CHANNEL_CAPACITY { missed } else { CHANNEL_CAPACITY + 1 }
+}

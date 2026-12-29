@@ -1,0 +1,17 @@
+cmd: gest artifact show <id26>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id26>
+
+  title    Stdin artifact
+
+  ────────────────────────────────── content ───────────────────────────────────
+
+  # Stdin artifact
+  
+  
+  Piped body text.
+
+  ──────────────────────────────────────────────────────────────────────────────
+--- stderr ---

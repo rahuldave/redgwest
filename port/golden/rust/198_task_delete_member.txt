@@ -1,0 +1,6 @@
+cmd: gest task delete <id36> --yes
+cwd: <ROOT>/proj
+exit: 69
+--- stdout ---
+--- stderr ---
+ERROR task <id36> is a member of 1 iteration(s): <id33>. Use --force to remove from all iterations and delete.

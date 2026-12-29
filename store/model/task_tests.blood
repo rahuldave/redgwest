@@ -1,0 +1,47 @@
+namespace gest.store.model.task
+
+// Beyond the Rust suite (src/store/model/task.rs has no tests): decoding rows, its error texts,
+// and the JSON form.
+
+priv fn row(status: str, created_at: str, metadata: str, priority: gest.store.sqlite.Val) -> Vec<gest.store.sqlite.Val> {
+    [
+        .Text("zlyrmqqowkxlwptkzkkzrwknpxttyvtx"), .Text("xxytnrxqotnloyruyksukwquzwmtqutq"), .Text("T"), priority.clone(),
+        .Text(status.clone()), .Text(""), .Null, .Text(metadata.clone()), .Null, .Text(created_at.clone()),
+        .Text("2026-01-02T03:04:05.123456+00:00"),
+    ]
+}
+
+priv fn message(r: Result<Model, gest.store.Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+}
+
+test "task rows decode and fail with the Rust messages" {
+    let ok = Model.try_from(row("in-progress", "2026-01-02T03:04:05Z", "{\"b\":1,\"a\":[]}", .Int(258)))?
+    assert ok.status == .InProgress
+    assert ok.priority == .Some(2)
+    assert gest.serde_json.to_string(ok.to_json()) == "{\"assigned_to\":null,\"created_at\":\"2026-01-02T03:04:05Z\",\"description\":\"\",\"id\":\"zlyrmqqowkxlwptkzkkzrwknpxttyvtx\",\"metadata\":{\"a\":[],\"b\":1},\"priority\":2,\"project_id\":\"xxytnrxqotnloyruyksukwquzwmtqutq\",\"resolved_at\":null,\"status\":\"inprogress\",\"title\":\"T\",\"updated_at\":\"2026-01-02T03:04:05.123456Z\"}"
+
+    assert message(try Model.try_from(row("bogus", "2026-01-02T03:04:05Z", "{}", .Null))) == "invalid value: invalid task status: bogus"
+    assert message(try Model.try_from(row("open", "2026-01-02", "{}", .Null))) == "invalid value: premature end of input"
+    assert message(try Model.try_from(row("open", "2026-01-02T03:04:05Z", "{", .Null))) == "invalid value: EOF while parsing an object at line 1 column 1"
+    let null_title = row("open", "2026-01-02T03:04:05Z", "{}", .Null)
+    null_title[2] = .Null
+    assert message(try Model.try_from(null_title)) == "Null value"
+}
+
+test "setup_project_db makes a migrated store with one project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (store, conn, project_id) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let rows = conn.query("SELECT id, root, archived_at, created_at, updated_at FROM projects", [])?
+        let project = gest.store.model.project.Model.try_from(rows[0])?
+        assert project.id == project_id
+        assert project.root == "/tmp/repo-test"
+        assert store.path() == "${tmp.path()}/gest-test.db"
+    }
+}

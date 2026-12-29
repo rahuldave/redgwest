@@ -1,0 +1,363 @@
+namespace gest.web.csrf
+
+// The Rust tests build `Router::new().route("/", get(page)).route("/submit", post(submit))`
+// wrapped in `csrf_layer` and drive it with `oneshot`. `test_router_call` is that router: the
+// layer's two halves around the two handlers, then axum's top-level step.
+
+priv fn page_html() -> str needs { gest.web.nonce.Markers } {
+    "<html><body><form method=\"post\" action=\"/submit\"><input type=\"hidden\" name=\"_csrf\" value=\"${csrf_token_placeholder()}\"></form></body></html>"
+}
+
+priv fn test_router_call(key: CsrfKey, req: gest.web.axum.Request) -> gest.web.axum.Response needs { std.sys.Random, std.sys.Clock, gest.logging.Logger, gest.web.nonce.Markers } {
+    let router = gest.web.axum.Router {}
+    router.route("GET", "/", 1)
+    router.route("POST", "/submit", 2)
+    let target = router.resolve(req.method, req.path)
+    let allow: Option<str> = match target {
+        .MethodNotAllowed { allow, params } => .Some(allow.clone()),
+        _ => .None,
+    }
+    let inner = match check(key, req) {
+        .Reject { response } => response.clone(),
+        .Pass { token, set_cookie } => {
+            let handled = match target {
+                .Handler { handler, pattern, params } => {
+                    if handler == 1 {
+                        gest.web.axum.Response.html(200, page_html())
+                    } else {
+                        gest.web.axum.Response.text(200, "ok")
+                    }
+                },
+                .MethodNotAllowed { allow, params } => gest.web.axum.Response.status_only(405),
+                .Fallback => gest.web.axum.Response.status_only(404),
+            }
+            finish(move handled, token, set_cookie.clone())
+        },
+    }
+    gest.web.axum.finish_top_level(move inner, req.method, allow)
+}
+
+priv fn get_root() -> gest.web.axum.Request {
+    gest.web.axum.Request.new("GET", "/")
+}
+
+priv fn post_submit(cookie: Option<str>, body: str) -> gest.web.axum.Request {
+    let r = gest.web.axum.Request.new("POST", "/submit")
+    if cookie is .Some(c) {
+        r.headers.insert("cookie", c)
+    }
+    r.headers.insert("content-type", "application/x-www-form-urlencoded")
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+priv fn extract_set_cookie(response: gest.web.axum.Response) -> str {
+    let .Some(v) = response.headers.get_str("set-cookie") else {
+        assert false
+        return ""
+    }
+    v
+}
+
+priv fn extract_token_from_form(html: str) -> str {
+    let marker = "name=\"_csrf\" value=\""
+    let .Ok(at) = (try html.find(marker)) else {
+        assert false
+        return ""
+    }
+    let start = at + marker.len()
+    let rest = html[start..].clone()
+    let .Ok(end) = (try rest.find("\"")) else {
+        assert false
+        return ""
+    }
+    rest[0..end].clone()
+}
+
+priv fn signed_value_from_set_cookie(header_value: str) -> str {
+    let prefix = "${CSRF_COOKIE}="
+    let rest = header_value[prefix.len()..].clone()
+    let end = match (try rest.find(";")) {
+        .Ok(e) => e,
+        .Err(_) => rest.len(),
+    }
+    rest[0..end].clone()
+}
+
+test "gest::web::csrf::tests::base64url_encode::it_round_trips_through_base64url_decode" {
+    let bytes: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let encoded = base64url_encode(bytes.view_of())
+    let decoded = base64url_decode(encoded)
+    assert decoded == .Some(bytes)
+}
+
+test "gest::web::csrf::tests::csrf_key::it_round_trips_through_hex" {
+    provide { std.sys.Host } {
+        let key = CsrfKey.generate()
+        let hex = key.to_hex()
+        let parsed = CsrfKey.from_hex(hex)?
+        assert parsed.as_bytes() == key.as_bytes()
+        assert hex.len() == 64
+    }
+}
+
+test "gest::web::csrf::tests::csrf_key::it_rejects_hex_of_the_wrong_length" {
+    let got = try CsrfKey.from_hex("deadbeef")
+    let .Err(err) = got else {
+        assert false
+        return
+    }
+    assert err.msg.contains("32 bytes")
+}
+
+test "gest::web::csrf::tests::csrf_key::it_rejects_non_hex_characters" {
+    let got = try CsrfKey.from_hex("zz")
+    let .Err(err) = got else {
+        assert false
+        return
+    }
+    assert err.msg.contains("hex")
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_accepts_a_post_with_a_matching_token_and_cookie" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let get_resp = test_router_call(key, get_root())
+            let signed = signed_value_from_set_cookie(extract_set_cookie(get_resp))
+            get_resp.headers.insert("content-type", "text/html")
+            let html = get_resp.body_text() ?? ""
+            let token = extract_token_from_form(html)
+            let post_resp = test_router_call(key, post_submit(.Some("${CSRF_COOKIE}=${signed}"), "_csrf=${token}&data=hi"))
+            assert post_resp.status == 200
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_exempts_get_requests_from_verification" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let response = test_router_call(key, get_root())
+            assert response.status == 200
+            assert response.headers.get_bytes("set-cookie").is_some()
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_rejects_a_post_with_a_mismatched_token" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let get_resp = test_router_call(key, get_root())
+            let signed = signed_value_from_set_cookie(extract_set_cookie(get_resp))
+            let post_resp = test_router_call(key, post_submit(.Some("${CSRF_COOKIE}=${signed}"), "_csrf=not-the-real-token"))
+            assert post_resp.status == 403
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_rejects_a_post_with_no_cookie_at_all" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let post_resp = test_router_call(key, post_submit(.None, "_csrf=anything"))
+            assert post_resp.status == 403
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_rejects_a_post_with_no_form_field" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let get_resp = test_router_call(key, get_root())
+            let signed = signed_value_from_set_cookie(extract_set_cookie(get_resp))
+            let post_resp = test_router_call(key, post_submit(.Some("${CSRF_COOKIE}=${signed}"), "data=without+token"))
+            assert post_resp.status == 403
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_rewrites_the_placeholder_in_html_responses_with_the_same_token_as_the_cookie" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let response = test_router_call(key, get_root())
+            let set_cookie = extract_set_cookie(response)
+            response.headers.insert("content-type", "text/html")
+            let html = response.body_text() ?? ""
+            assert !html.contains(csrf_token_placeholder())
+            let token = extract_token_from_form(html)
+            let signed = signed_value_from_set_cookie(set_cookie)
+            assert signed.starts_with("${token}.")
+        }
+    }
+}
+
+test "gest::web::csrf::tests::csrf_layer::it_sets_the_cookie_with_strict_same_site_and_path_root" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let key = CsrfKey.generate()
+            let response = test_router_call(key, get_root())
+            let cookie = extract_set_cookie(response)
+            assert cookie.contains("SameSite=Strict")
+            assert cookie.contains("Path=/")
+            assert cookie.contains("Max-Age=86400")
+        }
+    }
+}
+
+test "gest::web::csrf::tests::encode_hex::it_round_trips_through_decode_hex" {
+    let bytes: Vec<u8> = []
+    for i in 0..256 {
+        bytes.push(i.to_u8())
+    }
+    let hex = encode_hex(bytes.view_of())
+    assert decode_hex(hex) == .Some(bytes)
+}
+
+test "gest::web::csrf::tests::parse_csrf_cookie::it_rejects_a_cookie_signed_with_a_different_key" {
+    provide { std.sys.Host } {
+        let key_a = CsrfKey.generate()
+        let key_b = CsrfKey.generate()
+        let token = generate_token()
+        let signed = sign_token(token, 1_000, key_a)
+        let header_value = "other=x; ${CSRF_COOKIE}=${signed}"
+        assert parse_csrf_cookie(header_value, key_b, 1_000) == .None
+    }
+}
+
+test "gest::web::csrf::tests::parse_csrf_cookie::it_rejects_an_expired_cookie" {
+    provide { std.sys.Host } {
+        let key = CsrfKey.generate()
+        let token = generate_token()
+        let signed = sign_token(token, 0, key)
+        let header_value = "${CSRF_COOKIE}=${signed}"
+        assert parse_csrf_cookie(header_value, key, CSRF_MAX_AGE_SECS + 1) == .None
+    }
+}
+
+test "gest::web::csrf::tests::parse_csrf_cookie::it_returns_the_raw_token_when_the_signature_verifies" {
+    provide { std.sys.Host } {
+        let key = CsrfKey.generate()
+        let token = generate_token()
+        let signed = sign_token(token, 1_000, key)
+        let header_value = "${CSRF_COOKIE}=${signed}; other=x"
+        assert parse_csrf_cookie(header_value, key, 1_000) == .Some(token.clone())
+    }
+}
+
+// --- Not in the Rust suite -------------------------------------------------------------------
+
+priv fn fixed_key() -> CsrfKey {
+    let b: Vec<u8> = []
+    for i in 0..32 {
+        b.push(i.to_u8())
+    }
+    CsrfKey.from_bytes(b)
+}
+
+test "extra::web::csrf::sign_token_matches_the_oracle_bytes" {
+    // Computed with the Rust code: key 00..1f, token of 32 zero bytes, issued_at 1_000.
+    let zeros: Vec<u8> = []
+    for _ in 0..32 {
+        zeros.push(0)
+    }
+    let token = base64url_encode(zeros.view_of())
+    assert token == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let signed = sign_token(token, 1_000, fixed_key())
+    // HMAC-SHA256 computed independently (Python hmac) over token bytes || issued_at BE.
+    assert signed == "${token}.AAAAAAAAA-g.jznKI6pj-fq-Awyp9Arn4DcBvTrBiA_4aWHzbbAOQNU"
+    assert parse_csrf_cookie("gest_csrf=${signed}", fixed_key(), 1_000 + CSRF_MAX_AGE_SECS) == .Some(token.clone())
+    assert parse_csrf_cookie("gest_csrf=${signed}", fixed_key(), 1_000 + CSRF_MAX_AGE_SECS + 1) == .None
+    // A cookie from the future is fresh (saturating_sub).
+    assert parse_csrf_cookie("gest_csrf=${signed}", fixed_key(), 0) == .Some(token.clone())
+}
+
+test "extra::web::csrf::parse_csrf_cookie_takes_the_first_named_cookie_and_trims" {
+    let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let good = sign_token(token, 5, fixed_key())
+    assert parse_csrf_cookie("  gest_csrf=${good}  ;x=1", fixed_key(), 5) == .Some(token.clone())
+    // The first gest_csrf wins even when it is bad.
+    assert parse_csrf_cookie("gest_csrf=bad; gest_csrf=${good}", fixed_key(), 5) == .None
+    // A truncated or extended MAC fails.
+    assert parse_csrf_cookie("gest_csrf=${good[0..good.len() - 1].clone()}", fixed_key(), 5) == .None
+    assert parse_csrf_cookie("gest_csrf=${good}A", fixed_key(), 5) == .None
+    // Missing parts.
+    assert parse_csrf_cookie("gest_csrf=${token}", fixed_key(), 5) == .None
+    assert parse_csrf_cookie("", fixed_key(), 5) == .None
+}
+
+test "extra::web::csrf::check_rejects_mutating_methods_and_logs_the_warning" {
+    provide { std.sys.Random.Live, std.sys.Stdio.Capture, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        provide { gest.logging.Logger.Stderr(.Warn) } {
+            for m in ["PUT", "PATCH", "DELETE", "POST"] {
+                let req = gest.web.axum.Request.new(m, "/x?y=1")
+                match check_at(fixed_key(), req, 5) {
+                    .Reject { response } => {
+                        assert response.status == 403
+                        assert response.body_text() == .Some("csrf token missing or invalid")
+                        assert response.content_type() == .Some("text/plain; charset=utf-8")
+                    },
+                    .Pass { token, set_cookie } => assert false,
+                }
+            }
+            // Other methods, including lower-case extension methods, are exempt.
+            for m in ["GET", "HEAD", "OPTIONS", "post"] {
+                let req = gest.web.axum.Request.new(m, "/")
+                let passed = match check_at(fixed_key(), req, 5) {
+                    .Pass { token, set_cookie } => set_cookie.is_some(),
+                    .Reject { response } => false,
+                }
+                assert passed
+            }
+        }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("WARN  csrf_layer: rejected PUT /x?y=1 -- missing or mismatched token\n")
+    }
+}
+
+test "extra::web::csrf::check_uses_the_first_csrf_field_and_keeps_a_valid_cookie" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let signed = sign_token(token, 5, fixed_key())
+        let req = gest.web.axum.Request.new("POST", "/submit")
+        req.headers.insert("cookie", "gest_csrf=${signed}")
+        req.body = std.bytes.of_str("_csrf=${token}&_csrf=other")
+        let ok = match check_at(fixed_key(), req, 5) {
+            .Pass { token: t, set_cookie } => t == token && set_cookie.is_none(),
+            .Reject { response } => false,
+        }
+        assert ok
+        req.body = std.bytes.of_str("_csrf=other&_csrf=${token}")
+        let rejected = match check_at(fixed_key(), req, 5) {
+            .Reject { response } => true,
+            .Pass { token: t, set_cookie } => false,
+        }
+        assert rejected
+    }
+}
+
+test "extra::web::csrf::finish_rewrites_only_html_and_appends_the_cookie" {
+    provide { std.sys.Host } {
+        provide { gest.web.nonce.Markers.Fixed("N", "__T__") } {
+            let r = gest.web.axum.Response.html(200, "a__T__b")
+            r.headers.insert("content-length", "7")
+            let out = finish(move r, "tok", .Some("c=1"))
+            assert out.body_text() == .Some("atokb")
+            assert out.headers.get_bytes("content-length").is_none()
+            assert out.headers.get_str("set-cookie") == .Some("c=1")
+            // No placeholder: content-length stays.
+            let r2 = gest.web.axum.Response.html(200, "plain")
+            r2.headers.insert("content-length", "5")
+            let out2 = finish(move r2, "tok", .None)
+            assert out2.headers.get_str("content-length") == .Some("5")
+            assert out2.headers.get_bytes("set-cookie").is_none()
+            // Text bodies are not rewritten.
+            let r3 = gest.web.axum.Response.text(200, "__T__")
+            let out3 = finish(move r3, "tok", .None)
+            assert out3.body_text() == .Some("__T__")
+        }
+    }
+}

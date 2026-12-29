@@ -1,0 +1,24 @@
+namespace gest.cmdline.limit
+
+// Port of src/cli/limit.rs: the shared `--limit <N>` flag of list commands.
+
+/// Common `--limit` flag that can be flattened into any list command struct.
+@derive(Copy, Eq, Show)
+pub struct LimitArgs {
+    /// `--limit <N>`: cap the number of items returned (`Option<usize>`).
+    pub limit: Option<u64> = .None
+}
+
+/// The flag as the command at `l` parsed it.
+pub fn LimitArgs.from_level(l: gest.cmdline.matches.Level) -> LimitArgs {
+    LimitArgs { limit: l.number("limit") }
+}
+
+/// Truncate `items` in place to at most `limit` entries when set; no-op otherwise.
+pub fn LimitArgs.apply<T>(args: LimitArgs, mut items: Vec<T>) {
+    if args.limit is .Some(n) {
+        if items.len() > n {
+            items.truncate(n)
+        }
+    }
+}

@@ -1,0 +1,11 @@
+# files created under the temp root after 'init' (global) and 'init --local'
+.
+home
+home/xdg-data
+home/xdg-data/gest
+home/xdg-data/gest/gest.db
+proj-global
+proj-local
+proj-local/.gest
+proj-local/.gest/gest.db
+proj-local/.gest/project.yaml

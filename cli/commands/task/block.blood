@@ -1,0 +1,54 @@
+namespace gest.cmdline.commands.task.block
+
+// Port of src/cli/commands/task/block.rs: `gest task block <id> <blocked>` marks a task as
+// blocking another task (a shortcut for `task link <id> <blocked> --rel blocks`). The arguments
+// are declared in cli/app.blood (`cmd_task_block`).
+
+/// Create a `blocks` relationship from the source task to the blocked task within a recorded
+/// transaction, then print the source task's envelope or a success message.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task block: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let done = gest.cmdline.commands.task.create.lift(try store_part(conn, project_id, args.one("id") ?? "", args.one("blocked") ?? ""))?
+
+    let short_id = done.source_id.short().clone()
+    let target_short = done.target_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("linked task")
+        gest.ui.components.molecules.success_message.Component.new("linked task")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("rel", "blocks")
+            .field("target", target_short.clone())
+            .to_string()
+    })?
+}
+
+/// What the store part of a link gives the printer.
+pub struct Linked {
+    pub envelope: gest.ui.envelope.Envelope
+    pub prefix_len: u64
+    pub source_id: gest.store.model.primitives.id.Id
+    pub target_id: gest.store.model.primitives.id.Id
+}
+
+priv fn store_part(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, raw_id: str, raw_blocked: str) -> Linked needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let source_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let target_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_blocked)?
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "task block")?
+    let rel = gest.store.repo.relationship.create(conn, .Blocks, .Task, source_id, .Task, target_id)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "relationships", rel.id.to_string(), "created", .None)?
+
+    // Pool follows the source task's status.
+    let source_task = gest.store.repo.task.find_required_by_id(conn, source_id)?
+    let envelope = gest.ui.envelope.load_one(conn, .Task, source_task.id, source_task.to_json(), true)?
+
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(source_id.to_string()) ?? 1
+    Linked { envelope, prefix_len, source_id: source_id.clone(), target_id: target_id.clone() }
+}

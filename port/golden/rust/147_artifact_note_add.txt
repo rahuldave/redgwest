@@ -1,0 +1,8 @@
+cmd: gest artifact note add <id24> -b Artifact\ note
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  added note  <id31>
+
+  artifact  <id24>
+--- stderr ---

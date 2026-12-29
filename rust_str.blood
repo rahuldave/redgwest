@@ -1,0 +1,122 @@
+namespace gest.rust_str
+
+// Rust's `str` case conversions, with the Unicode data of rustc 1.95.0, the toolchain that built
+// the oracle. `std.text.lower` is not Rust's `to_lowercase`: it maps one scalar to one (so `İ`
+// becomes `i`, where Rust gives `i` plus U+0307), it has no Final_Sigma rule (Rust lowercases a
+// word-final `Σ` to `ς`), and its Unicode version is newer. Port every Rust `str::to_lowercase`
+// call with `gest.rust_str.to_lowercase`, and every `to_ascii_lowercase` call with
+// `std.text.ascii_lower_str`.
+//
+// The tables live in rust_str_tables.blood, which port/scripts/gen_rust_str_tables.py writes from
+// the output of port/scripts/rust_lowercase_dump.rs.
+
+/// `char::to_lowercase` for every code point but U+0130 (whose lowercase is two chars): the
+/// single-char result, or `c` itself.
+pub fn lower_char(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = LOWER_START.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LOWER_START[mid] <= c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return c
+    }
+    let i = lo - 1
+    if c <= LOWER_LAST[i] && (c - LOWER_START[i]) % LOWER_STRIDE[i] == 0 {
+        return (c.to_i64() + LOWER_DELTA[i]).to_u32()
+    }
+    c
+}
+
+/// True when `c` lies in one of the inclusive ranges `los[k]..=his[k]` (sorted, disjoint).
+priv fn in_ranges(los: [u32], his: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = los.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if los[mid] <= c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo > 0 && c <= his[lo - 1]
+}
+
+/// `char::is_uppercase`: the Unicode `Uppercase` property (`Lu` and `Other_Uppercase`), as
+/// rustc 1.95.0's core tables have it (`rust_str_upper_tables.blood`).
+pub fn is_uppercase(c: u32) -> bool {
+    in_ranges(UPPERCASE_LO, UPPERCASE_HI, c)
+}
+
+/// The Unicode `Case_Ignorable` property, as Rust's core tables have it.
+pub fn is_case_ignorable(c: u32) -> bool {
+    in_ranges(CASE_IGNORABLE_LO, CASE_IGNORABLE_HI, c)
+}
+
+/// The Unicode `Cased` property for a code point that is not `Case_Ignorable`. Rust's Final_Sigma
+/// rule asks it only of such code points.
+pub fn is_cased(c: u32) -> bool {
+    in_ranges(CASED_LO, CASED_HI, c)
+}
+
+/// Rust's `case_ignorable_then_cased` over `cs[0..end]` read backwards.
+priv fn cased_before(cs: Vec<u32>, end: u64) -> bool {
+    let k = end
+    while k > 0 {
+        k -= 1
+        if !is_case_ignorable(cs[k]) {
+            return is_cased(cs[k])
+        }
+    }
+    false
+}
+
+/// Rust's `case_ignorable_then_cased` over `cs[start..]` read forwards.
+priv fn cased_after(cs: Vec<u32>, start: u64) -> bool {
+    for k in start..cs.len() {
+        if !is_case_ignorable(cs[k]) {
+            return is_cased(cs[k])
+        }
+    }
+    false
+}
+
+/// Appends code point `c`, which the tables guarantee is a scalar value.
+priv fn push_cp(mut out: str, c: u32) {
+    out.push(std.text.from_scalar(c))
+}
+
+/// Rust's `str::to_lowercase`: the full lowercase mapping of every char (`İ` gives `i` and
+/// U+0307), with the one contextual rule Rust applies: `Σ` is `ς` at the end of a word (a cased
+/// letter before it and none after it, skipping case-ignorable chars), else `σ`.
+pub fn to_lowercase(s: str) -> str {
+    let cs: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cu: u32 = d.c
+        cs.push(cu)
+        i += d.len
+    }
+    let out = ""
+    for k in 0..cs.len() {
+        let c = cs[k]
+        if c < 0x80 {
+            out.push(std.text.from_scalar(std.text.ascii_lower(c.to_u8()).to_u32()))
+        } else if c == 0x3A3 {
+            let word_final = cased_before(cs, k) && !cased_after(cs, k + 1)
+            push_cp(mut out, if word_final { 0x3C2 } else { 0x3C3 })
+        } else if c == 0x130 {
+            out.push("i\u{307}")
+        } else {
+            push_cp(mut out, lower_char(c))
+        }
+    }
+    out
+}

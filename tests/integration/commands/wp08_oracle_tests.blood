@@ -1,0 +1,558 @@
+namespace gest_itest
+
+// WP08 differential tests: the task, tag, search and undo commands run with the port and with the
+// Rust oracle on two copies of one oracle-made project. Each step must give the same exit code,
+// stdout and stderr, and leave the same database rows and `.gest/` files. Ids made during the run
+// differ between the two sides, so the outputs are compared with each id replaced by a token in
+// order of first appearance, and the stored state with every id replaced by `<ID>` and its lines
+// sorted (the store reads some rows in primary-key order, and the keys are random ids).
+
+/// A sandbox like port/scripts/golden.sh's (the same as cli_framework_tests.blood's).
+priv fn w8_sandbox(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${root}/home", "USER=golden", "LANG=C.UTF-8", "TZ=UTC", "TERM=dumb",
+        "XDG_CONFIG_HOME=${root}/home/.config", "XDG_DATA_HOME=${root}/home/.local/share",
+        "XDG_STATE_HOME=${root}/home/.local/state", "XDG_CACHE_HOME=${root}/home/.cache", "TMPDIR=${root}/tmp",
+        "HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+        "EDITOR=false", "VISUAL=false", "NO_COLOR=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=${root}/home/.gitconfig",
+    ]
+}
+
+/// Run `bin` with `args` in `root/proj`, feeding `input` on stdin.
+priv fn w8_at(bin: str, root: str, args: Vec<str>, input: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    w8_at_env(bin, root, args, input, w8_sandbox(root))?
+}
+
+/// `w8_sandbox(root)` without `USER` and with no git config, so that no author can be found.
+priv fn w8_bare_sandbox(root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in w8_sandbox(root) {
+        if e.starts_with("USER=") {
+            continue
+        }
+        if e.starts_with("GIT_CONFIG_GLOBAL=") {
+            out.push("GIT_CONFIG_GLOBAL=/dev/null")
+            continue
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// The bytes of `input`, with each U+F8FF (a private-use character) as the byte 0xFF, which a
+/// `str` cannot hold.
+priv fn w8_stdin_bytes(input: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let v = std.bytes.of_str(input)
+    let i: u64 = 0
+    while i < v.len() {
+        if i + 3 <= v.len() && v[i] == 0xEF && v[i + 1] == 0xA3 && v[i + 2] == 0xBF {
+            b.push_byte(0xFF)
+            i += 3
+            continue
+        }
+        b.push_byte(v[i])
+        i += 1
+    }
+    b
+}
+
+/// `w8_at` with the environment `env`.
+priv fn w8_at_env(bin: str, root: str, args: Vec<str>, input: str, env: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin.clone())
+    cmd.args = args.clone()
+    cmd.cwd = "${root}/proj"
+    cmd.env = .Some(env.clone())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let child = std.sys.spawn_stdin(cmd)?
+    if (try child.write_all(w8_stdin_bytes(input).view_of())) is .Err(e) {
+        std.sys.PipeChild.abort(move child)
+        fail e
+    }
+    child.close_stdin()
+    let o = std.sys.PipeChild.close(move child)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+/// The stdout of `/bin/sh -c script` with `$1` set to `arg`.
+priv fn w8_sh(script: str, arg: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone(), "sh", arg.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+priv fn w8_digit(t: str, k: u64) -> bool {
+    k < t.len() && t.byte(k) >= '0' && t.byte(k) <= '9'
+}
+
+priv fn w8_idchar(t: str, k: u64) -> bool {
+    k < t.len() && t.byte(k) >= 'k' && t.byte(k) <= 'z'
+}
+
+priv fn w8_lower(t: str, k: u64) -> bool {
+    k < t.len() && t.byte(k) >= 'a' && t.byte(k) <= 'z'
+}
+
+/// `s` with `root` as `ROOT`, timestamps as `<TS>`, and each id (32 or 8 letters `k`-`z`) as a
+/// token: `<IDn>`/`<Sn>` numbered in order of first appearance through `seen` (by its first 8
+/// letters), or `<ID>` for every id when `generic` is set.
+pub fn w8_tok(s: str, root: str, mut seen: Vec<str>, generic: bool) -> str {
+    let t = s.replace(root, "ROOT")
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if i + 19 <= t.len() && w8_digit(t, i) && w8_digit(t, i + 3) && t.byte(i + 4) == '-' && t.byte(i + 7) == '-' && (t.byte(i + 10) == 'T' || t.byte(i + 10) == ' ') && w8_digit(t, i + 11) {
+            let j = i + 11
+            while j < t.len() && (w8_digit(t, j) || t.byte(j) == ':' || t.byte(j) == '.' || t.byte(j) == '+' || t.byte(j) == 'Z') {
+                j += 1
+            }
+            if j + 4 <= t.len() && t[j..j + 4] == " UTC" {
+                j += 4
+            }
+            out.push("<TS>")
+            i = j
+            continue
+        }
+        if w8_idchar(t, i) && (i == 0 || !w8_lower(t, i - 1)) {
+            let j = i
+            while w8_idchar(t, j) {
+                j += 1
+            }
+            let n = j - i
+            if (n == 8 || n == 32) && !w8_lower(t, j) {
+                let short = t[i..i + 8].clone()
+                if generic {
+                    out.push("<ID>")
+                } else {
+                    let k: u64 = 0
+                    let found = false
+                    while k < seen.len() {
+                        if seen[k] == short {
+                            found = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !found {
+                        seen.push(short)
+                    }
+                    out.push(if n == 32 { "<ID${k}>" } else { "<S${k}>" })
+                }
+                i = j
+                continue
+            }
+            out.push(t[i..j].clone())
+            i = j
+            continue
+        }
+        let d = std.text.decode_char(t, i)
+        out.push(t[i..i + d.len].clone())
+        i += d.len
+    }
+    out
+}
+
+/// The stored state of the project at `root`: every row of every table but the sync digests,
+/// and every file under `.gest/` with its contents, as sorted lines with ids as `<ID>`.
+pub fn w8_state(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "db=\"$$1/home/.local/share/gest/gest.db\"; for t in $$(sqlite3 \"$$db\" \"SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('sync_digests','_migrations') ORDER BY name\"); do sqlite3 -separator '|' \"$$db\" \"SELECT * FROM $$t\" | sed \"s/^/$$t: /\"; done; cd \"$$1/proj/.gest\" && find . -type f | while read f; do sed \"s|^|$$f: |\" \"$$f\"; echo \"$$f: <end>\"; done"
+    let raw = w8_sh(script, root)?
+    let seen: Vec<str> = []
+    let lines = rust_lines(w8_tok(raw, root, mut seen, true))
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// One step of a differential script: arguments and stdin. The port runs it on one copy and the
+/// oracle on the other.
+pub struct W8Step {
+    pub args: Vec<str>
+    /// Stdin; U+F8FF stands for the byte 0xFF (`w8_stdin_bytes`).
+    pub input: str
+    /// Run without `USER` and without a git user (`w8_bare_sandbox`).
+    pub bare: bool
+}
+
+/// An ID that no entity has: the 16 zero bytes. A short unknown prefix such as `zzzz` matches a
+/// random ID once in 65,536 IDs, and then one binary finds an entity that the other does not.
+priv fn w8_noid() -> str {
+    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+}
+
+priv fn w8_step(args: Vec<str>) -> W8Step {
+    W8Step { args: args.clone(), input: "", bare: false }
+}
+
+priv fn w8_piped(args: Vec<str>, input: str) -> W8Step {
+    W8Step { args: args.clone(), input: input.clone(), bare: false }
+}
+
+priv fn w8_bare(args: Vec<str>) -> W8Step {
+    W8Step { args: args.clone(), input: "", bare: true }
+}
+
+/// `args` with each `{i}` replaced by `vals[i]`.
+priv fn w8_fill(args: Vec<str>, vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        let s = a.clone()
+        for i in 0..vals.len() {
+            s = s.replace("{${i}}", vals[i])
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Seed one oracle-made project with `setup` (run by the oracle; `{i}` in a later
+/// argument or stdin stands for the trimmed stdout of setup step `i`), copy it twice, run `steps` on
+/// each copy with the port and with the oracle, and report the first step whose output or
+/// stored state differs, with both sides; empty when every step agrees.
+pub fn w8_differential(base: str, setup: Vec<Vec<str>>, steps: Vec<W8Step>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let ours = gest_bin()?
+    let theirs = "${base}/bin/gest"
+    std.sys.Fs.make_dir_all("${base}/bin")?
+    let oracle = oracle_bin()?
+    let seed = "${base}/seed"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${seed}/${d}")?
+    }
+    std.sys.Fs.write("${seed}/home/.gitconfig", std.bytes.of_str("[user]\n\tname = Golden Tester\n\temail = golden@example.com\n"))?
+    let init = w8_at(oracle, seed, ["init"], "")?
+    if init.code != 0 {
+        return "oracle init\n${init.stderr}"
+    }
+    let vals: Vec<str> = []
+    for args in setup {
+        let r = w8_at(oracle, seed, w8_fill(args, vals), "")?
+        if r.code != 0 {
+            return "${std.text.join(args, " ")}\n${r.stderr}"
+        }
+        vals.push(r.stdout.trim())
+    }
+    let a = "${base}/a"
+    let b = "${base}/b"
+    for c in [a.clone(), b.clone()] {
+        let _ = w8_sh("cp -R \"$$1/seed\" \"$$1/x\"", base)?
+        std.sys.Fs.rename("${base}/x", c)?
+        let db = "${c}/home/.local/share/gest/gest.db"
+        let fix = std.sys.command("sqlite3")
+        fix.args = [db, "UPDATE projects SET root = replace(root, '${seed}', '${c}')"]
+        fix.stdout = .Capture
+        fix.stderr = .Capture
+        let _ = std.sys.Process.run_status(fix)?
+    }
+    // The oracle runs through a link named `gest`, so clap prints `gest` in usage lines.
+    let mk = std.sys.command("ln")
+    mk.args = ["-sf", oracle.clone(), theirs.clone()]
+    mk.stdout = .Capture
+    mk.stderr = .Capture
+    let _ = std.sys.Process.run_status(mk)?
+    let seen_a: Vec<str> = []
+    let seen_b: Vec<str> = []
+    let n: u64 = 0
+    for s in steps {
+        let args = w8_fill(s.args, vals)
+        let input = w8_fill([s.input.clone()], vals)[0].clone()
+        let what = std.text.join(args, " ")
+        let ra = w8_at_env(ours, a, args, input, if s.bare { w8_bare_sandbox(a) } else { w8_sandbox(a) })?
+        let rb = w8_at_env(theirs, b, args, input, if s.bare { w8_bare_sandbox(b) } else { w8_sandbox(b) })?
+        let oa = w8_tok(ra.stdout, a, mut seen_a, false)
+        let ob = w8_tok(rb.stdout, b, mut seen_b, false)
+        let ea = w8_tok(ra.stderr, a, mut seen_a, false)
+        let eb = w8_tok(rb.stderr, b, mut seen_b, false)
+        if ra.code != rb.code || oa != ob || ea != eb {
+            return "${what}\ncode ${ra.code} vs ${rb.code}\n--- port stdout\n${oa}\n--- oracle stdout\n${ob}\n--- port stderr\n${ea}\n--- oracle stderr\n${eb}"
+        }
+        let sa = w8_state(a)?
+        let sb = w8_state(b)?
+        if sa != sb {
+            return "state after ${what}\n--- port\n${sa}\n--- oracle\n${sb}"
+        }
+        n += 1
+    }
+    ""
+}
+
+/// The oracle set-up the differential tests share: tasks {0} {1} {4}, iteration {2}, artifact {3}.
+priv fn w8_seed() -> Vec<Vec<str>> {
+    [
+        ["task", "create", "Alpha", "-q"],
+        ["task", "create", "Beta", "-q", "--tag", "keep"],
+        ["iteration", "create", "Sprint", "-q"],
+        ["artifact", "create", "Spec", "--body", "spec body", "-q"],
+        ["task", "create", "Gamma", "-q", "-p", "2"],
+    ]
+}
+
+@timeout(secs: 1800)
+test "extra::wp08::task_create_and_update_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gw8d")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let steps: Vec<W8Step> = [
+            w8_step(["task", "create", "First task", "-q"]),
+            w8_step(["task", "create", "Second", "-d", "desc", "-p", "high", "--tag", "x,y", "-s", "inprogress", "-m", "k=v"]),
+            w8_step(["task", "create", "Third", "--json"]),
+            w8_step(["task", "create", "Fourth", "--raw"]),
+            w8_step(["task", "new", "Linked", "-l", "blocks:{0}", "--link", "relates-to:{3}", "--json"]),
+            w8_step(["task", "create", "In iter", "-i", "{2}", "--phase", "3"]),
+            w8_step(["task", "create", "In iter 2", "--iteration", "{2}", "-q"]),
+            w8_step(["task", "create", "Bad iter", "-i", w8_noid()]),
+            w8_step(["task", "create", "Bad link", "-l", "nope:{0}"]),
+            w8_step(["task", "create", "Bad target", "-l", "blocks:${w8_noid()}"]),
+            w8_step(["task", "create", "Crit", "-p", "critical"]),
+            w8_step(["task", "create", "Upper", "--priority", "LOWEST"]),
+            w8_step(["task", "create", "Nine", "-p", "9"]),
+            w8_step(["task", "create", "Status", "--status", "cancelled", "--json"]),
+            w8_step(["task", "create", "Meta", "-m", "a.b=1", "-m", "c=true", "--metadata-json", "{\"d\":[1]}"]),
+            w8_step(["task", "create", "Meta bad", "--metadata-json", "{bad"]),
+            w8_step(["task", "create", "Meta bad2", "--metadata", "novalue"]),
+            w8_step(["task", "create", "Assigned", "--assign", "Carol"]),
+            w8_step(["task", "create", "Assigned json", "--assign", "Carol", "--json"]),
+            w8_step(["task", "create", ""]),
+            w8_step(["task", "create", "Phase only", "--phase", "2"]),
+            w8_piped(["task", "create"], "# Heading\nbody\n"),
+            w8_piped(["task", "create"], "no heading\n"),
+            w8_piped(["task", "create", "Titled", "-d", "ignored?"], "piped description\n"),
+            w8_step(["task", "update", "{0}", "-t", "Renamed", "-p", "0", "--tag", " q , r ,q"]),
+            w8_step(["task", "update", "{0}", "--json", "--assigned-to", "bob"]),
+            w8_step(["task", "edit", "{0}", "-s", "done", "-d", "new desc", "--metadata-json", "{\"m\":1}", "-q"]),
+            w8_step(["task", "update", "{0}", "-m", "extra=2", "--raw"]),
+            w8_step(["task", "update", "{4}", "--phase", "2"]),
+            w8_step(["task", "update", w8_noid(), "-t", "x"]),
+            w8_step(["task", "update", "{1}", "--status", "nope"]),
+            w8_step(["-vv", "task", "update", "{1}", "--title", "Logged"]),
+            w8_step(["-v", "task", "create", "Logged create", "--tag", "v"]),
+        ]
+        let report = w8_differential(t.path(), w8_seed(), steps)?
+        if !report.is_empty() {
+            let _ = dbg(report.clone())
+        }
+        assert report.is_empty()
+    }
+}
+
+@timeout(secs: 1800)
+test "extra::wp08::task_batch_create_matches_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gw8d")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let steps: Vec<W8Step> = [
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"n1\"}\n{\"title\":\"n2\",\"priority\":1,\"tags\":[\"z\"]}\n"),
+            w8_piped(["task", "create", "--batch", "--json"], "{\"title\":\"j1\",\"status\":\"done\",\"links\":[\"blocks:{0}\"],\"iteration\":\"{2}\",\"phase\":2,\"metadata\":{\"k\":1},\"assigned_to\":\"Dan\",\"description\":\"dd\"}\n"),
+            w8_piped(["task", "create", "--batch", "-q"], "\n{\"title\":\"q1\"}\n\n   \n{\"title\":\"q2\"}"),
+            w8_piped(["task", "create", "--batch", "--raw"], "{\"title\":\"r\"}"),
+            w8_piped(["task", "create", "--batch"], ""),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"a\",\"title\":\"b\"}"),
+            w8_piped(["task", "create", "--batch"], "{}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"t\",\"priority\":300}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"t\",\"priority\":-0}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"t\",\"priority\":1.5}"),
+            // serde_json's own float text (review finding WP08-1): `1e+16`, not `10000000000000000.0`.
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"t\",\"priority\":1e16}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"t\",\"tags\":1e-7}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":18446744073709551616}"),
+            w8_piped(["task", "create", "--batch"], "[\"d\",\"e\"]"),
+            w8_piped(["task", "create", "--batch"], "{\"status\":{\"done\":null},\"title\":\"s\"}"),
+            w8_piped(["task", "create", "--batch"], "{\"status\":\"weird\",\"title\":\"s\"}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"q\",\"unknown\":[1,{\"a\":\"\\u00e9\"}]}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"q\"} trailing"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"ok\"}\n{\"title\":\"x\",\"links\":[\"nope:{0}\"]}\n"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"ok\"}\n{\"title\":\"x\",\"iteration\":\"${w8_noid()}\"}\n"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":null}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"x\",\"tags\":\"notalist\"}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"x\",\"phase\":4294967296}"),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"x\" "),
+            w8_piped(["task", "create", "--batch"], "{\"title\":\"\\ud800\"}"),
+            w8_piped(["-v", "task", "create", "--batch", "-q", "-j"], "{\"title\":\"both\"}\n"),
+        ]
+        let report = w8_differential(t.path(), w8_seed(), steps)?
+        if !report.is_empty() {
+            let _ = dbg(report.clone())
+        }
+        assert report.is_empty()
+    }
+}
+
+@timeout(secs: 1800)
+test "extra::wp08::task_lifecycle_commands_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gw8d")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let steps: Vec<W8Step> = [
+            w8_step(["task", "list"]),
+            w8_step(["task", "ls", "--all", "--json"]),
+            w8_step(["task", "list", "-q", "--limit", "2"]),
+            w8_step(["task", "list", "-q", "-j"]),
+            w8_step(["task", "list", "-s", "open", "-t", "keep"]),
+            w8_step(["task", "list", "--assigned-to", "nobody", "--raw"]),
+            w8_step(["task", "show", "{0}"]),
+            w8_step(["task", "view", "{4}", "--json"]),
+            w8_step(["task", "show", "{1}", "-q"]),
+            w8_step(["task", "show", "{1}", "--raw"]),
+            w8_step(["task", "show", w8_noid()]),
+            w8_step(["task", "show", "k"]),
+            w8_step(["task", "claim", "{0}", "--as", "alice"]),
+            w8_step(["task", "claim", "{1}", "--json"]),
+            w8_step(["task", "claim", "{4}", "-q"]),
+            w8_step(["task", "complete", "{1}"]),
+            w8_step(["task", "complete", "{1}", "--json"]),
+            w8_step(["task", "complete", w8_noid()]),
+            w8_step(["task", "link", "{0}", "{1}", "--rel", "blocks"]),
+            w8_step(["task", "link", "{0}", "{1}", "--rel", "blocks"]),
+            w8_step(["task", "link", "{0}", "{1}"]),
+            w8_step(["task", "link", "{0}", "{3}", "--artifact", "--json"]),
+            w8_step(["task", "link", "{0}", "{2}", "--target-type", "iteration", "--rel", "child-of", "-q"]),
+            w8_step(["task", "link", "{0}", "{3}", "--artifact", "--target-type", "task"]),
+            w8_step(["task", "link", "{0}", "{1}", "--rel", "nope"]),
+            w8_step(["task", "unlink", "{0}", "{1}"]),
+            w8_step(["task", "unlink", "{0}", "{1}", "--rel", "blocks", "--json"]),
+            w8_step(["task", "unlink", "{0}", "{1}", "--rel", "blocks"]),
+            w8_step(["task", "unlink", "{0}", "{3}", "--artifact", "-q"]),
+            w8_step(["task", "unlink", "{0}", "{2}", "--target-type", "iteration", "--raw"]),
+            w8_step(["task", "block", "{4}", "{0}"]),
+            w8_step(["task", "block", "{4}", "{0}", "--json"]),
+            w8_step(["task", "block", "{4}", "{4}", "-q"]),
+            w8_step(["task", "block", "{4}", w8_noid()]),
+            w8_step(["task", "list"]),
+            w8_step(["iteration", "add", "{2}", "{4}"]),
+            w8_step(["task", "delete", "{4}", "--yes"]),
+            w8_step(["task", "rm", "{0}"]),
+            w8_step(["task", "delete", "{0}", "--yes", "--json"]),
+            w8_step(["task", "delete", "{4}", "--yes", "--force", "-q"]),
+            w8_step(["task", "delete", w8_noid(), "--yes"]),
+            w8_step(["-vv", "task", "show", "{1}"]),
+        ]
+        let report = w8_differential(t.path(), w8_seed(), steps)?
+        if !report.is_empty() {
+            let _ = dbg(report.clone())
+        }
+        assert report.is_empty()
+    }
+}
+
+@timeout(secs: 1800)
+test "extra::wp08::meta_note_tag_search_and_undo_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gw8d")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let steps: Vec<W8Step> = [
+            w8_step(["task", "meta", "{0}"]),
+            w8_step(["task", "meta"]),
+            w8_step(["task", "meta", "set", "{0}", "x.y", "3"]),
+            w8_step(["task", "meta", "set", "{0}", "z", "[1,2]", "--as-json", "--json"]),
+            w8_step(["task", "meta", "set", "{0}", "z", "[1,", "--as-json"]),
+            w8_step(["task", "meta", "get", "{0}", "x.y"]),
+            w8_step(["task", "meta", "get", "{0}", "x", "--json"]),
+            w8_step(["task", "meta", "get", "{0}", "x.y", "--raw"]),
+            w8_step(["task", "meta", "get", "{0}", "nope"]),
+            w8_step(["task", "meta", "{0}", "--raw"]),
+            w8_step(["task", "meta", "{0}", "--json"]),
+            w8_step(["task", "meta", "unset", "{0}", "x.y", "-q"]),
+            w8_step(["task", "meta", "delete", "{0}", "x.y"]),
+            w8_step(["task", "note", "add", "{0}", "-b", "a note", "--agent", "bot"]),
+            w8_step(["task", "note", "add", "{0}", "--body", "second", "--json"]),
+            w8_step(["task", "note", "add", "{0}", "-b", "third", "-q"]),
+            w8_step(["task", "note", "list", "{0}"]),
+            w8_step(["task", "note", "list", "{0}", "--json", "--limit", "1"]),
+            w8_step(["task", "note", "list", "{0}", "-q"]),
+            w8_step(["task", "note", "list", "{1}"]),
+            w8_step(["task", "note", "show", w8_noid()]),
+            w8_step(["task", "note", "delete", w8_noid(), "--yes"]),
+            w8_step(["task", "note", "update", w8_noid(), "-b", "x"]),
+            w8_step(["tag"]),
+            w8_step(["tag", "list", "--task"]),
+            w8_step(["tag", "list", "--artifact"]),
+            w8_step(["tag", "list", "--iteration", "--json"]),
+            w8_step(["tag", "list", "-q", "--limit", "1"]),
+            w8_step(["tag", "list", "--task", "--artifact"]),
+            w8_step(["tag", "add", "{3}", "spec,doc", "--json"]),
+            w8_step(["tag", "add", "{2}", "sprint", "-q"]),
+            w8_step(["tag", "add", "{0}", " a , ,b", "c"]),
+            w8_step(["tag", "add", w8_noid(), "x"]),
+            w8_step(["tag", "remove", "{3}", "doc,missing", "--json"]),
+            w8_step(["tag", "remove", "{3}", "missing"]),
+            w8_step(["tag", "remove", "{0}", "a", "a", "b"]),
+            w8_step(["tag", "list"]),
+            w8_step(["search", "Alpha"]),
+            w8_step(["search", "a", "--limit", "1", "--json"]),
+            w8_step(["search", "is:open", "--json"]),
+            w8_step(["search", "type:task Beta"]),
+            w8_step(["search", "tag:keep"]),
+            w8_step(["search", "-a", "Spec", "--expand"]),
+            w8_step(["search", "nothing-matches"]),
+            w8_step(["search", ""]),
+            w8_step(["grep", "Gamma"]),
+            w8_step(["undo", "0"]),
+            w8_step(["undo"]),
+            w8_step(["u", "3"]),
+            w8_step(["undo", "100"]),
+            w8_step(["undo"]),
+            w8_step(["undo", "-1"]),
+            w8_step(["-vv", "undo"]),
+        ]
+        let report = w8_differential(t.path(), w8_seed(), steps)?
+        if !report.is_empty() {
+            let _ = dbg(report.clone())
+        }
+        assert report.is_empty()
+    }
+}
+
+// Review mutants (WP08 round 1, finding 4): each step below fails against one mutant that every
+// other WP08 test let through.
+@timeout(secs: 1800)
+test "extra::wp08::review_mutants_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gw8m")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let steps: Vec<W8Step> = [
+            // update.blood `old != new_phase`: the phase-change event of a task in an iteration.
+            w8_step(["iteration", "add", "{2}", "{0}"]),
+            w8_step(["task", "update", "{0}", "--phase", "4"]),
+            w8_step(["task", "update", "{0}", "--phase", "4", "--json"]),
+            w8_step(["task", "update", "{0}", "--phase", "2", "-q"]),
+            // delete.blood: the `iteration_memberships` field of the default output.
+            w8_step(["iteration", "add", "{2}", "{1}"]),
+            w8_step(["task", "delete", "{1}", "--yes"]),
+            w8_step(["task", "delete", "{1}", "--yes", "--force"]),
+            // tag/list.blood: `--json` wins over `--quiet`.
+            w8_step(["tag", "list", "-j", "-q"]),
+            w8_step(["tag", "list", "--quiet", "--json", "--task"]),
+            // create.blood `read_stdin`: stdin that is not UTF-8 is an empty description.
+            w8_piped(["task", "create", "Binary stdin"], "a\u{F8FF}b\n"),
+            w8_piped(["task", "create", "Binary stdin json", "--json"], "\u{F8FF}"),
+            // claim.blood: with no git user and no USER the author is `unknown`.
+            w8_bare(["task", "claim", "{4}"]),
+            w8_bare(["task", "claim", "{0}", "--json"]),
+        ]
+        let report = w8_differential(t.path(), w8_seed(), steps)?
+        if !report.is_empty() {
+            let _ = dbg(report.clone())
+        }
+        assert report.is_empty()
+    }
+}

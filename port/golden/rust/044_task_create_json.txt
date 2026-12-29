@@ -1,0 +1,21 @@
+cmd: gest task create JSON\ shaped -d body --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "created_at": "<TS1:T.6Z>",
+  "description": "body",
+  "id": "<ID6>",
+  "metadata": {},
+  "priority": null,
+  "project_id": "<ID1>",
+  "resolved_at": null,
+  "status": "open",
+  "title": "JSON shaped",
+  "updated_at": "<TS1:T.6Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

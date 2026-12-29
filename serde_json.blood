@@ -1,0 +1,791 @@
+namespace gest.serde_json
+
+// Port of the parts of `serde_json` 1.0.154 that gest uses on `serde_json::Value`: the value
+// model (an object is a `BTreeMap`, so its keys stay sorted, because gest does not enable
+// `preserve_order`), `from_str::<Value>` with serde_json's error texts and positions
+// (`float_roundtrip` is on, so floats parse correctly rounded), and `to_string` and
+// `to_string_pretty`, which write floats with zmij's shortest form (`1e+16`, `1e-7`).
+
+/// A JSON number: serde_json's `N::PosInt`, `N::NegInt` and `N::Float`.
+@derive(Eq, Show)
+pub enum Number {
+    PosInt { v: u64 }
+    NegInt { v: i64 }
+    Float { v: f64 }
+}
+
+/// A JSON value, `serde_json::Value`.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool { v: bool }
+    Number { n: Number }
+    String { s: str }
+    Array { items: Vec<Value> }
+    Object { entries: Vec<Entry> }
+}
+
+/// One member of an object. An object's entries are sorted by key and each key appears once.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+/// A failed parse, `serde_json::Error`: the message and its position. `line` 0 means no position.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str
+    pub line: u64
+    pub column: u64
+}
+
+/// serde_json's display text: the message, then ` at line L column C` when there is a position.
+pub fn Error.message(e: Error) -> str {
+    if e.line == 0 {
+        e.code.clone()
+    } else {
+        "${e.code} at line ${e.line} column ${e.column}"
+    }
+}
+
+/// `Value::from(i64)`.
+pub fn Value.from_i64(n: i64) -> Value {
+    if n < 0 {
+        Value.Number { n: .NegInt { v: n } }
+    } else {
+        Value.Number { n: .PosInt { v: n.to_u64() } }
+    }
+}
+
+/// `Value::from(u64)`.
+pub fn Value.from_u64(n: u64) -> Value {
+    Value.Number { n: .PosInt { v: n } }
+}
+
+/// `Value::from(f64)`: `Null` for NaN and the infinities.
+pub fn Value.from_f64(x: f64) -> Value {
+    if x != x || x == std.f64.INFINITY || x == -std.f64.INFINITY {
+        return Value.Null
+    }
+    Value.Number { n: .Float { v: x } }
+}
+
+/// `Value::String`.
+pub fn Value.from_str(s: str) -> Value {
+    Value.String { s: s.clone() }
+}
+
+/// An empty object, `Value::Object(Map::new())` or `json!({})`.
+pub fn Value.object() -> Value {
+    Value.Object { entries: [] }
+}
+
+pub fn Value.is_object(v: Value) -> bool {
+    v is .Object { .. }
+}
+
+pub fn Value.is_string(v: Value) -> bool {
+    v is .String { .. }
+}
+
+/// The text of a string value.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .String { s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// The member `key` of an object, as `Value::get` returns it.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object { entries } => map_get(entries, key),
+        _ => .None,
+    }
+}
+
+/// The value under `key` in `entries`, cloned.
+pub fn map_get(entries: Vec<Entry>, key: str) -> Option<Value> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `entries` holds `key`.
+pub fn map_contains(entries: Vec<Entry>, key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// `BTreeMap::insert`: sets `key` to `value`, keeping the keys sorted. Returns the old value.
+pub fn map_insert(mut entries: Vec<Entry>, key: str, move value: Value) -> Option<Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            let old = std.mem.replace(mut entries[i].value, value)
+            return .Some(old)
+        }
+        if cmp_keys(key, entries[i].key) == .Less {
+            break
+        }
+        i += 1
+    }
+    entries.insert(i, Entry { key: key.clone(), value }) ?? ()
+    .None
+}
+
+/// `BTreeMap::remove`: removes `key`, returning its value.
+pub fn map_remove(mut entries: Vec<Entry>, key: str) -> Option<Value> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            let e: Option<Entry> = try entries.remove(i)
+            if e is .Some(x) {
+                return .Some(x.value.clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Byte order of two keys, as `String`'s `Ord` compares them.
+pub fn cmp_keys(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+
+/// A finite float as serde_json writes it (zmij's shortest round-trip form).
+pub fn format_f64(x: f64) -> str {
+    std.json.Value.from_f64(x).encode()
+}
+
+/// `s` as a JSON string literal, escaped as serde_json escapes it: `\"`, `\\`, `\b`, `\f`, `\n`,
+/// `\r`, `\t`, and `\u00XX` with lowercase hex for every other byte below 0x20.
+pub fn quote(mut out: str, s: str) {
+    out.push("\"")
+    let start: u64 = 0
+    let hex = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc: Option<str> = if b == '"' {
+            .Some("\\\"")
+        } else if b == '\\' {
+            .Some("\\\\")
+        } else if b == 8 {
+            .Some("\\b")
+        } else if b == 12 {
+            .Some("\\f")
+        } else if b == '\n' {
+            .Some("\\n")
+        } else if b == '\r' {
+            .Some("\\r")
+        } else if b == '\t' {
+            .Some("\\t")
+        } else if b < 0x20 {
+            let lo = (b & 15).to_u64()
+            let hi = (b >> 4).to_u64()
+            .Some("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else {
+            .None
+        }
+        if esc is .Some(e) {
+            out.push(s[start..i])
+            out.push(e)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+}
+
+priv fn write_number(mut out: str, n: Number) {
+    match n {
+        .PosInt { v } => out.push("${v}"),
+        .NegInt { v } => out.push("${v}"),
+        .Float { v } => {
+            if v != v || v == std.f64.INFINITY || v == -std.f64.INFINITY {
+                out.push("null")
+            } else {
+                out.push(format_f64(v))
+            }
+        },
+    }
+}
+
+priv fn write_compact(mut out: str, v: Value) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { v: b } => out.push(if b { "true" } else { "false" }),
+        .Number { n } => write_number(mut out, n),
+        .String { s } => quote(mut out, s),
+        .Array { items } => {
+            out.push("[")
+            let first = true
+            for x in items {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                write_compact(mut out, x)
+            }
+            out.push("]")
+        },
+        .Object { entries } => {
+            out.push("{")
+            let first = true
+            for e in entries {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                quote(mut out, e.key)
+                out.push(":")
+                write_compact(mut out, e.value)
+            }
+            out.push("}")
+        },
+    }
+}
+
+priv fn indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn write_pretty(mut out: str, v: Value, depth: u64) {
+    match v {
+        .Array { items } => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[\n")
+            let first = true
+            for x in items {
+                if !first {
+                    out.push(",\n")
+                }
+                first = false
+                indent(mut out, depth + 1)
+                write_pretty(mut out, x, depth + 1)
+            }
+            out.push("\n")
+            indent(mut out, depth)
+            out.push("]")
+        },
+        .Object { entries } => {
+            if entries.is_empty() {
+                out.push("{}")
+                return
+            }
+            out.push("{\n")
+            let first = true
+            for e in entries {
+                if !first {
+                    out.push(",\n")
+                }
+                first = false
+                indent(mut out, depth + 1)
+                quote(mut out, e.key)
+                out.push(": ")
+                write_pretty(mut out, e.value, depth + 1)
+            }
+            out.push("\n")
+            indent(mut out, depth)
+            out.push("}")
+        },
+        other => write_compact(mut out, other),
+    }
+}
+
+/// `serde_json::to_string(&value)`, also `value.to_string()`.
+pub fn to_string(v: Value) -> str {
+    let out = ""
+    write_compact(mut out, v)
+    out
+}
+
+/// `serde_json::to_string_pretty(&value)`: two-space indent, `": "` after keys.
+pub fn to_string_pretty(v: Value) -> str {
+    let out = ""
+    write_pretty(mut out, v, 0)
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+
+/// The reading state of `from_str`, also used by typed deserializers elsewhere (such as
+/// `task create --batch`'s records), which follow serde_json's `Deserializer` on top of it.
+pub struct Parser {
+    pub src: str
+    pub i: u64
+    pub remaining_depth: u64
+}
+
+priv fn position_of(p: Parser, i: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let start: u64 = 0
+    for k in 0..i {
+        if p.src.byte(k) == '\n' {
+            line += 1
+            start = k + 1
+        }
+    }
+    (line, i - start)
+}
+
+/// An error at the position of the next unread byte (serde_json's `error`).
+pub fn error_here(p: Parser, code: str) -> Error {
+    let (line, column) = position_of(p, p.i)
+    Error { code: code.clone(), line, column }
+}
+
+/// An error at the byte after the next unread one, capped at the end (serde_json's `peek_error`).
+pub fn error_peek(p: Parser, code: str) -> Error {
+    let at = std.num.min(p.src.len(), p.i + 1)
+    let (line, column) = position_of(p, at)
+    Error { code: code.clone(), line, column }
+}
+
+pub fn peek(p: Parser) -> Option<u8> {
+    if p.i < p.src.len() {
+        .Some(p.src.byte(p.i))
+    } else {
+        .None
+    }
+}
+
+pub fn peek_or_null(p: Parser) -> u8 {
+    peek(p) ?? 0
+}
+
+pub fn skip_ws(mut p: Parser) -> Option<u8> {
+    loop {
+        let b = peek(p)
+        match b {
+            .Some(c) if c == ' ' || c == '\n' || c == '\t' || c == '\r' => p.i += 1,
+            _ => return b,
+        }
+    }
+}
+
+const EOF_VALUE: str = "EOF while parsing a value"
+const EOF_LIST: str = "EOF while parsing a list"
+const EOF_OBJECT: str = "EOF while parsing an object"
+const EOF_STRING: str = "EOF while parsing a string"
+const INVALID_NUMBER: str = "invalid number"
+const INVALID_ESCAPE: str = "invalid escape"
+
+/// `serde_json::from_str::<Value>(s)`.
+pub fn from_str(s: str) -> Value fails { Error } {
+    let p = Parser { src: s.clone(), i: 0, remaining_depth: 128 }
+    let v = parse_value(mut p)?
+    if skip_ws(mut p) is .Some(_) {
+        fail error_peek(p, "trailing characters")
+    }
+    v
+}
+
+pub fn parse_value(mut p: Parser) -> Value fails { Error } {
+    let .Some(c) = skip_ws(mut p) else {
+        fail error_peek(p, EOF_VALUE)
+    }
+    if c == 'n' {
+        p.i += 1
+        parse_ident(mut p, "ull")?
+        return Value.Null
+    }
+    if c == 't' {
+        p.i += 1
+        parse_ident(mut p, "rue")?
+        return Value.Bool { v: true }
+    }
+    if c == 'f' {
+        p.i += 1
+        parse_ident(mut p, "alse")?
+        return Value.Bool { v: false }
+    }
+    if c == '-' {
+        p.i += 1
+        return parse_number(mut p, false)?
+    }
+    if c >= '0' && c <= '9' {
+        return parse_number(mut p, true)?
+    }
+    if c == '"' {
+        p.i += 1
+        let s = parse_string(mut p)?
+        return Value.String { s }
+    }
+    if c == '[' {
+        p.remaining_depth -= 1
+        if p.remaining_depth == 0 {
+            fail error_peek(p, "recursion limit exceeded")
+        }
+        p.i += 1
+        let items = parse_seq(mut p)?
+        p.remaining_depth += 1
+        // end_seq: the loop in parse_seq stops only at `]`.
+        p.i += 1
+        return Value.Array { items }
+    }
+    if c == '{' {
+        p.remaining_depth -= 1
+        if p.remaining_depth == 0 {
+            fail error_peek(p, "recursion limit exceeded")
+        }
+        p.i += 1
+        let entries = parse_map(mut p)?
+        p.remaining_depth += 1
+        p.i += 1
+        return Value.Object { entries }
+    }
+    fail error_peek(p, "expected value")
+}
+
+pub fn parse_ident(mut p: Parser, rest: str) fails { Error } {
+    for k in 0..rest.len() {
+        let .Some(b) = peek(p) else {
+            fail error_here(p, EOF_VALUE)
+        }
+        p.i += 1
+        if b != rest.byte(k) {
+            fail error_here(p, "expected ident")
+        }
+    }
+}
+
+priv fn parse_seq(mut p: Parser) -> Vec<Value> fails { Error } {
+    let items: Vec<Value> = []
+    let first = true
+    loop {
+        let .Some(c) = skip_ws(mut p) else {
+            fail error_peek(p, EOF_LIST)
+        }
+        if c == ']' {
+            break
+        }
+        if first {
+            first = false
+        } else if c == ',' {
+            p.i += 1
+            match skip_ws(mut p) {
+                .Some(d) if d == ']' => fail error_peek(p, "trailing comma"),
+                .Some(_) => {},
+                .None => fail error_peek(p, EOF_VALUE),
+            }
+        } else {
+            fail error_peek(p, "expected `,` or `]`")
+        }
+        items.push(parse_value(mut p)?)
+    }
+    items
+}
+
+priv fn parse_map(mut p: Parser) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = []
+    let first = true
+    loop {
+        let .Some(c) = skip_ws(mut p) else {
+            fail error_peek(p, EOF_OBJECT)
+        }
+        if c == '}' {
+            break
+        }
+        if first {
+            first = false
+            if c != '"' {
+                fail error_peek(p, "key must be a string")
+            }
+        } else if c == ',' {
+            p.i += 1
+            match skip_ws(mut p) {
+                .Some(d) if d == '"' => {},
+                .Some(d) if d == '}' => fail error_peek(p, "trailing comma"),
+                .Some(_) => fail error_peek(p, "key must be a string"),
+                .None => fail error_peek(p, EOF_VALUE),
+            }
+        } else {
+            fail error_peek(p, "expected `,` or `}`")
+        }
+        p.i += 1
+        let key = parse_string(mut p)?
+        match skip_ws(mut p) {
+            .Some(d) if d == ':' => p.i += 1,
+            .Some(_) => fail error_peek(p, "expected `:`"),
+            .None => fail error_peek(p, EOF_OBJECT),
+        }
+        let value = parse_value(mut p)?
+        let _ = map_insert(mut entries, key, value)
+    }
+    entries
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u32() + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u32() + 10)
+    }
+    .None
+}
+
+pub fn decode_hex_escape(mut p: Parser) -> u32 fails { Error } {
+    if p.src.len() - p.i < 4 {
+        p.i = p.src.len()
+        fail error_here(p, EOF_STRING)
+    }
+    let a = hex_val(p.src.byte(p.i))
+    let b = hex_val(p.src.byte(p.i + 1))
+    let c = hex_val(p.src.byte(p.i + 2))
+    let d = hex_val(p.src.byte(p.i + 3))
+    p.i += 4
+    let .Some(x1) = a else { fail error_here(p, INVALID_ESCAPE) }
+    let .Some(x2) = b else { fail error_here(p, INVALID_ESCAPE) }
+    let .Some(x3) = c else { fail error_here(p, INVALID_ESCAPE) }
+    let .Some(x4) = d else { fail error_here(p, INVALID_ESCAPE) }
+    (x1 << 12) | (x2 << 8) | (x3 << 4) | x4
+}
+
+priv fn push_codepoint(mut out: std.bytes.Bytes, n: u32) {
+    if n < 0x80 {
+        out.push_byte(n.to_u8())
+    } else if n < 0x800 {
+        out.push_byte((0xC0 | (n >> 6)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else if n < 0x10000 {
+        out.push_byte((0xE0 | (n >> 12)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (n >> 18)).to_u8())
+        out.push_byte((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_unicode_escape(mut p: Parser, mut out: std.bytes.Bytes) fails { Error } {
+    let n = decode_hex_escape(mut p)?
+    if n >= 0xDC00 && n <= 0xDFFF {
+        fail error_here(p, "lone leading surrogate in hex escape")
+    }
+    if n < 0xD800 || n > 0xDBFF {
+        push_codepoint(mut out, n)
+        return
+    }
+    let .Some(b1) = peek(p) else { fail error_here(p, EOF_STRING) }
+    p.i += 1
+    if b1 != '\\' {
+        fail error_here(p, "unexpected end of hex escape")
+    }
+    let .Some(b2) = peek(p) else { fail error_here(p, EOF_STRING) }
+    p.i += 1
+    if b2 != 'u' {
+        fail error_here(p, "unexpected end of hex escape")
+    }
+    let n2 = decode_hex_escape(mut p)?
+    if n2 < 0xDC00 || n2 > 0xDFFF {
+        fail error_here(p, "lone leading surrogate in hex escape")
+    }
+    push_codepoint(mut out, (((n - 0xD800) << 10) | (n2 - 0xDC00)) + 0x10000)
+}
+
+/// Reads a string whose opening quote is already consumed, through the closing quote.
+pub fn parse_string(mut p: Parser) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let start = p.i
+    let n = p.src.len()
+    loop {
+        while p.i < n {
+            let b = p.src.byte(p.i)
+            if b == '"' || b == '\\' || b < 0x20 {
+                break
+            }
+            p.i += 1
+        }
+        if p.i == n {
+            fail error_here(p, EOF_STRING)
+        }
+        let b = p.src.byte(p.i)
+        if b == '"' {
+            out.push_str(p.src[start..p.i])
+            p.i += 1
+            break
+        }
+        if b == '\\' {
+            out.push_str(p.src[start..p.i])
+            p.i += 1
+            let .Some(e) = peek(p) else { fail error_here(p, EOF_STRING) }
+            p.i += 1
+            if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == '/' {
+                out.push_byte('/')
+            } else if e == 'b' {
+                out.push_byte(8)
+            } else if e == 'f' {
+                out.push_byte(12)
+            } else if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == 'u' {
+                parse_unicode_escape(mut p, mut out)?
+            } else {
+                fail error_here(p, INVALID_ESCAPE)
+            }
+            start = p.i
+            continue
+        }
+        p.i += 1
+        fail error_here(p, "control character (\\u0000-\\u001F) found while parsing a string")
+    }
+    // The input is a str and every escape above writes a whole scalar, so this cannot fail.
+    out.to_str() ?? ""
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// A number whose sign, if any, is already consumed. Checks the grammar as serde_json does, then
+/// converts: a whole number that fits is `PosInt` or `NegInt`, anything else a correctly rounded
+/// `Float`.
+pub fn parse_number(mut p: Parser, positive: bool) -> Value fails { Error } {
+    let start = p.i
+    let .Some(first) = peek(p) else { fail error_here(p, EOF_VALUE) }
+    p.i += 1
+    let nonzero = false
+    if first == '0' {
+        if is_digit(peek_or_null(p)) {
+            fail error_peek(p, INVALID_NUMBER)
+        }
+    } else if first >= '1' && first <= '9' {
+        nonzero = true
+        while is_digit(peek_or_null(p)) {
+            p.i += 1
+        }
+    } else {
+        fail error_here(p, INVALID_NUMBER)
+    }
+    let int_end = p.i
+    let is_float = false
+    if peek_or_null(p) == '.' {
+        is_float = true
+        p.i += 1
+        let digits: u64 = 0
+        while is_digit(peek_or_null(p)) {
+            if p.src.byte(p.i) != '0' {
+                nonzero = true
+            }
+            p.i += 1
+            digits += 1
+        }
+        if digits == 0 {
+            if peek(p) is .Some(_) {
+                fail error_peek(p, INVALID_NUMBER)
+            }
+            fail error_peek(p, EOF_VALUE)
+        }
+    }
+    let e = peek_or_null(p)
+    if e == 'e' || e == 'E' {
+        is_float = true
+        p.i += 1
+        let positive_exp = true
+        let sign = peek_or_null(p)
+        if sign == '+' {
+            p.i += 1
+        } else if sign == '-' {
+            p.i += 1
+            positive_exp = false
+        }
+        let .Some(d0) = peek(p) else { fail error_here(p, EOF_VALUE) }
+        p.i += 1
+        if !is_digit(d0) {
+            fail error_here(p, INVALID_NUMBER)
+        }
+        let exp: i64 = (d0 - '0').to_i64()
+        while is_digit(peek_or_null(p)) {
+            let d = (p.src.byte(p.i) - '0').to_i64()
+            p.i += 1
+            if exp * 10 + d > 2147483647 {
+                // parse_exponent_overflow
+                if nonzero && positive_exp {
+                    fail error_here(p, "number out of range")
+                }
+                while is_digit(peek_or_null(p)) {
+                    p.i += 1
+                }
+                let zero = if positive { 0.0 } else { -0.0 }
+                return Value.Number { n: .Float { v: zero } }
+            }
+            exp = exp * 10 + d
+        }
+    }
+    let digits_text = p.src[start..int_end]
+    if !is_float {
+        let big: Option<u64> = try std.num.parse_u64(digits_text)
+        if big is .Some(sig) {
+            if positive {
+                return Value.Number { n: .PosInt { v: sig } }
+            }
+            if sig == 0 {
+                return Value.Number { n: .Float { v: -0.0 } }
+            }
+            if sig <= 9223372036854775808 {
+                let neg: i64 = if sig == 9223372036854775808 { std.i64.MIN } else { -(sig.to_i64()) }
+                return Value.Number { n: .NegInt { v: neg } }
+            }
+            let f = sig.to_f64()
+            return Value.Number { n: .Float { v: -f } }
+        }
+    }
+    let text = p.src[start..p.i]
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    let f = parsed ?? 0.0
+    if f == std.f64.INFINITY {
+        fail error_here(p, "number out of range")
+    }
+    Value.Number { n: .Float { v: if positive { f } else { -f } } }
+}

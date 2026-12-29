@@ -1,0 +1,131 @@
+namespace gest.web.templates.graphs.phases
+
+/// Generated from templates/graphs/phases.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls render_base.
+pub fn render_phases(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.PhaseGraphCtx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_phases_block_title(mut b_title, ctx)
+    let b_nav_graphs = gest.web.templates.Html {}
+    render_phases_block_nav_graphs(mut b_nav_graphs, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_phases_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .None, .None, .Some(b_nav_graphs.out), .None, .Some(b_content.out))
+}
+
+priv fn render_phases_block_title(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.PhaseGraphCtx) {
+    h.raw(r#"phase graphs -- gest"#)
+}
+
+priv fn render_phases_block_nav_graphs(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.PhaseGraphCtx) {
+    h.raw(r#"class="active""#)
+}
+
+priv fn render_phases_block_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.graph.PhaseGraphCtx) {
+    h.raw(r#"
+<div class="graph-nav">
+  <span class="section-heading">graphs</span>
+  <a href="/graphs/relationships"#)
+    if ctx.include_all {
+        h.raw(r#"?all=1"#)
+    }
+    h.raw(r#"">relationships</a>
+  <a class="active" href="/graphs/phases"#)
+    if ctx.include_all {
+        h.raw(r#"?all=1"#)
+    }
+    h.raw(r#"">phases</a>
+</div>
+
+<div class="graph-controls">
+  "#)
+    if ctx.include_all {
+        h.raw(r#"
+    <a class="btn" href="/graphs/phases">active</a>
+    <a class="btn btn-primary" href="/graphs/phases?all=1">all</a>
+  "#)
+    } else {
+        h.raw(r#"
+    <a class="btn btn-primary" href="/graphs/phases">active</a>
+    <a class="btn" href="/graphs/phases?all=1">all</a>
+  "#)
+    }
+    h.raw(r#"
+  <a class="btn" href="/graphs/phases?direction=LR"#)
+    if ctx.include_all {
+        h.raw(r#"&amp;all=1"#)
+    }
+    h.raw(r#"">LR</a>
+  <a class="btn" href="/graphs/phases?direction=TB"#)
+    if ctx.include_all {
+        h.raw(r#"&amp;all=1"#)
+    }
+    h.raw(r#"">TB</a>
+</div>
+
+<div class="graph-legend" aria-label="Legend">
+  <span><b class="graph-swatch iteration"></b>iteration</span>
+  <span><b class="graph-swatch open"></b>open task</span>
+  <span><b class="graph-swatch progress"></b>in progress</span>
+  <span><b class="graph-swatch done"></b>done/completed</span>
+  <span><b class="graph-swatch cancelled"></b>cancelled</span>
+  <span><b class="graph-line"></b>relationship</span>
+  <span><b class="graph-line dashed"></b>iteration order</span>
+</div>
+
+"#)
+    if ctx.sections.len() == 0 {
+        h.raw(r#"
+  <div class="empty">No graphable phases.</div>
+"#)
+    } else {
+        h.raw(r#"
+  <div class="graph-stack">
+    "#)
+        for section in ctx.sections {
+            h.raw(r#"
+      <section class="graph-section">
+        <h2 class="section-heading">
+          <a href="/iterations/"#)
+            h.text("${section.iteration_id}")
+            h.raw(r#"">"#)
+            h.text("${section.iteration_short_id}")
+            h.raw(r#"</a>
+          "#)
+            h.text("${section.iteration_title}")
+            h.raw(r#"
+          <span class="c-pewter">"#)
+            h.text("${section.iteration_status}")
+            h.raw(r#"</span>
+        </h2>
+        "#)
+            for phase in section.phases {
+                h.raw(r#"
+          <div class="graph-phase">
+            <div class="graph-phase-title">phase "#)
+                h.text("${phase.number}")
+                h.raw(r#" · "#)
+                h.text("${phase.graph.task_count}")
+                h.raw(r#" tasks · "#)
+                h.text("${ctx.direction}")
+                h.raw(r#"</div>
+            <div class="graph-frame graph-compact" aria-label=""#)
+                h.text("${phase.graph.title}")
+                h.raw(r#"">
+              <div class="mermaid" data-gest-graph>"#)
+                h.text("${phase.graph.mermaid}")
+                h.raw(r#"</div>
+            </div>
+          </div>
+        "#)
+            }
+            h.raw(r#"
+      </section>
+    "#)
+        }
+        h.raw(r#"
+  </div>
+"#)
+    }
+    h.raw(r#"
+"#)
+}

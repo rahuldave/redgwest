@@ -1,0 +1,306 @@
+namespace gest.store.sync.entities.artifact
+
+// Port of src/store/sync/entities/artifact.rs: the artifact sync adapter, which writes
+// `.gest/artifact/<id>.md` (YAML frontmatter + markdown body) and artifact notes under
+// `.gest/artifact/notes/<note_id>.yaml`.
+//
+// Artifact bodies stay in markdown so they render cleanly on GitHub and diff line-by-line. The
+// frontmatter is delimited by `---` lines and carries the artifact's scalar fields plus its tag
+// labels.
+
+const FRONTMATTER_DELIM: str = "---\n"
+
+/// The frontmatter of an artifact file (`ArtifactFrontmatter`).
+@derive(Eq, Show)
+pub struct ArtifactFrontmatter {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub title: str
+    pub tags: Vec<str>
+    pub metadata: gest.serde_json.Value
+    pub archived_at: Option<gest.chrono.DateTime>
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `Serialize` for `ArtifactFrontmatter`.
+pub fn ArtifactFrontmatter.to_node(f: ArtifactFrontmatter) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("title", gest.yaml_serde.str_node(f.title)))
+    if !f.tags.is_empty() {
+        fields.push(gest.yaml_serde.field("tags", gest.store.sync.entities.str_seq(f.tags)))
+    }
+    gest.store.sync.entities.push_json(mut fields, "metadata", f.metadata)
+    gest.store.sync.entities.push_opt_dt(mut fields, "archived_at", f.archived_at)
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `ArtifactFrontmatter`.
+pub fn ArtifactFrontmatter.from_de(mut de: gest.yaml_serde.De) -> ArtifactFrontmatter fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct ArtifactFrontmatter")?
+    let r: Result<ArtifactFrontmatter, gest.yaml_serde.Error> = try ArtifactFrontmatter.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<ArtifactFrontmatter>` on a loaded document.
+pub fn ArtifactFrontmatter.decode(mut de: gest.yaml_serde.De) -> ArtifactFrontmatter fails { gest.yaml_serde.Error } {
+    let f = ArtifactFrontmatter.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `ArtifactFrontmatter`.
+priv fn ArtifactFrontmatter.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> ArtifactFrontmatter fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "title", "tags", "metadata", "archived_at", "created_at", "updated_at"]
+    let seen: Vec<str> = []
+    let f = ArtifactFrontmatter {
+        deleted_at: .None,
+        id: gest.store.sync.entities.zero_id(),
+        title: "",
+        tags: [],
+        metadata: gest.serde_json.Value.Null,
+        archived_at: .None,
+        created_at: gest.store.sync.entities.zero_time(),
+        updated_at: gest.store.sync.entities.zero_time(),
+    }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "title" {
+            f.title = de.de_string()?
+        } else if k == "tags" {
+            f.tags = de.de_string_vec()?
+        } else if k == "metadata" {
+            f.metadata = de.de_json()?
+        } else if k == "archived_at" {
+            f.archived_at = de.de_opt_datetime()?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "title")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml_serde::from_str::<ArtifactFrontmatter>(front)`.
+pub fn parse_frontmatter(front: str) -> ArtifactFrontmatter fails { gest.store.Error } {
+    let de = gest.yaml_serde.De.from_str(front)
+    match (try ArtifactFrontmatter.decode(mut de)) {
+        .Ok(f) => f,
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every artifact (`.md` under `.gest/artifact/`) and every artifact note under
+/// `.gest/artifact/notes/` into SQLite. Tombstoned files hard-delete the matching row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let artifact_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ARTIFACT_DIR)
+    let notes_dir = gest.store.sync.paths.join(artifact_dir, gest.store.sync.paths.NOTES_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(artifact_dir, "md")? {
+        let raw = gest.store.sync.yaml_file.read_to_string(path)?
+        let (front_text, body) = split_frontmatter(raw)?
+        let front = parse_frontmatter(front_text)?
+        if front.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for artifact ${front.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM artifacts WHERE id = ?1", [gest.store.sync.entities.text(front.id.to_string())])?
+            continue
+        }
+        upsert_artifact(conn, project_id, front, body)?
+        gest.store.sync.entities.sync_tags(
+            conn,
+            "DELETE FROM entity_tags WHERE entity_type = 'artifact' AND entity_id = ?1",
+            "INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('artifact', ?1, ?2)",
+            front.id,
+            front.tags,
+        )?
+    }
+    gest.store.sync.entities.read_notes(
+        conn,
+        notes_dir,
+        "ArtifactNoteFile",
+        "artifact note",
+        "INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'artifact', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6",
+    )?
+}
+
+/// Export every artifact and artifact note for `project_id` to disk.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive_artifacts: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(
+        conn,
+        "SELECT id, archived_at, body, created_at, metadata, title, updated_at FROM artifacts WHERE project_id = ?1 ORDER BY id",
+        [gest.store.sync.entities.text(project_id.to_string())],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let archived_at = gest.store.opt_text_at(row, 1)
+        let body = gest.store.text_at(row, 2)?
+        let created_at = gest.store.text_at(row, 3)?
+        let metadata_str = gest.store.sync.entities.text_or_empty_object(row, 4)
+        let title = gest.store.text_at(row, 5)?
+        let updated_at = gest.store.text_at(row, 6)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let metadata = gest.store.sync.entities.json_or_null(metadata_str)
+        let tags = gest.store.sync.entities.tag_labels(
+            conn,
+            "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'artifact' AND et.entity_id = ?1 ORDER BY t.label",
+            id,
+        )?
+        let front = ArtifactFrontmatter {
+            deleted_at: .None,
+            id: id.clone(),
+            title,
+            tags,
+            metadata,
+            archived_at: gest.store.sync.entities.parse_opt_dt(archived_at)?,
+            created_at: gest.store.sync.entities.parse_dt(created_at)?,
+            updated_at: gest.store.sync.entities.parse_dt(updated_at)?,
+        }
+        let serialized = compose_artifact_file(front, body)
+        let path = gest.store.sync.paths.artifact_path(gest_dir, id)
+        write_artifact_file(conn, project_id, gest_dir, path, serialized)?
+        alive_artifacts.push(id.to_string())
+    }
+    // Artifact notes
+    let alive_notes = gest.store.sync.entities.write_notes(
+        conn,
+        project_id,
+        gest_dir,
+        "SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'artifact' AND n.entity_id IN (SELECT id FROM artifacts WHERE project_id = ?1) ORDER BY n.id",
+        gest.store.sync.paths.ARTIFACT_DIR,
+    )?
+    // Clean up orphaned artifact and artifact-note files. Tombstoned files (frontmatter with
+    // `deleted_at` set) are left in place — the tombstone is the delete signal that downstream
+    // clones read on import.
+    let artifact_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ARTIFACT_DIR)
+    let notes_dir = gest.store.sync.paths.join(artifact_dir, gest.store.sync.paths.NOTES_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, notes_dir, "yaml", alive_notes)?
+    gest.store.sync.entities.prune_direct_children(conn, project_id, gest_dir, artifact_dir, "md", alive_artifacts, true)?
+}
+
+/// Return `true` when an artifact markdown file's frontmatter carries a non-null `deleted_at`.
+/// Malformed files return `false`.
+pub fn is_tombstoned_artifact_file(path: str) -> bool needs { std.sys.Fs } {
+    let raw: Option<str> = try gest.store.sync.yaml_file.read_to_string(path)
+    let .Some(text) = raw else {
+        return false
+    }
+    let split: Option<(str, str)> = try split_frontmatter(text)
+    let .Some((front, _body)) = split else {
+        return false
+    }
+    let value: Option<gest.yaml_serde.Value> = try gest.yaml_serde.from_str(front)
+    let .Some(v) = value else {
+        return false
+    }
+    match v.get("deleted_at") {
+        .Some(d) => !d.is_null(),
+        .None => false,
+    }
+}
+
+/// Serialize the frontmatter and wrap it with the body.
+pub fn compose_artifact_file(front: ArtifactFrontmatter, body: str) -> str {
+    let yaml_text = gest.yaml_serde.emit(front.to_node())
+    let out = ""
+    out.push(FRONTMATTER_DELIM)
+    out.push(yaml_text)
+    if !yaml_text.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(FRONTMATTER_DELIM)
+    out.push(body)
+    if !body.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// Split a markdown file into `(frontmatter, body)`. The frontmatter keeps the newline that ends
+/// its last line; the body has its leading newline stripped.
+pub fn split_frontmatter(raw: str) -> (str, str) fails { gest.store.Error } {
+    if !raw.starts_with(FRONTMATTER_DELIM) {
+        fail gest.store.sync.yaml_file.io_other("artifact file is missing the leading `---` frontmatter delimiter")
+    }
+    let trimmed: str = raw[FRONTMATTER_DELIM.len()..raw.len()].clone()
+    let found: Option<u64> = try trimmed.find("\n---")
+    let .Some(end) = found else {
+        fail gest.store.sync.yaml_file.io_other("artifact frontmatter is not closed with `---`")
+    }
+    // Include the newline that terminates the last frontmatter line in `front`.
+    let front: str = trimmed[0..end + 1].clone()
+    // Skip past `\n---` to land at the byte after the closing delimiter line.
+    let after_delim: str = trimmed[end + 4..trimmed.len()].clone()
+    let body: str = if after_delim.starts_with("\n") { after_delim[1..after_delim.len()].clone() } else { after_delim }
+    (front, body)
+}
+
+priv fn upsert_artifact(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, front: ArtifactFrontmatter, body: str) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let metadata_str = gest.serde_json.to_string(front.metadata)
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, archived_at, body, created_at, metadata, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET archived_at = ?3, body = ?4, metadata = ?6, title = ?7, updated_at = ?8",
+        [
+            gest.store.sync.entities.text(front.id.to_string()),
+            gest.store.sync.entities.text(project_id.to_string()),
+            gest.store.sync.entities.opt_time(front.archived_at),
+            gest.store.sync.entities.text(body),
+            gest.store.sync.entities.text(front.created_at.to_rfc3339()),
+            gest.store.sync.entities.text(metadata_str),
+            gest.store.sync.entities.text(front.title),
+            gest.store.sync.entities.text(front.updated_at.to_rfc3339()),
+        ],
+    )?
+}
+
+/// Write `serialized` to `path` unless the cached digest matches, then record the new digest.
+priv fn write_artifact_file(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str, path: str, serialized: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let new_digest = gest.store.sync.digest.compute(std.bytes.of_str(serialized))
+    let .Some(relative) = gest.store.sync.paths.relative(gest_dir, path) else {
+        fail gest.store.sync.yaml_file.outside(path, gest_dir)
+    }
+    if gest.store.sync.digest.is_unchanged(conn, project_id, relative, new_digest)? {
+        return
+    }
+    gest.store.sync.yaml_file.create_parent(path)?
+    gest.store.sync.yaml_file.write_file(path, serialized)?
+    gest.store.sync.digest.record(conn, project_id, relative, new_digest)?
+}

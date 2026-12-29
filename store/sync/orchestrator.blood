@@ -1,0 +1,39 @@
+namespace gest.store.sync.orchestrator
+
+// Port of src/store/sync/orchestrator.rs: the import/export orchestrator for the per-entity
+// `.gest/` layout.
+//
+// Coordinates every entity adapter in a fixed order. Import order: authors → project → tags →
+// tasks → artifacts → iterations → relationships → events, so that foreign keys resolve as rows
+// land. Export order: project, authors, tags, tasks, artifacts, iterations, relationships,
+// events.
+
+/// Import every entity file under `gest_dir` into SQLite.
+pub fn import_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, std.sys.Clock, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.store.sync.entities.author.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.project.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.tag.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.task.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.artifact.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.iteration.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.relationship.read_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.event.read_all(conn, project_id, gest_dir)?
+}
+
+/// Export every entity for `project_id` from SQLite to `gest_dir`.
+pub fn export_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.sync.entities.project.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.author.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.tag.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.task.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.artifact.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.iteration.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.relationship.write_all(conn, project_id, gest_dir)?
+    gest.store.sync.entities.event.write_all(conn, project_id, gest_dir)?
+}

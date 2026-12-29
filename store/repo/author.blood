@@ -1,0 +1,112 @@
+namespace gest.store.repo.author
+
+// Port of src/store/repo/author.rs: reads and writes rows of the `authors` table, the people and
+// agents that act on entities.
+
+/// The columns of `authors`, in the order that the author model's `try_from` reads them.
+const SELECT_COLUMNS: str = "id, author_type, name, email, created_at, updated_at"
+
+/// Return all authors ordered by name. Rust compiles this only for tests (`#[cfg(test)]`).
+pub fn all(conn: gest.store.sqlite.Conn) -> Vec<gest.store.model.author.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::author::all")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM authors ORDER BY name", [])?
+    let authors: Vec<gest.store.model.author.Model> = []
+    for row in rows {
+        authors.push(gest.store.model.author.Model.try_from(row)?)
+    }
+    authors
+}
+
+/// Create a new author and persist it, with its id and timestamps already set.
+///
+/// Returns the author as read back from the database after the insert, or an error when the
+/// insert fails or the row cannot be read back.
+pub fn create(conn: gest.store.sqlite.Conn, author: gest.store.model.author.Model) -> gest.store.model.author.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::author::create")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO authors (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            author.id.to_value(),
+            gest.store.repo.text(author.author_type.to_string()),
+            gest.store.repo.text(author.name),
+            gest.store.repo.opt_text(author.email),
+            gest.store.repo.text(author.created_at.to_rfc3339()),
+            gest.store.repo.text(author.updated_at.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, author.id)?
+    let .Some(a) = found else {
+        fail gest.store.Error.InvalidValue { msg: "author not found after insert" }
+    }
+    a
+}
+
+/// Find an author by their id: `None` when no author has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.author.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::author::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM authors WHERE id = ?1", [id.to_value()])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.author.Model.try_from(rows[0])?)
+}
+
+/// Find an author by exact name and email; `None` for `email` matches only authors with no email.
+/// Returns the first matching author, or `None` when none matches.
+pub fn find_by_name(conn: gest.store.sqlite.Conn, name: str, email: Option<str>) -> Option<gest.store.model.author.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::author::find_by_name")
+    let rows = match email {
+        .Some(e) => gest.store.repo.query(
+            conn,
+            "SELECT ${SELECT_COLUMNS} FROM authors WHERE name = ?1 AND email = ?2",
+            [gest.store.repo.text(name), gest.store.repo.text(e)],
+        )?,
+        .None => gest.store.repo.query(
+            conn,
+            "SELECT ${SELECT_COLUMNS} FROM authors WHERE name = ?1 AND email IS NULL",
+            [gest.store.repo.text(name)],
+        )?,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.author.Model.try_from(rows[0])?)
+}
+
+/// Find an existing author by name and email, or create a new one with `author_type`; an
+/// existing author keeps its own type.
+pub fn find_or_create(
+    conn: gest.store.sqlite.Conn,
+    name: str,
+    email: Option<str>,
+    author_type: gest.store.model.primitives.author_type.AuthorType,
+) -> gest.store.model.author.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::author::find_or_create")
+    let existing = find_by_name(conn, name, email)?
+    if existing is .Some(a) {
+        return a
+    }
+
+    let author = gest.store.model.author.Model.new(name, author_type)
+    if email is .Some(e) {
+        author = author.with_email(e)
+    }
+    create(conn, author)?
+}

@@ -1,0 +1,402 @@
+namespace gest.config.colors
+
+// Port of src/config/colors.rs: user-configurable color and text style definitions.
+//
+// Colors can be specified as named colors, hex strings (`#RRGGBB`), or tables with foreground,
+// background, and modifier fields.
+
+/// A resolved color and text modifier specification.
+@derive(Copy, Eq, Show)
+pub struct ColorValue {
+    /// Background color, if set.
+    pub bg: Option<gest.ui.yansi.Color> = .None
+    /// Whether bold weight is enabled.
+    pub bold: bool = false
+    /// Whether dim/faint rendering is enabled.
+    pub dim: bool = false
+    /// Foreground color, if set.
+    pub fg: Option<gest.ui.yansi.Color> = .None
+    /// Whether italic style is enabled.
+    pub italic: bool = false
+    /// Whether underline decoration is enabled.
+    pub underline: bool = false
+}
+
+/// Applies this value's colors and modifiers to `style`. Only the colors and modifiers that are
+/// set change; the rest of `style` stays as it was.
+pub fn ColorValue.apply_to(v: ColorValue, style: gest.ui.yansi.Style) -> gest.ui.yansi.Style {
+    let s = style
+    if v.fg is .Some(fg) {
+        s = s.fg(fg)
+    }
+    if v.bg is .Some(bg) {
+        s = s.bg(bg)
+    }
+    if v.bold {
+        s = s.bold()
+    }
+    if v.dim {
+        s = s.dim()
+    }
+    if v.italic {
+        s = s.italic()
+    }
+    if v.underline {
+        s = s.underline()
+    }
+    s
+}
+
+/// The message serde gives when a value is neither a string nor a color table.
+priv const UNTAGGED: str = "data did not match any variant of untagged enum RawColorValue"
+
+/// Deserialize a color value: a string is a foreground color; a table has optional `fg` and `bg`
+/// strings and `bold`, `dim`, `italic`, `underline` bools. Anything else, or a table member of the
+/// wrong type, matches no variant of the untagged `RawColorValue`.
+pub fn ColorValue.from_value(v: toml.Value) -> ColorValue fails { gest.config.serde.DeError } {
+    match v {
+        .Str { v: s } => ColorValue { fg: .Some(parse_color_de(s)?) },
+        .DateTime { raw: s, .. } => ColorValue { fg: .Some(parse_color_de(s)?) },
+        .Table { entries } => {
+            // RawColorTable: every member that is present must have its type.
+            let fg: Option<str> = .None
+            let bg: Option<str> = .None
+            let bold = false
+            let dim = false
+            let italic = false
+            let underline = false
+            for e in entries {
+                let ok = match e.key {
+                    "fg" => {
+                        fg = string_text(e.value)
+                        fg is .Some(_)
+                    },
+                    "bg" => {
+                        bg = string_text(e.value)
+                        bg is .Some(_)
+                    },
+                    "bold" => read_bool(e.value, mut bold),
+                    "dim" => read_bool(e.value, mut dim),
+                    "italic" => read_bool(e.value, mut italic),
+                    "underline" => read_bool(e.value, mut underline),
+                    _ => true,
+                }
+                if !ok {
+                    fail gest.config.serde.DeError.custom(UNTAGGED)
+                }
+            }
+            let fg_color: Option<gest.ui.yansi.Color> = .None
+            if fg is .Some(s) {
+                fg_color = .Some(parse_color_de(s)?)
+            }
+            let bg_color: Option<gest.ui.yansi.Color> = .None
+            if bg is .Some(s) {
+                bg_color = .Some(parse_color_de(s)?)
+            }
+            ColorValue { bg: bg_color, bold, dim, fg: fg_color, italic, underline }
+        },
+        .Array { items } => {
+            // serde fills `RawColorTable` from a sequence by position, in field order bg, bold,
+            // dim, fg, italic, underline; a missing element takes the default, and an extra one
+            // or an element of the wrong type matches no variant.
+            if items.len() > 6 {
+                fail gest.config.serde.DeError.custom(UNTAGGED)
+            }
+            let fg: Option<str> = .None
+            let bg: Option<str> = .None
+            let bold = false
+            let dim = false
+            let italic = false
+            let underline = false
+            let i: u64 = 0
+            for it in items {
+                let ok = if i == 0 {
+                    bg = string_text(it)
+                    bg is .Some(_)
+                } else if i == 1 {
+                    read_bool(it, mut bold)
+                } else if i == 2 {
+                    read_bool(it, mut dim)
+                } else if i == 3 {
+                    fg = string_text(it)
+                    fg is .Some(_)
+                } else if i == 4 {
+                    read_bool(it, mut italic)
+                } else {
+                    read_bool(it, mut underline)
+                }
+                if !ok {
+                    fail gest.config.serde.DeError.custom(UNTAGGED)
+                }
+                i += 1
+            }
+            let fg_color: Option<gest.ui.yansi.Color> = .None
+            if fg is .Some(s) {
+                fg_color = .Some(parse_color_de(s)?)
+            }
+            let bg_color: Option<gest.ui.yansi.Color> = .None
+            if bg is .Some(s) {
+                bg_color = .Some(parse_color_de(s)?)
+            }
+            ColorValue { bg: bg_color, bold, dim, fg: fg_color, italic, underline }
+        },
+        _ => fail gest.config.serde.DeError.custom(UNTAGGED),
+    }
+}
+
+/// The text of a string or date-time value (serde hands a date-time over as a string).
+priv fn string_text(v: toml.Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        .DateTime { raw, .. } => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+/// Stores the bool in `v` into `out`; false when `v` is not a bool.
+priv fn read_bool(v: toml.Value, mut out: bool) -> bool {
+    match v {
+        .Bool { v: b } => {
+            out = b
+            true
+        },
+        _ => false,
+    }
+}
+
+/// `parse_color` with its message as a custom serde error.
+priv fn parse_color_de(s: str) -> gest.ui.yansi.Color fails { gest.config.serde.DeError } {
+    parse_color(s) catch {
+        ColorError { msg } => fail gest.config.serde.DeError.custom(msg),
+    }
+}
+
+/// Serialize a color value: a bare string when only `fg` is set, else a table of the members that
+/// are set, in the order fg, bg, bold, dim, italic, underline.
+pub fn ColorValue.to_value(v: ColorValue) -> toml.Value {
+    if v.bg is .None && !v.bold && !v.dim && !v.italic && !v.underline {
+        if v.fg is .Some(fg) {
+            return gest.config.serde.string(color_to_string(fg))
+        }
+    }
+    let entries: Vec<toml.Entry> = []
+    if v.fg is .Some(fg) {
+        entries.push(toml.Entry { key: "fg", value: gest.config.serde.string(color_to_string(fg)) })
+    }
+    if v.bg is .Some(bg) {
+        entries.push(toml.Entry { key: "bg", value: gest.config.serde.string(color_to_string(bg)) })
+    }
+    if v.bold {
+        entries.push(toml.Entry { key: "bold", value: toml.Value.Bool { v: true } })
+    }
+    if v.dim {
+        entries.push(toml.Entry { key: "dim", value: toml.Value.Bool { v: true } })
+    }
+    if v.italic {
+        entries.push(toml.Entry { key: "italic", value: toml.Value.Bool { v: true } })
+    }
+    if v.underline {
+        entries.push(toml.Entry { key: "underline", value: toml.Value.Bool { v: true } })
+    }
+    toml.Value.Table { entries }
+}
+
+/// Two-tier color configuration: semantic palette slots and per-token overrides.
+///
+/// The `palette` map accepts `gest.ui.style.Palette` keys with color-only values. The `overrides`
+/// map accepts theme token keys with the full `ColorValue` format. Rust keeps both in a `HashMap`,
+/// whose order is unspecified; the port keeps insertion order.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Per-token style overrides keyed by dot-separated token name.
+    pub overrides: Map<str, ColorValue> = Map.new()
+    /// Palette-level color overrides keyed by slot name (e.g. `"primary"`).
+    pub palette: Map<str, gest.ui.yansi.Color> = Map.new()
+}
+
+/// All configured token override entries, as `(token name, value)` pairs.
+pub fn Settings.iter(s: Settings) -> Vec<(str, ColorValue)> {
+    let out: Vec<(str, ColorValue)> = []
+    for k in s.overrides.keys() {
+        if s.overrides.lookup(k) is .Some(v) {
+            out.push((k.clone(), v))
+        }
+    }
+    out
+}
+
+/// Deserialize the `[colors]` table. Members of `overrides` and `palette` are read in order; a
+/// palette key that names no `Palette` slot is skipped with the warning
+/// `warning: unknown palette key "<key>"`, which is added to `warnings` for the caller to print.
+pub fn Settings.from_value(v: toml.Value, mut warnings: Vec<str>) -> Settings fails { gest.config.serde.DeError } {
+    let f = gest.config.serde.de_struct(v, "struct RawSettings", ["overrides", "palette"])?
+    let overrides: Map<str, ColorValue> = Map.new()
+    let raw_palette: Vec<(str, str)> = []
+    for e in f.entries {
+        if e.key == "overrides" {
+            let members = match (try gest.config.serde.de_table(e.value, "a map")) {
+                .Ok(x) => x,
+                .Err(err) => fail f.under(err, "overrides"),
+            }
+            for m in members {
+                let cv = match (try ColorValue.from_value(m.value)) {
+                    .Ok(x) => x,
+                    .Err(err) => fail f.under(err.under(m.key), "overrides"),
+                }
+                overrides.insert(m.key.clone(), cv)
+            }
+        } else if e.key == "palette" {
+            let members = match (try gest.config.serde.de_table(e.value, "a map")) {
+                .Ok(x) => x,
+                .Err(err) => fail f.under(err, "palette"),
+            }
+            for m in members {
+                let text = match (try gest.config.serde.de_string(m.value)) {
+                    .Ok(x) => x,
+                    .Err(err) => fail f.under(err.under(m.key), "palette"),
+                }
+                raw_palette.push((m.key.clone(), text))
+            }
+        }
+    }
+    f.end()?
+    let valid: Vec<str> = []
+    for p in gest.ui.style.Palette.all() {
+        valid.push(p.key())
+    }
+    let palette: Map<str, gest.ui.yansi.Color> = Map.new()
+    for (key, value) in raw_palette {
+        if !valid.contains(key) {
+            warnings.push("warning: unknown palette key ${gest.io.debug_str(key)}")
+            continue
+        }
+        palette.insert(key.clone(), parse_color_de(value)?)
+    }
+    Settings { overrides, palette }
+}
+
+/// Serialize the `[colors]` table: `overrides` and `palette` only when they are not empty, palette
+/// colors as strings.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    if s.overrides.len() > 0 {
+        let members: Vec<toml.Entry> = []
+        for (k, v) in s.iter() {
+            members.push(toml.Entry { key: k.clone(), value: v.to_value() })
+        }
+        entries.push(toml.Entry { key: "overrides", value: toml.Value.Table { entries: members } })
+    }
+    if s.palette.len() > 0 {
+        let members: Vec<toml.Entry> = []
+        for k in s.palette.keys() {
+            if s.palette.lookup(k) is .Some(c) {
+                members.push(toml.Entry { key: k.clone(), value: gest.config.serde.string(color_to_string(c)) })
+            }
+        }
+        entries.push(toml.Entry { key: "palette", value: toml.Value.Table { entries: members } })
+    }
+    toml.Value.Table { entries }
+}
+
+/// Converts a color back to its canonical string: the lowercase color name, or `#RRGGBB` in
+/// uppercase hex for an RGB color. Colors with no name here, such as 256-color indexes, become
+/// `"white"`.
+pub fn color_to_string(color: gest.ui.yansi.Color) -> str {
+    match color {
+        .Black => "black",
+        .Blue => "blue",
+        .BrightBlack => "bright_black",
+        .BrightBlue => "bright_blue",
+        .BrightCyan => "bright_cyan",
+        .BrightGreen => "bright_green",
+        .BrightMagenta => "bright_magenta",
+        .BrightRed => "bright_red",
+        .BrightWhite => "bright_white",
+        .BrightYellow => "bright_yellow",
+        .Cyan => "cyan",
+        .Green => "green",
+        .Magenta => "magenta",
+        .Red => "red",
+        .Rgb { r, g, b } => "#${hex2(r)}${hex2(g)}${hex2(b)}",
+        .White => "white",
+        .Yellow => "yellow",
+        _ => "white",
+    }
+}
+
+/// `b` as two uppercase hex digits (`{:02X}`).
+priv fn hex2(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+/// The error message of a color that does not parse.
+@derive(Eq, Show)
+pub struct ColorError {
+    pub msg: str
+}
+
+/// Parses a color string: `#RRGGBB` hex or a color name.
+pub fn parse_color(s: str) -> gest.ui.yansi.Color fails { ColorError } {
+    if s.starts_with("#") {
+        parse_hex_color(s[1..s.len()].clone())?
+    } else {
+        parse_named_color(s)?
+    }
+}
+
+/// Parses six hex digits, in either case (without the `#` prefix) into an RGB color. Fails when
+/// the string is not exactly six ASCII hex digits; a sign such as `+f` and non-ASCII characters
+/// are rejected.
+pub fn parse_hex_color(hex: str) -> gest.ui.yansi.Color fails { ColorError } {
+    if hex.len() != 6 {
+        fail ColorError { msg: "invalid hex color: #${hex} (expected 6 hex digits)" }
+    }
+    for i in 0..hex.len() {
+        if !std.text.is_ascii_hexdigit(hex.byte(i)) {
+            fail ColorError { msg: "invalid hex color: #${hex}" }
+        }
+    }
+    gest.ui.yansi.Color.Rgb { r: hex_pair(hex, 0), g: hex_pair(hex, 2), b: hex_pair(hex, 4) }
+}
+
+/// The byte written by the two hex digits at `at`; the caller has checked they are hex digits.
+priv fn hex_pair(hex: str, at: u64) -> u8 {
+    (hex_digit(hex.byte(at)) << 4) | hex_digit(hex.byte(at + 1))
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10
+    } else {
+        c - 'A' + 10
+    }
+}
+
+/// Maps a case-insensitive name of one of the 16 ANSI colors (e.g. `"bright_cyan"`) to a color.
+pub fn parse_named_color(name: str) -> gest.ui.yansi.Color fails { ColorError } {
+    // Rust's `to_lowercase`: `WHİTE` gives `whi\u{307}te`, no color; KELVIN SIGN gives `k`.
+    match gest.rust_str.to_lowercase(name) {
+        "black" => .Black,
+        "blue" => .Blue,
+        "bright_black" => .BrightBlack,
+        "bright_blue" => .BrightBlue,
+        "bright_cyan" => .BrightCyan,
+        "bright_green" => .BrightGreen,
+        "bright_magenta" => .BrightMagenta,
+        "bright_red" => .BrightRed,
+        "bright_white" => .BrightWhite,
+        "bright_yellow" => .BrightYellow,
+        "cyan" => .Cyan,
+        "green" => .Green,
+        "magenta" => .Magenta,
+        "red" => .Red,
+        "white" => .White,
+        "yellow" => .Yellow,
+        _ => fail ColorError { msg: "unknown color name: ${name}" },
+    }
+}

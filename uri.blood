@@ -1,0 +1,357 @@
+namespace gest.uri
+
+// http 1.5.0's `Uri` (src/uri/mod.rs, authority.rs, path.rs, scheme.rs, port.rs): the parse of
+// `Uri::from_shared` and the accessors hyper and hyper-util read (`scheme_str`, `host`,
+// `port_u16`, `Display`). The web layer parses request targets with it (gest.web.hyper), and
+// the update check parses proxy values and request URLs with it
+// (gest.cmdline.commands.version). Every scan is on bytes.
+
+/// `MAX_LEN` of `http::Uri`: a longer text is refused.
+pub const MAX_LEN: u64 = 65534
+
+/// http's `MAX_SCHEME_LEN`.
+pub const MAX_SCHEME_LEN: u64 = 64
+
+/// A parsed `http::Uri`.
+@derive(Eq, Show)
+pub struct Uri {
+    /// `scheme_str()`: `http` or `https` for the standard schemes (any case in the text), another
+    /// scheme as written; `None` without one.
+    pub scheme: Option<str>
+    /// `authority()` as text; `None` for origin-form and `*`.
+    pub authority: Option<str>
+    /// `path()`: `/` for an empty path of an absolute URI, `""` for authority-form.
+    pub path: str
+    /// `query()`.
+    pub query: Option<str>
+    /// `Display`: `scheme://authority`, the path and `?query` (a fragment is dropped).
+    pub display: str
+}
+
+/// `Uri::from_str` (`from_shared`): `None` where http refuses the text.
+pub fn parse(s: str) -> Option<Uri> {
+    if s.len() > MAX_LEN {
+        return .None
+    }
+    parse_parts(std.bytes.of_str(s))
+}
+
+/// `from_shared` without its length limit (the web layer answers a long target with 414 before
+/// it parses).
+pub fn parse_parts(target: Vec<u8>) -> Option<Uri> {
+    let n = target.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 && target[0] == '/' {
+        return .Some(Uri { scheme: .None, authority: .None, path: "/", query: .None, display: "/" })
+    }
+    if n == 1 && target[0] == '*' {
+        return .Some(Uri { scheme: .None, authority: .None, path: "*", query: .None, display: "*" })
+    }
+    if target[0] == '/' {
+        return path_and_query(target, .None, .None)
+    }
+    // `parse_full`: `Scheme2::parse`, then `Authority::parse`.
+    let scheme: Option<str> = .None
+    let rest: u64 = 0
+    if n >= 7 && std.text.ascii_lower_str(slice_str(target.view_of(), 0, 7)) == "http://" {
+        scheme = .Some("http")
+        rest = 7
+    } else if n >= 8 && std.text.ascii_lower_str(slice_str(target.view_of(), 0, 8)) == "https://" {
+        scheme = .Some("https")
+        rest = 8
+    } else if n > 3 {
+        let i: u64 = 0
+        let scanning = true
+        while scanning && i < n {
+            let c = scheme_char(target[i])
+            if c == ':' {
+                scanning = false
+                if n >= i + 3 && target[i + 1] == '/' && target[i + 2] == '/' {
+                    if i > MAX_SCHEME_LEN {
+                        return .None
+                    }
+                    scheme = .Some(slice_str(target.view_of(), 0, i))
+                    rest = i + 3
+                }
+            } else if c == 0 {
+                scanning = false
+            }
+            i += 1
+        }
+    }
+    let s = slice_bytes(target.view_of(), rest, n)
+    let .Some(a_end) = authority_end(s) else {
+        return .None
+    }
+    let .Some(name) = scheme else {
+        if a_end != s.len() {
+            return .None
+        }
+        // Authority-form: no scheme, no path (`Uri::path` is `""`).
+        let a = slice_str(s.view_of(), 0, a_end)
+        return .Some(Uri { scheme: .None, authority: .Some(a.clone()), path: "", query: .None, display: a })
+    }
+    if a_end == 0 {
+        return .None
+    }
+    let authority = slice_str(s.view_of(), 0, a_end)
+    if a_end == s.len() {
+        return .Some(Uri { scheme: .Some(name.clone()), authority: .Some(authority.clone()), path: "/", query: .None, display: "${name}://${authority}/" })
+    }
+    path_and_query(slice_bytes(s.view_of(), a_end, s.len()), .Some(name), .Some(authority))
+}
+
+/// http's `SCHEME_CHARS`: letters, digits, `+ - . : ~`; 0 for any other byte.
+priv fn scheme_char(b: u8) -> u8 {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == ':' || b == '~' {
+        return b
+    }
+    0
+}
+
+/// http's `URI_CHARS`: whether `b` may stand in an authority (`%` is handled apart).
+priv fn uri_char(b: u8) -> bool {
+    b == '!' || (b >= '#' && b <= '$') || (b >= '&' && b <= ';') || b == '=' || (b >= '?' && b <= '[') || b == ']' || b == '_' || (b >= 'a' && b <= 'z') || b == '~'
+}
+
+/// http's `Authority::parse` (`validate_authority_bytes`): the end of the authority (the first
+/// `/`, `?` or `#`), or `None` for an empty or invalid one.
+pub fn authority_end(s: Vec<u8>) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let colons: u64 = 0
+    let start_bracket = false
+    let end_bracket = false
+    let has_percent = false
+    let end = s.len()
+    let at_sign = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            i = s.len()
+        } else {
+            if !uri_char(b) {
+                if b != '%' {
+                    return .None
+                }
+                has_percent = true
+            } else if b == ':' {
+                if colons >= 8 {
+                    return .None
+                }
+                colons += 1
+            } else if b == '[' {
+                if has_percent || start_bracket {
+                    return .None
+                }
+                start_bracket = true
+            } else if b == ']' {
+                if !start_bracket || end_bracket {
+                    return .None
+                }
+                end_bracket = true
+                colons = 0
+                has_percent = false
+            } else if b == '@' {
+                at_sign = i
+                colons = 0
+                has_percent = false
+            }
+            i += 1
+        }
+    }
+    if start_bracket != end_bracket || colons > 1 || (end > 0 && at_sign == end - 1) || has_percent {
+        return .None
+    }
+    .Some(end)
+}
+
+/// `Authority::from_str` (`TryFrom<&str>`): the whole text must be one non-empty authority.
+pub fn is_authority(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() {
+        return false
+    }
+    authority_end(b) == .Some(b.len())
+}
+
+priv fn path_byte(b: u8) -> u8 {
+    // 0 invalid, 1 valid, 2 query, 3 fragment, 4 high
+    if b == '?' {
+        return 2
+    }
+    if b == '#' {
+        return 3
+    }
+    if b >= 0x80 {
+        return 4
+    }
+    if b == 0x21 || (b >= 0x24 && b <= 0x3b) || b == 0x3d || (b >= 0x40 && b <= 0x5f) || (b >= 0x61 && b <= 0x7a) || b == 0x7c || b == 0x7e || b == '"' || b == '{' || b == '}' {
+        return 1
+    }
+    0
+}
+
+priv fn query_byte(b: u8) -> u8 {
+    if b == '#' {
+        return 3
+    }
+    if b >= 0x80 {
+        return 4
+    }
+    if b == 0x21 || (b >= 0x24 && b <= 0x3b) || b == 0x3d || (b >= 0x3f && b <= 0x7e) {
+        return 1
+    }
+    0
+}
+
+/// `PathAndQuery::from_shared` (`scan_path_and_query`), with the scheme and authority already
+/// read.
+priv fn path_and_query(bytes: Vec<u8>, scheme: Option<str>, authority: Option<str>) -> Option<Uri> {
+    let n = bytes.len()
+    let i: u64 = 0
+    let q: Option<u64> = .None
+    let end = n
+    while i < n {
+        let c = path_byte(bytes[i])
+        if c == 1 || c == 4 {
+            i += 1
+        } else if c == 2 {
+            q = .Some(i)
+            i += 1
+            break
+        } else if c == 3 {
+            end = i
+            break
+        } else {
+            return .None
+        }
+    }
+    if q.is_some() {
+        while i < n {
+            let c = query_byte(bytes[i])
+            if c == 1 || c == 4 {
+                i += 1
+            } else if c == 3 {
+                end = i
+                break
+            } else {
+                return .None
+            }
+        }
+    }
+    let kept = slice_bytes(bytes.view_of(), 0, end)
+    let text: Option<str> = try std.text.from_utf8(kept)
+    let .Some(data) = text else {
+        return .None
+    }
+    let path = data.clone()
+    let query: Option<str> = .None
+    if q is .Some(qi) {
+        path = data[0..qi].clone()
+        query = .Some(data[qi + 1..].clone())
+    }
+    if path.is_empty() {
+        path = "/"
+    }
+    let prefix = match scheme {
+        .Some(sc) => "${sc}://${authority ?? ""}",
+        .None => "",
+    }
+    let display = if query is .Some(qq) { "${prefix}${path}?${qq}" } else { "${prefix}${path}" }
+    .Some(Uri { scheme: scheme.clone(), authority: authority.clone(), path, query, display })
+}
+
+/// `Authority::host()`: after the last `@`; a bracketed IPv6 host with its brackets, else up to
+/// the first `:`.
+pub fn host(authority: str) -> str {
+    let b = std.bytes.of_str(authority)
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '@' {
+            start = i + 1
+        }
+    }
+    if start < b.len() && b[start] == '[' {
+        let close = start
+        while close < b.len() && b[close] != ']' {
+            close += 1
+        }
+        return slice_str(b.view_of(), start, std.num.min(close + 1, b.len()))
+    }
+    let end = start
+    while end < b.len() && b[end] != ':' {
+        end += 1
+    }
+    slice_str(b.view_of(), start, end)
+}
+
+/// `Authority::port_u16()`: the text after the last `:` as `u16::from_str` reads it (an optional
+/// `+`, then 1 to 5 digits up to 65535); `None` otherwise.
+pub fn port_u16(authority: str) -> Option<u64> {
+    let b = std.bytes.of_str(authority)
+    let colon = b.len()
+    for i in 0..b.len() {
+        if b[i] == ':' {
+            colon = i
+        }
+    }
+    if colon == b.len() {
+        return .None
+    }
+    let i = colon + 1
+    if i < b.len() && b[i] == '+' {
+        i += 1
+    }
+    if i >= b.len() {
+        return .None
+    }
+    let v: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_u64()
+        if v > 65535 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(v)
+}
+
+/// hyper's connect port: `port_u16()`, else 443 for `https` and 80 for any other scheme.
+pub fn port_or_default(scheme: Option<str>, authority: str) -> u64 {
+    if port_u16(authority) is .Some(p) {
+        return p
+    }
+    if scheme == .Some("https") { 443 } else { 80 }
+}
+
+/// hyper-util's `strip_ipv6_brackets`: `[x]` as `x`, anything else as it is.
+pub fn strip_brackets(host: str) -> str {
+    let b = std.bytes.of_str(host)
+    if b.len() >= 2 && b[0] == '[' && b[b.len() - 1] == ']' {
+        return slice_str(b.view_of(), 1, b.len() - 1)
+    }
+    host.clone()
+}
+
+priv fn slice_bytes(buf: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in a..b {
+        out.push(buf[i])
+    }
+    out
+}
+
+/// The bytes `buf[a..b]` as text, each byte that is not UTF-8 as U+FFFD (the callers pass ASCII).
+priv fn slice_str(buf: [u8], a: u64, b: u64) -> str {
+    std.text.from_utf8_lossy(slice_bytes(buf, a, b).view_of())
+}

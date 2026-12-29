@@ -1,0 +1,61 @@
+namespace gest.ui.components.views.iteration_detail
+
+// Port of src/ui/components/views/iteration_detail.rs: an iteration's id, title, phase count
+// and task counts by status.
+
+pub const LABEL_PAD: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub struct TaskCounts {
+    pub blocked: u64
+    pub done: u64
+    pub in_progress: u64
+    pub open: u64
+    pub total: u64
+}
+
+pub struct Component {
+    pub counts: TaskCounts
+    pub id: str
+    pub phase_count: u64
+    pub prefix_len: u64
+    pub title: str
+}
+
+pub fn Component.new(id: str, title: str, phase_count: u64, counts: TaskCounts) -> Component {
+    Component { id: id.clone(), title: title.clone(), phase_count, prefix_len: 2, counts }
+}
+
+pub fn Component.prefix_len(move c: Component, len: u64) -> Component {
+    Component { prefix_len: len, ..c }
+}
+
+/// `total · N done · N in progress · N open · N blocked`, each count in its status color.
+pub fn Component.task_counts_line(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let sep = gest.ui.yansi.paint(" \u{00b7} ", theme.muted())
+    let total = gest.ui.yansi.paint("${c.counts.total}", theme.iteration_detail_value())
+    let done_style = theme.iteration_detail_count_done()
+    let done = "${gest.ui.yansi.paint("${c.counts.done}", done_style)} ${gest.ui.yansi.paint("done", done_style)}"
+    let ip_style = theme.iteration_detail_count_in_progress()
+    let in_progress = "${gest.ui.yansi.paint("${c.counts.in_progress}", ip_style)} ${gest.ui.yansi.paint("in progress", ip_style)}"
+    let open_style = theme.iteration_detail_count_open()
+    let open = "${gest.ui.yansi.paint("${c.counts.open}", open_style)} ${gest.ui.yansi.paint("open", open_style)}"
+    let blocked_style = theme.iteration_detail_count_blocked()
+    let blocked = "${gest.ui.yansi.paint("${c.counts.blocked}", blocked_style)} ${gest.ui.yansi.paint("blocked", blocked_style)}"
+    "${total}${sep}${done}${sep}${in_progress}${sep}${open}${sep}${blocked}"
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let id = gest.ui.components.atoms.id.Component.new(c.id).prefix_len(c.prefix_len).to_string()
+    let label_style = theme.iteration_detail_label()
+    let value_style = theme.iteration_detail_value()
+    let title_label = gest.ui.components.atoms.label.Component.new("title", label_style).pad_to(LABEL_PAD).to_string()
+    let title_value = gest.ui.components.atoms.value.Component.new(c.title, value_style).to_string()
+    let phases_label = gest.ui.components.atoms.label.Component.new("phases", label_style).pad_to(LABEL_PAD).to_string()
+    let phases_value = gest.ui.components.atoms.value.Component.new("${c.phase_count}", value_style).to_string()
+    let tasks_label = gest.ui.components.atoms.label.Component.new("tasks", label_style).pad_to(LABEL_PAD).to_string()
+    let tasks_value = c.task_counts_line()
+    "${id}\n\n  ${title_label}${title_value}\n  ${phases_label}${phases_value}\n  ${tasks_label}${tasks_value}"
+}

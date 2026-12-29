@@ -1,0 +1,52 @@
+namespace gest.cmdline.commands.task.show
+
+// Port of src/cli/commands/task/show.rs: `gest task show <id>` (alias `view`) prints one task.
+// The arguments are declared in cli/app.blood (`cmd_task_show`).
+
+/// What the store part of a show gives the printer.
+priv struct Shown {
+    envelope: gest.ui.envelope.Envelope
+    prefix_len: u64
+    tags: Vec<str>
+    task: gest.store.model.task.Model
+}
+
+/// Resolve the task and print its envelope, its short id, or the task detail view.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task show: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let project_id = gest.cmdline.require_project(context)?
+    let shown = gest.cmdline.commands.task.create.lift(try store_part(conn, project_id, args.one("id") ?? ""))?
+
+    let short_id = shown.task.id.short().clone()
+    output.print_envelope(shown.envelope, short_id, { =>
+        let task = shown.task
+        let view = gest.ui.components.views.task_detail.Component.new(short_id.clone(), task.title.clone(), task.status.to_string())
+            .id_prefix_len(shown.prefix_len)
+            .priority(task.priority)
+        if !shown.tags.is_empty() {
+            view = view.tags(shown.tags.clone())
+        }
+        if !task.description.is_empty() {
+            view = view.body(.Some(task.description.clone()))
+        }
+        view.to_string()
+    })?
+}
+
+priv fn store_part(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, raw_id: str) -> Shown needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let task = gest.store.repo.task.find_required_by_id(conn, id)?
+
+    let envelope = gest.ui.envelope.load_one(conn, .Task, task.id, task.to_json(), true)?
+
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(task.id.to_string()) ?? 1
+
+    let tags = gest.store.repo.tag.for_entity(conn, .Task, task.id)?
+    Shown { envelope, prefix_len, tags, task }
+}

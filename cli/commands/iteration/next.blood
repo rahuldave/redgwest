@@ -1,0 +1,197 @@
+namespace gest.cmdline.commands.iteration.next
+
+// Port of src/cli/commands/iteration/next.rs: `gest iteration next <id> [--claim [--agent NAME]]`
+// picks the next open, unblocked task of an active iteration: lowest phase first, then highest
+// priority (lower number), then a task with a priority before one without.
+
+/// A task that may be picked (`Candidate`): its position in `tasks_with_phase` order keeps the
+/// sort stable, as Rust's `sort_by` is.
+priv struct Candidate {
+    full_id: str
+    id_short: str
+    phase: u32
+    priority: Option<u8>
+    order: u64
+}
+
+/// Show the next available task; with `--claim`, also mark it in progress (assigned to the
+/// `--agent` author when given) in a recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration next: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let agent = args.one("agent")
+    let claim = args.flag("claim")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    if agent.is_some() && !claim {
+        fail gest.cmdline.Error.Argument { msg: "--agent requires --claim" }
+    }
+
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let iteration = st(try gest.store.repo.iteration.find_required_by_id(conn, id))?
+    if iteration.status != .Active {
+        fail gest.cmdline.Error.InvalidState { msg: "iteration is not active" }
+    }
+
+    let rows = st(try gest.store.repo.iteration.tasks_with_phase(conn, id))?
+
+    // Build a status lookup for all iteration tasks (id_short → status) so we can check whether
+    // blockers have reached a terminal state without extra queries.
+    let status_map: Map<str, str> = Map.new()
+    for r in rows {
+        status_map.insert(r.id_short.clone(), r.status.clone())
+    }
+
+    // Filter to open, unblocked tasks using the batch-loaded blocking data.
+    let candidates: Vec<Candidate> = []
+    let order: u64 = 0
+    for row in rows {
+        order += 1
+        if row.status != "open" {
+            continue
+        }
+        // A task is blocked if any of its blockers are non-terminal.
+        let blocked = for blocker_short in row.blocked_by {
+            if blocks(status_map.lookup(blocker_short)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !blocked {
+            candidates.push(Candidate { full_id: row.id.clone(), id_short: row.id_short.clone(), phase: row.phase, priority: row.priority, order })
+        }
+    }
+
+    // Sort by phase ascending, then priority ascending (lower number = higher priority)
+    candidates.sort_by { a, b => compare(a, b) }
+
+    let .Some(next) = candidates.get_cloned(0) else {
+        fail gest.cmdline.Error.NoTasksAvailable
+    }
+
+    let task_id = match (try gest.store.model.primitives.id.Id.parse(next.full_id)) {
+        .Ok(i) => i,
+        .Err(e) => fail gest.cmdline.Error.Argument { msg: "invalid task id: ${e.msg}" },
+    }
+
+    // If --claim, update the task
+    let task: gest.store.model.task.Model = if claim {
+        let project_id = gest.cmdline.require_project(context)?
+        st(try claim_task(conn, project_id, task_id, agent))?
+    } else {
+        st(try gest.store.repo.task.find_required_by_id(conn, task_id))?
+    }
+
+    let phase = next.phase
+    let short_id = next.id_short
+    let assigned: gest.serde_json.Value = match task.assigned_to {
+        .Some(a) => gest.store.json_str(a.to_string()),
+        .None => gest.serde_json.Value.Null,
+    }
+    let priority: gest.serde_json.Value = match task.priority {
+        .Some(p) => gest.serde_json.Value.from_u64(p.to_u64()),
+        .None => gest.serde_json.Value.Null,
+    }
+    let entity = gest.store.json_object([
+        gest.store.json_entry("assigned_to", assigned),
+        gest.store.json_entry("id", gest.store.json_str(task.id.to_string())),
+        gest.store.json_entry("phase", gest.serde_json.Value.from_u64(phase.to_u64())),
+        gest.store.json_entry("priority", priority),
+        gest.store.json_entry("status", gest.store.json_str(task.status.to_string())),
+        gest.store.json_entry("title", gest.store.json_str(task.title)),
+    ])
+    output.print_entity(entity, short_id, { =>
+        gest.ui.components.molecules.field_list.Component.new()
+            .field("id", short_id)
+            .field("title", task.title)
+            .field("status", task.status.to_string())
+            .field("phase", "${phase}")
+            .field("priority", match task.priority {
+                .Some(p) => "${p}",
+                .None => "-",
+            })
+            .field("assigned to", match task.assigned_to {
+                .Some(a) => a.short().clone(),
+                .None => "-",
+            })
+            .to_string()
+    })?
+}
+
+/// Whether a blocker whose status `status` the map gave still blocks: a blocker outside this
+/// iteration (no status) or with an unknown status blocks, as a non-terminal one does.
+priv fn blocks(status: Option<str>) -> bool {
+    let .Some(s) = status else {
+        // Blocker not in this iteration — conservatively treat as blocking
+        return true
+    }
+    let parsed: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(s)
+    match parsed {
+        .Some(ts) => !ts.is_terminal(),
+        .None => true,
+    }
+}
+
+/// Phase ascending, then priority ascending with a priority before none, then input order.
+priv fn compare(a: Candidate, b: Candidate) -> Ordering {
+    if a.phase != b.phase {
+        return if a.phase < b.phase { .Less } else { .Greater }
+    }
+    let by_priority: Ordering = match a.priority {
+        .Some(ap) => match b.priority {
+            .Some(bp) => if ap < bp { .Less } else if ap > bp { .Greater } else { .Equal },
+            .None => .Less,
+        },
+        .None => match b.priority {
+            .Some(_) => .Greater,
+            .None => .Equal,
+        },
+    }
+    if by_priority != .Equal {
+        return by_priority
+    }
+    if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+}
+
+/// Mark the task in progress (assigned to the agent's author, made if missing, when `agent` is
+/// given) and record the status change.
+priv fn claim_task(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+    agent: Option<str>,
+) -> gest.store.model.task.Model needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let before_task = gest.store.repo.task.find_required_by_id(conn, task_id)?
+    let before = before_task.to_json()
+    let patch = gest.store.model.task.Patch { status: .Some(.InProgress) }
+    if agent is .Some(agent_name) {
+        let author = gest.store.repo.author.find_or_create(conn, agent_name, .None, .Agent)?
+        patch.assigned_to = .Some(.Some(author.id.clone()))
+    }
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration next claim")?
+    let updated = gest.store.repo.task.update(conn, task_id, patch)?
+    gest.store.repo.transaction.record_semantic_event(
+        conn,
+        tx.id,
+        "tasks",
+        task_id.to_string(),
+        "modified",
+        .Some(before),
+        .Some("status-change"),
+        .Some(before_task.status.to_string()),
+        .Some(updated.status.to_string()),
+    )?
+    updated
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

@@ -1,0 +1,9 @@
+cmd: gest config get serve.port
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+2400
+--- stderr ---
+INFO  config loaded
+INFO  store opened
+INFO  command dispatched

@@ -1,0 +1,22 @@
+Manage artifacts
+
+Usage: gest artifact [OPTIONS] <COMMAND>
+
+Commands:
+  archive  Archive an artifact
+  create   Create a new artifact [alias: new]
+  delete   Delete an artifact and its dependent rows [alias: rm]
+  list     List artifacts [alias: ls]
+  meta     Get or set custom metadata
+  note     Manage notes on an artifact
+  show     Show an artifact [alias: view]
+  tag      Add a tag to an artifact
+  untag    Remove a tag from an artifact
+  update   Update an artifact [alias: edit]
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

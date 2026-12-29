@@ -1,0 +1,95 @@
+namespace gest.store.sync.entities.author
+
+// Port of the tests in src/store/sync/entities/author.rs.
+
+priv fn insert_author(conn: gest.store.sqlite.Conn, name: str, email: Option<str>) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO authors (id, name, email, author_type, created_at) VALUES (?1, ?2, ?3, 'human', ?4)",
+        [.Text(id.to_string()), .Text(name.clone()), gest.store.sync.entities.opt_text(email), .Text("2026-04-08T00:00:00Z")],
+    )?
+    id
+}
+
+test "gest::store::sync::entities::author::tests::read_all::it_hard_deletes_for_a_tombstoned_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_author(conn, "Dave", .None)?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.author_path(gest_dir, id)
+        let content = gest.store.sync.entities.testing.read(path)?
+        gest.store.sync.entities.testing.write(path, "deleted_at: 2026-04-08T12:00:00Z\n${content}")?
+        read_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM authors WHERE id = ?1", [.Text(id.to_string())])?.is_empty()
+    }
+}
+
+test "gest::store::sync::entities::author::tests::read_all::it_roundtrips_authors_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_author(conn, "Carol", .Some("carol@example.com"))?
+        write_all(conn, pid, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM authors WHERE id = ?1", [.Text(id.to_string())])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT name, email FROM authors WHERE id = ?1", [.Text(id.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 0)? == "Carol"
+        assert gest.store.text_at(rows[0], 1)? == "carol@example.com"
+    }
+}
+
+test "gest::store::sync::entities::author::tests::write_all::it_writes_one_yaml_file_per_author" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id_a = insert_author(conn, "Alice", .Some("alice@example.com"))?
+        let id_b = insert_author(conn, "Bob", .None)?
+        write_all(conn, pid, gest_dir)?
+        let path_a = gest.store.sync.paths.author_path(gest_dir, id_a)
+        let path_b = gest.store.sync.paths.author_path(gest_dir, id_b)
+        assert gest.store.sync.entities.testing.exists(path_a)
+        assert gest.store.sync.entities.testing.exists(path_b)
+        let raw_a = gest.store.sync.entities.testing.read(path_a)?
+        assert raw_a.contains("name: Alice")
+        assert raw_a.contains("email: alice@example.com")
+        let raw_b = gest.store.sync.entities.testing.read(path_b)?
+        assert raw_b.contains("name: Bob")
+        assert !raw_b.contains("email:")
+    }
+}
+
+test "extra::sync::author::export bytes and author_type decoding" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = gest.store.model.primitives.id.Id.new()
+        // The column holds `Agent`; `AuthorType::from_str` is case-insensitive, serde writes lowercase.
+        gest.store.sync.entities.execute(conn, "INSERT INTO authors (id, name, email, author_type, created_at, updated_at) VALUES (?1, 'x: y', NULL, 'Agent', '2026-04-08T00:00:00.5+02:00', '2026-04-08T00:00:00Z')", [.Text(id.to_string())])?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.author_path(gest_dir, id)
+        assert gest.store.sync.entities.testing.read(path)? == "id: ${id.to_string()}\nname: 'x: y'\nauthor_type: agent\ncreated_at: 2026-04-07T22:00:00.500Z\nupdated_at: 2026-04-08T00:00:00Z\n"
+        // serde's enum decoding is exact: `Agent` is an unknown variant.
+        gest.store.sync.entities.testing.write(path, "id: ${id.to_string()}\nname: n\nauthor_type: Agent\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n")?
+        let r: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r) == .Some(gest.store.Error.Yaml { msg: "author_type: unknown variant `Agent`, expected `agent` or `human` at line 3 column 14" })
+        // An unparsable column fails the export with the parse error as an I/O error.
+        gest.store.sync.entities.execute(conn, "UPDATE authors SET author_type = 'robot' WHERE id = ?1", [.Text(id.to_string())])?
+        let w: Result<(), gest.store.Error> = try write_all(conn, pid, gest_dir)
+        let .Some(e) = gest.store.sync.entities.testing.err_of(w) else {
+            assert false
+            return
+        }
+        assert e is .Io { .. }
+    }
+}

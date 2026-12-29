@@ -1,0 +1,12 @@
+namespace gest.store.migration.m00002_create_project_workspaces
+
+// Port of src/store/migration/m00002_create_project_workspaces.rs: `project_workspaces` table mapping additional checkouts to a project.
+// The SQL text is copied byte for byte, whitespace included, because SQLite stores it in
+// `sqlite_master` and a database must stay interchangeable with the Rust binary.
+
+/// Creates the `project_workspaces` table and a lookup index on `path`.
+pub const MIGRATION: gest.store.migration.Migration = gest.store.migration.Migration {
+    name: "create_project_workspaces",
+    sql: "\n    CREATE TABLE project_workspaces (\n      id         TEXT PRIMARY KEY NOT NULL,\n      project_id TEXT NOT NULL REFERENCES projects(id),\n      path       TEXT NOT NULL,\n      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),\n      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),\n      UNIQUE(path, project_id)\n    );\n\n    CREATE INDEX idx_project_workspaces_path ON project_workspaces(path);\n  ",
+    version: 2,
+}

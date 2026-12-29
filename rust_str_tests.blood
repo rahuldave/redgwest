@@ -1,0 +1,284 @@
+namespace gest.rust_str
+
+test "extra::rust_str::to_lowercase_maps_dotted_capital_i_to_two_chars" {
+    assert to_lowercase("\u{130}") == "i\u{307}"
+    assert to_lowercase("D\u{130}YARBAKIR") == "di\u{307}yarbakir"
+}
+
+test "extra::rust_str::to_lowercase_applies_final_sigma" {
+    assert to_lowercase("\u{3A3}\u{391}\u{3A3}") == "\u{3C3}\u{3B1}\u{3C2}"
+    assert to_lowercase("\u{3A3}") == "\u{3C3}"
+    assert to_lowercase("A\u{3A3}") == "a\u{3C2}"
+    assert to_lowercase("A\u{3A3}B") == "a\u{3C3}b"
+    assert to_lowercase("A\u{3A3} B") == "a\u{3C2} b"
+    // An apostrophe is case-ignorable: it is skipped on both sides.
+    assert to_lowercase("A'\u{3A3}") == "a'\u{3C2}"
+    assert to_lowercase("A\u{3A3}'B") == "a\u{3C3}'b"
+    assert to_lowercase("'\u{3A3}") == "'\u{3C3}"
+}
+
+test "extra::rust_str::to_lowercase_keeps_ascii_rules_and_unicode_version" {
+    assert to_lowercase("Hello, WORLD 123") == "hello, world 123"
+    assert to_lowercase("\u{C4}BC") == "\u{E4}bc"
+    assert to_lowercase("\u{212A}") == "k"
+    // Lowercase in newer Unicode than rustc 1.95.0 has: Rust leaves them alone.
+    assert to_lowercase("\u{A7DD}\u{AB6C}") == "\u{A7DD}\u{AB6C}"
+    assert to_lowercase("") == ""
+}
+
+priv fn hex_upper(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    if c == 0 {
+        return "0"
+    }
+    let rev = ""
+    let v = c
+    while v > 0 {
+        let d = (v % 16).to_u64()
+        rev.push(digits[d..d + 1])
+        v = v / 16
+    }
+    let out = ""
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k..k + 1])
+    }
+    out
+}
+
+/// The dump of port/scripts/rust_lowercase_dump.rs, computed with this namespace's functions.
+/// One `to_lowercase` call per code point. The three Final_Sigma probes of the dump are read from
+/// the same tables that `to_lowercase` asks (`is_case_ignorable`, `is_cased`), since a probe only
+/// asks whether the first non-case-ignorable char next to the `Σ` is cased:
+/// - p1, "{c}Σ": `c` is not case-ignorable and is cased.
+/// - p2, "A{c}Σ": `c` is case-ignorable (so `A` decides), or `c` is cased.
+/// - p3, "AΣ{c}": `c` is case-ignorable (nothing cased follows), or `c` is not cased.
+/// The sigma rule itself is pinned by `extra::rust_str::to_lowercase_applies_final_sigma` and
+/// `extra::rust_str::dump_probes_agree_with_to_lowercase_on_a_sample`.
+priv fn dump() -> str {
+    let out = std.bytes.Bytes.with_capacity(40000)
+    for cp in 0..0x110000 {
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            continue
+        }
+        let c = cp.to_u32()
+        let ign = is_case_ignorable(c)
+        let cased = !ign && is_cased(c)
+        let p1 = !ign && cased
+        let p2 = ign || cased
+        let p3 = ign || !cased
+        let ch = std.text.from_scalar(c)
+        let lower = to_lowercase(ch)
+        if lower == ch && !p1 && !p2 && p3 {
+            continue
+        }
+        out.push_str(hex_upper(c))
+        out.push_str(" ")
+        if lower == ch {
+            out.push_str("=")
+        } else {
+            let i: u64 = 0
+            while i < lower.len() {
+                let d = std.text.decode_char(lower, i)
+                if i > 0 {
+                    out.push_str(",")
+                }
+                out.push_str(hex_upper(d.c))
+                i += d.len
+            }
+        }
+        out.push_str(if p1 { " 1" } else { " 0" })
+        out.push_str(if p2 { "1" } else { "0" })
+        out.push_str(if p3 { "1\n" } else { "0\n" })
+    }
+    out.to_str() ?? ""
+}
+
+/// The three probes of the dump, computed the slow way through `to_lowercase`, as the Rust dump does.
+priv fn probes_slow(c: u32) -> str {
+    let ch = std.text.from_scalar(c)
+    let p1 = if to_lowercase("${ch}\u{3A3}").ends_with("\u{3C2}") { "1" } else { "0" }
+    let p2 = if to_lowercase("A${ch}\u{3A3}").ends_with("\u{3C2}") { "1" } else { "0" }
+    let p3 = if to_lowercase("A\u{3A3}${ch}").starts_with("a\u{3C2}") { "1" } else { "0" }
+    "${p1}${p2}${p3}"
+}
+
+/// The probes of `dump()`, computed from the tables.
+priv fn probes_fast(c: u32) -> str {
+    let ign = is_case_ignorable(c)
+    let cased = !ign && is_cased(c)
+    let p1 = if !ign && cased { "1" } else { "0" }
+    let p2 = if ign || cased { "1" } else { "0" }
+    let p3 = if ign || !cased { "1" } else { "0" }
+    "${p1}${p2}${p3}"
+}
+
+test "extra::rust_str::dump_probes_agree_with_to_lowercase_on_a_sample" {
+    // Every 97th code point, plus each start and end of the Case_Ignorable and Cased ranges.
+    let cps: Vec<u32> = [0x27, 0x2E, 0x3A3, 0x3C2, 0x130, 0x345, 0x2BB, 0xAD, 0x41, 0x7A, 0x10FFFF]
+    for cp in 0..0x110000 {
+        if cp % 97 == 0 && (cp < 0xD800 || cp > 0xDFFF) {
+            cps.push(cp.to_u32())
+        }
+    }
+    for k in 0..CASE_IGNORABLE_LO.len() {
+        cps.push(CASE_IGNORABLE_LO[k])
+        cps.push(CASE_IGNORABLE_HI[k])
+    }
+    for k in 0..CASED_LO.len() {
+        cps.push(CASED_LO[k])
+        cps.push(CASED_HI[k])
+    }
+    let bad: u64 = 0
+    for c in cps {
+        if probes_slow(c) != probes_fast(c) {
+            bad += 1
+        }
+    }
+    assert bad == 0
+    assert cps.len() > 11000
+}
+
+priv fn sha256_hex(s: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(s))
+    let d = h.finish()
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in d {
+        let v = b.to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+@timeout(secs: 120)
+test "extra::rust_str::to_lowercase_matches_the_checked_in_rustc_1_95_dump_for_every_code_point" {
+    assert sha256_hex(dump()) == DUMP_SHA256
+}
+
+/// Runs `rustc` with `args`; `.None` when it cannot run or fails.
+priv fn try_rustc(move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("rustc")
+    cmd.args = args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(o) = r else {
+        return .None
+    }
+    .Some(o.stdout)
+}
+
+@timeout(secs: 300)
+test "extra::rust_str::to_lowercase_matches_rustc_1_95_for_every_code_point_when_rustc_is_present" {
+    provide { std.sys.Host } {
+        // The oracle's toolchain: through rustup's `+1.95.0`, else a plain rustc of that version.
+        let toolchain: Vec<str> = if (try_rustc(move ["+1.95.0", "--version"]) ?? "").starts_with("rustc 1.95.0 ") {
+            ["+1.95.0"]
+        } else if (try_rustc(move ["--version"]) ?? "").starts_with("rustc 1.95.0 ") {
+            []
+        } else {
+            // No rustc 1.95.0 here: the checked-in digest test above is the offline check.
+            return
+        }
+        let t = std.r#test.TempDir.with_prefix("gest-rustlc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = std.sys.Fs.resolve("port/scripts/rust_lowercase_dump.rs")?
+        let exe = "${t.path()}/dump"
+        let args = toolchain.clone()
+        args.push("-O")
+        args.push("-o")
+        args.push(exe.clone())
+        args.push(src)
+        assert try_rustc(move args) is .Some(_)
+        let run = std.sys.command(exe)
+        run.stdout = .Capture
+        let o = std.sys.Process.run(run)?
+        assert sha256_hex(o.stdout) == DUMP_SHA256
+        assert o.stdout == dump()
+    }
+}
+
+
+// `is_uppercase` against rustc 1.95.0: the dump rebuilt from the tables, its checked-in digest,
+// and a fresh dump when that rustc is present.
+
+/// What port/scripts/rust_uppercase_dump.rs prints, rebuilt from `is_uppercase`.
+priv fn upper_dump() -> str {
+    let out = std.bytes.Bytes.with_capacity(12000)
+    let start: Option<u64> = .None
+    for cp in 0..0x110001 {
+        let upper = cp < 0x110000 && !(cp >= 0xD800 && cp <= 0xDFFF) && is_uppercase(cp.to_u32())
+        if upper && start.is_none() {
+            start = .Some(cp)
+        } else if !upper && start is .Some(lo) {
+            out.push_str("${xr_hex(lo)} ${xr_hex(cp - 1)}\n")
+            start = .None
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn xr_hex(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    if v == 0 {
+        return "0"
+    }
+    let s = ""
+    let x = v
+    while x > 0 {
+        let d = x % 16
+        s = "${digits[d..d + 1]}${s}"
+        x = x / 16
+    }
+    s
+}
+
+test "extra::rust_str::is_uppercase_covers_unicode_not_only_latin_1" {
+    let yes: Vec<u32> = ['A', 'Z', 0xC0, 0xDE, 0x100, 0x391, 0x3A9, 0x410, 0x10A0, 0x1E9E, 0x2160, 0x24B6, 0x1D400, 0x1F130]
+    let no: Vec<u32> = ['a', 'z', '1', ' ', 0xD7, 0xDF, 0xFF, 0x1C5, 0x3C9, 0x2170, 0x4E00, 0x1F600]
+    for c in yes {
+        assert is_uppercase(c)
+    }
+    for c in no {
+        assert !is_uppercase(c)
+    }
+}
+
+@timeout(secs: 120)
+test "extra::rust_str::is_uppercase_matches_the_checked_in_rustc_1_95_dump_for_every_code_point" {
+    assert sha256_hex(upper_dump()) == UPPER_DUMP_SHA256
+}
+
+@timeout(secs: 300)
+test "extra::rust_str::is_uppercase_matches_rustc_1_95_for_every_code_point_when_rustc_is_present" {
+    provide { std.sys.Host } {
+        let toolchain: Vec<str> = if (try_rustc(move ["+1.95.0", "--version"]) ?? "").starts_with("rustc 1.95.0 ") {
+            ["+1.95.0"]
+        } else if (try_rustc(move ["--version"]) ?? "").starts_with("rustc 1.95.0 ") {
+            []
+        } else {
+            // No rustc 1.95.0 here: the checked-in digest test above is the offline check.
+            assert sha256_hex(upper_dump()) == UPPER_DUMP_SHA256
+            return
+        }
+        let t = std.r#test.TempDir.with_prefix("gest-rustuc")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = std.sys.Fs.resolve("port/scripts/rust_uppercase_dump.rs")?
+        let exe = "${t.path()}/dump"
+        let args = toolchain.clone()
+        args.push("-O")
+        args.push("-o")
+        args.push(exe.clone())
+        args.push(src)
+        assert try_rustc(move args) is .Some(_)
+        let run = std.sys.command(exe)
+        run.stdout = .Capture
+        let o = std.sys.Process.run(run)?
+        assert sha256_hex(o.stdout) == UPPER_DUMP_SHA256
+        assert o.stdout == upper_dump()
+    }
+}

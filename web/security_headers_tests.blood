@@ -1,0 +1,69 @@
+namespace gest.web.security_headers
+
+priv fn extract_script_src(csp: str) -> str {
+    for d in csp.split(";") {
+        if gest.web.csrf.rust_trim(d).starts_with("script-src") {
+            return d.clone()
+        }
+    }
+    assert false
+    ""
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_embeds_the_nonce_in_script_src_when_present" {
+    let csp = build_csp_header(.Some("abc123"))
+    assert csp.contains("script-src 'self' 'nonce-abc123' https://cdn.jsdelivr.net")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_allows_jsdelivr_cdn_in_script_src" {
+    let with_nonce = build_csp_header(.Some("x"))
+    let without_nonce = build_csp_header(.None)
+    assert with_nonce.contains("https://cdn.jsdelivr.net")
+    assert without_nonce.contains("https://cdn.jsdelivr.net")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_allows_unsafe_inline_in_style_src_for_mermaid" {
+    let with_nonce = build_csp_header(.Some("x"))
+    let without_nonce = build_csp_header(.None)
+    assert with_nonce.contains("style-src 'self' 'unsafe-inline'")
+    assert without_nonce.contains("style-src 'self' 'unsafe-inline'")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_never_allows_unsafe_inline_in_script_src" {
+    let with_nonce = build_csp_header(.Some("x"))
+    let without_nonce = build_csp_header(.None)
+    assert !extract_script_src(with_nonce).contains("'unsafe-inline'")
+    assert !extract_script_src(without_nonce).contains("'unsafe-inline'")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_restricts_img_src_to_self_and_never_allows_external_gravatar" {
+    let csp = build_csp_header(.Some("x"))
+    assert csp.contains("img-src 'self';")
+    assert !csp.contains("gravatar.com")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_sets_frame_ancestors_to_none_to_block_framing" {
+    let csp = build_csp_header(.None)
+    assert csp.contains("frame-ancestors 'none'")
+}
+
+test "gest::web::security_headers::tests::build_csp_header::it_falls_back_to_self_for_script_src_when_nonce_is_missing" {
+    let csp = build_csp_header(.None)
+    assert csp == "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+}
+
+test "extra::web::security_headers::apply_inserts_in_order_and_replaces_existing_values" {
+    let r = gest.web.axum.Response.html(200, "x")
+    r.headers.insert("x-frame-options", "SAMEORIGIN")
+    r.headers.append("x-frame-options", "ALLOW")
+    apply(mut r, build_csp_header(.Some("n")))
+    let names: Vec<str> = []
+    for e in r.headers.entries {
+        names.push(e.name.clone())
+    }
+    assert std.text.join(names, ",") == "content-type,x-frame-options,content-security-policy,permissions-policy,referrer-policy,x-content-type-options"
+    assert r.headers.get_all("x-frame-options").len() == 1
+    assert r.headers.get_str("x-frame-options") == .Some("DENY")
+    assert r.headers.get_str("permissions-policy") == .Some(PERMISSIONS_POLICY)
+    assert PERMISSIONS_POLICY.split(", ").len() == 19
+}

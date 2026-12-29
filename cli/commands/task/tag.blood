@@ -1,0 +1,13 @@
+namespace gest.cmdline.commands.task.tag
+
+// Port of src/cli/commands/task/tag.rs: `gest task tag <id> <label>` attaches a tag to a task.
+// The arguments are declared in cli/app.blood (`cmd_task_tag`). The label is one value as typed
+// (no comma splitting here, unlike `--tag` on create).
+
+/// Attach `label` to the task `id` names, through the shared tag action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let label = args.one("label") ?? ""
+    gest.actions.tag.tag(context, .Task, id, label, gest.ui.json_output.Flags.from_level(args))?
+}

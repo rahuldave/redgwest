@@ -1,0 +1,9 @@
+cmd: gest iteration unlink <id33> <id35>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  unlinked iteration  <id33>
+
+  rel     blocks
+  target  <id35>
+--- stderr ---

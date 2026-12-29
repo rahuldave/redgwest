@@ -1,0 +1,11 @@
+namespace gest.store.model.tag
+
+// Port of the tests in src/store/model/tag.rs.
+
+test "gest::store::model::tag::tests::new::it_creates_a_tag_with_label" {
+    provide { std.sys.Host } {
+        let tag = Model.new("blocked")
+
+        assert tag.label == "blocked"
+    }
+}

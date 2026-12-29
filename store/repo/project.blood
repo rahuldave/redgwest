@@ -1,0 +1,540 @@
+namespace gest.store.repo.project
+
+// Port of src/store/repo/project.rs: reads and writes the `projects` and `project_workspaces`
+// tables, and archives and deletes whole projects.
+//
+// Paths are `str`. Rust's `to_string_lossy()` of a path is the path itself, since a Blood `str`
+// is always UTF-8. `Path::is_file` and `Path::is_dir` follow symbolic links, as `stat_follow_os`
+// does.
+
+/// Per-table counts of rows removed by a `delete` call, for the CLI's confirmation prompt.
+@derive(Eq, Show)
+pub struct DeleteSummary {
+    /// Number of owned artifacts removed.
+    pub artifacts: u64 = 0
+    /// Number of owned iterations removed.
+    pub iterations: u64 = 0
+    /// Number of attached notes removed (across all entities).
+    pub notes: u64 = 0
+    /// Number of relationships removed (across all entities).
+    pub relationships: u64 = 0
+    /// Number of entity_tags attachments removed (across all entities).
+    pub tags: u64 = 0
+    /// Number of owned tasks removed.
+    pub tasks: u64 = 0
+}
+
+/// Counts of entities owned by a project, used for confirmation prompts.
+@derive(Eq, Show)
+pub struct EntityCounts {
+    /// Number of artifacts owned by the project.
+    pub artifacts: u64 = 0
+    /// Number of iterations owned by the project.
+    pub iterations: u64 = 0
+    /// Number of tasks owned by the project.
+    pub tasks: u64 = 0
+    /// Number of workspace paths attached to the project.
+    pub workspaces: u64 = 0
+}
+
+/// On-disk shape of `.gest/project.yaml` as this module reads and writes it. Only fields that
+/// travel with the repository are kept; the local checkout `root` lives in SQLite. Private in
+/// Rust; public here so the sibling test file can write one.
+@derive(Eq, Show)
+pub struct ProjectFile {
+    /// The project's stable id, shared by every checkout of the repository.
+    pub id: gest.store.model.primitives.id.Id
+    /// When the project was first registered.
+    pub created_at: gest.chrono.DateTime
+    /// When the project record was last modified.
+    pub updated_at: gest.chrono.DateTime
+    /// When the project was deleted; set only on a tombstone, and left out of the file otherwise.
+    pub deleted_at: Option<gest.chrono.DateTime> = .None
+}
+
+/// `Serialize` for `ProjectFile`: `id`, `created_at`, `updated_at`, then `deleted_at` only when
+/// it is set (`skip_serializing_if = "Option::is_none"`).
+pub fn ProjectFile.to_node(f: ProjectFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    if f.deleted_at is .Some(d) {
+        fields.push(gest.yaml_serde.field("deleted_at", gest.store.sync.entities.dt_node(d)))
+    }
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `ProjectFile`. Unknown fields are skipped, as serde does without
+/// `deny_unknown_fields`; `deleted_at` defaults to `None`.
+pub fn ProjectFile.from_de(mut de: gest.yaml_serde.De) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct ProjectFile")?
+    let r: Result<ProjectFile, gest.yaml_serde.Error> = try ProjectFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<ProjectFile>` on a loaded document.
+pub fn ProjectFile.decode(mut de: gest.yaml_serde.De) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let f = ProjectFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `ProjectFile`.
+priv fn ProjectFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let known = ["id", "created_at", "updated_at", "deleted_at"]
+    let seen: Vec<str> = []
+    let f = ProjectFile { id: gest.store.sync.entities.zero_id(), created_at: gest.store.sync.entities.zero_time(), updated_at: gest.store.sync.entities.zero_time(), deleted_at: .None }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml_serde::from_str::<ProjectFile>(text)`, the error as `Error::Yaml`.
+pub fn ProjectFile.parse(text: str) -> ProjectFile fails { gest.store.Error } {
+    let de = gest.yaml_serde.De.from_str(text)
+    match (try ProjectFile.decode(mut de)) {
+        .Ok(f) => f,
+        .Err(e) => fail gest.store.sync.yaml_file.yaml_error(e),
+    }
+}
+
+/// `yaml_serde::to_string(&file)`.
+pub fn ProjectFile.to_yaml(f: ProjectFile) -> str {
+    gest.yaml_serde.emit(f.to_node())
+}
+
+priv fn projects_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.project.Model> fails { gest.store.Error } {
+    let out: Vec<gest.store.model.project.Model> = []
+    for row in rows {
+        out.push(gest.store.model.project.Model.try_from(row)?)
+    }
+    out
+}
+
+/// Return projects ordered by creation time, newest first. Archived projects are left out
+/// unless `include_archived` is true.
+pub fn all(conn: gest.store.sqlite.Conn, include_archived: bool) -> Vec<gest.store.model.project.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::all include_archived=${include_archived}")
+    let sql = if include_archived {
+        "SELECT id, root, archived_at, created_at, updated_at FROM projects ORDER BY created_at DESC"
+    } else {
+        "SELECT id, root, archived_at, created_at, updated_at FROM projects WHERE archived_at IS NULL ORDER BY created_at DESC"
+    }
+    let rows = gest.store.repo.query(conn, sql, [])?
+    projects_of(rows)?
+}
+
+/// Soft-archive a project by setting `archived_at` to now and deleting all associated workspace
+/// rows. Succeeds even when no project has that id.
+pub fn archive(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::archive")
+    let now = gest.chrono.DateTime.now().to_rfc3339()
+    let id_str = id.to_string()
+    let _ = gest.store.repo.execute(
+        conn,
+        "UPDATE projects SET archived_at = ?1, updated_at = ?1 WHERE id = ?2",
+        [gest.store.repo.text(now), gest.store.repo.text(id_str)],
+    )?
+    let _ = gest.store.repo.execute(conn, "DELETE FROM project_workspaces WHERE project_id = ?1", [gest.store.repo.text(id_str)])?
+}
+
+/// Attach a workspace path to a project, creating a new workspace row. Fails when the insert
+/// fails, for example when the path is already attached.
+pub fn attach_workspace(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, path: str) -> gest.store.model.project_workspace.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::attach_workspace")
+    let ws = gest.store.model.project_workspace.Model.new(path, project_id)
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO project_workspaces (id, project_id, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [
+            gest.store.repo.text(ws.id.to_string()),
+            gest.store.repo.text(ws.project_id.to_string()),
+            gest.store.repo.text(ws.path),
+            gest.store.repo.text(ws.created_at.to_rfc3339()),
+            gest.store.repo.text(ws.updated_at.to_rfc3339()),
+        ],
+    )?
+    ws
+}
+
+/// Count rows in `table` owned by the given project. The table must have a `project_id` column.
+pub fn count_owned(conn: gest.store.sqlite.Conn, table: gest.store.repo.resolve.Table, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let ident = table.as_sql_ident()
+    let sql = "SELECT COUNT(*) FROM ${ident} WHERE project_id = ?1"
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(project_id.to_string())])?
+    if rows.is_empty() {
+        return 0
+    }
+    as_usize(gest.store.i64_at(rows[0], 0)?)
+}
+
+/// `count as usize` for a `COUNT(*)`, which is never negative.
+priv fn as_usize(n: i64) -> u64 {
+    n.to_u64()
+}
+
+/// `Path::is_file`, following links; any error reads as `false`.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st {
+        .Some(s) => s.kind == .File,
+        .None => false,
+    }
+}
+
+/// `Path::is_dir`, following links; any error reads as `false`.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st {
+        .Some(s) => s.kind == .Dir,
+        .None => false,
+    }
+}
+
+/// `std::fs::write(path, text)?` as `Error::Io` (`gest.rust_fs`: in place, through a symlink).
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    match (try gest.rust_fs.write_str(path, text)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// Create a new project for the given root path.
+///
+/// When a `.gest/project.yaml` exists at the root or an ancestor, the project's stable id and
+/// timestamps are read from it, so collaborators share the same id, and the row gets this
+/// checkout's root. Otherwise a fresh project is made. When a `.gest` directory is found, its
+/// `project.yaml` is then (re)written with the new row's id and timestamps.
+///
+/// Fails when `project.yaml` cannot be read, parsed or written, or the insert fails.
+pub fn create(conn: gest.store.sqlite.Conn, root: str) -> gest.store.model.project.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::create")
+    let gest_dir = find_gest_dir(root)
+
+    let from_file: Option<gest.store.model.project.Model> = .None
+    if gest_dir is .Some(d) {
+        let path = gest.store.sync.paths.join(d, "project.yaml")
+        if is_file(path) {
+            let contents = gest.store.sync.yaml_file.read_to_string(path)?
+            let stored = ProjectFile.parse(contents)?
+            from_file = .Some(gest.store.model.project.Model.from_synced_parts(stored.id, root, .None, stored.created_at, stored.updated_at))
+        }
+    }
+    let project = match from_file {
+        .Some(p) => p,
+        .None => gest.store.model.project.Model.new(root),
+    }
+
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.repo.text(project.id.to_string()),
+            gest.store.repo.text(project.root),
+            gest.store.repo.text(project.created_at.to_rfc3339()),
+            gest.store.repo.text(project.updated_at.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, project.id)?
+    let .Some(created) = found else {
+        fail gest.store.Error.InvalidValue { msg: "project not found after insert" }
+    }
+
+    if gest_dir is .Some(d) {
+        let stored = ProjectFile { id: created.id.clone(), created_at: created.created_at, updated_at: created.updated_at, deleted_at: .None }
+        let yaml = stored.to_yaml()
+        write_text(gest.store.sync.paths.join(d, "project.yaml"), yaml)?
+    }
+
+    created
+}
+
+/// Find or create the project row described by a synced `.gest/project.yaml`.
+///
+/// Used when a project-local SQLite cache is missing or empty but the repository still has its
+/// committed sync mirror. `None` when `project.yaml` is missing or carries a `deleted_at`
+/// tombstone.
+pub fn find_or_create_from_synced_project(conn: gest.store.sqlite.Conn, root: str, gest_dir: str) -> Option<gest.store.model.project.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::find_or_create_from_synced_project")
+    let project_path = gest.store.sync.paths.join(gest_dir, "project.yaml")
+    if !is_file(project_path) {
+        return .None
+    }
+
+    let contents = gest.store.sync.yaml_file.read_to_string(project_path)?
+    let stored = ProjectFile.parse(contents)?
+    if stored.deleted_at.is_some() {
+        return .None
+    }
+    let existing = find_by_id(conn, stored.id)?
+    if existing is .Some(project) {
+        return .Some(project)
+    }
+
+    .Some(create(conn, root)?)
+}
+
+/// Hard-delete a project and every entity it owns.
+///
+/// This is a non-undoable cascade delete that:
+///
+/// 1. Enumerates all tasks, iterations, and artifacts owned by the project.
+/// 2. Calls `delete_with_cascade` for each, so notes, entity_tags, relationships and
+///    iteration_tasks go too, under a throw-away transaction row.
+/// 3. Writes tombstone files for every owned entity and the project itself.
+/// 4. Deletes the `transactions` rows (and their events) of the project.
+/// 5. Deletes the `project_workspaces` rows of the project.
+/// 6. Deletes the `projects` row itself.
+///
+/// Returns the per-table counts of what was removed, or the first error; the steps before it are
+/// not rolled back.
+pub fn delete(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, gest_dir: Option<str>, deleted_at: gest.chrono.DateTime) -> DeleteSummary
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::delete")
+
+    // 1. Enumerate owned entities.
+    let task_ids = collect_entity_ids(conn, .Tasks, id)?
+    let iteration_ids = collect_entity_ids(conn, .Iterations, id)?
+    let artifact_ids = collect_entity_ids(conn, .Artifacts, id)?
+
+    // 2. Cascade-delete each entity under a throw-away transaction row, removed in step 4.
+    let dummy_tx_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.repo.text(dummy_tx_id.to_string()),
+            gest.store.repo.text(id.to_string()),
+            gest.store.repo.text("project delete"),
+            gest.store.repo.text(deleted_at.to_rfc3339()),
+        ],
+    )?
+
+    let summary = DeleteSummary {}
+
+    for task_id in task_ids {
+        let report = gest.store.repo.entity.delete.delete_with_cascade(conn, dummy_tx_id, .Task, task_id)?
+        summary.notes += report.notes
+        summary.tags += report.tags
+        summary.relationships += report.relationships
+        gest.store.sync.tombstone.tombstone_task(gest_dir, task_id, deleted_at)?
+        invalidate_sync_digest(conn, id, "${gest.store.sync.paths.TASK_DIR}/${task_id.to_string()}.yaml")?
+    }
+    summary.tasks = task_ids.len()
+
+    for iteration_id in iteration_ids {
+        let report = gest.store.repo.entity.delete.delete_with_cascade(conn, dummy_tx_id, .Iteration, iteration_id)?
+        summary.notes += report.notes
+        summary.tags += report.tags
+        summary.relationships += report.relationships
+        gest.store.sync.tombstone.tombstone_iteration(gest_dir, iteration_id, deleted_at)?
+        invalidate_sync_digest(conn, id, "${gest.store.sync.paths.ITERATION_DIR}/${iteration_id.to_string()}.yaml")?
+    }
+    summary.iterations = iteration_ids.len()
+
+    for artifact_id in artifact_ids {
+        let report = gest.store.repo.entity.delete.delete_with_cascade(conn, dummy_tx_id, .Artifact, artifact_id)?
+        summary.notes += report.notes
+        summary.tags += report.tags
+        summary.relationships += report.relationships
+        gest.store.sync.tombstone.tombstone_artifact(gest_dir, artifact_id, deleted_at)?
+        invalidate_sync_digest(conn, id, "${gest.store.sync.paths.ARTIFACT_DIR}/${artifact_id.to_string()}.md")?
+    }
+    summary.artifacts = artifact_ids.len()
+
+    // 3. Tombstone the project file itself.
+    gest.store.sync.tombstone.tombstone_project(gest_dir, deleted_at)?
+
+    // 4. Remove all transaction rows (including the dummy) for this project.
+    let _ = gest.store.repo.execute(
+        conn,
+        "DELETE FROM transaction_events WHERE transaction_id IN (SELECT id FROM transactions WHERE project_id = ?1)",
+        [gest.store.repo.text(id.to_string())],
+    )?
+    let _ = gest.store.repo.execute(conn, "DELETE FROM transactions WHERE project_id = ?1", [gest.store.repo.text(id.to_string())])?
+
+    // 5. Delete workspace rows.
+    let _ = gest.store.repo.execute(conn, "DELETE FROM project_workspaces WHERE project_id = ?1", [gest.store.repo.text(id.to_string())])?
+
+    // 6. Delete the project row itself (sync_digests cascades automatically).
+    let _ = gest.store.repo.execute(conn, "DELETE FROM projects WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+
+    summary
+}
+
+/// Detach the workspace for the given path (matched exactly). Returns `true` if a workspace was
+/// deleted, `false` if none matched.
+pub fn detach_workspace(conn: gest.store.sqlite.Conn, path: str) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::detach_workspace")
+    let affected = gest.store.repo.execute(conn, "DELETE FROM project_workspaces WHERE path = ?1", [gest.store.repo.text(path)])?
+    affected > 0
+}
+
+/// Find a project by its id, archived or not: `None` when no project has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.project.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT id, root, archived_at, created_at, updated_at FROM projects WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.project.Model.try_from(rows[0])?)
+}
+
+/// Find a project by path, matched exactly against the project's root and every workspace path.
+/// Returns the first matching project, or `None`.
+pub fn find_by_path(conn: gest.store.sqlite.Conn, path: str) -> Option<gest.store.model.project.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::find_by_path")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT DISTINCT p.id, p.root, p.archived_at, p.created_at, p.updated_at FROM projects p LEFT JOIN project_workspaces pw ON pw.project_id = p.id WHERE p.root = ?1 OR pw.path = ?1 LIMIT 1",
+        [gest.store.repo.text(path)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.project.Model.try_from(rows[0])?)
+}
+
+/// Return counts of workspaces and owned entities for a project, for the archive prompt.
+pub fn entity_counts(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> EntityCounts
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::entity_counts")
+    let artifacts = count_owned(conn, .Artifacts, id)?
+    let iterations = count_owned(conn, .Iterations, id)?
+    let tasks = count_owned(conn, .Tasks, id)?
+    let workspaces = count_project_workspaces(conn, id)?
+    EntityCounts { artifacts, iterations, tasks, workspaces }
+}
+
+/// Clear the `archived_at` timestamp on a project, restoring it to active. Workspaces removed by
+/// `archive` are not restored. Succeeds even when no project has that id.
+pub fn unarchive(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::project::unarchive")
+    let now = gest.chrono.DateTime.now().to_rfc3339()
+    let _ = gest.store.repo.execute(
+        conn,
+        "UPDATE projects SET archived_at = NULL, updated_at = ?1 WHERE id = ?2",
+        [gest.store.repo.text(now), gest.store.repo.text(id.to_string())],
+    )?
+}
+
+/// Collect the ids of every row of an entity table that belongs to the given project, in the
+/// order the query returns them. Fails when an id cannot be parsed.
+priv fn collect_entity_ids(conn: gest.store.sqlite.Conn, table: gest.store.repo.resolve.Table, project_id: gest.store.model.primitives.id.Id) -> Vec<gest.store.model.primitives.id.Id>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let ident = table.as_sql_ident()
+    let sql = "SELECT id FROM ${ident} WHERE project_id = ?1"
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(project_id.to_string())])?
+    let ids: Vec<gest.store.model.primitives.id.Id> = []
+    for row in rows {
+        let id_str = gest.store.text_at(row, 0)?
+        ids.push(gest.store.parse_id(id_str)?)
+    }
+    ids
+}
+
+/// Count the `project_workspaces` rows of the given project.
+priv fn count_project_workspaces(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, "SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1", [gest.store.repo.text(project_id.to_string())])?
+    if rows.is_empty() {
+        return 0
+    }
+    as_usize(gest.store.i64_at(rows[0], 0)?)
+}
+
+/// Walk from `start` upward through its ancestors looking for a `.gest` directory, `start`
+/// first. Returns the path of the nearest one. Private in Rust; public here so the sibling test
+/// file can call it.
+pub fn find_gest_dir(start: str) -> Option<str> needs { std.sys.Fs } {
+    let current = start.clone()
+    loop {
+        let candidate = gest.store.sync.paths.join(current, ".gest")
+        if is_dir(candidate) {
+            return .Some(candidate)
+        }
+        let .Some(p) = gest.store.sync.paths.parent(current) else {
+            return .None
+        }
+        current = p
+    }
+}
+
+/// Drop the digest-cache entry for a sync file, so a later export does not skip the tombstoned
+/// file. `relative` is the file's path relative to the `.gest` directory.
+priv fn invalidate_sync_digest(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, relative: str)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let _ = gest.store.repo.execute(
+        conn,
+        "DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2",
+        [gest.store.repo.text(relative), gest.store.repo.text(project_id.to_string())],
+    )?
+}

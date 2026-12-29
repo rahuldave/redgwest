@@ -1,0 +1,610 @@
+namespace gest.store.repo.purge
+
+// Port of the tests in src/store/repo/purge.rs. The tests make their rows with the repo
+// functions, as Rust does.
+
+priv fn ins_project(conn: gest.store.sqlite.Conn, root: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let project = gest.store.model.project.Model.new(root)
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            .Text(project.id.to_string()),
+            .Text(project.root.clone()),
+            .Text(project.created_at.to_rfc3339()),
+            .Text(project.updated_at.to_rfc3339()),
+        ],
+    )?
+    project.id.clone()
+}
+
+/// Rust `setup`: a temporary database in `dir` with one project row.
+priv fn setup(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let pid = ins_project(conn, "/tmp/purge-test")?
+    (store, conn, pid)
+}
+
+/// Rust `setup_two_projects`.
+priv fn setup_two_projects(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let p1 = ins_project(conn, "/tmp/purge-test-1")?
+    let p2 = ins_project(conn, "/tmp/purge-test-2")?
+    (store, conn, p1, p2)
+}
+
+/// The row `task::create` writes for a `New` with this title and status.
+priv fn make_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [.Text(id.to_string()), .Text(pid.to_string()), .Text(title.clone()), .Text(status.clone())],
+    )?
+    id
+}
+
+/// The row `artifact::create` writes for a `New` with this title.
+priv fn make_artifact(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, title) VALUES (?1, ?2, ?3)",
+        [.Text(id.to_string()), .Text(pid.to_string()), .Text(title.clone())],
+    )?
+    id
+}
+
+/// The row `iteration::create` writes, then `iteration::update` with this status.
+priv fn make_iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [.Text(id.to_string()), .Text(pid.to_string()), .Text(title.clone()), .Text(status.clone())],
+    )?
+    id
+}
+
+/// The row `relationship::create` writes.
+priv fn make_relationship(conn: gest.store.sqlite.Conn, rel_type: str, source_type: str, source: gest.store.model.primitives.id.Id, target_type: str, target: gest.store.model.primitives.id.Id) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [.Text(id.to_string()), .Text(rel_type.clone()), .Text(source.to_string()), .Text(source_type.clone()), .Text(target.to_string()), .Text(target_type.clone())],
+    )?
+    id
+}
+
+priv fn sql(conn: gest.store.sqlite.Conn, s: str, id: gest.store.model.primitives.id.Id) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    gest.store.sync.entities.execute(conn, s, [.Text(id.to_string())])?
+}
+
+priv fn count_rows(conn: gest.store.sqlite.Conn, table: str) -> i64 needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = gest.store.sync.entities.testing.rows(conn, "SELECT COUNT(*) FROM ${table}", [])?
+    gest.store.i64_at(rows[0], 0)?
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+priv fn kid() -> gest.store.model.primitives.id.Id fails { gest.store.Error } {
+    gest.store.parse_id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")?
+}
+
+
+test "gest::store::repo::purge::tests::archived_artifacts_fn::it_returns_archived_artifacts_for_project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _active = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Active" })?
+        let archived = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Archived" })?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", archived.id)?
+        let result = archived_artifacts(conn, .Project { id: pid })?
+        assert result.count == 1
+        assert result.ids.len() == 1
+        assert result.ids[0] == archived.id
+    }
+}
+
+test "gest::store::repo::purge::tests::archived_artifacts_fn::it_returns_all_archived_artifacts_across_projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a1 = gest.store.repo.artifact.create(conn, pid1, gest.store.model.artifact.New { title: "A1" })?
+        let a2 = gest.store.repo.artifact.create(conn, pid2, gest.store.model.artifact.New { title: "A2" })?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", a1.id)?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", a2.id)?
+        let result = archived_artifacts(conn, .AllProjects)?
+        assert result.count == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::archived_artifacts_fn::it_returns_empty_when_no_archived_artifacts" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Active" })?
+        let result = archived_artifacts(conn, .Project { id: pid })?
+        assert result.count == 0
+        assert result.ids.is_empty()
+    }
+}
+
+test "gest::store::repo::purge::tests::archived_projects_fn::it_returns_archived_projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = pid2
+        sql(conn, "UPDATE projects SET archived_at = datetime('now') WHERE id = ?1", pid1)?
+        let result = archived_projects(conn, .AllProjects)?
+        assert result.count == 1
+        assert result.ids[0] == pid1
+    }
+}
+
+test "gest::store::repo::purge::tests::archived_projects_fn::it_returns_single_archived_project_for_project_scope" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = pid2
+        sql(conn, "UPDATE projects SET archived_at = datetime('now') WHERE id = ?1", pid1)?
+        let result = archived_projects(conn, .Project { id: pid1.clone() })?
+        assert result.count == 1
+        assert result.ids[0] == pid1
+    }
+}
+
+test "gest::store::repo::purge::tests::archived_projects_fn::it_returns_empty_when_no_archived_projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = (pid1, pid2)
+        let result = archived_projects(conn, .AllProjects)?
+        assert result.count == 0
+        assert result.ids.is_empty()
+    }
+}
+
+test "gest::store::repo::purge::tests::dangling_relationships_fn::it_finds_relationships_with_missing_target" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T1" })?
+        let t2 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T2" })?
+        let rel = gest.store.repo.relationship.create(conn, .Blocks, .Task, t1.id, .Task, t2.id)?
+        let _ = gest.store.repo.task.delete(conn, t2.id)?
+        let result = dangling_relationships(conn, .Project { id: pid })?
+        assert result.count == 1
+        assert result.ids[0] == rel.id
+    }
+}
+
+test "gest::store::repo::purge::tests::dangling_relationships_fn::it_finds_relationships_with_missing_source" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T1" })?
+        let t2 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T2" })?
+        let rel = gest.store.repo.relationship.create(conn, .Blocks, .Task, t1.id, .Task, t2.id)?
+        let _ = gest.store.repo.task.delete(conn, t1.id)?
+        let result = dangling_relationships(conn, .AllProjects)?
+        assert result.count == 1
+        assert result.ids[0] == rel.id
+    }
+}
+
+test "gest::store::repo::purge::tests::dangling_relationships_fn::it_returns_empty_when_all_relationships_valid" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T1" })?
+        let t2 = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T2" })?
+        let _ = gest.store.repo.relationship.create(conn, .Blocks, .Task, t1.id, .Task, t2.id)?
+        let result = dangling_relationships(conn, .Project { id: pid })?
+        assert result.count == 0
+        assert result.ids.is_empty()
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_finds_tombstoned_yaml_files_with_no_db_row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        mkdir(gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR))?
+        // Create a tombstoned task file for a non-existent entity
+        let task_path = gest.store.sync.paths.task_path(gest_dir, kid()?)
+        gest.store.sync.entities.testing.write(task_path, "id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Ghost\ndeleted_at: 2026-04-01T00:00:00Z\n")?
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 1
+        assert result.paths[0] == task_path
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_ignores_tombstoned_files_that_still_have_db_rows" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        let t = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Alive" })?
+        mkdir(gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR))?
+        let task_path = gest.store.sync.paths.task_path(gest_dir, t.id)
+        gest.store.sync.entities.testing.write(task_path, "id: ${t.id.to_string()}\ntitle: Alive\ndeleted_at: 2026-04-01T00:00:00Z\n")?
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 0
+        assert result.paths.is_empty()
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_ignores_non_tombstoned_files" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        mkdir(gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR))?
+        let task_path = gest.store.sync.paths.task_path(gest_dir, kid()?)
+        gest.store.sync.entities.testing.write(task_path, "id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Active\n")?
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 0
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_finds_orphan_artifact_tombstones" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        mkdir(gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ARTIFACT_DIR))?
+        let artifact_path = gest.store.sync.paths.artifact_path(gest_dir, kid()?)
+        gest.store.sync.entities.testing.write(artifact_path, "---\nid: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Ghost Spec\ndeleted_at: 2026-04-01T00:00:00Z\n---\n# Body\n")?
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 1
+        assert result.paths[0] == artifact_path
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_scopes_to_project_when_multiple_dirs" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gd1 = "${tmp.path()}/gd1"
+        let gd2 = "${tmp.path()}/gd2"
+        for gd in [gd1.clone(), gd2.clone()] {
+            mkdir(gest.store.sync.paths.join(gd, gest.store.sync.paths.TASK_DIR))?
+            let fake_id = gest.store.model.primitives.id.Id.new()
+            let task_path = gest.store.sync.paths.task_path(gd, fake_id)
+            gest.store.sync.entities.testing.write(task_path, "id: ${fake_id.to_string()}\ntitle: Ghost\ndeleted_at: 2026-04-01T00:00:00Z\n")?
+        }
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid1.clone(), gd1.clone()), (pid2.clone(), gd2.clone())]
+        let result_p1 = orphan_tombstones(conn, .Project { id: pid1 }, dirs)?
+        assert result_p1.count == 1
+        let result_all = orphan_tombstones(conn, .AllProjects, dirs)?
+        assert result_all.count == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::orphan_tombstones_fn::it_handles_missing_gest_dirs_gracefully" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), "/nonexistent/.gest")]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 0
+    }
+}
+
+test "gest::store::repo::purge::tests::read_only_invariant::it_does_not_modify_database_state" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _t = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Task", status: .Some(.Done) })?
+        let a = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Spec" })?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", a.id)?
+        let task_count_before = count_rows(conn, "tasks")?
+        let artifact_count_before = count_rows(conn, "artifacts")?
+        let project_count_before = count_rows(conn, "projects")?
+        let rel_count_before = count_rows(conn, "relationships")?
+        let scope = Scope.Project { id: pid }
+        let _ = terminal_tasks(conn, scope)?
+        let _ = terminal_iterations(conn, scope)?
+        let _ = archived_artifacts(conn, scope)?
+        let _ = archived_projects(conn, scope)?
+        let _ = dangling_relationships(conn, scope)?
+        let _ = orphan_tombstones(conn, scope, [])?
+        assert count_rows(conn, "tasks")? == task_count_before
+        assert count_rows(conn, "artifacts")? == artifact_count_before
+        assert count_rows(conn, "projects")? == project_count_before
+        assert count_rows(conn, "relationships")? == rel_count_before
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_iterations_fn::it_returns_terminal_iterations_for_project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _active = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Active" })?
+        let completed = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Completed" })?
+        let _ = gest.store.repo.iteration.update(conn, completed.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+        let cancelled = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Cancelled" })?
+        let _ = gest.store.repo.iteration.update(conn, cancelled.id, gest.store.model.iteration.Patch { status: .Some(.Cancelled) })?
+        let result = terminal_iterations(conn, .Project { id: pid })?
+        assert result.total() == 2
+        assert result.completed == 1
+        assert result.cancelled == 1
+        assert result.ids.len() == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_iterations_fn::it_returns_terminal_iterations_across_projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let i1 = gest.store.repo.iteration.create(conn, pid1, gest.store.model.iteration.New { title: "I1" })?
+        let _ = gest.store.repo.iteration.update(conn, i1.id, gest.store.model.iteration.Patch { status: .Some(.Completed) })?
+        let i2 = gest.store.repo.iteration.create(conn, pid2, gest.store.model.iteration.New { title: "I2" })?
+        let _ = gest.store.repo.iteration.update(conn, i2.id, gest.store.model.iteration.Patch { status: .Some(.Cancelled) })?
+        let result = terminal_iterations(conn, .AllProjects)?
+        assert result.total() == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_iterations_fn::it_returns_empty_when_no_terminal_iterations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Active" })?
+        let result = terminal_iterations(conn, .Project { id: pid })?
+        assert result.total() == 0
+        assert result.ids.is_empty()
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_tasks_fn::it_returns_terminal_tasks_for_project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Open" })?
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Cancelled", status: .Some(.Cancelled) })?
+        let result = terminal_tasks(conn, .Project { id: pid })?
+        assert result.total() == 2
+        assert result.done == 1
+        assert result.cancelled == 1
+        assert result.ids.len() == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_tasks_fn::it_returns_terminal_tasks_across_projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = gest.store.repo.task.create(conn, pid1, gest.store.model.task.New { title: "Done P1", status: .Some(.Done) })?
+        let _ = gest.store.repo.task.create(conn, pid2, gest.store.model.task.New { title: "Done P2", status: .Some(.Done) })?
+        let result = terminal_tasks(conn, .AllProjects)?
+        assert result.total() == 2
+        assert result.done == 2
+    }
+}
+
+test "gest::store::repo::purge::tests::terminal_tasks_fn::it_returns_empty_when_no_terminal_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Open" })?
+        let result = terminal_tasks(conn, .Project { id: pid })?
+        assert result.total() == 0
+        assert result.ids.is_empty()
+    }
+}
+
+test "extra::purge terminal selectors keep to the project and to the terminal statuses" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        for s in ["open", "in-progress", "inprogress", "Done", "done", "cancelled"] {
+            let _ = make_task(conn, pid1, "T", s)?
+            let _ = make_iteration(conn, pid1, "I", s)?
+        }
+        let _ = make_task(conn, pid2, "Other", "done")?
+        let _ = make_iteration(conn, pid2, "Other", "completed")?
+        let _ = make_iteration(conn, pid1, "Done", "completed")?
+        let tasks = terminal_tasks(conn, .Project { id: pid1.clone() })?
+        assert tasks.done == 1 && tasks.cancelled == 1 && tasks.ids.len() == 2
+        let its = terminal_iterations(conn, .Project { id: pid1.clone() })?
+        assert its.completed == 1 && its.cancelled == 1 && its.ids.len() == 2
+        assert terminal_tasks(conn, .AllProjects)?.done == 2
+        assert terminal_iterations(conn, .AllProjects)?.completed == 2
+    }
+}
+
+test "extra::purge archived selectors keep to the project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a1 = make_artifact(conn, pid1, "A1")?
+        let a2 = make_artifact(conn, pid2, "A2")?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", a1)?
+        sql(conn, "UPDATE artifacts SET archived_at = datetime('now') WHERE id = ?1", a2)?
+        sql(conn, "UPDATE projects SET archived_at = datetime('now') WHERE id = ?1", pid2)?
+        let arts = archived_artifacts(conn, .Project { id: pid1.clone() })?
+        assert arts.count == 1 && arts.ids[0] == a1
+        assert archived_projects(conn, .Project { id: pid1.clone() })?.count == 0
+        let ps = archived_projects(conn, .Project { id: pid2.clone() })?
+        assert ps.count == 1 && ps.ids[0] == pid2
+    }
+}
+
+test "extra::purge dangling relationships by scope, type and endpoint table" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid1, pid2) = setup_two_projects(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = make_task(conn, pid1, "T1", "open")?
+        let a1 = make_artifact(conn, pid1, "A1")?
+        let i1 = make_iteration(conn, pid1, "I1", "active")?
+        let t2 = make_task(conn, pid2, "T2", "open")?
+        // Valid across tables.
+        let _ = make_relationship(conn, "relates-to", "task", t1, "artifact", a1)?
+        let _ = make_relationship(conn, "relates-to", "iteration", i1, "task", t2)?
+        // Wrong type: the id is a task but the row says artifact.
+        let wrong = make_relationship(conn, "relates-to", "artifact", t1, "task", t1)?
+        // Dangling in project 2 only.
+        let ghost = gest.store.model.primitives.id.Id.new()
+        let p2 = make_relationship(conn, "blocks", "task", t2, "task", ghost)?
+        // Neither endpoint anywhere: counted for every project scope.
+        let nowhere = make_relationship(conn, "blocks", "task", gest.store.model.primitives.id.Id.new(), "task", ghost)?
+        let r1 = dangling_relationships(conn, .Project { id: pid1.clone() })?
+        assert r1.count == 2
+        assert r1.ids.contains(wrong) && r1.ids.contains(nowhere)
+        let r2 = dangling_relationships(conn, .Project { id: pid2.clone() })?
+        assert r2.count == 2
+        assert r2.ids.contains(p2) && r2.ids.contains(nowhere)
+        assert dangling_relationships(conn, .AllProjects)?.count == 3
+        // An unknown project still sees the relationship with no endpoint anywhere.
+        let r3 = dangling_relationships(conn, .Project { id: gest.store.model.primitives.id.Id.new() })?
+        assert r3.count == 1 && r3.ids[0] == nowhere
+    }
+}
+
+test "extra::purge orphan scan filters by folder, extension, marker and stem" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        let task_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR)
+        let it_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ITERATION_DIR)
+        let art_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ARTIFACT_DIR)
+        mkdir(gest.store.sync.paths.join(task_dir, gest.store.sync.paths.NOTES_DIR))?
+        mkdir(it_dir)?
+        mkdir(art_dir)?
+        mkdir(gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TAG_DIR))?
+        let tomb = "deleted_at: 2026-04-01T00:00:00Z\n"
+        let a = gest.store.model.primitives.id.Id.new()
+        let b = gest.store.model.primitives.id.Id.new()
+        let c = gest.store.model.primitives.id.Id.new()
+        let alive_it = make_iteration(conn, pid, "I", "active")?
+        // Counted: an iteration tombstone with no row; a task tombstone (the marker anywhere).
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(it_dir, "${a.to_string()}.yaml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(task_dir, "${b.to_string()}.yaml"), "title: says deleted_at in text\n")?
+        // Not counted.
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(it_dir, "${alive_it.to_string()}.yaml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(task_dir, "${c.to_string()}.yml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(task_dir, "${c.to_string()}.md"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(task_dir, "not-an-id.yaml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(task_dir, "notes/${c.to_string()}.yaml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(art_dir, "${c.to_string()}.yaml"), tomb)?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.join(gest_dir, "tag/${c.to_string()}.yaml"), tomb)?
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let result = orphan_tombstones(conn, .Project { id: pid }, dirs)?
+        assert result.count == 2
+        // Tasks first, then iterations, then artifacts.
+        assert result.paths[0] == gest.store.sync.paths.join(task_dir, "${b.to_string()}.yaml")
+        assert result.paths[1] == gest.store.sync.paths.join(it_dir, "${a.to_string()}.yaml")
+    }
+}
+
+test "extra::purge orphan scan reports a file it cannot read" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-purge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/gest"
+        let task_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR)
+        mkdir(task_dir)?
+        let bad = gest.store.sync.paths.join(task_dir, "${gest.store.model.primitives.id.Id.new().to_string()}.yaml")
+        match (try std.sys.Fs.write(bad, [0xFF, 0xFE])) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.store.Error.from_io(e),
+        }
+        let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = [(pid.clone(), gest_dir.clone())]
+        let r: Option<OrphanTombstones> = try orphan_tombstones(conn, .Project { id: pid }, dirs)
+        assert r.is_none()
+    }
+}

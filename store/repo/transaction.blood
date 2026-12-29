@@ -1,0 +1,598 @@
+namespace gest.store.repo.transaction
+
+// Port of src/store/repo/transaction.rs: the undo journal. Transactions, the row-level events
+// recorded inside them, and their replay.
+//
+// Each undoable command opens a transaction row and records one event per changed row, with the
+// row's state before the change. `undo` replays those events in reverse to restore that state.
+//
+// `serde_json::Value` is `gest.serde_json.Value`, whose objects keep their keys sorted as
+// serde_json's `Map` (a `BTreeMap` without `preserve_order`) does, so `before_data` columns are
+// visited in the same order as in Rust.
+
+/// The columns of `transactions` in the order that the transaction model's `try_from` reads them.
+const SELECT_COLUMNS: str = "id, project_id, author_id, command, undone_at, created_at"
+
+/// The columns of `transaction_events` in the order that `Event.try_from` reads them.
+const EVENT_COLUMNS: str = "id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at"
+
+/// Begin a new transaction for the given command, with no author.
+///
+/// Returns the inserted transaction as read back from the database, or an error when the insert
+/// or the read fails.
+pub fn begin(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, command: str) -> gest.store.model.transaction.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::begin")
+    begin_with_author(conn, project_id, command, .None)?
+}
+
+/// Begin a new transaction attributed to a specific author (`None` stores `NULL`).
+///
+/// Returns the inserted transaction as read back from the database, or an error when the insert
+/// or the read fails.
+pub fn begin_with_author(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    command: str,
+    author_id: Option<gest.store.model.primitives.id.Id>,
+) -> gest.store.model.transaction.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::begin_with_author")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now()
+    let author: gest.store.sqlite.Val = match author_id {
+        .Some(a) => gest.store.repo.text(a.to_string()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO transactions (id, project_id, author_id, command, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [id.to_value(), project_id.to_value(), author, gest.store.repo.text(command), gest.store.repo.text(now.to_rfc3339())],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(tx) = found else {
+        fail gest.store.Error.InvalidValue { msg: "transaction not found after insert" }
+    }
+    tx
+}
+
+/// Find a transaction by its id: `None` when no row has that id, or an error when the query or
+/// row decoding fails.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.transaction.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM transactions WHERE id = ?1", [id.to_value()])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.transaction.Model.try_from(rows[0])?)
+}
+
+/// Return the most recent non-undone transaction for a project that changed something.
+///
+/// A transaction with no events, opened by a command that changed nothing, is not an undo step.
+/// The newest is by `created_at`; `None` when there is none.
+pub fn latest_undoable(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.transaction.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::latest_undoable")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT ${SELECT_COLUMNS} FROM transactions WHERE project_id = ?1 AND undone_at IS NULL AND EXISTS (SELECT 1 FROM transaction_events WHERE transaction_id = transactions.id) ORDER BY created_at DESC LIMIT 1",
+        [project_id.to_value()],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.transaction.Model.try_from(rows[0])?)
+}
+
+/// Record a change event within a transaction.
+///
+/// This records the row-level audit metadata needed for undo replay and leaves the timeline-facing
+/// semantic fields `NULL`. Use `record_semantic_event` when the mutation maps to a user-facing
+/// activity entry.
+///
+/// `event_type` is `created`, `modified` or `deleted`; `undo` ignores any other value.
+/// `before_data` is the row as JSON before the change, or `None` for a created row; a created row
+/// in a join table carries its key columns instead, as `undo` needs them.
+pub fn record_event(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    table_name: str,
+    row_id: str,
+    event_type: str,
+    before_data: Option<gest.serde_json.Value>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::record_event")
+    record_semantic_event(conn, transaction_id, table_name, row_id, event_type, before_data, .None, .None, .None)?
+}
+
+/// Record a change event with semantic timeline metadata.
+///
+/// `semantic_type`, `old_value` and `new_value` feed the unified activity timeline. They are set
+/// for user-facing mutations and left `None` for internal or free-form edits.
+pub fn record_semantic_event(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    table_name: str,
+    row_id: str,
+    event_type: str,
+    before_data: Option<gest.serde_json.Value>,
+    semantic_type: Option<str>,
+    old_value: Option<str>,
+    new_value: Option<str>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::record_semantic_event")
+    let id = gest.store.model.primitives.id.Id.new()
+    let before: gest.store.sqlite.Val = match before_data {
+        .Some(d) => gest.store.repo.text(gest.serde_json.to_string(d)),
+        .None => gest.store.sqlite.Val.Null,
+    }
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO transaction_events (id, transaction_id, before_data, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [
+            id.to_value(),
+            transaction_id.to_value(),
+            before,
+            gest.store.repo.text(event_type),
+            gest.store.repo.text(row_id),
+            gest.store.repo.text(table_name),
+            gest.store.repo.opt_text(semantic_type),
+            gest.store.repo.opt_text(old_value),
+            gest.store.repo.opt_text(new_value),
+            gest.store.repo.text(gest.chrono.DateTime.now().to_rfc3339()),
+        ],
+    )?
+}
+
+/// A semantic event entry for the activity timeline, joined with its parent transaction's author
+/// and creation timestamp.
+@derive(Eq, Show)
+pub struct SemanticEvent {
+    /// Author of the parent transaction, if any.
+    pub author_id: Option<gest.store.model.primitives.id.Id>
+    /// When the event was recorded.
+    pub created_at: gest.chrono.DateTime
+    /// Unique identifier of the event row.
+    pub id: gest.store.model.primitives.id.Id
+    /// Post-change value, when applicable.
+    pub new_value: Option<str>
+    /// Pre-change value, when applicable.
+    pub old_value: Option<str>
+    /// Primary key of the row the event refers to.
+    pub row_id: str
+    /// User-facing activity kind (e.g. `created`, `status-change`).
+    pub semantic_type: str
+    /// Name of the table the row belongs to.
+    pub table_name: str
+}
+
+/// Return all semantic events for a given row, ordered by creation time ascending.
+///
+/// Leaves out events with `semantic_type IS NULL`, so free-form edits never appear in the activity
+/// timeline, and events of undone transactions. Fails when the query fails or a stored id or
+/// timestamp does not parse.
+pub fn semantic_events_for_row(conn: gest.store.sqlite.Conn, table_name: str, row_id: gest.store.model.primitives.id.Id) -> Vec<SemanticEvent>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::semantic_events_for_row")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT te.id, te.row_id, te.table_name, te.semantic_type, te.old_value, te.new_value, te.created_at, t.author_id FROM transaction_events te JOIN transactions t ON t.id = te.transaction_id WHERE te.table_name = ?1 AND te.row_id = ?2 AND te.semantic_type IS NOT NULL AND t.undone_at IS NULL ORDER BY te.created_at ASC",
+        [gest.store.repo.text(table_name), row_id.to_value()],
+    )?
+
+    let results: Vec<SemanticEvent> = []
+    for row in rows {
+        let id = gest.store.text_at(row, 0)?
+        let event_row_id = gest.store.text_at(row, 1)?
+        let event_table = gest.store.text_at(row, 2)?
+        let semantic_type = gest.store.text_at(row, 3)?
+        let old_value = gest.store.opt_text_at(row, 4)
+        let new_value = gest.store.opt_text_at(row, 5)
+        let created_at = gest.store.text_at(row, 6)?
+        let author_id = gest.store.opt_text_at(row, 7)
+
+        let id = gest.store.parse_id(id)?
+        let author_id = gest.store.parse_opt_id(author_id)?
+        let created_at = gest.store.parse_time(created_at)?
+
+        results.push(SemanticEvent { author_id, created_at, id, new_value, old_value, row_id: event_row_id, semantic_type, table_name: event_table })
+    }
+    results
+}
+
+/// Undo a transaction by replaying its events in reverse order of insertion. The order does not
+/// use `created_at`, so a clock that steps back during a command cannot swap two of its events.
+///
+/// The replay runs in its own transaction (`BEGIN IMMEDIATE`), or in a savepoint when the caller
+/// already holds a transaction. When any event fails, or the commit fails, every change of the
+/// undo is rolled back and the transaction stays undoable. A caller that holds a transaction
+/// should roll it back when undo fails: in the rare case that the savepoint cannot be rolled back,
+/// the caller's commit would keep a partial undo.
+///
+/// A `created` event deletes the row whose `id` is the event's `row_id`, a `modified` event writes
+/// back the columns of `before_data` other than the table's key columns, and a `deleted` event
+/// re-inserts `before_data` with `INSERT OR IGNORE`. The transaction is then marked undone.
+/// `entity_tags` and `iteration_tasks` have no `id` column, so a `created` or `modified` event on
+/// them carries the row's key columns in `before_data`, and undo deletes or updates the row with
+/// that key. Such an event recorded without its key fails with `InvalidValue`; a `modified` event
+/// with no `before_data` at all changes nothing.
+///
+/// In a `modified` event, a JSON null in `before_data` writes back SQL `NULL`, except in a JSON
+/// column such as `metadata`, where it writes back the text `null`. A `deleted` event's
+/// `before_data` is the raw row, so its values are written back as stored.
+///
+/// Returns the command text of the undone transaction; fails `NothingToUndo` when no transaction
+/// has that id, `InvalidValue` when an event names an unknown table or column, or a database error.
+pub fn undo(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::undo")
+    // On its own, undo runs in BEGIN IMMEDIATE, which takes the write lock before the first read.
+    // Inside a caller's transaction it uses a savepoint, so a failure rolls back the undo and
+    // leaves the caller's work.
+    let owned = conn.is_autocommit()
+    let open = if owned { "BEGIN IMMEDIATE" } else { "SAVEPOINT gest_undo" }
+    let keep = if owned { "COMMIT" } else { "RELEASE gest_undo" }
+    let discard = if owned { "ROLLBACK" } else { "ROLLBACK TO gest_undo" }
+    let _ = gest.store.repo.execute(conn, open, [])?
+    let replayed: Result<str, gest.store.Error> = try replay(conn, transaction_id)
+    let result: Result<str, gest.store.Error> = match replayed {
+        .Ok(command) => {
+            let kept: Result<u64, gest.store.Error> = try gest.store.repo.execute(conn, keep, [])
+            match kept {
+                .Ok(_) => .Ok(command),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+    if result.is_err() {
+        // Never RELEASE after a failed ROLLBACK TO: as the outermost transaction, RELEASE would
+        // commit the half-applied undo.
+        let rolled: Result<u64, gest.store.Error> = try gest.store.repo.execute(conn, discard, [])
+        if rolled is .Err(rollback) {
+            gest.logging.error("undo could not roll back: ${rollback.message()}")
+        } else if !owned {
+            let _: Option<u64> = try gest.store.repo.execute(conn, "RELEASE gest_undo", [])
+        }
+    }
+    match result {
+        .Ok(command) => command,
+        .Err(e) => fail e,
+    }
+}
+
+/// The members of `before_data` when it is a JSON object (`before_data().as_ref().and_then(|b| b.as_object())`).
+priv fn object_of(before_data: Option<gest.serde_json.Value>) -> Option<Vec<gest.serde_json.Entry>> {
+    match before_data {
+        .Some(v) => match v {
+            .Object { entries } => .Some(entries.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// `obj.get(column).and_then(|v| v.as_str())`.
+priv fn str_member(entries: Vec<gest.serde_json.Entry>, column: str) -> Option<str> {
+    match gest.serde_json.map_get(entries, column) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Whether `keys` holds `column`.
+priv fn has_key(keys: Vec<str>, column: str) -> bool {
+    for k in keys {
+        if k == column {
+            return true
+        }
+    }
+    false
+}
+
+/// Read every event of a transaction, newest first by insertion (`ORDER BY rowid DESC`).
+priv fn events_newest_first(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id) -> Vec<gest.store.model.transaction.Event>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT ${EVENT_COLUMNS} FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid DESC",
+        [transaction_id.to_value()],
+    )?
+    let events: Vec<gest.store.model.transaction.Event> = []
+    for row in rows {
+        events.push(gest.store.model.transaction.Event.try_from(row)?)
+    }
+    events
+}
+
+/// Find the first join-table event in a transaction that `undo` cannot replay because it lacks
+/// its key.
+///
+/// Gest recorded `created` events on `entity_tags` and `iteration_tasks` without the row's key
+/// columns before those events carried them in `before_data`. `undo` refuses such an event, so
+/// the transaction can never be undone. This applies the same rule as `undo`: a `created` event
+/// needs every key column, and a `modified` event that would write a column needs them too.
+///
+/// Returns `Some("<table> <event> event has no <column>")` for the first such event, `None` when
+/// every event has its key, or a database or decoding error. An event on an unknown table is left
+/// for `undo` to report.
+pub fn missing_join_key(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id) -> Option<str>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::missing_join_key")
+    // Rust steps the rows and decodes each one before it reads the next, so an older event that
+    // does not decode, or whose text is not UTF-8, is never read once a newer event lacks its key.
+    let found: Option<str> = .None
+    try {
+        conn.query_each(
+            "SELECT ${EVENT_COLUMNS} FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid DESC",
+            [transaction_id.to_value()],
+            { row =>
+                let event = gest.store.model.transaction.Event.try_from(row)?
+                found = missing_key_of(event)
+                found.is_none()
+            },
+        )?
+    } catch {
+        gest.store.sqlite.SqlError { code, message, kind } => fail gest.store.Error.from_sql(gest.store.sqlite.SqlError { code, message, kind }),
+        _ => ?,
+    }
+    found
+}
+
+/// Why `undo` cannot replay `event` (see `missing_join_key`), or `None`.
+priv fn missing_key_of(event: gest.store.model.transaction.Event) -> Option<str> {
+    let .Some(table) = gest.store.repo.resolve.Table.from_sql_ident(event.table_name) else {
+        return .None
+    }
+    let keys = table.key_columns()
+    if table.keyed_by_id() {
+        return .None
+    }
+    let before = object_of(event.before_data)
+    let needs_key = match event.event_type {
+        "created" => true,
+        "modified" => {
+            let any_other = false
+            if before is .Some(obj) {
+                for e in obj {
+                    if !has_key(keys, e.key) {
+                        any_other = true
+                    }
+                }
+            }
+            any_other
+        },
+        _ => false,
+    }
+    if !needs_key {
+        return .None
+    }
+    for column in keys {
+        let present = match before {
+            .Some(obj) => str_member(obj, column).is_some(),
+            .None => false,
+        }
+        if !present {
+            return .Some("${table.as_sql_ident()} ${event.event_type} event has no ${column}")
+        }
+    }
+    .None
+}
+
+/// Mark a transaction that `undo` cannot replay as done with, so undo no longer offers it.
+///
+/// Its changes stay in the database. It is marked through `undone_at`, the field undo already
+/// uses to pass over a transaction.
+pub fn mark_skipped(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::mark_skipped")
+    let _ = gest.store.repo.execute(
+        conn,
+        "UPDATE transactions SET undone_at = ?1 WHERE id = ?2 AND undone_at IS NULL",
+        [gest.store.repo.text(gest.chrono.DateTime.now().to_rfc3339()), transaction_id.to_value()],
+    )?
+}
+
+/// Replays the events of one transaction and marks it undone, for `undo`, which wraps it in a
+/// transaction. Returns the command text of the undone transaction, or the first error.
+priv fn replay(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::transaction::replay")
+    // Get the transaction
+    let found = find_by_id(conn, transaction_id)?
+    let .Some(tx) = found else {
+        fail gest.store.Error.NothingToUndo
+    }
+
+    // Get all events in reverse order
+    let events = events_newest_first(conn, transaction_id)?
+
+    // Replay each event
+    for event in events {
+        // Resolve the stored `table_name` through the closed allowlist. A row with an
+        // unrecognized identifier indicates either a schema-migration gap or a tampered DB;
+        // either way, it is never interpolated into dynamic SQL.
+        let .Some(table) = gest.store.repo.resolve.Table.from_sql_ident(event.table_name) else {
+            fail gest.store.Error.InvalidValue { msg: "unknown table in transaction_events: ${event.table_name}" }
+        }
+        let ident = table.as_sql_ident()
+
+        match event.event_type {
+            "created" => replay_created(conn, table, ident, event)?,
+            "modified" => replay_modified(conn, table, ident, event)?,
+            "deleted" => replay_deleted(conn, table, ident, event)?,
+            _ => {},
+        }
+    }
+
+    // Mark the transaction as undone
+    let _ = gest.store.repo.execute(
+        conn,
+        "UPDATE transactions SET undone_at = ?1 WHERE id = ?2",
+        [gest.store.repo.text(gest.chrono.DateTime.now().to_rfc3339()), transaction_id.to_value()],
+    )?
+
+    tx.command.clone()
+}
+
+/// Undo a create by deleting the row. A join table has no `id`, so its event carries the row's
+/// key columns in `before_data`.
+priv fn replay_created(conn: gest.store.sqlite.Conn, table: gest.store.repo.resolve.Table, ident: str, event: gest.store.model.transaction.Event)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if table.keyed_by_id() {
+        let _ = gest.store.repo.execute(conn, "DELETE FROM ${ident} WHERE id = ?1", [gest.store.repo.text(event.row_id)])?
+        return
+    }
+    let key = object_of(event.before_data)
+    let conds: Vec<str> = []
+    let params: Vec<gest.store.sqlite.Val> = []
+    for column in table.key_columns() {
+        let value: Option<str> = match key {
+            .Some(k) => str_member(k, column),
+            .None => .None,
+        }
+        let .Some(v) = value else {
+            fail gest.store.Error.InvalidValue {
+                msg: "cannot undo a created row in ${ident}: the event was recorded without its key column ${column}",
+            }
+        }
+        params.push(gest.store.repo.text(v))
+        conds.push("${column} = ?${params.len()}")
+    }
+    let sql = "DELETE FROM ${ident} WHERE ${std.text.join(conds, " AND ")}"
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Undo a modify by restoring `before_data`.
+///
+/// Each column gets its own parameter, and a null in `before_data` restores SQL NULL, so the
+/// columns after it keep their own values. A join table has no `id`: its key columns pick the row
+/// instead.
+priv fn replay_modified(conn: gest.store.sqlite.Conn, table: gest.store.repo.resolve.Table, ident: str, event: gest.store.model.transaction.Event)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let .Some(obj) = object_of(event.before_data) else {
+        return
+    }
+    let keys = table.key_columns()
+    let sets: Vec<str> = []
+    let params: Vec<gest.store.sqlite.Val> = []
+    for e in obj {
+        if has_key(keys, e.key) {
+            continue
+        }
+        if !table.has_column(e.key) {
+            fail gest.store.Error.InvalidValue { msg: "unknown column in before_data for table ${ident}: ${e.key}" }
+        }
+        params.push(json_to_sql(e.key, e.value))
+        sets.push("${e.key} = ?${params.len()}")
+    }
+    if sets.is_empty() {
+        return
+    }
+    let conds: Vec<str> = []
+    if table.keyed_by_id() {
+        params.push(gest.store.repo.text(event.row_id))
+        conds.push("id = ?${params.len()}")
+    } else {
+        for column in keys {
+            let .Some(v) = str_member(obj, column) else {
+                fail gest.store.Error.InvalidValue {
+                    msg: "cannot undo a modified row in ${ident}: the event was recorded without its key column ${column}",
+                }
+            }
+            params.push(gest.store.repo.text(v))
+            conds.push("${column} = ?${params.len()}")
+        }
+    }
+    let sql = "UPDATE ${ident} SET ${std.text.join(sets, ", ")} WHERE ${std.text.join(conds, " AND ")}"
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Undo a delete by re-inserting from `before_data`. NULL values pass through as SQL NULL rather
+/// than an empty string, so that nullable FK columns (e.g. `tasks.assigned_to`) do not spuriously
+/// violate constraints on replay.
+priv fn replay_deleted(conn: gest.store.sqlite.Conn, table: gest.store.repo.resolve.Table, ident: str, event: gest.store.model.transaction.Event)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let .Some(obj) = object_of(event.before_data) else {
+        return
+    }
+    for e in obj {
+        if !table.has_column(e.key) {
+            fail gest.store.Error.InvalidValue { msg: "unknown column in before_data for table ${ident}: ${e.key}" }
+        }
+    }
+    let keys: Vec<str> = []
+    let placeholders: Vec<str> = []
+    // A deleted event's before_data is the raw row, so `metadata` is already its stored JSON text.
+    let values: Vec<gest.store.sqlite.Val> = []
+    for e in obj {
+        keys.push(e.key.clone())
+        placeholders.push("?${keys.len()}")
+        values.push(raw_row_to_sql(e.value))
+    }
+    let sql = "INSERT OR IGNORE INTO ${ident} (${std.text.join(keys, ", ")}) VALUES (${std.text.join(placeholders, ", ")})"
+    let _ = gest.store.repo.execute(conn, sql, values.view_of())?
+}
+
+/// Columns that store JSON as text. Their value is written back as JSON text, even when it is
+/// `null`.
+const JSON_COLUMNS: [str; 1] = ["metadata"]
+
+/// Converts one value of a `modified` event's `before_data` into the SQL value that restores it.
+///
+/// For a JSON column, the JSON text of the value, so a `null` comes back as the text `null` and
+/// not as SQL `NULL`. For any other column, the same value as `raw_row_to_sql`.
+priv fn json_to_sql(column: str, value: gest.serde_json.Value) -> gest.store.sqlite.Val {
+    for c in JSON_COLUMNS {
+        if c == column {
+            return gest.store.repo.text(gest.serde_json.to_string(value))
+        }
+    }
+    raw_row_to_sql(value)
+}
+
+/// Converts one value of a raw row, as a `deleted` event stores it, into the SQL value that
+/// restores it: SQL `NULL` for a JSON null, the text for a JSON string, and the JSON text of any
+/// other value.
+priv fn raw_row_to_sql(value: gest.serde_json.Value) -> gest.store.sqlite.Val {
+    match value {
+        .Null => gest.store.sqlite.Val.Null,
+        .String { s } => gest.store.repo.text(s),
+        other => gest.store.repo.text(gest.serde_json.to_string(other)),
+    }
+}

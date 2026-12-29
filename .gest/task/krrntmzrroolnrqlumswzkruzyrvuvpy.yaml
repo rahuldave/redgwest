@@ -1,0 +1,12 @@
+id: krrntmzrroolnrqlumswzkruzyrvuvpy
+title: 'WP03: sync and purge'
+status: done
+description: 'Layer 2. Spec: port/modules.md. Done when its Rust tests in port/tests.tsv are ported and pass, and an adversarial review is clean.'
+tags:
+- port
+metadata:
+  github:
+    issue: 5
+created_at: 2026-12-28T04:23:08.939759Z
+updated_at: 2026-12-29T01:15:26.864916Z
+resolved_at: 2026-12-29T01:15:26.864916Z

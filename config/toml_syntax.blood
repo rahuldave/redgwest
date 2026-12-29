@@ -1,0 +1,3001 @@
+namespace gest.config.toml_syntax
+
+// The first error that `toml::from_str::<toml::Table>` reports, as the `toml` 1.2.1 crate
+// displays it. The crate works in three phases, and this port keeps them:
+//
+// 1. `toml_parser` 1.1.5 lexes the text into tokens and parses them into events. Its
+//    `ValidateWhitespace` receiver checks comments and newlines as events pass, and its
+//    `RecursionGuard` stops arrays and inline tables nested deeper than 80.
+// 2. The document builder (`toml::de::parser`) walks the events, decodes keys and scalars
+//    (strings, numbers, booleans, `toml_datetime` 1.1.3 date-times) and reports duplicate keys,
+//    table redefinitions and dotted-key conflicts.
+// 3. serde turns the tables into `toml::Value`s in sorted key order, which fails on an integer
+//    outside `i64` and on a float that overflows to infinity.
+//
+// The crate's error sink keeps only the first error, so each phase only runs to completion when
+// the one before found nothing. Every error is rendered by `toml::de::Error`'s `Display`.
+
+const MAX_DEPTH: i64 = 80
+
+const KEY_LIMIT: u64 = 80
+
+@derive(Copy, Eq)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+priv fn sp(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+priv fn Span.before(s: Span) -> Span {
+    Span { start: s.start, end: s.start }
+}
+
+priv fn Span.after(s: Span) -> Span {
+    Span { start: s.end, end: s.end }
+}
+
+priv fn Span.to(s: Span, o: Span) -> Span {
+    Span { start: s.start, end: o.end }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+
+/// One reported error: the message `toml::de::Error::new` builds and the span it points at.
+priv struct Fault {
+    msg: str
+    span: Option<Span>
+}
+
+/// `TomlSink<Option<Error>>`: keeps the first error and drops the rest.
+priv struct Sink {
+    first: Option<Fault> = .None
+}
+
+priv fn Sink.report(mut k: Sink, msg: str, at: Span) {
+    if k.first.is_none() {
+        k.first = .Some(Fault { msg: msg.clone(), span: .Some(at) })
+    }
+}
+
+priv fn Sink.report_bare(mut k: Sink, msg: str) {
+    if k.first.is_none() {
+        k.first = .Some(Fault { msg: msg.clone(), span: .None })
+    }
+}
+
+priv fn Sink.failed(k: Sink) -> bool {
+    k.first.is_some()
+}
+
+/// `description, expected A, B` as `Error::new` renders a list of expected items; an empty list
+/// is `nothing`.
+priv fn expecting(desc: str, items: Vec<str>) -> str {
+    if items.is_empty() {
+        return "${desc}, expected nothing"
+    }
+    "${desc}, expected ${std.text.join(items, ", ")}"
+}
+
+/// `render_literal`: a newline is `newline`, anything else sits in backticks.
+priv fn lit(s: str) -> str {
+    if s == "\n" {
+        return "newline"
+    }
+    "`${s}`"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lexer (`toml_parser::lexer`)
+
+@derive(Copy, Eq)
+priv enum TK {
+    Dot
+    Equals
+    Comma
+    LSq
+    RSq
+    LCurly
+    RCurly
+    Ws
+    Comment
+    Newline
+    Lit
+    Basic
+    MlLit
+    MlBasic
+    Atom
+    Eof
+}
+
+@derive(Copy)
+priv struct Tok {
+    kind: TK
+    span: Span
+}
+
+/// The decoder a key or scalar span needs: `None` (`Plain`) is unquoted.
+@derive(Copy, Eq)
+priv enum Enc {
+    Plain
+    Lit
+    Basic
+    MlLit
+    MlBasic
+}
+
+priv fn enc_of(k: TK) -> Enc {
+    match k {
+        .Lit => .Lit,
+        .Basic => .Basic,
+        .MlLit => .MlLit,
+        .MlBasic => .MlBasic,
+        _ => .Plain,
+    }
+}
+
+priv fn starts3(s: str, at: u64, c: u8) -> bool {
+    at + 2 < s.len() && s.byte(at) == c && s.byte(at + 1) == c && s.byte(at + 2) == c
+}
+
+priv fn lex(s: str) -> Vec<Tok> {
+    let n = s.len()
+    let out: Vec<Tok> = []
+    let pos: u64 = 0
+    if n >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        pos = 3
+    }
+    while pos < n {
+        let start = pos
+        let c = s.byte(pos)
+        let kind: TK = .Atom
+        if c == '.' {
+            kind = .Dot
+            pos += 1
+        } else if c == '=' {
+            kind = .Equals
+            pos += 1
+        } else if c == ',' {
+            kind = .Comma
+            pos += 1
+        } else if c == '[' {
+            kind = .LSq
+            pos += 1
+        } else if c == ']' {
+            kind = .RSq
+            pos += 1
+        } else if c == '{' {
+            kind = .LCurly
+            pos += 1
+        } else if c == '}' {
+            kind = .RCurly
+            pos += 1
+        } else if c == ' ' || c == '\t' {
+            kind = .Ws
+            while pos < n && (s.byte(pos) == ' ' || s.byte(pos) == '\t') {
+                pos += 1
+            }
+        } else if c == '#' {
+            kind = .Comment
+            while pos < n && s.byte(pos) != '\r' && s.byte(pos) != '\n' {
+                pos += 1
+            }
+        } else if c == '\r' {
+            kind = .Newline
+            pos += 1
+            if pos < n && s.byte(pos) == '\n' {
+                pos += 1
+            }
+        } else if c == '\n' {
+            kind = .Newline
+            pos += 1
+        } else if c == '\'' {
+            if starts3(s, pos, '\'') {
+                kind = .MlLit
+                pos = lex_ml_literal(s, pos + 3)
+            } else {
+                kind = .Lit
+                pos += 1
+                while pos < n && s.byte(pos) != '\'' && s.byte(pos) != '\n' {
+                    pos += 1
+                }
+                if pos < n && s.byte(pos) == '\'' {
+                    pos += 1
+                }
+            }
+        } else if c == '"' {
+            if starts3(s, pos, '"') {
+                kind = .MlBasic
+                pos = lex_ml_basic(s, pos + 3)
+            } else {
+                kind = .Basic
+                pos = lex_basic(s, pos + 1)
+            }
+        } else {
+            while pos < n && !is_token_start(s.byte(pos)) {
+                pos += 1
+            }
+        }
+        out.push(Tok { kind, span: sp(start, pos) })
+    }
+    out.push(Tok { kind: .Eof, span: sp(pos, pos) })
+    out
+}
+
+/// The bytes that end an atom: `.=,[]{} \t#\r\n`.
+priv fn is_token_start(b: u8) -> bool {
+    b == '.' || b == '=' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}' || b == ' ' || b == '\t' || b == '#' || b == '\r' || b == '\n'
+}
+
+priv fn lex_ml_literal(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let pos = from
+    let found = false
+    while pos + 2 < n {
+        if starts3(s, pos, '\'') {
+            found = true
+            break
+        }
+        pos += 1
+    }
+    if found {
+        pos += 3
+    } else {
+        pos = n
+    }
+    if pos < n && s.byte(pos) == '\'' {
+        pos += 1
+        if pos < n && s.byte(pos) == '\'' {
+            pos += 1
+        }
+    }
+    pos
+}
+
+priv fn lex_basic(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let pos = from
+    while pos < n {
+        let c = s.byte(pos)
+        if c == '"' {
+            return pos + 1
+        }
+        if c == '\n' {
+            return pos
+        }
+        if c == '\\' {
+            pos += 1
+            if pos < n && (s.byte(pos) == '\\' || s.byte(pos) == '"') {
+                pos += 1
+            }
+            continue
+        }
+        pos += 1
+    }
+    n
+}
+
+priv fn lex_ml_basic(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let pos = from
+    let closed = false
+    while pos < n {
+        let c = s.byte(pos)
+        if c == '"' && starts3(s, pos, '"') {
+            pos += 3
+            closed = true
+            break
+        }
+        if c == '\\' {
+            pos += 1
+            if pos < n && (s.byte(pos) == '\\' || s.byte(pos) == '"') {
+                pos += 1
+            }
+            continue
+        }
+        pos += 1
+    }
+    if !closed {
+        pos = n
+    }
+    if pos < n && s.byte(pos) == '"' {
+        pos += 1
+        if pos < n && s.byte(pos) == '"' {
+            pos += 1
+        }
+    }
+    pos
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parser (`toml_parser::parser::document`) with `ValidateWhitespace` and `RecursionGuard`
+
+@derive(Copy, Eq)
+priv enum EK {
+    StdOpen
+    StdClose
+    ArrTOpen
+    ArrTClose
+    InlOpen
+    InlClose
+    ArrOpen
+    ArrClose
+    Key
+    KeySep
+    KeyValSep
+    Scalar
+    ValueSep
+    Ws
+    Comment
+    Newline
+    Error
+}
+
+@derive(Copy)
+priv struct Ev {
+    kind: EK
+    enc: Enc
+    span: Span
+}
+
+priv struct Parser {
+    src: str
+    toks: Vec<Tok>
+    pos: u64 = 0
+    evs: Vec<Ev> = []
+    sink: Sink = Sink {}
+    depth: i64 = 0
+}
+
+priv fn Parser.next(mut p: Parser) -> Option<Tok> {
+    if p.pos < p.toks.len() {
+        let t = p.toks[p.pos]
+        p.pos += 1
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn Parser.peek(p: Parser, ahead: u64) -> Option<Tok> {
+    if p.pos + ahead < p.toks.len() {
+        return .Some(p.toks[p.pos + ahead])
+    }
+    .None
+}
+
+priv fn Parser.next_if(mut p: Parser, kind: TK) -> Option<Tok> {
+    if p.peek(0) is .Some(t) && t.kind == kind {
+        p.pos += 1
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn Parser.back(mut p: Parser) {
+    if p.pos > 0 {
+        p.pos -= 1
+    }
+}
+
+/// The span of the last token before the cursor that is not whitespace, a comment, a newline or
+/// the end of input; an empty span at 0 when there is none.
+priv fn Parser.prev_significant(p: Parser) -> Span {
+    let i = p.pos
+    while i > 0 {
+        i -= 1
+        let t = p.toks[i]
+        if !(t.kind is .Ws | .Comment | .Newline | .Eof) {
+            return t.span
+        }
+    }
+    sp(0, 0)
+}
+
+priv fn Parser.report(mut p: Parser, msg: str, at: Span) {
+    p.sink.report(msg, at)
+}
+
+priv fn Parser.emit(mut p: Parser, kind: EK, at: Span) {
+    p.evs.push(Ev { kind, enc: .Plain, span: at })
+}
+
+priv fn Parser.emit_enc(mut p: Parser, kind: EK, at: Span, enc: Enc) {
+    p.evs.push(Ev { kind, enc, span: at })
+}
+
+/// `ValidateWhitespace::comment`: every byte must be a tab, printable ASCII or non-ASCII.
+priv fn Parser.comment_ev(mut p: Parser, at: Span) {
+    for i in at.start..at.end {
+        let b = p.src.byte(i)
+        if !(b == 0x09 || (b >= 0x20 && b <= 0x7E) || b >= 0x80) {
+            p.report(expecting("invalid comment character", ["printable characters"]), sp(i, i))
+            break
+        }
+    }
+    p.emit(.Comment, at)
+}
+
+/// `ValidateWhitespace::newline`: a carriage return must be followed by a line feed.
+priv fn Parser.newline_ev(mut p: Parser, at: Span) {
+    if at.end - at.start == 1 && p.src.byte(at.start) == '\r' {
+        p.report(expecting("carriage return must be followed by newline", [lit("\n")]), sp(at.end, at.end))
+    }
+    p.emit(.Newline, at)
+}
+
+priv fn Parser.open_nested(mut p: Parser, kind: EK, at: Span) -> bool {
+    p.emit(kind, at)
+    p.depth += 1
+    if p.depth > MAX_DEPTH {
+        p.report("cannot recurse further; max recursion depth met", at)
+        return false
+    }
+    true
+}
+
+priv fn Parser.close_nested(mut p: Parser, kind: EK, at: Span) {
+    p.depth -= 1
+    p.emit(kind, at)
+}
+
+priv fn Parser.document(mut p: Parser) {
+    while p.next() is .Some(t) {
+        match t.kind {
+            .LSq => p.on_table(t),
+            .RSq => p.on_missing(t, expecting("missing table open", [lit("[")])),
+            .Lit | .Basic | .MlLit | .MlBasic | .Atom => p.on_expression_key(t),
+            .Equals => {
+                p.emit(.Key, t.span.before())
+                p.on_key_val_sep(t)
+            }
+            .Dot => p.on_expression_dot(t),
+            .Comma | .RCurly | .LCurly => p.on_missing(t, expecting("invalid key-value pair", ["key"])),
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => p.newline_ev(t.span),
+            .Comment => p.on_comment(t),
+            .Eof => break,
+        }
+    }
+    // `eof`: anything after the end-of-input token.
+    if p.next() is .Some(t) && t.kind != .Eof {
+        p.report(expecting("unexpected content", []), t.span.before())
+    }
+}
+
+priv fn Parser.on_missing(mut p: Parser, t: Tok, msg: str) {
+    p.report(msg, t.span.before())
+    p.emit(.Error, t.span)
+    p.ignore_to_newline()
+}
+
+priv fn Parser.on_table(mut p: Parser, open: Tok) {
+    let is_array = false
+    if p.next_if(.LSq) is .Some(second) {
+        p.emit(.ArrTOpen, open.span.to(second.span))
+        is_array = true
+    } else {
+        p.emit(.StdOpen, open.span)
+    }
+    p.opt_ws()
+    let valid_key = p.key("invalid table")
+    p.opt_ws()
+    let success = false
+    if p.next_if(.RSq) is .Some(close) {
+        if is_array {
+            if p.next_if(.RSq) is .Some(close2) {
+                p.emit(.ArrTClose, close.span.to(close2.span))
+                success = true
+            } else {
+                p.report(expecting("unclosed array table", [lit("]")]), close.span.after())
+            }
+        } else {
+            p.emit(.StdClose, close.span)
+            success = true
+        }
+    } else if valid_key {
+        let last = open.span
+        let i = p.pos
+        while i > 0 {
+            i -= 1
+            if p.toks[i].kind != .Ws {
+                last = p.toks[i].span
+                break
+            }
+        }
+        if is_array {
+            p.report(expecting("unclosed array table", [lit("]]")]), last.after())
+        } else {
+            p.report(expecting("unclosed table", [lit("]")]), last.after())
+        }
+    }
+    if success {
+        p.ws_comment_newline()
+    } else {
+        p.ignore_to_newline()
+    }
+}
+
+/// `key`: a simple or dotted key; false when it ended early.
+priv fn Parser.key(mut p: Parser, invalid: str) -> bool {
+    while p.next() is .Some(t) {
+        match t.kind {
+            .RSq | .Comment | .Equals | .Comma | .LSq | .LCurly | .RCurly | .Newline | .Eof => {
+                p.emit(.Key, t.span.before())
+                p.back()
+                return false
+            }
+            .Ws => p.emit(.Ws, t.span),
+            .Dot => {
+                p.emit(.Key, t.span.before())
+                p.emit(.KeySep, t.span)
+            }
+            _ => {
+                p.emit_enc(.Key, t.span, enc_of(t.kind))
+                return p.opt_dot_keys()
+            }
+        }
+    }
+    let prev = p.prev_significant()
+    p.report(expecting(invalid, ["key"]), prev.after())
+    false
+}
+
+priv fn Parser.on_expression_key(mut p: Parser, t: Tok) {
+    p.emit_enc(.Key, t.span, enc_of(t.kind))
+    p.opt_dot_keys()
+    p.finish_expression("key with no value")
+}
+
+priv fn Parser.on_expression_dot(mut p: Parser, t: Tok) {
+    p.emit(.Key, t.span.before())
+    p.back()
+    p.opt_dot_keys()
+    p.finish_expression("missing value for key")
+}
+
+priv fn Parser.finish_expression(mut p: Parser, missing: str) {
+    p.opt_ws()
+    if p.next_if(.Equals) is .Some(eq) {
+        p.on_key_val_sep(eq)
+        return
+    }
+    if p.peek(0) is .Some(pk) {
+        p.report(expecting(missing, [lit("=")]), pk.span.before())
+    }
+    p.ignore_to_newline()
+}
+
+priv fn Parser.on_key_val_sep(mut p: Parser, eq: Tok) {
+    p.emit(.KeyValSep, eq.span)
+    p.opt_ws()
+    p.value()
+    p.ws_comment_newline()
+}
+
+/// `opt_dot_keys`: the `.key` parts after a first key; false when a part is missing.
+priv fn Parser.opt_dot_keys(mut p: Parser) -> bool {
+    p.opt_ws()
+    let success = true
+    let done = false
+    while !done {
+        let .Some(dot) = p.next_if(.Dot) else {
+            break
+        }
+        p.emit(.KeySep, dot.span)
+        // 0: tokens ran out, 1: a key part was found, 2: the key ended early.
+        let state: u8 = 0
+        while state == 0 {
+            let .Some(t) = p.next() else {
+                break
+            }
+            match t.kind {
+                .Equals | .Comma | .LSq | .RSq | .LCurly | .RCurly | .Comment | .Newline | .Eof => {
+                    p.emit(.Key, t.span.before())
+                    p.back()
+                    state = 2
+                }
+                .Ws => p.emit(.Ws, t.span),
+                .Dot => {
+                    p.emit(.Key, t.span.before())
+                    p.emit(.KeySep, t.span)
+                }
+                _ => {
+                    p.emit_enc(.Key, t.span, enc_of(t.kind))
+                    p.opt_ws()
+                    state = 1
+                }
+            }
+        }
+        if state == 0 {
+            p.emit(.Key, dot.span.after())
+        }
+        if state == 2 {
+            success = false
+            done = true
+        }
+    }
+    success
+}
+
+priv fn Parser.value(mut p: Parser) {
+    let cur: Tok = Tok { kind: .Eof, span: sp(0, 0) }
+    loop {
+        let .Some(t) = p.next() else {
+            let prev = p.prev_significant()
+            p.report(expecting("missing value", ["value"]), prev.after())
+            return
+        }
+        if t.kind != .Equals {
+            cur = t
+            break
+        }
+        p.report(expecting("extra `=`", []), t.span)
+        p.emit(.Error, t.span)
+    }
+    match cur.kind {
+        .Comment | .Comma | .Newline | .Eof | .Ws => {
+            p.emit(.Scalar, cur.span.before())
+            p.back()
+        }
+        .Equals => {}
+        .LCurly => p.on_inline_table(cur),
+        .RCurly => {
+            p.report(expecting("missing inline table opening", [lit("{")]), cur.span.before())
+            p.open_nested(.InlOpen, cur.span.before())
+            p.close_nested(.InlClose, cur.span)
+        }
+        .LSq => p.on_array(cur),
+        .RSq => {
+            p.report(expecting("missing array opening", [lit("[")]), cur.span.before())
+            p.open_nested(.ArrOpen, cur.span.before())
+            p.close_nested(.ArrClose, cur.span)
+        }
+        _ => p.on_scalar(cur),
+    }
+}
+
+priv fn Parser.on_scalar(mut p: Parser, t: Tok) {
+    let at = t.span
+    if t.kind is .Dot | .Atom {
+        while p.peek(0) is .Some(nx) {
+            if nx.kind == .Ws {
+                if p.peek(1) is .Some(second) && second.kind == .Atom {
+                    at = at.to(second.span)
+                    p.pos += 2
+                    continue
+                }
+                break
+            }
+            if nx.kind is .Dot | .Atom {
+                at = at.to(nx.span)
+                p.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    p.emit_enc(.Scalar, at, enc_of(t.kind))
+}
+
+priv fn Parser.missing_comma(mut p: Parser, needs_value: bool, t: Tok) {
+    if !needs_value {
+        p.report(expecting("missing comma between array elements", [lit(",")]), t.span.before())
+        p.emit(.ValueSep, t.span.before())
+    }
+}
+
+priv fn Parser.on_array(mut p: Parser, open: Tok) {
+    if !p.open_nested(.ArrOpen, open.span) {
+        p.ignore_to_value_close(.RSq)
+        return
+    }
+    let needs_value = true
+    while p.next() is .Some(t) {
+        match t.kind {
+            .Comment => p.on_comment(t),
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => p.newline_ev(t.span),
+            .Eof => break,
+            .Comma => {
+                if needs_value {
+                    p.report(expecting("extra comma in array", ["value"]), t.span)
+                    p.emit(.Error, t.span)
+                } else {
+                    p.emit(.ValueSep, t.span)
+                    needs_value = true
+                }
+            }
+            .Equals => {
+                p.report(expecting("unexpected `=` in array", ["value", lit("]")]), t.span)
+                p.emit(.Error, t.span)
+            }
+            .LCurly => {
+                p.missing_comma(needs_value, t)
+                p.on_inline_table(t)
+                needs_value = false
+            }
+            .RCurly => {
+                p.missing_comma(needs_value, t)
+                p.report(expecting("missing inline table opening", [lit("{")]), t.span.before())
+                p.open_nested(.InlOpen, t.span.before())
+                p.close_nested(.InlClose, t.span)
+                needs_value = false
+            }
+            .LSq => {
+                p.missing_comma(needs_value, t)
+                p.on_array(t)
+                needs_value = false
+            }
+            .RSq => {
+                p.close_nested(.ArrClose, t.span)
+                return
+            }
+            _ => {
+                p.missing_comma(needs_value, t)
+                p.on_scalar(t)
+                needs_value = false
+            }
+        }
+    }
+    let prev = p.prev_significant()
+    p.report(expecting("unclosed array", [lit("]")]), prev.after())
+    p.close_nested(.ArrClose, prev.after())
+}
+
+// Inline-table states.
+const NEEDS_KEY: u8 = 0
+
+const NEEDS_EQUALS: u8 = 1
+
+const NEEDS_VALUE: u8 = 2
+
+const NEEDS_COMMA: u8 = 3
+
+priv fn state_expected(state: u8) -> str {
+    if state == NEEDS_KEY {
+        "key"
+    } else if state == NEEDS_EQUALS {
+        lit("=")
+    } else if state == NEEDS_VALUE {
+        "value"
+    } else {
+        lit(",")
+    }
+}
+
+/// A key token in an inline table starts a key-value pair.
+priv fn Parser.inline_key(mut p: Parser, t: Tok) {
+    if t.kind == .Dot {
+        p.emit(.Key, t.span.before())
+        p.back()
+    } else {
+        p.emit_enc(.Key, t.span, enc_of(t.kind))
+    }
+    let _ = p.opt_dot_keys()
+}
+
+priv fn Parser.on_inline_table(mut p: Parser, open: Tok) {
+    if !p.open_nested(.InlOpen, open.span) {
+        p.ignore_to_value_close(.RCurly)
+        return
+    }
+    let state: u8 = NEEDS_KEY
+    while p.next() is .Some(t) {
+        let here = t.span.before()
+        match t.kind {
+            .Comment => p.on_comment(t),
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => p.newline_ev(t.span),
+            .Eof => break,
+            .Comma => {
+                if state == NEEDS_COMMA {
+                    p.emit(.ValueSep, t.span)
+                    state = NEEDS_KEY
+                } else {
+                    p.report(expecting("extra comma in inline table", [state_expected(state)]), here)
+                    p.emit(.Error, t.span)
+                }
+            }
+            .Equals => {
+                if state == NEEDS_KEY {
+                    p.emit(.Key, here)
+                    p.emit(.KeyValSep, t.span)
+                    state = NEEDS_VALUE
+                } else if state == NEEDS_EQUALS {
+                    p.emit(.KeyValSep, t.span)
+                    state = NEEDS_VALUE
+                } else {
+                    p.report(expecting("extra assignment between key-value pairs", [state_expected(state)]), here)
+                    p.emit(.Error, t.span)
+                }
+            }
+            .LCurly => {
+                if state == NEEDS_KEY || state == NEEDS_COMMA {
+                    p.report(expecting("missing key for inline table element", [state_expected(state)]), here)
+                    p.emit(.Error, t.span)
+                    p.ignore_to_value_close(.RCurly)
+                } else {
+                    if state == NEEDS_EQUALS {
+                        p.report(expecting("missing assignment between key-value pairs", [state_expected(state)]), here)
+                    }
+                    p.on_inline_table(t)
+                    state = NEEDS_COMMA
+                }
+            }
+            .RCurly => {
+                if state == NEEDS_EQUALS {
+                    p.emit(.KeyValSep, here)
+                    p.emit_enc(.Scalar, here, .Lit)
+                } else if state == NEEDS_VALUE {
+                    p.emit_enc(.Scalar, here, .Lit)
+                }
+                p.close_nested(.InlClose, t.span)
+                return
+            }
+            .LSq => {
+                if state == NEEDS_KEY || state == NEEDS_COMMA {
+                    p.report(expecting("missing key for inline table element", [state_expected(state)]), here)
+                    p.emit(.Error, t.span)
+                    p.ignore_to_value_close(.RSq)
+                } else {
+                    if state == NEEDS_EQUALS {
+                        p.report(expecting("missing assignment between key-value pairs", [state_expected(state)]), here)
+                    }
+                    p.on_array(t)
+                    state = NEEDS_COMMA
+                }
+            }
+            .RSq => {
+                if state == NEEDS_VALUE {
+                    p.report(expecting("missing array opening", [lit("[")]), here)
+                    p.open_nested(.ArrOpen, here)
+                    p.close_nested(.ArrClose, t.span)
+                    state = NEEDS_COMMA
+                } else {
+                    p.report(expecting("invalid inline table element", [state_expected(state)]), here)
+                    p.emit(.Error, t.span)
+                }
+            }
+            _ => {
+                if state == NEEDS_KEY {
+                    p.inline_key(t)
+                    state = NEEDS_EQUALS
+                } else if state == NEEDS_EQUALS {
+                    p.report(expecting("missing assignment between key-value pairs", [state_expected(state)]), here)
+                    p.on_scalar(t)
+                    state = NEEDS_COMMA
+                } else if state == NEEDS_VALUE {
+                    p.on_scalar(t)
+                    state = NEEDS_COMMA
+                } else {
+                    p.report(expecting("missing comma between key-value pairs", [state_expected(state)]), here)
+                    p.inline_key(t)
+                    state = NEEDS_EQUALS
+                }
+            }
+        }
+    }
+    let prev = p.prev_significant()
+    if state == NEEDS_EQUALS {
+        p.emit(.KeyValSep, prev.after())
+        p.emit_enc(.Scalar, prev.after(), .Lit)
+    } else if state == NEEDS_VALUE {
+        p.emit_enc(.Scalar, prev.after(), .Lit)
+    }
+    p.report(expecting("unclosed inline table", [lit("}")]), prev.after())
+    p.close_nested(.InlClose, prev.after())
+}
+
+priv fn Parser.opt_ws(mut p: Parser) {
+    if p.next_if(.Ws) is .Some(t) {
+        p.emit(.Ws, t.span)
+    }
+}
+
+priv fn Parser.ws_comment_newline(mut p: Parser) {
+    let first: Option<Span> = .None
+    while p.next() is .Some(t) {
+        if first.is_none() {
+            first = .Some(t.span)
+        }
+        match t.kind {
+            .Comment => {
+                p.on_comment(t)
+                break
+            }
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => {
+                p.newline_ev(t.span)
+                break
+            }
+            .Eof => break,
+            _ => {
+                p.report(expecting("unexpected key or value", [lit("\n"), lit("#")]), t.span.before())
+                p.emit(.Error, t.span)
+                p.ignore_to_newline()
+                break
+            }
+        }
+    }
+}
+
+priv fn Parser.on_comment(mut p: Parser, c: Tok) {
+    p.comment_ev(c.span)
+    let .Some(t) = p.next() else {
+        return
+    }
+    match t.kind {
+        .Newline => p.newline_ev(t.span),
+        .Eof => {}
+        _ => {
+            p.report(expecting("unexpected content between comment and newline", [lit("\n")]), t.span.before())
+            p.emit(.Error, t.span)
+            p.ignore_to_newline()
+        }
+    }
+}
+
+priv fn Parser.ignore_to_newline(mut p: Parser) {
+    while p.next() is .Some(t) {
+        match t.kind {
+            .Comment => {
+                p.on_comment(t)
+                break
+            }
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => {
+                p.newline_ev(t.span)
+                break
+            }
+            .Eof => break,
+            _ => p.emit(.Error, t.span),
+        }
+    }
+}
+
+priv fn Parser.ignore_to_value_close(mut p: Parser, closing: TK) {
+    let arrays: u64 = 0
+    let tables: u64 = 0
+    while p.next() is .Some(t) {
+        match t.kind {
+            .Comment => p.on_comment(t),
+            .Ws => p.emit(.Ws, t.span),
+            .Newline => p.newline_ev(t.span),
+            .LSq => {
+                p.emit(.Error, t.span)
+                arrays += 1
+            }
+            .RSq => {
+                if arrays == 0 && closing == .RSq {
+                    p.close_nested(.ArrClose, t.span)
+                    break
+                }
+                p.emit(.Error, t.span)
+                if arrays > 0 {
+                    arrays -= 1
+                }
+            }
+            .LCurly => {
+                p.emit(.Error, t.span)
+                tables += 1
+            }
+            .RCurly => {
+                if tables == 0 && closing == .RCurly {
+                    p.close_nested(.InlClose, t.span)
+                    break
+                }
+                p.emit(.Error, t.span)
+                if tables > 0 {
+                    tables -= 1
+                }
+            }
+            .Eof => break,
+            _ => p.emit(.Error, t.span),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoders (`toml_parser::decoder`). Each reports through the sink with absolute spans and returns
+// the decoded text, built byte by byte so that no slice can split a character.
+
+priv fn in_basic_unescaped(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0x21 || (b >= 0x23 && b <= 0x5B) || (b >= 0x5D && b <= 0x7E) || b >= 0x80
+}
+
+priv fn in_literal_char(b: u8) -> bool {
+    b == 0x09 || (b >= 0x20 && b <= 0x26) || (b >= 0x28 && b <= 0x7E) || b >= 0x80
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else {
+        (b - 'A').to_u64() + 10
+    }
+}
+
+priv fn push_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    for i in from..to {
+        out.push_byte(s.byte(i))
+    }
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, c: u64) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+priv fn bytes_text(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+priv fn has_byte(s: str, from: u64, to: u64, c: u8) -> bool {
+    for i in from..to {
+        if s.byte(i) == c {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `s[from..to]` ends with three `c`s.
+priv fn ends3(s: str, from: u64, to: u64, c: u8) -> bool {
+    to >= from + 3 && s.byte(to - 1) == c && s.byte(to - 2) == c && s.byte(to - 3) == c
+}
+
+priv fn decode_literal(s: str, at: Span, mut k: Sink) -> str {
+    let invalid = "invalid literal string"
+    let base = at.start
+    let s0 = base
+    let s1 = at.end
+    if s1 > s0 && s.byte(s0) == '\'' {
+        s0 += 1
+    } else {
+        k.report(expecting(invalid, [lit("'")]), sp(base, base))
+    }
+    if s1 > s0 && s.byte(s1 - 1) == '\'' {
+        s1 -= 1
+    } else {
+        k.report(expecting(invalid, [lit("'")]), sp(at.end, at.end))
+    }
+    for i in s0..s1 {
+        if !in_literal_char(s.byte(i)) {
+            k.report(expecting(invalid, ["non-single-quote visible characters"]), sp(i, i))
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    push_range(mut out, s, s0, s1)
+    bytes_text(out)
+}
+
+/// Skips one leading newline, LF or CRLF.
+priv fn strip_start_newline(s: str, from: u64, to: u64) -> u64 {
+    if from < to && s.byte(from) == '\n' {
+        return from + 1
+    }
+    if from + 1 < to && s.byte(from) == '\r' && s.byte(from + 1) == '\n' {
+        return from + 2
+    }
+    from
+}
+
+priv fn decode_ml_literal(s: str, at: Span, mut k: Sink) -> str {
+    let invalid = "invalid multi-line literal string"
+    let s0 = at.start
+    let s1 = at.end
+    if starts3(s, s0, '\'') && s0 + 3 <= s1 {
+        s0 += 3
+    } else {
+        k.report(expecting(invalid, [lit("'")]), sp(at.start, at.start))
+    }
+    s0 = strip_start_newline(s, s0, s1)
+    if ends3(s, s0, s1, '\'') {
+        s1 -= 3
+    } else {
+        k.report(expecting(invalid, [lit("'")]), sp(at.end, at.end))
+        while s1 > s0 && s.byte(s1 - 1) == '\'' {
+            s1 -= 1
+        }
+    }
+    for i in s0..s1 {
+        let b = s.byte(i)
+        if b == '\'' || b == '\n' {
+            continue
+        }
+        if b == '\r' {
+            if !(i + 1 < s1 && s.byte(i + 1) == '\n') {
+                k.report(expecting("carriage return must be followed by newline", [lit("\n")]), sp(i + 1, i + 1))
+                break
+            }
+        } else if !in_literal_char(b) {
+            k.report(expecting(invalid, ["non-single-quote characters"]), sp(i, i))
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    push_range(mut out, s, s0, s1)
+    bytes_text(out)
+}
+
+priv fn escapes_expected() -> Vec<str> {
+    [lit("b"), lit("e"), lit("f"), lit("n"), lit("r"), lit("\\"), lit("\""), lit("x"), lit("u"), lit("U")]
+}
+
+/// `escape_seq_char` after a backslash at `i - 1`: pushes the character and returns the new
+/// position.
+priv fn escape_seq(s: str, i: u64, end: u64, mut out: std.bytes.Bytes, mut k: Sink) -> u64 {
+    if i >= end {
+        k.report(expecting("missing escaped value", escapes_expected()), sp(i, i))
+        out.push_byte('\\')
+        return i
+    }
+    let c = s.byte(i)
+    if c == 'b' {
+        out.push_byte(0x08)
+    } else if c == 'e' {
+        out.push_byte(0x1B)
+    } else if c == 'f' {
+        out.push_byte(0x0C)
+    } else if c == 'n' {
+        out.push_byte('\n')
+    } else if c == 'r' {
+        out.push_byte('\r')
+    } else if c == 't' {
+        out.push_byte('\t')
+    } else if c == '\\' {
+        out.push_byte('\\')
+    } else if c == '"' {
+        out.push_byte('"')
+    } else if c == 'x' {
+        return hex_escape(s, i + 1, end, 2, mut out, mut k)
+    } else if c == 'u' {
+        return hex_escape(s, i + 1, end, 4, mut out, mut k)
+    } else if c == 'U' {
+        return hex_escape(s, i + 1, end, 8, mut out, mut k)
+    } else {
+        k.report(expecting("missing escaped value", escapes_expected()), sp(i, i))
+        out.push_byte('\\')
+        return i
+    }
+    i + 1
+}
+
+priv fn hex_escape(s: str, from: u64, end: u64, digits: u64, mut out: std.bytes.Bytes, mut k: Sink) -> u64 {
+    let i = from
+    while i < end && i - from < digits && is_hex(s.byte(i)) {
+        i += 1
+    }
+    if i - from != digits {
+        k.report(expecting("too few unicode value digits", ["unicode hexadecimal value"]), sp(i, i))
+        push_code(mut out, 0xFFFD)
+        return i
+    }
+    let v: u64 = 0
+    for j in from..i {
+        v = v * 16 + hex_val(s.byte(j))
+    }
+    if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+        k.report(expecting("invalid value", ["unicode hexadecimal value"]), sp(from, from))
+        push_code(mut out, 0xFFFD)
+        return i
+    }
+    push_code(mut out, v)
+    i
+}
+
+priv fn decode_basic(s: str, at: Span, mut k: Sink) -> str {
+    let invalid = "invalid basic string"
+    let s0 = at.start
+    let s1 = at.end
+    if s1 > s0 && s.byte(s0) == '"' {
+        s0 += 1
+    } else {
+        k.report(expecting(invalid, [lit("\"")]), sp(at.start, at.start))
+    }
+    if s1 > s0 && s.byte(s1 - 1) == '"' {
+        s1 -= 1
+    } else {
+        k.report(expecting(invalid, [lit("\"")]), sp(at.end, at.end))
+    }
+    let out = std.bytes.Bytes.new()
+    let i = s0
+    while i < s1 {
+        let b = s.byte(i)
+        if in_basic_unescaped(b) {
+            out.push_byte(b)
+            i += 1
+        } else if b == '\\' {
+            i = escape_seq(s, i + 1, s1, mut out, mut k)
+        } else {
+            let j = i
+            while j < s1 && !in_basic_unescaped(s.byte(j)) && s.byte(j) != '\\' {
+                j += 1
+            }
+            k.report(expecting(invalid, ["non-double-quote visible characters", lit("\\")]), sp(i, j))
+            push_range(mut out, s, i, j)
+            i = j
+        }
+    }
+    bytes_text(out)
+}
+
+priv fn is_mlb_unescaped(b: u8) -> bool {
+    in_basic_unescaped(b) || b == '"' || b == '\n'
+}
+
+priv fn decode_ml_basic(s: str, at: Span, mut k: Sink) -> str {
+    let invalid = "invalid multi-line basic string"
+    let s0 = at.start
+    let s1 = at.end
+    if starts3(s, s0, '"') && s0 + 3 <= s1 {
+        s0 += 3
+    } else {
+        k.report(expecting(invalid, [lit("\"")]), sp(at.start, at.start))
+    }
+    s0 = strip_start_newline(s, s0, s1)
+    if ends3(s, s0, s1, '"') {
+        s1 -= 3
+    } else {
+        k.report(expecting(invalid, [lit("\"")]), sp(at.end, at.end))
+    }
+    let out = std.bytes.Bytes.new()
+    let i = s0
+    while i < s1 {
+        let b = s.byte(i)
+        if is_mlb_unescaped(b) {
+            out.push_byte(b)
+            i += 1
+        } else if b == '\\' {
+            i += 1
+            if i < s1 && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+                i = mlb_escaped_nl(s, i, s1, mut k)
+            } else {
+                i = escape_seq(s, i, s1, mut out, mut k)
+            }
+        } else if b == '\r' {
+            if i + 1 < s1 && s.byte(i + 1) == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                i += 2
+            } else {
+                k.report(expecting("carriage return must be followed by newline", [lit("\n")]), sp(i + 1, i + 1))
+                out.push_byte('\r')
+                i += 1
+            }
+        } else {
+            let j = i
+            while j < s1 && !is_mlb_unescaped(s.byte(j)) && s.byte(j) != '\\' && s.byte(j) != '\r' {
+                j += 1
+            }
+            k.report(expecting(invalid, [lit("\\"), "characters"]), sp(i, j))
+            push_range(mut out, s, i, j)
+            i = j
+        }
+    }
+    bytes_text(out)
+}
+
+/// A line-ending backslash: skips the whitespace and newlines that follow it.
+priv fn mlb_escaped_nl(s: str, from: u64, end: u64, mut k: Sink) -> u64 {
+    let i = from
+    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    if i < end && s.byte(i) == '\n' {
+        i += 1
+    } else if i < end && s.byte(i) == '\r' {
+        i += 1
+        if i < end && s.byte(i) == '\n' {
+            i += 1
+        } else {
+            k.report(expecting("carriage return must be followed by newline", [lit("\n")]), sp(i, i))
+        }
+    } else {
+        k.report(expecting("invalid multi-line basic string", [lit("\n")]), sp(i, i))
+    }
+    loop {
+        let start = i
+        while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n') {
+            i += 1
+        }
+        if i < end && s.byte(i) == '\r' {
+            if i + 1 < end && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                k.report(expecting("carriage return must be followed by newline", [lit("\n")]), sp(i + 1, i + 1))
+                i += 1
+            }
+        }
+        if i == start {
+            break
+        }
+    }
+    i
+}
+
+priv fn is_unquoted_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn decode_unquoted_key(s: str, at: Span, mut k: Sink) -> str {
+    let expected: Vec<str> = ["letters", "numbers", lit("-"), lit("_")]
+    if at.end == at.start {
+        k.report(expecting("unquoted keys cannot be empty", expected), sp(at.start, at.start))
+    }
+    let i = at.start
+    while i < at.end && is_unquoted_char(s.byte(i)) {
+        i += 1
+    }
+    if i < at.end {
+        let j = i
+        while j < at.end && !is_unquoted_char(s.byte(j)) {
+            j += 1
+        }
+        k.report(expecting("invalid unquoted key", expected), sp(i, j))
+    }
+    let out = std.bytes.Bytes.new()
+    push_range(mut out, s, at.start, at.end)
+    bytes_text(out)
+}
+
+/// `Raw::decode_key`.
+priv fn decode_key(s: str, at: Span, enc: Enc, mut k: Sink) -> str {
+    let quoted_only: Vec<str> = ["basic string", "literal string"]
+    match enc {
+        .Lit => decode_literal(s, at, mut k),
+        .Basic => decode_basic(s, at, mut k),
+        .MlLit => {
+            k.report(expecting("keys cannot be multi-line literal strings", quoted_only), at)
+            decode_ml_literal(s, at, mut k)
+        }
+        .MlBasic => {
+            k.report(expecting("keys cannot be multi-line basic strings", quoted_only), at)
+            decode_ml_basic(s, at, mut k)
+        }
+        .Plain => decode_unquoted_key(s, at, mut k),
+    }
+}
+
+// Scalar kinds.
+const SK_STRING: u8 = 0
+
+const SK_BOOL: u8 = 1
+
+const SK_DATETIME: u8 = 2
+
+const SK_FLOAT: u8 = 3
+
+const SK_INT: u8 = 4
+
+/// A decoded unquoted scalar: its kind, the radix of an integer and the text that
+/// `from_str_radix` or `f64::from_str` reads later.
+priv struct Scalar {
+    kind: u8
+    radix: u64 = 10
+    text: str = ""
+}
+
+/// One `decode_unquoted_scalar` call: the scalar's text `s` and where it starts in the source.
+priv struct Sc {
+    s: str
+    abs: u64
+}
+
+priv fn Sc.b(c: Sc, i: u64) -> u8 {
+    c.s.byte(i)
+}
+
+priv fn Sc.n(c: Sc) -> u64 {
+    c.s.len()
+}
+
+priv fn Sc.at(c: Sc, from: u64, to: u64) -> Span {
+    sp(c.abs + from, c.abs + to)
+}
+
+priv fn Sc.has_space(c: Sc, from: u64) -> bool {
+    has_byte(c.s, from, c.s.len(), ' ')
+}
+
+priv fn Sc.text_from(c: Sc, from: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_range(mut out, c.s, from, c.s.len())
+    bytes_text(out)
+}
+
+priv fn Sc.equals(c: Sc, from: u64, word: str) -> bool {
+    if c.n() - from != word.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if c.b(from + i) != word.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Sc.ends_with(c: Sc, word: str) -> bool {
+    if c.n() < word.len() {
+        return false
+    }
+    c.equals(c.n() - word.len(), word)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn decode_unquoted_scalar(s: str, at: Span, mut k: Sink) -> Scalar {
+    let raw = std.bytes.Bytes.new()
+    push_range(mut raw, s, at.start, at.end)
+    let c = Sc { s: bytes_text(raw), abs: at.start }
+    if c.n() == 0 {
+        return decode_invalid(c, mut k)
+    }
+    let first = c.b(0)
+    if !is_digit(first) && c.has_space(0) {
+        return decode_invalid(c, mut k)
+    }
+    if first == '+' || first == '-' {
+        return decode_sign_prefix(c, 1, mut k)
+    }
+    if first == '_' || (first >= '1' && first <= '9') {
+        return decode_dt_float_int(c, 0, mut k)
+    }
+    if first == '0' {
+        return decode_zero_prefix(c, 0, false, mut k)
+    }
+    if first == '.' {
+        if ensure_float(c, 0, mut k) {
+            return decode_number(c, 0, SK_FLOAT, 10, mut k)
+        }
+        return Scalar { kind: SK_FLOAT }
+    }
+    if first == 't' || first == 'T' {
+        return decode_symbol(c, "true", SK_BOOL, "invalid boolean", mut k)
+    }
+    if first == 'f' || first == 'F' {
+        return decode_symbol(c, "false", SK_BOOL, "invalid boolean", mut k)
+    }
+    if first == 'i' || first == 'I' {
+        return decode_symbol(c, "inf", SK_FLOAT, "invalid float", mut k)
+    }
+    if first == 'n' || first == 'N' {
+        return decode_symbol(c, "nan", SK_FLOAT, "invalid float", mut k)
+    }
+    decode_invalid(c, mut k)
+}
+
+priv fn decode_sign_prefix(c: Sc, from: u64, mut k: Sink) -> Scalar {
+    let v = from
+    loop {
+        if v >= c.n() {
+            return decode_invalid(c, mut k)
+        }
+        let f = c.b(v)
+        if f != '+' && f != '-' {
+            break
+        }
+        k.report(expecting("redundant numeric sign", []), c.at(v, v + 1))
+        v += 1
+    }
+    let f = c.b(v)
+    if f == '_' || (f >= '1' && f <= '9') {
+        return decode_dt_float_int(c, v, mut k)
+    }
+    if f == '0' {
+        return decode_zero_prefix(c, v, true, mut k)
+    }
+    if f == '.' {
+        if ensure_float(c, 0, mut k) {
+            return decode_number(c, 0, SK_FLOAT, 10, mut k)
+        }
+        return Scalar { kind: SK_FLOAT }
+    }
+    if f == 'i' || f == 'I' || f == 'n' || f == 'N' {
+        let word = if f == 'i' || f == 'I' { "inf" } else { "nan" }
+        if !c.equals(v, word) {
+            k.report(expecting("invalid float", [lit(word)]), c.at(v, c.n()))
+            return Scalar { kind: SK_FLOAT, text: word }
+        }
+        return Scalar { kind: SK_FLOAT, text: c.text_from(0) }
+    }
+    decode_invalid(c, mut k)
+}
+
+priv fn decode_zero_prefix(c: Sc, v: u64, signed: bool, mut k: Sink) -> Scalar {
+    if c.n() - v == 1 {
+        return decode_number(c, 0, SK_INT, 10, mut k)
+    }
+    let r = c.b(v + 1)
+    let radix: u64 = 0
+    let prefix = ""
+    if r == 'x' || r == 'X' {
+        radix = 16
+        prefix = "0x"
+    } else if r == 'o' || r == 'O' {
+        radix = 8
+        prefix = "0o"
+    } else if r == 'b' || r == 'B' {
+        radix = 2
+        prefix = "0b"
+    } else if r == 'd' || r == 'D' {
+        radix = 10
+    } else {
+        return decode_dt_float_int(c, v, mut k)
+    }
+    if c.has_space(v) {
+        return decode_invalid(c, mut k)
+    }
+    if signed {
+        k.report(expecting("integers with a radix cannot be signed", []), c.at(0, 1))
+    }
+    if radix == 10 {
+        k.report(expecting("redundant integer number prefix", []), c.at(0, 2))
+    } else if r == 'X' || r == 'O' || r == 'B' {
+        k.report(expecting("radix must be lowercase", [lit(prefix)]), c.at(v, v + 2))
+    }
+    if ensure_radixed(c, v + 2, radix, mut k) {
+        return decode_number(c, v + 2, SK_INT, radix, mut k)
+    }
+    Scalar { kind: SK_INT, radix }
+}
+
+priv fn decode_dt_float_int(c: Sc, v: u64, mut k: Sink) -> Scalar {
+    let rest = v
+    while rest < c.n() && is_digit(c.b(rest)) {
+        rest += 1
+    }
+    if rest == c.n() {
+        if ensure_no_leading_zero(c, v, mut k) {
+            return decode_number(c, 0, SK_INT, 10, mut k)
+        }
+        return Scalar { kind: SK_INT }
+    }
+    let r = c.b(rest)
+    if r == '-' || r == ':' {
+        return Scalar { kind: SK_DATETIME, text: c.text_from(0) }
+    }
+    if c.has_space(rest) {
+        return decode_invalid(c, mut k)
+    }
+    let is_float = has_byte(c.s, rest, c.n(), '.') || has_byte(c.s, rest, c.n(), 'e') || has_byte(c.s, rest, c.n(), 'E')
+    if is_float {
+        if ensure_float(c, v, mut k) {
+            return decode_number(c, 0, SK_FLOAT, 10, mut k)
+        }
+        return Scalar { kind: SK_FLOAT }
+    }
+    if r == '_' {
+        if ensure_no_leading_zero(c, v, mut k) {
+            return decode_number(c, 0, SK_INT, 10, mut k)
+        }
+        return Scalar { kind: SK_INT }
+    }
+    decode_invalid(c, mut k)
+}
+
+priv fn ensure_float(c: Sc, from: u64, mut k: Sink) -> bool {
+    let i = from
+    let (ok1, i1) = ensure_dec_uint(c, i, false, "invalid mantissa", mut k)
+    let valid = ok1
+    i = i1
+    if i < c.n() && c.b(i) == '.' {
+        let (ok2, i2) = ensure_dec_uint(c, i + 1, true, "invalid fraction", mut k)
+        valid = valid && ok2
+        i = i2
+    }
+    if i < c.n() && (c.b(i) == 'e' || c.b(i) == 'E') {
+        i += 1
+        if i < c.n() && (c.b(i) == '+' || c.b(i) == '-') {
+            i += 1
+        }
+        let (ok3, i3) = ensure_dec_uint(c, i, true, "invalid exponent", mut k)
+        valid = valid && ok3
+        i = i3
+    }
+    if i < c.n() {
+        k.report(expecting("invalid float", []), c.at(i, c.n()))
+        valid = false
+    }
+    valid
+}
+
+priv fn ensure_dec_uint(c: Sc, from: u64, zero_prefix: bool, desc: str, mut k: Sink) -> (bool, u64) {
+    let i = from
+    let digits: u64 = 0
+    while i < c.n() {
+        let b = c.b(i)
+        if is_digit(b) {
+            digits += 1
+        } else if b != '_' {
+            break
+        }
+        i += 1
+    }
+    if digits == 0 {
+        k.report(expecting(desc, ["digits"]), c.at(from, from))
+        return (false, i)
+    }
+    if digits > 1 && c.b(from) == '0' && !zero_prefix {
+        k.report(expecting("unexpected leading zero", []), c.at(from, from + 1))
+        return (false, i)
+    }
+    (true, i)
+}
+
+priv fn ensure_no_leading_zero(c: Sc, v: u64, mut k: Sink) -> bool {
+    if c.b(v) == '0' {
+        k.report(expecting("unexpected leading zero", []), c.at(v, v + 1))
+        return false
+    }
+    true
+}
+
+priv fn radix_digit(b: u8, radix: u64) -> bool {
+    if radix == 16 {
+        is_hex(b)
+    } else if radix == 8 {
+        b >= '0' && b <= '7'
+    } else if radix == 2 {
+        b == '0' || b == '1'
+    } else {
+        is_digit(b)
+    }
+}
+
+priv fn radix_invalid(radix: u64) -> str {
+    if radix == 16 {
+        "invalid hexadecimal number"
+    } else if radix == 8 {
+        "invalid octal number"
+    } else if radix == 2 {
+        "invalid binary number"
+    } else {
+        "invalid integer number"
+    }
+}
+
+priv fn ensure_radixed(c: Sc, from: u64, radix: u64, mut k: Sink) -> bool {
+    let valid = true
+    let i = from
+    if i < c.n() && (c.b(i) == '+' || c.b(i) == '-') {
+        let pos: u64 = 0
+        while c.b(pos) != '+' && c.b(pos) != '-' {
+            pos += 1
+        }
+        k.report(expecting("unexpected sign", []), c.at(pos, pos + 1))
+        valid = false
+        i += 1
+    }
+    while i < c.n() {
+        let b = c.b(i)
+        if !radix_digit(b, radix) && b != '_' {
+            k.report(radix_invalid(radix), c.at(i, i))
+            valid = false
+        }
+        i += 1
+    }
+    valid
+}
+
+priv fn any_digit(b: u8, kind: u8) -> bool {
+    if kind == SK_FLOAT {
+        is_digit(b)
+    } else {
+        is_hex(b)
+    }
+}
+
+/// `decode_float_or_integer`: drops the underscores and checks that each sits between digits.
+priv fn decode_number(c: Sc, from: u64, kind: u8, radix: u64, mut k: Sink) -> Scalar {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < c.n() {
+        let sep = i
+        while sep < c.n() && c.b(sep) != '_' {
+            sep += 1
+        }
+        push_range(mut out, c.s, i, sep)
+        if sep == c.n() {
+            break
+        }
+        let bad = false
+        if sep > i {
+            if !any_digit(c.b(sep - 1), kind) {
+                bad = true
+            }
+        } else if i == from {
+            bad = true
+        }
+        if sep + 1 < c.n() {
+            if !any_digit(c.b(sep + 1), kind) {
+                bad = true
+            }
+        } else {
+            bad = true
+        }
+        if bad {
+            k.report(expecting("`_` may only go between digits", []), c.at(sep, sep + 1))
+        }
+        i = sep + 1
+    }
+    Scalar { kind, radix, text: bytes_text(out) }
+}
+
+priv fn decode_symbol(c: Sc, word: str, kind: u8, invalid: str, mut k: Sink) -> Scalar {
+    if !c.equals(0, word) {
+        if c.has_space(0) {
+            return decode_invalid(c, mut k)
+        }
+        k.report(expecting(invalid, [lit(word)]), c.at(0, c.n()))
+    }
+    Scalar { kind, text: word.clone() }
+}
+
+priv fn decode_invalid(c: Sc, mut k: Sink) -> Scalar {
+    let quote = ""
+    if c.ends_with("'''") {
+        quote = "'''"
+    } else if c.ends_with("\"\"\"") {
+        quote = "\"\"\""
+    } else if c.ends_with("'") {
+        quote = "'"
+    } else if c.ends_with("\"") {
+        quote = "\""
+    }
+    if quote.is_empty() {
+        k.report(expecting("string values must be quoted", ["literal string"]), c.at(0, c.n()))
+    } else {
+        k.report(expecting("missing opening quote", [lit(quote)]), c.at(0, 0))
+    }
+    Scalar { kind: SK_STRING }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `toml_datetime` 1.1.3: `Datetime::from_str`, returning the error text.
+
+const DT_DIGITS: u8 = 0
+
+const DT_DASH: u8 = 1
+
+const DT_COLON: u8 = 2
+
+const DT_DOT: u8 = 3
+
+const DT_T: u8 = 4
+
+const DT_SPACE: u8 = 5
+
+const DT_Z: u8 = 6
+
+const DT_PLUS: u8 = 7
+
+const DT_UNKNOWN: u8 = 8
+
+@derive(Copy)
+priv struct DTok {
+    kind: u8
+    start: u64
+    end: u64
+}
+
+priv fn DTok.len(t: DTok) -> u64 {
+    t.end - t.start
+}
+
+priv fn dt_next(s: str, pos: u64) -> Option<DTok> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if is_digit(b) {
+        let e = pos
+        while e < s.len() && is_digit(s.byte(e)) {
+            e += 1
+        }
+        return .Some(DTok { kind: DT_DIGITS, start: pos, end: e })
+    }
+    let kind = if b == '-' {
+        DT_DASH
+    } else if b == ':' {
+        DT_COLON
+    } else if b == 'T' || b == 't' {
+        DT_T
+    } else if b == ' ' {
+        DT_SPACE
+    } else if b == 'Z' || b == 'z' {
+        DT_Z
+    } else if b == '+' {
+        DT_PLUS
+    } else if b == '.' {
+        DT_DOT
+    } else {
+        DT_UNKNOWN
+    }
+    if kind == DT_UNKNOWN {
+        return .Some(DTok { kind, start: pos, end: s.len() })
+    }
+    .Some(DTok { kind, start: pos, end: pos + 1 })
+}
+
+priv fn dt_num(s: str, t: DTok) -> u64 {
+    let v: u64 = 0
+    for i in t.start..t.end {
+        v = v * 10 + (s.byte(i) - '0').to_u64()
+    }
+    v
+}
+
+priv fn dt_err(what: str, expected: str) -> Option<str> {
+    if what.is_empty() {
+        if expected.is_empty() {
+            return .Some("invalid datetime")
+        }
+        return .Some("invalid datetime, expected ${expected}")
+    }
+    if expected.is_empty() {
+        return .Some("invalid ${what}")
+    }
+    .Some("invalid ${what}, expected ${expected}")
+}
+
+/// The next token of kind `kind`, or the error `what`/`expected` when it is missing or another.
+priv fn dt_expect(s: str, mut pos: u64, kind: u8) -> Option<DTok> {
+    let .Some(t) = dt_next(s, pos) else {
+        return .None
+    }
+    pos = t.end
+    if t.kind != kind {
+        return .None
+    }
+    .Some(t)
+}
+
+/// The error text `Datetime::from_str(s)` gives, or `None` when `s` is a valid date-time.
+priv fn datetime_error(s: str) -> Option<str> {
+    let pos: u64 = 0
+    let .Some(first) = dt_expect(s, mut pos, DT_DIGITS) else {
+        return dt_err("", "year or hour")
+    }
+    let .Some(sep) = dt_next(s, pos) else {
+        return dt_err("", "`-` (YYYY-MM) or `:` (HH:MM)")
+    }
+    pos = sep.end
+    let has_date = false
+    if sep.kind == DT_DASH {
+        let .Some(month) = dt_expect(s, mut pos, DT_DIGITS) else {
+            return dt_err("date", "month")
+        }
+        let .Some(_) = dt_expect(s, mut pos, DT_DASH) else {
+            return dt_err("date", "`-` (MM-DD)")
+        }
+        let .Some(day) = dt_expect(s, mut pos, DT_DIGITS) else {
+            return dt_err("date", "day")
+        }
+        if first.len() != 4 {
+            return dt_err("date", "a four-digit year (YYYY)")
+        }
+        if month.len() != 2 {
+            return dt_err("date", "a two-digit month (MM)")
+        }
+        if day.len() != 2 {
+            return dt_err("date", "a two-digit day (DD)")
+        }
+        let y = dt_num(s, first)
+        let m = dt_num(s, month)
+        let d = dt_num(s, day)
+        if m < 1 || m > 12 {
+            return dt_err("date", "month between 01 and 12")
+        }
+        let leap = (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+        let max_day: u64 = 31
+        let expected_day = "day between 01 and 31"
+        if m == 2 && leap {
+            max_day = 29
+            expected_day = "day between 01 and 29"
+        } else if m == 2 {
+            max_day = 28
+            expected_day = "day between 01 and 28"
+        } else if m == 4 || m == 6 || m == 9 || m == 11 {
+            max_day = 30
+            expected_day = "day between 01 and 30"
+        }
+        if d < 1 || d > max_day {
+            return dt_err("date", expected_day)
+        }
+        has_date = true
+    } else if sep.kind == DT_COLON {
+        pos = 0
+    } else {
+        return dt_err("", "`-` (YYYY-MM) or `:` (HH:MM)")
+    }
+
+    let partial_time = true
+    if has_date {
+        if dt_next(s, pos) is .Some(t) {
+            if t.kind == DT_T || t.kind == DT_SPACE {
+                pos = t.end
+            } else {
+                return dt_err("date-time", "`T` between date and time")
+            }
+        } else {
+            partial_time = false
+        }
+    }
+
+    let has_time = false
+    if partial_time {
+        let .Some(hour) = dt_expect(s, mut pos, DT_DIGITS) else {
+            return dt_err("time", "hour")
+        }
+        let .Some(_) = dt_expect(s, mut pos, DT_COLON) else {
+            return dt_err("time", "`:` (HH:MM)")
+        }
+        let .Some(minute) = dt_expect(s, mut pos, DT_DIGITS) else {
+            return dt_err("time", "minute")
+        }
+        let second: Option<DTok> = .None
+        if dt_next(s, pos) is .Some(t) && t.kind == DT_COLON {
+            pos = t.end
+            let .Some(sec) = dt_expect(s, mut pos, DT_DIGITS) else {
+                return dt_err("time", "second")
+            }
+            second = .Some(sec)
+            if dt_next(s, pos) is .Some(t2) && t2.kind == DT_DOT {
+                pos = t2.end
+                let .Some(_) = dt_expect(s, mut pos, DT_DIGITS) else {
+                    return dt_err("time", "nanosecond")
+                }
+            }
+        }
+        if hour.len() != 2 {
+            return dt_err("time", "a two-digit hour (HH)")
+        }
+        if minute.len() != 2 {
+            return dt_err("time", "a two-digit minute (MM)")
+        }
+        let sec_value: u64 = 0
+        if second is .Some(sec) {
+            if sec.len() != 2 {
+                return dt_err("time", "a two-digit second (SS)")
+            }
+            sec_value = dt_num(s, sec)
+        }
+        if dt_num(s, hour) > 23 {
+            return dt_err("time", "hour between 00 and 23")
+        }
+        if dt_num(s, minute) > 59 {
+            return dt_err("time", "minute between 00 and 59")
+        }
+        if sec_value > 60 {
+            return dt_err("time", "second between 00 and 60")
+        }
+        has_time = true
+    }
+
+    if has_date && has_time {
+        if dt_next(s, pos) is .Some(t) {
+            pos = t.end
+            if t.kind == DT_PLUS || t.kind == DT_DASH {
+                let .Some(hours) = dt_expect(s, mut pos, DT_DIGITS) else {
+                    return dt_err("offset", "hour")
+                }
+                let .Some(_) = dt_expect(s, mut pos, DT_COLON) else {
+                    return dt_err("offset", "`:` (HH:MM)")
+                }
+                let .Some(minutes) = dt_expect(s, mut pos, DT_DIGITS) else {
+                    return dt_err("offset", "minute")
+                }
+                if hours.len() != 2 {
+                    return dt_err("offset", "a two-digit hour (HH)")
+                }
+                if minutes.len() != 2 {
+                    return dt_err("offset", "a two-digit minute (MM)")
+                }
+                if dt_num(s, hours) > 23 {
+                    return dt_err("offset", "hours between 00 and 23")
+                }
+                if dt_num(s, minutes) > 59 {
+                    return dt_err("offset", "minutes between 00 and 59")
+                }
+            } else if t.kind != DT_Z {
+                return dt_err("offset", "`Z`, +OFFSET, -OFFSET")
+            }
+        }
+    }
+
+    if pos < s.len() {
+        return dt_err("", "")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Document builder (`toml::de::parser`): a table model just rich enough for the crate's checks.
+
+const VK_STRING: u8 = 0
+
+const VK_INT: u8 = 1
+
+const VK_FLOAT: u8 = 2
+
+const VK_BOOL: u8 = 3
+
+const VK_DATETIME: u8 = 4
+
+const VK_ARRAY: u8 = 5
+
+const VK_TABLE: u8 = 6
+
+priv fn type_str(kind: u8) -> str {
+    if kind == VK_STRING {
+        "string"
+    } else if kind == VK_INT {
+        "integer"
+    } else if kind == VK_FLOAT {
+        "float"
+    } else if kind == VK_BOOL {
+        "boolean"
+    } else if kind == VK_DATETIME {
+        "datetime"
+    } else if kind == VK_ARRAY {
+        "array"
+    } else {
+        "table"
+    }
+}
+
+/// A value. Tables hold their entries in insertion order (`keys`, `kspans`, `vals`); arrays
+/// hold `items`. Children are indices into `Builder.nodes`. `text` holds a string's decoded
+/// value, a boolean's word, a date-time's source text, and a number's digits without `_` (an
+/// integer's without its radix prefix) for `from_str_radix` and `f64::from_str`.
+priv struct Node {
+    kind: u8
+    span: Span
+    keys: Vec<str> = []
+    /// Each key's place in `keys`, so a lookup takes constant time, not a scan of the table.
+    index: Map<str, u64> = Map.new()
+    kspans: Vec<Span> = []
+    vals: Vec<u64> = []
+    implicit: bool = false
+    dotted: bool = false
+    inline: bool = false
+    items: Vec<u64> = []
+    aot: bool = false
+    text: str = ""
+    radix: u64 = 10
+}
+
+priv struct Key {
+    name: str
+    span: Span
+}
+
+priv struct KeyPath {
+    path: Vec<Key>
+    key: Option<Key>
+}
+
+priv struct Header {
+    path: Vec<Key>
+    key: Option<Key>
+    span: Span
+    is_array: bool
+}
+
+priv struct Builder {
+    src: str
+    evs: Vec<Ev>
+    pos: u64 = 0
+    sink: Sink = Sink {}
+    nodes: Vec<Node> = []
+    root: u64 = 0
+    current: u64 = 0
+    header: Option<Header> = .None
+}
+
+priv fn Builder.add(mut b: Builder, kind: u8, at: Span) -> u64 {
+    b.nodes.push(Node { kind, span: at })
+    b.nodes.len() - 1
+}
+
+priv fn Builder.add_text(mut b: Builder, kind: u8, at: Span, text: str) -> u64 {
+    b.nodes.push(Node { kind, span: at, text: text.clone() })
+    b.nodes.len() - 1
+}
+
+priv fn Builder.find(b: Builder, table: u64, name: str) -> Option<u64> {
+    b.nodes[table].index.lookup(name)
+}
+
+priv fn Builder.insert(mut b: Builder, table: u64, key: Key, value: u64) {
+    if b.find(table, key.name) is .Some(i) {
+        b.nodes[table].vals[i] = value
+        return
+    }
+    b.nodes[table].index.insert(key.name.clone(), b.nodes[table].keys.len())
+    b.nodes[table].keys.push(key.name.clone())
+    b.nodes[table].kspans.push(key.span)
+    b.nodes[table].vals.push(value)
+}
+
+priv fn Builder.remove_at(mut b: Builder, table: u64, i: u64) {
+    let keys: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let spans: Vec<Span> = []
+    let vals: Vec<u64> = []
+    for j in 0..b.nodes[table].keys.len() {
+        if j != i {
+            index.insert(b.nodes[table].keys[j].clone(), keys.len())
+            keys.push(b.nodes[table].keys[j].clone())
+            spans.push(b.nodes[table].kspans[j])
+            vals.push(b.nodes[table].vals[j])
+        }
+    }
+    b.nodes[table].keys = keys
+    b.nodes[table].index = index
+    b.nodes[table].kspans = spans
+    b.nodes[table].vals = vals
+}
+
+priv fn Builder.report(mut b: Builder, msg: str, at: Span) {
+    b.sink.report(msg, at)
+}
+
+priv fn Builder.next(mut b: Builder) -> Option<Ev> {
+    if b.pos < b.evs.len() {
+        let e = b.evs[b.pos]
+        b.pos += 1
+        return .Some(e)
+    }
+    .None
+}
+
+priv fn Builder.peek_kind(b: Builder, ahead: u64) -> Option<EK> {
+    if b.pos + ahead < b.evs.len() {
+        return .Some(b.evs[b.pos + ahead].kind)
+    }
+    .None
+}
+
+priv fn Builder.document(mut b: Builder) {
+    b.root = b.add(VK_TABLE, sp(0, 0))
+    b.current = b.add(VK_TABLE, sp(0, 0))
+    while b.next() is .Some(e) {
+        if e.kind == .StdOpen || e.kind == .ArrTOpen {
+            b.finish_table()
+            let h = b.on_table(e)
+            b.start_table(h)
+            continue
+        }
+        if e.kind != .Key {
+            continue
+        }
+        let kp = b.on_key(e)
+        let .Some(key) = kp.key else {
+            break
+        }
+        let .Some(n1) = b.next() else {
+            break
+        }
+        let sep = n1.kind
+        if sep == .Ws {
+            let .Some(n2) = b.next() else {
+                break
+            }
+            sep = n2.kind
+        }
+        if sep != .KeyValSep {
+            break
+        }
+        if b.peek_kind(0) is .Some(k) && k == .Ws {
+            b.pos += 1
+        }
+        let v = b.value()
+        b.capture_key_value(kp.path, key, v)
+    }
+    b.finish_table()
+}
+
+priv fn Builder.on_table(mut b: Builder, open: Ev) -> Header {
+    let h = Header { path: [], key: .None, span: open.span, is_array: open.kind == .ArrTOpen }
+    while b.next() is .Some(e) {
+        if e.kind == .ArrTClose || e.kind == .StdClose {
+            h.span = h.span.to(e.span)
+            break
+        }
+        if e.kind == .Key {
+            let kp = b.on_key(e)
+            h.path = kp.path
+            h.key = kp.key
+        }
+    }
+    h
+}
+
+priv fn Builder.more_key(b: Builder) -> bool {
+    let first = b.peek_kind(0)
+    if first is .Some(k) && k == .KeySep {
+        return true
+    }
+    if first is .Some(k) && k == .Ws && b.peek_kind(1) is .Some(k2) && k2 == .KeySep {
+        return true
+    }
+    false
+}
+
+priv fn Builder.close_key(mut b: Builder, mut current: Option<Ev>, mut path: Vec<Key>, mut last: Option<Key>) {
+    let .Some(e) = std.mem.take(mut current) else {
+        return
+    }
+    let name = decode_key(b.src, e.span, e.enc, mut b.sink)
+    let key = Key { name, span: e.span }
+    if std.mem.replace(mut last, .Some(key)) is .Some(prev) {
+        path.push(prev)
+    }
+}
+
+priv fn Builder.on_key(mut b: Builder, first: Ev) -> KeyPath {
+    let path: Vec<Key> = []
+    let last: Option<Key> = .None
+    let current: Option<Ev> = .Some(first)
+    if b.more_key() {
+        while b.next() is .Some(e) {
+            if e.kind == .Key {
+                current = .Some(e)
+                if !b.more_key() {
+                    break
+                }
+            } else if e.kind == .KeySep {
+                b.close_key(mut current, mut path, mut last)
+            }
+        }
+    }
+    b.close_key(mut current, mut path, mut last)
+    if path.len() >= KEY_LIMIT {
+        b.sink.report_bare("recursion limit")
+        return KeyPath { path: [], key: .None }
+    }
+    KeyPath { path, key: last }
+}
+
+priv fn Builder.value(mut b: Builder) -> u64 {
+    if b.next() is .Some(e) {
+        if e.kind == .InlOpen {
+            return b.on_inline_table(e)
+        }
+        if e.kind == .ArrOpen {
+            return b.on_array(e)
+        }
+        if e.kind == .Scalar {
+            return b.on_scalar(e)
+        }
+    }
+    b.add(VK_INT, sp(0, 0))
+}
+
+priv fn Builder.on_scalar(mut b: Builder, e: Ev) -> u64 {
+    match e.enc {
+        .Lit => {
+            let v = decode_literal(b.src, e.span, mut b.sink)
+            return b.add_text(VK_STRING, e.span, v)
+        }
+        .Basic => {
+            let v = decode_basic(b.src, e.span, mut b.sink)
+            return b.add_text(VK_STRING, e.span, v)
+        }
+        .MlLit => {
+            let v = decode_ml_literal(b.src, e.span, mut b.sink)
+            return b.add_text(VK_STRING, e.span, v)
+        }
+        .MlBasic => {
+            let v = decode_ml_basic(b.src, e.span, mut b.sink)
+            return b.add_text(VK_STRING, e.span, v)
+        }
+        .Plain => {}
+    }
+    let sc = decode_unquoted_scalar(b.src, e.span, mut b.sink)
+    if sc.kind == SK_DATETIME {
+        if datetime_error(sc.text) is .Some(msg) {
+            b.report(msg, e.span)
+        }
+        return b.add_text(VK_DATETIME, e.span, sc.text)
+    }
+    if sc.kind == SK_STRING {
+        return b.add(VK_STRING, e.span)
+    }
+    if sc.kind == SK_BOOL {
+        return b.add_text(VK_BOOL, e.span, sc.text)
+    }
+    let kind = if sc.kind == SK_FLOAT { VK_FLOAT } else { VK_INT }
+    let n = b.add(kind, e.span)
+    b.nodes[n].text = sc.text
+    b.nodes[n].radix = sc.radix
+    n
+}
+
+priv fn Builder.on_array(mut b: Builder, open: Ev) -> u64 {
+    let arr = b.add(VK_ARRAY, open.span)
+    let close = open.span
+    let current: Option<u64> = .None
+    while b.next() is .Some(e) {
+        close = e.span
+        match e.kind {
+            .StdOpen | .ArrTOpen | .InlClose | .Key | .KeySep | .KeyValSep | .StdClose | .ArrTClose => break,
+            .InlOpen => current = .Some(b.on_inline_table(e)),
+            .ArrOpen => current = .Some(b.on_array(e)),
+            .Scalar => current = .Some(b.on_scalar(e)),
+            .ValueSep => {
+                if std.mem.take(mut current) is .Some(v) {
+                    b.nodes[arr].items.push(v)
+                }
+            }
+            .ArrClose => {
+                if std.mem.take(mut current) is .Some(v) {
+                    b.nodes[arr].items.push(v)
+                }
+                break
+            }
+            _ => {}
+        }
+    }
+    b.nodes[arr].span = open.span.to(close)
+    arr
+}
+
+priv fn Builder.on_inline_table(mut b: Builder, open: Ev) -> u64 {
+    let tbl = b.add(VK_TABLE, open.span)
+    b.nodes[tbl].inline = true
+    let close = open.span
+    let cur_key: Option<KeyPath> = .None
+    let cur_val: Option<u64> = .None
+    while b.next() is .Some(e) {
+        close = e.span
+        match e.kind {
+            .StdOpen | .ArrTOpen | .StdClose | .ArrClose | .ArrTClose | .KeySep => break,
+            .Key => {
+                let kp = b.on_key(e)
+                if kp.key.is_some() {
+                    cur_key = .Some(kp)
+                }
+            }
+            .InlOpen => cur_val = .Some(b.on_inline_table(e)),
+            .ArrOpen => cur_val = .Some(b.on_array(e)),
+            .Scalar => cur_val = .Some(b.on_scalar(e)),
+            .ValueSep => b.inline_finish_value(tbl, mut cur_key, mut cur_val),
+            .InlClose => {
+                b.inline_finish_value(tbl, mut cur_key, mut cur_val)
+                break
+            }
+            _ => {}
+        }
+    }
+    b.nodes[tbl].span = open.span.to(close)
+    tbl
+}
+
+priv fn Builder.inline_finish_value(mut b: Builder, tbl: u64, mut cur_key: Option<KeyPath>, mut cur_val: Option<u64>) {
+    let kp_opt = std.mem.take(mut cur_key)
+    let val_opt = std.mem.take(mut cur_val)
+    let .Some(kp) = kp_opt else {
+        return
+    }
+    let .Some(v) = val_opt else {
+        return
+    }
+    let .Some(key) = kp.key else {
+        return
+    }
+    let .Some(t) = b.descend_inline(tbl, kp.path, true) else {
+        return
+    }
+    if b.nodes[t].dotted == kp.path.is_empty() {
+        b.report("duplicate key", key.span)
+        return
+    }
+    if b.find(t, key.name).is_some() {
+        b.report("duplicate key", key.span)
+        return
+    }
+    b.insert(t, key, v)
+}
+
+priv fn Builder.descend_inline(mut b: Builder, table: u64, path: Vec<Key>, dotted: bool) -> Option<u64> {
+    let t = table
+    for key in path {
+        if b.find(t, key.name) is .Some(i) {
+            let v = b.nodes[t].vals[i]
+            let kind = b.nodes[v].kind
+            if kind == VK_TABLE {
+                if dotted && !b.nodes[v].implicit {
+                    b.report("duplicate key", key.span)
+                    return .None
+                }
+                t = v
+            } else {
+                b.report("cannot extend value of type ${type_str(kind)} with a dotted key", key.span)
+                return .None
+            }
+        } else {
+            let n = b.add(VK_TABLE, key.span)
+            b.nodes[n].implicit = true
+            b.nodes[n].dotted = dotted
+            b.nodes[n].inline = true
+            b.insert(t, key, n)
+            t = n
+        }
+    }
+    .Some(t)
+}
+
+priv fn Builder.descend(mut b: Builder, table: u64, path: Vec<Key>, dotted: bool) -> Option<u64> {
+    let t = table
+    for key in path {
+        if b.find(t, key.name) is .Some(i) {
+            let v = b.nodes[t].vals[i]
+            let kind = b.nodes[v].kind
+            if kind == VK_ARRAY {
+                if !b.nodes[v].aot {
+                    b.report("cannot extend value of type array with a dotted key", key.span)
+                    return .None
+                }
+                let count = b.nodes[v].items.len()
+                if count == 0 {
+                    return .None
+                }
+                let last = b.nodes[v].items[count - 1]
+                let last_kind = b.nodes[last].kind
+                if last_kind != VK_TABLE {
+                    b.report("cannot extend value of type ${type_str(last_kind)} with a dotted key", key.span)
+                    return .None
+                }
+                t = last
+            } else if kind == VK_TABLE {
+                if b.nodes[v].inline {
+                    b.report("cannot extend value of type inline table with a dotted key", key.span)
+                    return .None
+                }
+                if dotted && b.nodes[v].implicit {
+                    b.nodes[v].dotted = true
+                }
+                if dotted && !b.nodes[v].implicit {
+                    b.report("duplicate key", key.span)
+                    return .None
+                }
+                t = v
+            } else {
+                b.report("cannot extend value of type ${type_str(kind)} with a dotted key", key.span)
+                return .None
+            }
+        } else {
+            let n = b.add(VK_TABLE, key.span)
+            b.nodes[n].implicit = true
+            b.nodes[n].dotted = dotted
+            b.insert(t, key, n)
+            t = n
+        }
+    }
+    .Some(t)
+}
+
+priv fn Builder.capture_key_value(mut b: Builder, path: Vec<Key>, key: Key, value: u64) {
+    let dotted = !path.is_empty()
+    let .Some(parent) = b.descend(b.current, path, dotted) else {
+        return
+    }
+    if dotted && !b.nodes[parent].implicit {
+        b.report("duplicate key", key.span)
+        return
+    }
+    if b.find(parent, key.name).is_some() {
+        b.report("duplicate key", key.span)
+        return
+    }
+    b.insert(parent, key, value)
+}
+
+priv fn Builder.finish_table(mut b: Builder) {
+    let prev = b.current
+    b.current = b.add(VK_TABLE, sp(0, 0))
+    let .Some(h) = std.mem.take(mut b.header) else {
+        b.root = prev
+        return
+    }
+    let .Some(key) = h.key else {
+        return
+    }
+    b.nodes[prev].span = h.span
+    let .Some(parent) = b.descend(b.root, h.path, false) else {
+        return
+    }
+    if !h.is_array {
+        b.insert(parent, key, prev)
+        return
+    }
+    let arr: u64 = 0
+    if b.find(parent, key.name) is .Some(i) {
+        arr = b.nodes[parent].vals[i]
+    } else {
+        arr = b.add(VK_ARRAY, h.span)
+        b.nodes[arr].aot = true
+        b.insert(parent, key.clone(), arr)
+    }
+    if b.nodes[arr].kind == VK_ARRAY && b.nodes[arr].aot {
+        b.nodes[arr].items.push(prev)
+    } else {
+        b.report("duplicate key", key.span)
+    }
+}
+
+priv fn Builder.start_table(mut b: Builder, move h: Header) {
+    if !h.is_array {
+        let parent = b.descend(b.root, h.path, false)
+        if parent is .Some(pt) && h.key is .Some(key) {
+            if b.find(pt, key.name) is .Some(i) {
+                let old = b.nodes[pt].vals[i]
+                b.remove_at(pt, i)
+                let is_table = b.nodes[old].kind == VK_TABLE
+                if is_table && b.nodes[old].implicit && !b.nodes[old].dotted {
+                    b.current = old
+                } else {
+                    b.report("duplicate key", key.span)
+                    if is_table {
+                        b.current = old
+                    }
+                }
+            }
+        }
+    }
+    b.nodes[b.current].implicit = false
+    b.nodes[b.current].dotted = false
+    b.header = .Some(h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deserialization into `toml::Table`: serde visits the keys of each table in sorted order.
+
+priv fn bytes_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) {
+            return a.byte(i) < b.byte(i)
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn Builder.check_values(mut b: Builder, node: u64) {
+    if b.sink.failed() {
+        return
+    }
+    let kind = b.nodes[node].kind
+    if kind == VK_TABLE {
+        let keys: Vec<str> = b.nodes[node].keys.clone()
+        let order: Vec<u64> = []
+        for i in 0..keys.len() {
+            order.push(i)
+        }
+        // A stable sort by key bytes, in O(n log n) time: a table may hold thousands of keys.
+        order.sort_by { x, y => gest.config.serde.cmp_keys(keys[x], keys[y]) }
+        for i in order {
+            b.check_values(b.nodes[node].vals[i])
+        }
+    } else if kind == VK_ARRAY {
+        for i in 0..b.nodes[node].items.len() {
+            b.check_values(b.nodes[node].items[i])
+        }
+    } else if kind == VK_INT {
+        if int_error(b.nodes[node].text, b.nodes[node].radix) is .Some(msg) {
+            b.report(msg, b.nodes[node].span)
+        }
+    } else if kind == VK_FLOAT {
+        if float_overflows(b.nodes[node].text) {
+            b.report("floating-point number overflowed", b.nodes[node].span)
+        }
+    }
+}
+
+const I64_MAX: str = "9223372036854775807"
+
+const I64_MIN_MAG: str = "9223372036854775808"
+
+const U64_MAX: str = "18446744073709551615"
+
+const I128_MAX: str = "170141183460469231731687303715884105727"
+
+const I128_MIN_MAG: str = "170141183460469231731687303715884105728"
+
+const U128_MAX: str = "340282366920938463463374607431768211455"
+
+/// Whether the decimal `a` is at most the decimal `b`; neither has leading zeros.
+priv fn dec_le(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    !bytes_less(b, a)
+}
+
+/// The decimal digits of `text[from..]` read in `radix`, or `None` when a digit is invalid
+/// or there is none.
+priv fn to_decimal(text: str, from: u64, radix: u64) -> Option<str> {
+    if from >= text.len() {
+        return .None
+    }
+    // Little-endian decimal digits.
+    let digits: Vec<u64> = [0]
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if !radix_digit(c, radix) {
+            return .None
+        }
+        let carry = hex_val(c)
+        for d in mut digits {
+            let x = d * radix + carry
+            d = x % 10
+            carry = x / 10
+        }
+        while carry > 0 {
+            digits.push(carry % 10)
+            carry = carry / 10
+        }
+    }
+    let top = digits.len()
+    while top > 1 && digits[top - 1] == 0 {
+        top -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let j = top
+    while j > 0 {
+        j -= 1
+        out.push_byte(digits[j].to_u8() + '0')
+    }
+    .Some(bytes_text(out))
+}
+
+/// The error serde gives for an integer that `toml::Value` cannot hold, or `None`.
+priv fn int_error(text: str, radix: u64) -> Option<str> {
+    let overflowed: Option<str> = .Some("integer number overflowed")
+    if text.is_empty() {
+        return overflowed
+    }
+    let first = text.byte(0)
+    let neg = first == '-'
+    let from: u64 = if first == '+' || first == '-' { 1 } else { 0 }
+    let .Some(mag) = to_decimal(text, from, radix) else {
+        return overflowed
+    }
+    if neg {
+        if dec_le(mag, I64_MIN_MAG) {
+            return .None
+        }
+        if dec_le(mag, I128_MIN_MAG) {
+            return .Some("invalid type: integer `-${mag}` as i128, expected any valid TOML value")
+        }
+        return overflowed
+    }
+    if dec_le(mag, I64_MAX) {
+        return .None
+    }
+    if dec_le(mag, U64_MAX) {
+        return .Some("u64 value was too large")
+    }
+    if dec_le(mag, I128_MAX) {
+        return .Some("invalid type: integer `${mag}` as i128, expected any valid TOML value")
+    }
+    if dec_le(mag, U128_MAX) {
+        return .Some("invalid type: integer `${mag}` as u128, expected any valid TOML value")
+    }
+    overflowed
+}
+
+/// `DeFloat::to_f64` is `None`: the text parses to an infinity without saying `inf`.
+priv fn float_overflows(text: str) -> bool {
+    if text.contains("inf") {
+        return false
+    }
+    let v = std.num.parse_f64(text) ?? 0.0
+    v.is_infinite()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display (`toml::de::Error`'s `fmt`)
+
+/// `translate_position`: the zero-based line and column of byte `index`. The column counts
+/// characters, or bytes when the line up to `index` is not whole UTF-8.
+priv fn translate_position(s: str, index: u64) -> (u64, u64) {
+    let n = s.len()
+    if n == 0 {
+        return (0, index)
+    }
+    let safe = std.num.min(index, n - 1)
+    let offset = index - safe
+    let line_start: u64 = 0
+    let j = safe
+    while j > 0 {
+        j -= 1
+        if s.byte(j) == '\n' {
+            line_start = j + 1
+            break
+        }
+    }
+    let line: u64 = 0
+    for i in 0..line_start {
+        if s.byte(i) == '\n' {
+            line += 1
+        }
+    }
+    // `s[line_start..=safe]` is whole UTF-8 exactly when `safe + 1` starts a character.
+    let whole = safe + 1 == n || (s.byte(safe + 1) & 0xC0) != 0x80
+    let column: u64 = 0
+    if whole {
+        let chars: u64 = 0
+        for i in line_start..safe + 1 {
+            if (s.byte(i) & 0xC0) != 0x80 {
+                chars += 1
+            }
+        }
+        column = chars - 1
+    } else {
+        column = safe - line_start
+    }
+    (line, column + offset)
+}
+
+/// The text of line `line` (zero-based) of `s`, split at `\n`.
+priv fn nth_line(s: str, line: u64) -> str {
+    let start: u64 = 0
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && seen < line {
+        if s.byte(i) == '\n' {
+            seen += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    let end = start
+    while end < s.len() && s.byte(end) != '\n' {
+        end += 1
+    }
+    let out = std.bytes.Bytes.new()
+    push_range(mut out, s, start, end)
+    bytes_text(out)
+}
+
+priv fn render(s: str, f: Fault) -> str {
+    let .Some(at) = f.span else {
+        return "${f.msg}\n"
+    }
+    let (line, column) = translate_position(s, at.start)
+    let line_num = line + 1
+    let col_num = column + 1
+    let gutter = "${line_num}".len()
+    let content = nth_line(s, line)
+    let room = if content.len() > column { content.len() - column } else { 0 }
+    let highlight = std.num.min(at.end - at.start, room)
+    let out = "TOML parse error at line ${line_num}, column ${col_num}\n"
+    let pad = ""
+    for _ in 0..gutter + 1 {
+        pad.push(" ")
+    }
+    out.push("${pad}|\n")
+    out.push("${line_num} | ${content}\n")
+    out.push("${pad}|")
+    for _ in 0..column + 1 {
+        out.push(" ")
+    }
+    out.push("^")
+    let i: u64 = 1
+    while i < highlight {
+        out.push("^")
+        i += 1
+    }
+    out.push("\n")
+    out.push(f.msg)
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values (`toml::Value`), built from the same document the checks above accepted.
+
+/// The `toml::Value` of node `node`: tables with their keys in insertion order (the caller sorts
+/// them), integers read in their radix, floats with `f64::from_str`, and each date-time as
+/// `toml_datetime` displays it.
+priv fn Builder.to_value(b: Builder, node: u64) -> toml.Value {
+    let kind = b.nodes[node].kind
+    if kind == VK_TABLE {
+        let entries: Vec<toml.Entry> = []
+        for i in 0..b.nodes[node].keys.len() {
+            entries.push(toml.Entry { key: b.nodes[node].keys[i].clone(), value: b.to_value(b.nodes[node].vals[i]) })
+        }
+        return toml.Value.Table { entries }
+    }
+    if kind == VK_ARRAY {
+        let items: Vec<toml.Value> = []
+        for i in 0..b.nodes[node].items.len() {
+            items.push(b.to_value(b.nodes[node].items[i]))
+        }
+        return toml.Value.Array { items }
+    }
+    let text = b.nodes[node].text.clone()
+    if kind == VK_STRING {
+        return toml.Value.Str { v: text }
+    }
+    if kind == VK_BOOL {
+        return toml.Value.Bool { v: text == "true" }
+    }
+    if kind == VK_INT {
+        return toml.Value.Int { v: int_value(text, b.nodes[node].radix) }
+    }
+    if kind == VK_FLOAT {
+        return toml.Value.Float { v: float_value(text) }
+    }
+    toml.Value.DateTime { raw: gest.config.serde.display_datetime(text), kind: datetime_kind(text) }
+}
+
+/// The value of an integer that `check_values` found inside `i64`: an optional sign, then digits
+/// in `radix`.
+priv fn int_value(text: str, radix: u64) -> i64 {
+    let neg = !text.is_empty() && text.byte(0) == '-'
+    let from: u64 = if !text.is_empty() && (text.byte(0) == '+' || neg) { 1 } else { 0 }
+    let r = radix.to_i64()
+    let v: i64 = 0
+    for i in from..text.len() {
+        let d = hex_val(text.byte(i)).to_i64()
+        // Accumulate on the negative side, which holds i64::MIN.
+        v = v * r - d
+    }
+    if neg { v } else { -v }
+}
+
+/// `f64::from_str` of a TOML float's text, with `inf` signed as written and `nan` always the
+/// positive NaN: the oracle's `config set` writes `-nan` back as `nan`.
+priv fn float_value(text: str) -> f64 {
+    let neg = text.starts_with("-")
+    let body: str = if neg || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    if body == "inf" {
+        return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if body == "nan" {
+        return std.f64.from_bits(std.f64.to_bits(std.f64.NAN) & ~std.f64.SIGN)
+    }
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// The shape of a date-time's source text.
+priv fn datetime_kind(text: str) -> toml.DateKind {
+    if text.len() >= 3 && text.byte(2) == ':' {
+        return .LocalTime
+    }
+    if text.len() <= 10 {
+        return .LocalDate
+    }
+    let last = text.byte(text.len() - 1)
+    if last == 'Z' || last == 'z' {
+        return .OffsetDateTime
+    }
+    // An offset is `+HH:MM` or `-HH:MM` at the end, after the time.
+    if text.len() >= 6 {
+        let c = text.byte(text.len() - 6)
+        if c == '+' || c == '-' {
+            return .OffsetDateTime
+        }
+    }
+    .LocalDateTime
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points
+
+/// The text `toml::from_str::<toml::Table>(text)` displays for its error, from
+/// `TOML parse error at line L, column C` through the message and its newline (or the message
+/// alone when the error has no position), or `None` when the crate accepts the document.
+pub fn first_error(text: str) -> Option<str> {
+    match (try parse(text)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message),
+    }
+}
+
+/// `toml::from_str::<toml::Table>(text)`: the document as a table with its keys in source order,
+/// or the crate's error text (as `first_error` gives it). This is the one TOML parser of the
+/// port: `gest.config.serde.parse` builds every config value from it, so whatever it accepts
+/// loads, and whatever it refuses fails with the crate's words.
+pub fn parse(text: str) -> toml.Value fails { gest.config.serde.SyntaxError } {
+    let p = Parser { src: text.clone(), toks: lex(text) }
+    p.document()
+    if std.mem.take(mut p.sink.first) is .Some(f) {
+        fail gest.config.serde.SyntaxError { message: render(text, f) }
+    }
+    let b = Builder { src: text.clone(), evs: std.mem.take(mut p.evs) }
+    b.document()
+    if !b.sink.failed() {
+        b.check_values(b.root)
+    }
+    if std.mem.take(mut b.sink.first) is .Some(f) {
+        fail gest.config.serde.SyntaxError { message: render(text, f) }
+    }
+    b.to_value(b.root)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spanned values, for typed deserialization (`toml::from_str::<T>`), whose errors point at the
+// value they reject. Added for `gest migrate --from v0.4` (WP10).
+
+/// A parsed value with the byte span the toml crate's deserializer reports errors at: a table
+/// keeps its keys in source order, the root table has the empty span at 0, and a `[header]` table
+/// has its header's span.
+pub enum Spanned {
+    Leaf { value: toml.Value, start: u64, end: u64 }
+    Seq { items: Vec<Spanned>, start: u64, end: u64 }
+    Map { keys: Vec<str>, vals: Vec<Spanned>, start: u64, end: u64 }
+}
+
+/// `parse`, keeping each value's span.
+pub fn parse_spanned(text: str) -> Spanned fails { gest.config.serde.SyntaxError } {
+    let p = Parser { src: text.clone(), toks: lex(text) }
+    p.document()
+    if std.mem.take(mut p.sink.first) is .Some(f) {
+        fail gest.config.serde.SyntaxError { message: render(text, f) }
+    }
+    let b = Builder { src: text.clone(), evs: std.mem.take(mut p.evs) }
+    b.document()
+    if !b.sink.failed() {
+        b.check_values(b.root)
+    }
+    if std.mem.take(mut b.sink.first) is .Some(f) {
+        fail gest.config.serde.SyntaxError { message: render(text, f) }
+    }
+    b.to_spanned(b.root)
+}
+
+/// The text of a `toml::de::Error` with message `msg` at bytes `start..end` of `text`.
+pub fn render_error(text: str, msg: str, start: u64, end: u64) -> str {
+    render(text, Fault { msg: msg.clone(), span: .Some(sp(start, end)) })
+}
+
+priv fn Builder.to_spanned(b: Builder, node: u64) -> Spanned {
+    let n = b.nodes[node]
+    if n.kind == VK_TABLE {
+        let vals: Vec<Spanned> = []
+        for i in 0..n.keys.len() {
+            vals.push(b.to_spanned(n.vals[i]))
+        }
+        return Spanned.Map { keys: n.keys.clone(), vals, start: n.span.start, end: n.span.end }
+    }
+    if n.kind == VK_ARRAY {
+        let items: Vec<Spanned> = []
+        for i in 0..n.items.len() {
+            items.push(b.to_spanned(n.items[i]))
+        }
+        return Spanned.Seq { items, start: n.span.start, end: n.span.end }
+    }
+    Spanned.Leaf { value: b.to_value(node), start: n.span.start, end: n.span.end }
+}

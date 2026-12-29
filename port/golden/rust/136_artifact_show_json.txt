@@ -1,0 +1,20 @@
+cmd: gest artifact show <id24> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "archived_at": null,
+  "created_at": "<TS1:T.6Z>",
+  "id": "<ID24>",
+  "metadata": {},
+  "project_id": "<ID1>",
+  "title": "Architecture decision",
+  "updated_at": "<TS1:T.6Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": [
+    "adr",
+    "design"
+  ]
+}
+--- stderr ---

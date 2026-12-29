@@ -1,0 +1,827 @@
+namespace gest.config.serde
+
+// Port of the behaviour gest gets from the `toml` 1.2 crate with `serde`: a TOML value model whose
+// tables keep their keys sorted (toml's default `BTreeMap`), deserialization errors worded as
+// serde words them, and the document writer behind `toml::to_string` and `to_string_pretty`.
+// The value model is the `toml` package's `toml.Value`.
+
+/// A failure to turn a TOML value into a typed setting, `toml::de::Error` from `Value::try_into`.
+/// `path` holds the keys from the root down to the value that failed.
+@derive(Eq, Show)
+pub struct DeError {
+    pub msg: str
+    pub path: Vec<str> = []
+}
+
+/// An error with message `msg` and no path yet (`serde::de::Error::custom`).
+pub fn DeError.custom(msg: str) -> DeError {
+    DeError { msg: msg.clone() }
+}
+
+/// This error, found inside the value under `key`.
+pub fn DeError.under(move e: DeError, key: str) -> DeError {
+    let path: Vec<str> = [key.clone()]
+    for p in e.path {
+        path.push(p.clone())
+    }
+    DeError { msg: e.msg, path }
+}
+
+/// The text the `toml` crate displays: the message, then ``in `a.b` `` when the error has a path,
+/// each followed by a newline.
+pub fn DeError.message(e: DeError) -> str {
+    if e.path.is_empty() {
+        "${e.msg}\n"
+    } else {
+        "${e.msg}\nin `${std.text.join(e.path, ".")}`\n"
+    }
+}
+
+/// A TOML syntax error, already formatted as the `toml` crate displays it.
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub message: str
+}
+
+/// An empty table.
+pub fn table() -> toml.Value {
+    toml.Value.Table { entries: [] }
+}
+
+/// A string value.
+pub fn string(s: str) -> toml.Value {
+    toml.Value.Str { v: s.clone() }
+}
+
+/// Whether `v` is a table (`Value::is_table`).
+pub fn is_table(v: toml.Value) -> bool {
+    v is .Table { .. }
+}
+
+/// The member `key` of table `v`, or `None` when `v` is no table or has no such member.
+pub fn get(v: toml.Value, key: str) -> Option<toml.Value> {
+    toml.Value.get(v, key)
+}
+
+/// The string in `v`, when `v` is a string (`Value::as_str`).
+pub fn as_str(v: toml.Value) -> Option<str> {
+    match v {
+        .Str { v: x } => .Some(x.clone()),
+        _ => .None,
+    }
+}
+
+/// The keys of table `v` in order; empty for any other value.
+pub fn keys(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Table { entries } {
+        for e in entries {
+            out.push(e.key.clone())
+        }
+    }
+    out
+}
+
+/// Table `t` with `key` set to `value`, kept in sorted key order as `toml::Table` keeps it.
+/// A value that is not a table is returned unchanged.
+pub fn insert(move t: toml.Value, key: str, move value: toml.Value) -> toml.Value {
+    let entries: Vec<toml.Entry> = match move t {
+        .Table { entries } => entries,
+        other => return other,
+    }
+    let out: Vec<toml.Entry> = []
+    let placed = false
+    let pending: Option<toml.Value> = .Some(value)
+    for e in move entries {
+        if !placed && e.key == key {
+            out.push(toml.Entry { key: key.clone(), value: std.mem.take(mut pending) ?? table() })
+            placed = true
+            continue
+        }
+        if !placed && cmp_keys(key, e.key) == .Less {
+            out.push(toml.Entry { key: key.clone(), value: std.mem.take(mut pending) ?? table() })
+            placed = true
+        }
+        out.push(e)
+    }
+    if !placed {
+        out.push(toml.Entry { key: key.clone(), value: std.mem.take(mut pending) ?? table() })
+    }
+    toml.Value.Table { entries: out }
+}
+
+/// Table `t` without member `key`, and the removed value.
+pub fn remove(move t: toml.Value, key: str) -> (toml.Value, Option<toml.Value>) {
+    let entries: Vec<toml.Entry> = match move t {
+        .Table { entries } => entries,
+        other => return (other, .None),
+    }
+    let out: Vec<toml.Entry> = []
+    let found: Option<toml.Value> = .None
+    for e in move entries {
+        if e.key == key {
+            found = .Some(e.value)
+        } else {
+            out.push(e)
+        }
+    }
+    (toml.Value.Table { entries: out }, found)
+}
+
+/// Byte-wise order of two keys, as `String`'s `Ord` orders them.
+pub fn cmp_keys(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// A table of `entries` in sorted key order, as `insert` of each entry in turn builds it (a later
+/// entry with the same key replaces the earlier one), in O(n log n) time: one stable sort.
+pub fn from_entries(move entries: Vec<toml.Entry>) -> toml.Value {
+    entries.sort_by { a, b => cmp_keys(a.key, b.key) }
+    let out: Vec<toml.Entry> = []
+    for e in move entries {
+        let n = out.len()
+        if n > 0 && out[n - 1].key == e.key {
+            out[n - 1] = e
+        } else {
+            out.push(e)
+        }
+    }
+    toml.Value.Table { entries: out }
+}
+
+/// `v` with every table's keys in sorted order, the order `toml::Table` iterates in.
+pub fn sorted(move v: toml.Value) -> toml.Value {
+    match v {
+        .Table { entries } => {
+            let out: Vec<toml.Entry> = []
+            for e in move entries {
+                out.push(toml.Entry { key: e.key, value: sorted(move e.value) })
+            }
+            from_entries(move out)
+        },
+        .Array { items } => {
+            let out: Vec<toml.Value> = []
+            for it in move items {
+                out.push(sorted(move it))
+            }
+            toml.Value.Array { items: out }
+        },
+        other => other,
+    }
+}
+
+/// The UTF-8 byte order mark, which the `toml` crate skips at the start of a document.
+pub const BOM: str = "\u{FEFF}"
+
+/// Parses a TOML document into a sorted table, `toml::from_str::<Table>`. A leading byte order
+/// mark is skipped, and every date-time holds the text `toml_datetime` displays for it. A syntax
+/// error is displayed in the `toml` crate's frame: position, the source line and a caret.
+///
+/// The values come from `gest.config.toml_syntax.parse`, the port of the crate's own parser, so a
+/// document loads exactly when the crate accepts it: a newline inside an inline table, a leap
+/// second on any day, and arrays or inline tables nested up to 80 deep all load, as in Rust.
+pub fn parse(text: str) -> toml.Value fails { SyntaxError } {
+    let parsed = gest.config.toml_syntax.parse(text)?
+    sorted(move parsed)
+}
+
+/// `toml_datetime::Datetime`'s display of the date-time source text `raw`: a `T` between date
+/// and time, seconds only when written, the fraction as nanoseconds without trailing zeros, `Z`
+/// for `z`, and `+00:00` for `-00:00`.
+pub fn display_datetime(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = raw.len()
+    if n >= 5 && raw.byte(4) == '-' {
+        out.push(raw[0..10])
+        i = 10
+        if i >= n {
+            return out
+        }
+        out.push("T")
+        i += 1
+    }
+    // HH:MM
+    out.push(raw[i..i + 5])
+    i += 5
+    if i < n && raw.byte(i) == ':' {
+        out.push(raw[i..i + 3])
+        i += 3
+        if i < n && raw.byte(i) == '.' {
+            i += 1
+            let start = i
+            while i < n && std.text.is_ascii_digit(raw.byte(i)) {
+                i += 1
+            }
+            let digits: str = raw[start..i].clone()
+            let nine = ""
+            for k in 0..9 {
+                nine.push(if k < digits.len() { digits[k..k + 1] } else { "0" })
+            }
+            let end = nine.len()
+            while end > 0 && nine.byte(end - 1) == '0' {
+                end -= 1
+            }
+            out.push(".")
+            out.push(if end == 0 { "0" } else { nine[0..end] })
+        }
+    }
+    if i < n {
+        let c = raw.byte(i)
+        if c == 'Z' || c == 'z' {
+            out.push("Z")
+        } else {
+            let hh: str = raw[i + 1..i + 3].clone()
+            let mm: str = raw[i + 4..i + 6].clone()
+            let zero = hh == "00" && mm == "00"
+            out.push(if c == '-' && !zero { "-" } else { "+" })
+            out.push("${hh}:${mm}")
+        }
+    }
+    out
+}
+
+// ----- Deserialization -------------------------------------------------------------------------
+
+/// How serde names the value it did not expect (`serde::de::Unexpected`).
+pub fn unexpected(v: toml.Value) -> str {
+    match v {
+        .Str { v: x } => "string ${gest.io.debug_str(x)}",
+        .Int { v: x } => "integer `${x}`",
+        .Float { v: x } => "floating point `${float_text(x)}`",
+        .Bool { v: x } => "boolean `${x}`",
+        .DateTime { raw, .. } => "string ${gest.io.debug_str(raw)}",
+        .Array { .. } => "sequence",
+        .Table { .. } => "map",
+    }
+}
+
+/// `invalid type: <unexpected>, expected <expected>`.
+pub fn invalid_type(v: toml.Value, expected: str) -> DeError {
+    DeError.custom("invalid type: ${unexpected(v)}, expected ${expected}")
+}
+
+/// `invalid value: <unexpected>, expected <expected>`.
+pub fn invalid_value(v: toml.Value, expected: str) -> DeError {
+    DeError.custom("invalid value: ${unexpected(v)}, expected ${expected}")
+}
+
+/// A `bool`.
+pub fn de_bool(v: toml.Value) -> bool fails { DeError } {
+    match v {
+        .Bool { v: x } => x,
+        _ => fail invalid_type(v, "a boolean"),
+    }
+}
+
+/// A `String`.
+pub fn de_string(v: toml.Value) -> str fails { DeError } {
+    match v {
+        .Str { v: x } => x.clone(),
+        .DateTime { raw, .. } => raw.clone(),
+        _ => fail invalid_type(v, "a string"),
+    }
+}
+
+/// A `PathBuf`.
+pub fn de_path(v: toml.Value) -> str fails { DeError } {
+    match v {
+        .Str { v: x } => x.clone(),
+        .DateTime { raw, .. } => raw.clone(),
+        _ => fail invalid_type(v, "path string"),
+    }
+}
+
+/// A `u16`.
+pub fn de_u16(v: toml.Value) -> u16 fails { DeError } {
+    match v {
+        .Int { v: n } => {
+            if n < 0 || n > 65535 {
+                fail invalid_value(v, "u16")
+            }
+            n.to_u16()
+        },
+        _ => fail invalid_type(v, "u16"),
+    }
+}
+
+/// A `u64`.
+pub fn de_u64(v: toml.Value) -> u64 fails { DeError } {
+    match v {
+        .Int { v: n } => {
+            if n < 0 {
+                fail invalid_value(v, "u64")
+            }
+            n.to_u64()
+        },
+        _ => fail invalid_type(v, "u64"),
+    }
+}
+
+/// An `i64`.
+pub fn de_i64(v: toml.Value) -> i64 fails { DeError } {
+    match v {
+        .Int { v: x } => x,
+        _ => fail invalid_type(v, "i64"),
+    }
+}
+
+/// The members of a table, for a map named by `expected` (`a map`). A struct takes an array too;
+/// read it with `de_struct`.
+pub fn de_table(v: toml.Value, expected: str) -> Vec<toml.Entry> fails { DeError } {
+    match v {
+        .Table { entries } => entries.clone(),
+        _ => fail invalid_type(v, expected),
+    }
+}
+
+/// The members of a serde-derived struct, read from a table or from an array.
+/// serde's derived visitor takes an array as the fields in declaration order: the items become
+/// the members named by the struct's field list, and the fields past the last item keep their
+/// defaults. An error inside an item carries no field name in its path, and an array with more
+/// items than fields fails after its items are read (`StructFields.end`).
+pub struct StructFields {
+    /// The members, in table order or in declaration order.
+    pub entries: Vec<toml.Entry>
+    /// Whether the members came from an array.
+    pub seq: bool
+    /// The number of items of the array.
+    pub len: u64
+    /// The number of fields of the struct.
+    pub fields: u64
+}
+
+/// The members of struct `expected` (`struct Settings`) with fields `fields` in declaration
+/// order, from a table or an array (toml's `deserialize_struct`, which visits a map or a seq).
+pub fn de_struct(v: toml.Value, expected: str, fields: Vec<str>) -> StructFields fails { DeError } {
+    match v {
+        .Table { entries } => StructFields { entries: entries.clone(), seq: false, len: 0, fields: fields.len() },
+        .Array { items } => {
+            let entries: Vec<toml.Entry> = []
+            let n = std.num.min(items.len(), fields.len())
+            for i in 0..n {
+                entries.push(toml.Entry { key: fields[i].clone(), value: items[i].clone() })
+            }
+            StructFields { entries, seq: true, len: items.len(), fields: fields.len() }
+        },
+        _ => fail invalid_type(v, expected),
+    }
+}
+
+/// Error `e` of member `key`: under `key` for a table, unchanged for an array, whose items toml
+/// reports at the array's own key.
+pub fn StructFields.under(f: StructFields, move e: DeError, key: str) -> DeError {
+    if f.seq { e } else { e.under(key) }
+}
+
+/// The end of a struct read from an array: more items than fields fail with toml's
+/// `invalid length N, expected fewer elements in array`.
+pub fn StructFields.end(f: StructFields) fails { DeError } {
+    if f.seq && f.len > f.fields {
+        fail DeError.custom("invalid length ${f.len}, expected fewer elements in array")
+    }
+}
+
+// ----- Serialization ---------------------------------------------------------------------------
+
+/// The document `toml::to_string` writes for table `v`.
+pub fn to_string(v: toml.Value) -> str {
+    let out = ""
+    write_table(mut out, v, [], true, false)
+    out
+}
+
+/// The document `toml::to_string_pretty` writes for table `v`: as `to_string`, with arrays of two
+/// or more items written one item per line.
+pub fn to_string_pretty(v: toml.Value) -> str {
+    let out = ""
+    write_table(mut out, v, [], true, true)
+    out
+}
+
+/// Whether `v` goes into a document as `[[key]]` sections: a non-empty array of tables only.
+priv fn is_table_array(v: toml.Value) -> bool {
+    let .Array { items } = v else { return false }
+    if items.is_empty() {
+        return false
+    }
+    for it in items {
+        if !is_table(it) {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes one table of a document: its plain values under a `[path]` header, then its child
+/// tables. A table holding only child tables gets no header, an empty table does, and the root
+/// never does. Each header after the first output is preceded by a blank line.
+priv fn write_table(mut out: str, v: toml.Value, path: Vec<str>, root: bool, pretty: bool) {
+    let .Table { entries } = v else { return }
+    let body: Vec<toml.Entry> = []
+    let children: Vec<toml.Entry> = []
+    for e in entries {
+        if is_table(e.value) || is_table_array(e.value) {
+            children.push(e.clone())
+        } else {
+            body.push(e.clone())
+        }
+    }
+    if !root && (!body.is_empty() || children.is_empty()) {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("[${key_path(path)}]\n")
+    }
+    for e in body {
+        out.push("${key(e.key)} = ${value(e.value, pretty)}\n")
+    }
+    for e in children {
+        let child_path = path.clone()
+        child_path.push(e.key.clone())
+        if e.value is .Array { items } {
+            for it in items {
+                write_table_array_item(mut out, it, child_path, pretty)
+            }
+        } else {
+            write_table(mut out, e.value, child_path, false, pretty)
+        }
+    }
+}
+
+/// Writes one `[[path]]` element of an array of tables.
+priv fn write_table_array_item(mut out: str, v: toml.Value, path: Vec<str>, pretty: bool) {
+    let .Table { entries } = v else { return }
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push("[[${key_path(path)}]]\n")
+    let children: Vec<toml.Entry> = []
+    for e in entries {
+        if is_table(e.value) || is_table_array(e.value) {
+            children.push(e.clone())
+        } else {
+            out.push("${key(e.key)} = ${value(e.value, pretty)}\n")
+        }
+    }
+    for e in children {
+        let child_path = path.clone()
+        child_path.push(e.key.clone())
+        if e.value is .Array { items } {
+            for it in items {
+                write_table_array_item(mut out, it, child_path, pretty)
+            }
+        } else {
+            write_table(mut out, e.value, child_path, false, pretty)
+        }
+    }
+}
+
+/// Keys joined with `.`, each encoded as `key` encodes it.
+priv fn key_path(path: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for p in path {
+        parts.push(key(p))
+    }
+    std.text.join(parts, ".")
+}
+
+/// An inline value: a scalar, an array `[a, b]` or an inline table `{ k = v }`.
+pub fn value(v: toml.Value, pretty: bool) -> str {
+    match v {
+        .Str { v: x } => string_literal(x),
+        .Int { v: x } => "${x}",
+        .Float { v: x } => toml_float(x),
+        .Bool { v: x } => if x { "true" } else { "false" },
+        .DateTime { raw, .. } => raw.clone(),
+        .Array { items } => {
+            let multiline = pretty && items.len() >= 2
+            let out = "["
+            let first = true
+            for it in items {
+                if multiline {
+                    out.push("\n    ")
+                } else if !first {
+                    out.push(", ")
+                }
+                first = false
+                out.push(value(it, pretty))
+                if multiline {
+                    out.push(",")
+                }
+            }
+            if multiline && !items.is_empty() {
+                out.push("\n")
+            }
+            out.push("]")
+            out
+        },
+        .Table { entries } => {
+            let out = "{"
+            let first = true
+            for e in entries {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push(" ${key(e.key)} = ${value(e.value, pretty)}")
+            }
+            if !entries.is_empty() {
+                out.push(" ")
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// A float as `toml_writer` writes an `f64`: `nan` or `-nan`, `0.0` or `-0.0`, else Rust's `{}`
+/// with `.0` added when the value is whole (`inf` stays `inf`).
+priv fn toml_float(x: f64) -> str {
+    let negative = (std.f64.to_bits(x) & std.f64.SIGN) != 0
+    if x != x {
+        return if negative { "-nan" } else { "nan" }
+    }
+    if x == 0.0 {
+        return if negative { "-0.0" } else { "0.0" }
+    }
+    let s = rust_display(x)
+    if std.f64.is_finite(x) && std.f64.fract(x) == 0.0 {
+        s.push(".0")
+    }
+    s
+}
+
+/// serde's `Unexpected::Float` display: Rust's `{}`, with `.0` added to a finite value whose text
+/// has no decimal point.
+priv fn float_text(x: f64) -> str {
+    let s = rust_display(x)
+    if std.f64.is_finite(x) && !s.contains(".") {
+        s.push(".0")
+    }
+    s
+}
+
+/// Rust's `{}` for an `f64`: the shortest digits that read back as `x`, written out in full
+/// without an exponent (`1e-7` is `0.0000001`, `1e21` is `1000000000000000000000`); `NaN`,
+/// `inf`, `-inf`.
+pub fn rust_display(x: f64) -> str {
+    if x != x {
+        return "NaN"
+    }
+    if x == std.f64.INFINITY {
+        return "inf"
+    }
+    if x == -std.f64.INFINITY {
+        return "-inf"
+    }
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let negative = short.starts_with("-")
+    let body: str = if negative { short[1..short.len()].clone() } else { short.clone() }
+    let mantissa = body.clone()
+    let exp: i64 = 0
+    let e_at: Option<u64> = try body.find("e")
+    if e_at is .Some(at) {
+        mantissa = body[0..at].clone()
+        let e: str = body[at + 1..body.len()].clone()
+        let digits_only: str = if e.starts_with("+") { e[1..e.len()].clone() } else { e.clone() }
+        exp = std.num.parse_i64(digits_only) ?? 0
+    }
+    let int_part = mantissa.clone()
+    let frac_part = ""
+    let dot_at: Option<u64> = try mantissa.find(".")
+    if dot_at is .Some(dot) {
+        int_part = mantissa[0..dot].clone()
+        frac_part = mantissa[dot + 1..mantissa.len()].clone()
+    }
+    let digits = "${int_part}${frac_part}"
+    let point: i64 = int_part.len().to_i64() + exp
+    // Drop leading zeros, moving the point with them, and trailing zeros.
+    let lead: u64 = 0
+    while lead < digits.len() && digits.byte(lead) == '0' {
+        lead += 1
+        point -= 1
+    }
+    let end = digits.len()
+    while end > lead && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    let d: str = digits[lead..end].clone()
+    let out: str = if negative { "-" } else { "" }
+    if d.is_empty() {
+        out.push("0")
+        return out
+    }
+    let len = d.len().to_i64()
+    if point <= 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (0 - point).to_u64()))
+        out.push(d)
+    } else if point >= len {
+        out.push(d)
+        out.push(std.text.repeat("0", (point - len).to_u64()))
+    } else {
+        let p = point.to_u64()
+        out.push(d[0..p])
+        out.push(".")
+        out.push(d[p..d.len()])
+    }
+    out
+}
+
+/// Whether `b` may appear in a bare key: `A-Z a-z 0-9 - _`.
+priv fn is_bare_key_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+/// A key as `toml_writer` encodes it: bare when it can be, else a basic string when that needs
+/// no escapes, else a literal string when it can be, else an escaped basic string.
+pub fn key(k: str) -> str {
+    let bare = !k.is_empty()
+    for i in 0..k.len() {
+        if !is_bare_key_byte(k.byte(i)) {
+            bare = false
+        }
+    }
+    if bare {
+        return k.clone()
+    }
+    let single = false
+    let double = false
+    let escape = false
+    let codes = false
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b == '\'' {
+            single = true
+        } else if b == '"' {
+            double = true
+        } else if b == '\\' {
+            escape = true
+        } else if b == '\t' {
+            continue
+        } else if b <= 0x1f || b == 0x7f {
+            codes = true
+        }
+    }
+    // as_basic_pretty, then as_literal, then as_basic; a basic string escapes its tabs.
+    if !codes && !escape && !double {
+        return basic_escaped(k, false)
+    }
+    if !codes && !single {
+        return "'${k}'"
+    }
+    basic_escaped(k, false)
+}
+
+/// A string value as `toml_writer`'s `TomlStringBuilder::as_default` encodes it.
+pub fn string_literal(s: str) -> str {
+    // A string made only of bare-key bytes, `.`, `/`, ` ` and `:` is written as it is.
+    let subset = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_bare_key_byte(b) || b == '.' || b == '/' || b == ' ' || b == ':') {
+            subset = false
+        }
+    }
+    if subset {
+        return "\"${s}\""
+    }
+    let max_single: u64 = 0
+    let max_double: u64 = 0
+    let run_single: u64 = 0
+    let run_double: u64 = 0
+    let escape = false
+    let codes = false
+    let newline = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            run_single += 1
+            max_single = std.num.max(max_single, run_single)
+        } else {
+            run_single = 0
+        }
+        if b == '"' {
+            run_double += 1
+            max_double = std.num.max(max_double, run_double)
+        } else {
+            run_double = 0
+        }
+        if b == '\\' {
+            escape = true
+        } else if b == '\t' {
+            continue
+        } else if b == '\n' {
+            newline = true
+        } else if b <= 0x1f || b == 0x7f {
+            codes = true
+        }
+    }
+    // as_basic_pretty: a basic string, which still escapes tabs.
+    if !codes && !escape && max_double == 0 && !newline {
+        return basic_escaped(s, false)
+    }
+    // as_literal
+    if !codes && max_single == 0 && !newline {
+        return "'${s}'"
+    }
+    // as_ml_basic_pretty: a multi-line basic string, which still escapes tabs.
+    if !codes && !escape && max_double <= 2 {
+        return ml_basic(s, newline)
+    }
+    // as_ml_literal
+    if !codes && max_single <= 2 {
+        return ml_wrap("'''", s, newline)
+    }
+    if newline {
+        return ml_basic(s, newline)
+    }
+    basic_escaped(s, false)
+}
+
+/// `s` as a multi-line basic string, with a newline after the opening delimiter when `s` has
+/// newlines.
+priv fn ml_basic(s: str, newline: bool) -> str {
+    let body = basic_escaped(s, true)
+    let inner: str = body[1..body.len() - 1].clone()
+    if newline { "\"\"\"\n${inner}\"\"\"" } else { "\"\"\"${inner}\"\"\"" }
+}
+
+/// `s` between multi-line delimiters, with a newline after the opening one when `s` has newlines.
+priv fn ml_wrap(delim: str, s: str, newline: bool) -> str {
+    if newline { "${delim}\n${s}${delim}" } else { "${delim}${s}${delim}" }
+}
+
+/// `s` as a basic string with escapes, in `"` quotes. In multi-line form (`ml`) newlines stay and
+/// runs of up to two `"` stay unescaped.
+priv fn basic_escaped(s: str, ml: bool) -> str {
+    let max_run: u64 = if ml { 2 } else { 0 }
+    let out = "\""
+    let run: u64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc: Option<str> = .None
+        if b == '"' {
+            run += 1
+            if run > max_run {
+                esc = .Some("\\\"")
+                run = 0
+            }
+        } else {
+            run = 0
+            if b == 8 {
+                esc = .Some("\\b")
+            } else if b == '\t' {
+                esc = .Some("\\t")
+            } else if b == '\n' && !ml {
+                esc = .Some("\\n")
+            } else if b == 12 {
+                esc = .Some("\\f")
+            } else if b == '\r' {
+                esc = .Some("\\r")
+            } else if b == '\\' {
+                esc = .Some("\\\\")
+            } else if (b <= 0x1f && b != '\n') || b == 0x7f {
+                esc = .Some("\\u${hex4(b.to_u64())}")
+            }
+        }
+        if esc is .Some(e) {
+            out.push(s[start..i])
+            out.push(e)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+/// `n` as four uppercase hex digits.
+priv fn hex4(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let shift: u64 = 12
+    loop {
+        let d = (n >> shift) & 15
+        out.push(digits[d..d + 1])
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}

@@ -1,0 +1,12 @@
+id: ukqrqkxxkosvzkxwtrmzznszlysxvtnn
+title: 'WP01: config, logging, theme'
+status: done
+description: 'Layer 0. Spec: port/modules.md. Done when its Rust tests in port/tests.tsv are ported and pass, and an adversarial review is clean.'
+tags:
+- port
+metadata:
+  github:
+    issue: 3
+created_at: 2026-12-28T04:23:05.928289Z
+updated_at: 2026-12-29T01:15:26.787019Z
+resolved_at: 2026-12-29T01:15:26.787019Z

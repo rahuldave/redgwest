@@ -1,0 +1,19 @@
+Update an iteration
+
+Usage: gest iteration update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The iteration ID or prefix
+
+Options:
+  -d, --description <DESCRIPTION>  Set the iteration description
+  -m, --metadata <KEY=VALUE>       Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)
+      --metadata-json <JSON>       Merge a JSON object into metadata (repeatable; applied after --metadata pairs)
+  -t, --title <TITLE>              Set the iteration title
+  -j, --json                       Emit output as JSON
+  -q, --quiet                      Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw                        Emit script-friendly plain output (no themed styling)
+      --no-color                   Disable ANSI color output
+      --no-pager                   Disable paging of long command output
+  -v, --verbose...                 Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help                       Print help

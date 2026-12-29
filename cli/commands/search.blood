@@ -1,0 +1,69 @@
+namespace gest.cmdline.commands.search
+
+// Port of src/cli/commands/search.rs: `gest search <query>` (hidden alias `grep`) searches the
+// tasks, artifacts and iterations of the current project. The arguments are declared in
+// cli/app.blood (`cmd_search`).
+
+/// What the store part of a search gives the printer.
+priv struct Found {
+    artifact_prefix_lens: Vec<u64>
+    iteration_prefix_lens: Vec<u64>
+    results: gest.store.repo.search.Results
+    task_prefix_lens: Vec<u64>
+}
+
+/// Run the parsed query and print the results as pretty JSON (`--json`) or the grouped view
+/// through the pager. `--limit` caps each entity type on its own.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("search: entry")
+    let args = m.leaf()
+    let query = args.one("query") ?? ""
+    let limit = gest.cmdline.limit.LimitArgs.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let parsed = gest.store.search_query.parse(query)
+    let results = gest.cmdline.commands.task.create.lift(try gest.store.repo.search.query(conn, project_id, parsed, args.flag("show_all")))?
+    limit.apply(mut results.tasks)
+    limit.apply(mut results.artifacts)
+    limit.apply(mut results.iterations)
+
+    if args.flag("json") {
+        let entries: Vec<gest.serde_json.Entry> = []
+        let _ = gest.serde_json.map_insert(mut entries, "query", gest.serde_json.Value.String { s: query.clone() })
+        let _ = gest.serde_json.map_insert(mut entries, "tasks", gest.serde_json.Value.Array { items: [t.to_json() for t in results.tasks] })
+        let _ = gest.serde_json.map_insert(mut entries, "artifacts", gest.serde_json.Value.Array { items: [a.to_json() for a in results.artifacts] })
+        let _ = gest.serde_json.map_insert(mut entries, "iterations", gest.serde_json.Value.Array { items: [i.to_json() for i in results.iterations] })
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.serde_json.Value.Object { entries }))?
+        return
+    }
+
+    let found = gest.cmdline.commands.task.create.lift(try prefix_lengths(conn, project_id, results))?
+
+    let view = gest.ui.components.views.search_results.Component.new(
+        query,
+        found.results.tasks,
+        found.results.artifacts,
+        found.results.iterations,
+        found.task_prefix_lens,
+        found.artifact_prefix_lens,
+        found.iteration_prefix_lens,
+    ).expanded(args.flag("expand"))
+    gest.io.pager.page("${view.to_string()}\n", context)?
+}
+
+/// The highlighted prefix length of each result, each type in its own pool. A task missing from
+/// the task map gets 2, as in Rust.
+priv fn prefix_lengths(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, results: gest.store.repo.search.Results) -> Found needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let task_prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let task_prefix_lens: Vec<u64> = [task_prefix_map.lookup(t.id.to_string()) ?? 2 for t in results.tasks]
+
+    let artifact_ids: Vec<str> = [a.id.to_string() for a in results.artifacts]
+    let artifact_prefix_lens = gest.store.repo.artifact.prefix_lengths(conn, project_id, artifact_ids)?
+
+    let iteration_ids: Vec<str> = [i.id.to_string() for i in results.iterations]
+    let iteration_prefix_lens = gest.store.repo.iteration.prefix_lengths_for_project(conn, project_id, iteration_ids)?
+
+    Found { artifact_prefix_lens, iteration_prefix_lens, results: results.clone(), task_prefix_lens }
+}

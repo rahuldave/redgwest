@@ -1,0 +1,260 @@
+namespace gest.store.repo.note
+
+// Port of the tests in src/store/repo/note.rs. Rust's `setup()` makes a temp store with one
+// project and one task; `setup_note_db` adds the task to `gest.store.testing.setup_project_db`.
+
+/// Inserts the task that Rust's `setup()` adds, and returns its id.
+priv fn insert_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)",
+        [task_id.to_value(), pid.to_value(), .Text(title.clone())],
+    )?
+    task_id
+}
+
+priv fn new_note(body: str) -> gest.store.model.note.New {
+    gest.store.model.note.New { author_id: .None, body: body.clone() }
+}
+
+test "gest::store::repo::note::tests::create_fn::it_creates_a_note" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+
+        let note = create(conn, .Task, task_id, new_note("A note"))?
+
+        assert note.body == "A note"
+        assert note.entity_type == .Task
+    }
+}
+
+test "gest::store::repo::note::tests::delete_fn::it_deletes_a_note" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+        let note = create(conn, .Task, task_id, new_note("Delete"))?
+
+        let deleted = delete(conn, note.id)?
+
+        assert deleted
+
+        let found = find_by_id(conn, note.id)?
+        assert found.is_none()
+    }
+}
+
+test "gest::store::repo::note::tests::for_entities_fn::it_groups_notes_by_entity" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+        let task_id_2 = insert_task(conn, pid, "Task 2")?
+
+        let _ = create(conn, .Task, task_id, new_note("Note A"))?
+        let _ = create(conn, .Task, task_id_2, new_note("Note B"))?
+
+        let map = for_entities(conn, .Task, [task_id.clone(), task_id_2.clone()])?
+
+        assert map.len() == 2
+        assert map.get(task_id)?.len() == 1
+        assert map.get(task_id_2)?.len() == 1
+    }
+}
+
+test "gest::store::repo::note::tests::for_entities_fn::it_returns_empty_map_for_empty_input" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _task_id = insert_task(conn, pid, "Test task")?
+
+        let map = for_entities(conn, .Task, [])?
+
+        assert map.is_empty()
+    }
+}
+
+test "gest::store::repo::note::tests::for_entities_fn::it_omits_entities_with_no_notes" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+        let no_notes_id = gest.store.model.primitives.id.Id.new()
+
+        let _ = create(conn, .Task, task_id, new_note("Has note"))?
+
+        let map = for_entities(conn, .Task, [task_id.clone(), no_notes_id.clone()])?
+
+        assert map.len() == 1
+        assert map.contains(task_id)
+        assert !map.contains(no_notes_id)
+    }
+}
+
+test "gest::store::repo::note::tests::for_entity_fn::it_returns_notes_for_entity" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+
+        let _ = create(conn, .Task, task_id, new_note("First"))?
+        let _ = create(conn, .Task, task_id, new_note("Second"))?
+
+        let notes = for_entity(conn, .Task, task_id)?
+
+        assert notes.len() == 2
+    }
+}
+
+/// `make_artifact` of the Rust `shortest_prefix_fn` tests.
+priv fn make_artifact(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let artifact_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, title, body, created_at, updated_at, metadata) VALUES (?1, ?2, 'A', '', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', '{}')",
+        [artifact_id.to_value(), project_id.to_value()],
+    )?
+    artifact_id
+}
+
+test "gest::store::repo::note::tests::shortest_prefix_fn::it_matches_min_unique_prefix_over_artifact_notes" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _task_id = insert_task(conn, pid, "Test task")?
+        let artifact_id = make_artifact(conn, pid)?
+
+        let ids: Vec<str> = []
+        for i in 0..5 {
+            let note = create(conn, .Artifact, artifact_id, new_note("Note ${i}"))?
+            ids.push(note.id.to_string())
+        }
+
+        let other_artifact = make_artifact(conn, pid)?
+        let _ = create(conn, .Artifact, other_artifact, new_note("Other"))?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(ids)
+        let got = shortest_prefix(conn, artifact_id)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::note::tests::shortest_prefix_fn::it_returns_one_for_artifact_with_no_notes" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _task_id = insert_task(conn, pid, "Test task")?
+        let artifact_id = make_artifact(conn, pid)?
+
+        assert shortest_prefix(conn, artifact_id)? == 1
+    }
+}
+
+test "gest::store::repo::note::tests::update_fn::it_updates_the_body" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_id = insert_task(conn, pid, "Test task")?
+        let note = create(conn, .Task, task_id, new_note("Old"))?
+
+        let updated = update(conn, note.id, gest.store.model.note.Patch { body: .Some("New") })?
+
+        assert updated.body == "New"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+test "extra::notes come newest first, grouped by entity, and only for the given type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = insert_task(conn, pid, "One")?
+        let t2 = insert_task(conn, pid, "Two")?
+        let art = make_artifact(conn, pid)?
+        let n1 = create(conn, .Task, t1, new_note("first"))?
+        let n2 = create(conn, .Task, t1, new_note("second"))?
+        let _ = create(conn, .Task, t2, new_note("other"))?
+        let _ = create(conn, .Artifact, art, new_note("artifact"))?
+        let _ = gest.store.repo.execute(conn, "UPDATE notes SET created_at = '2030-01-01T00:00:00+00:00' WHERE id = ?1", [n1.id.to_value()])?
+
+        let bodies: Vec<str> = [n.body.clone() for n in for_entity(conn, .Task, t1)?]
+        let want: Vec<str> = ["first", "second"]
+        assert bodies == want
+        assert for_entity(conn, .Artifact, t1)?.is_empty()
+
+        let map = for_entities(conn, .Task, [t1.clone(), t2.clone(), art.clone()])?
+        assert map.len() == 2
+        let grouped: Vec<str> = [n.body.clone() for n in map.get(t1) ?? []]
+        assert grouped == want
+        assert for_entities(conn, .Task, [])?.len() == 0
+        assert n2.entity_id == t1
+    }
+}
+
+test "extra::update and find_required_by_id report a missing note by its short id" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let missing = gest.store.model.primitives.id.Id.from("kkkkllllmmmmnnnnoooopppprrrrssss")
+
+        let e1 = try update(conn, missing, gest.store.model.note.Patch { body: .Some("x") })
+        assert e1 is .Err(e) && e.message() == "not found: note kkkkllll"
+        let e2 = try update(conn, missing, gest.store.model.note.Patch { body: .None })
+        assert e2 is .Err(e) && e.message() == "not found: note kkkkllll"
+        let e3 = try find_required_by_id(conn, missing)
+        assert e3 is .Err(e) && e.message() == "not found: note kkkkllll"
+        assert !delete(conn, missing)?
+    }
+}
+
+test "extra::update without a body only moves updated_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-note")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = insert_task(conn, pid, "T")?
+        let note = create(conn, .Task, task, new_note("keep"))?
+        let _ = gest.store.repo.execute(conn, "UPDATE notes SET updated_at = '2000-01-01T00:00:00+00:00'", [])?
+
+        let after = update(conn, note.id, gest.store.model.note.Patch { body: .None })?
+
+        assert after.body == "keep"
+        assert after.updated_at.to_rfc3339() != "2000-01-01T00:00:00+00:00"
+        assert after.created_at == note.created_at
+    }
+}

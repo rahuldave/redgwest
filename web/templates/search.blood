@@ -1,0 +1,261 @@
+namespace gest.web.templates.search
+
+/// Generated from templates/search.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls gest.web.templates.base.render_base.
+pub fn render_search(mut h: gest.web.templates.Html, ctx: gest.web.templates.search.Ctx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_search_block_title(mut b_title, ctx)
+    let b_nav_search = gest.web.templates.Html {}
+    render_search_block_nav_search(mut b_nav_search, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_search_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .None, .None, .None, .Some(b_nav_search.out), .Some(b_content.out))
+}
+
+priv fn render_search_block_title(mut h: gest.web.templates.Html, ctx: gest.web.templates.search.Ctx) {
+    h.raw(r#"search -- gest"#)
+}
+
+priv fn render_search_block_nav_search(mut h: gest.web.templates.Html, ctx: gest.web.templates.search.Ctx) {
+    h.raw(r#"class="active""#)
+}
+
+priv fn render_search_block_content(mut h: gest.web.templates.Html, ctx: gest.web.templates.search.Ctx) {
+    h.raw(r#"
+<h1 class="section-heading">Search</h1>
+
+<form action="/search" method="get" style="margin-bottom: 20px;">
+  <input type="text" name="q" class="search-input" placeholder="search tasks, artifacts, iterations..." value=""#)
+    h.text("${ctx.query}")
+    h.raw(r#"" autofocus aria-label="Search tasks, artifacts, and iterations">
+</form>
+
+"#)
+    if !ctx.query.is_empty() {
+        h.raw(r#"
+<div class="summary">"#)
+        h.text("${ctx.tasks.len() + ctx.artifacts.len() + ctx.iterations.len()}")
+        h.raw(r#" result"#)
+        if ctx.tasks.len() + ctx.artifacts.len() + ctx.iterations.len() != 1 {
+            h.raw(r#"s"#)
+        }
+        h.raw(r#" for ""#)
+        h.text("${ctx.query}")
+        h.raw(r#""</div>
+
+"#)
+        if ctx.tasks.is_empty() && ctx.artifacts.is_empty() && ctx.iterations.is_empty() {
+            h.raw(r#"
+<p class="empty">No results found.</p>
+"#)
+        }
+        h.raw(r#"
+
+"#)
+        if !ctx.artifacts.is_empty() {
+            h.raw(r#"
+<div style="margin-bottom: 24px;">
+  <div class="c-azure bold" style="margin-bottom: 8px;">Artifacts ("#)
+            h.text("${ctx.artifacts.len()}")
+            h.raw(r#")</div>
+  <div class="term">
+    <div class="term-body">
+      <table class="list-table">
+        <thead>
+          <tr>
+            <th style="width:100px">ID</th>
+            <th style="width:auto">Title</th>
+          </tr>
+        </thead>
+        <tbody>
+          "#)
+            for a in ctx.artifacts {
+                h.raw(r#"
+          <tr"#)
+                if a.is_archived() {
+                    h.raw(r#" class="c-dim""#)
+                }
+                h.raw(r#">
+            <td>
+              <a href="/artifacts/"#)
+                h.text("${a.id.to_string()}")
+                h.raw(r#"">
+                <span class="id-prefix">"#)
+                h.text("${a.id.short()}")
+                h.raw(r#"</span>
+              </a>
+            </td>
+            <td>"#)
+                h.text("${a.title}")
+                h.raw(r#"</td>
+          </tr>
+          "#)
+            }
+            h.raw(r#"
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+"#)
+        }
+        h.raw(r#"
+
+"#)
+        if !ctx.tasks.is_empty() {
+            h.raw(r#"
+<div style="margin-bottom: 24px;">
+  <div class="c-azure bold" style="margin-bottom: 8px;">Tasks ("#)
+            h.text("${ctx.tasks.len()}")
+            h.raw(r#")</div>
+  <div class="term">
+    <div class="term-body">
+      <table class="list-table">
+        <thead>
+          <tr>
+            <th style="width:30px"></th>
+            <th style="width:100px">ID</th>
+            <th style="width:auto">Title</th>
+            <th style="width:100px">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          "#)
+            for task in ctx.tasks {
+                h.raw(r#"
+          <tr>
+            <td>
+              "#)
+                if task.status.to_string() == "open" {
+                    h.raw(r#"
+                <span class="status-open">&#9675;</span>
+              "#)
+                } else if task.status.to_string() == "in-progress" {
+                    h.raw(r#"
+                <span class="status-in-progress">&#9680;</span>
+              "#)
+                } else if task.status.to_string() == "done" {
+                    h.raw(r#"
+                <span class="status-done">&#9679;</span>
+              "#)
+                } else if task.status.to_string() == "cancelled" {
+                    h.raw(r#"
+                <span class="status-cancelled">&#10007;</span>
+              "#)
+                }
+                h.raw(r#"
+            </td>
+            <td>
+              <a href="/tasks/"#)
+                h.text("${task.id.to_string()}")
+                h.raw(r#"">
+                <span class="id-prefix">"#)
+                h.text("${task.id.short()}")
+                h.raw(r#"</span>
+              </a>
+            </td>
+            <td>"#)
+                h.text("${task.title}")
+                h.raw(r#"</td>
+            <td>
+              "#)
+                if task.status.to_string() == "open" {
+                    h.raw(r#"
+                <span class="status-open">open</span>
+              "#)
+                } else if task.status.to_string() == "in-progress" {
+                    h.raw(r#"
+                <span class="status-in-progress">in-progress</span>
+              "#)
+                } else if task.status.to_string() == "done" {
+                    h.raw(r#"
+                <span class="status-done">done</span>
+              "#)
+                } else if task.status.to_string() == "cancelled" {
+                    h.raw(r#"
+                <span class="status-cancelled">cancelled</span>
+              "#)
+                }
+                h.raw(r#"
+            </td>
+          </tr>
+          "#)
+            }
+            h.raw(r#"
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+"#)
+        }
+        h.raw(r#"
+
+"#)
+        if !ctx.iterations.is_empty() {
+            h.raw(r#"
+<div>
+  <div class="c-azure bold" style="margin-bottom: 8px;">Iterations ("#)
+            h.text("${ctx.iterations.len()}")
+            h.raw(r#")</div>
+  <div class="term">
+    <div class="term-body">
+      <table class="list-table">
+        <thead>
+          <tr>
+            <th style="width:100px">ID</th>
+            <th style="width:auto">Title</th>
+            <th style="width:90px">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          "#)
+            for iter in ctx.iterations {
+                h.raw(r#"
+          <tr"#)
+                if iter.status.is_terminal() {
+                    h.raw(r#" class="c-dim""#)
+                }
+                h.raw(r#">
+            <td>
+              <a href="/iterations/"#)
+                h.text("${iter.id.to_string()}")
+                h.raw(r#"">
+                <span class="id-prefix">"#)
+                h.text("${iter.id.short()}")
+                h.raw(r#"</span>
+              </a>
+            </td>
+            <td>"#)
+                h.text("${iter.title}")
+                h.raw(r#"</td>
+            <td>"#)
+                h.text("${iter.status.to_string()}")
+                h.raw(r#"</td>
+          </tr>
+          "#)
+            }
+            h.raw(r#"
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+"#)
+        }
+        h.raw(r#"
+
+"#)
+    }
+    h.raw(r#"
+"#)
+}
+
+/// The context of search.html (Rust: `SearchTemplate`).
+@derive(Eq, Show)
+pub struct Ctx {
+    pub artifacts: Vec<gest.store.model.artifact.Model>
+    pub iterations: Vec<gest.store.model.iteration.Model>
+    pub query: str
+    pub tasks: Vec<gest.store.model.task.Model>
+}

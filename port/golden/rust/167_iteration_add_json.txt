@@ -1,0 +1,10 @@
+cmd: gest iteration add <id33> <id37> -p 1 --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "iteration_id": "<ID33>",
+  "phase": 1,
+  "task_id": "<ID37>"
+}
+--- stderr ---

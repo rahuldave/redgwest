@@ -1,0 +1,63 @@
+namespace gest.ui.components.molecules.status_badge
+
+// Port of src/ui/components/molecules/status_badge.rs: a status icon plus label.
+
+/// Renders a status icon + label for a given status string.
+@derive(Eq, Show)
+pub struct Component {
+    /// Whether to show the label after the icon; only tests turn it off.
+    pub show_text: bool = true
+    /// Status string: `open`, `in-progress`, `done`, `cancelled` or `blocked`.
+    pub status: str
+}
+
+/// Create a status badge for the given status string; an unknown one is shown with the open icon
+/// and style.
+pub fn Component.new(status: str) -> Component {
+    Component { show_text: true, status: status.clone() }
+}
+
+/// Hide the text label, showing only the icon. Rust compiles it only for tests.
+pub fn Component.icon_only(move c: Component) -> Component {
+    Component { show_text: false, ..c }
+}
+
+/// The icon: `⊗` for `blocked`, otherwise the `Icon.status` glyph.
+pub fn Component.icon(c: Component) -> gest.ui.components.atoms.icon.Component needs { gest.ui.style.Themes } {
+    if c.status == "blocked" {
+        gest.ui.components.atoms.icon.Component.blocked()
+    } else {
+        gest.ui.components.atoms.icon.Component.status(c.status)
+    }
+}
+
+/// The label text, which spells `in-progress` as `in progress`.
+pub fn Component.label(c: Component) -> str {
+    if c.status == "in-progress" { "in progress" } else { c.status.clone() }
+}
+
+/// The label style: the `status.*` style for the status, `indicator.blocked` for `blocked`,
+/// `status.open` for anything else.
+pub fn Component.style(c: Component) -> gest.ui.yansi.Style needs { gest.ui.style.Themes } {
+    let theme = gest.ui.style.global()
+    if c.status == "cancelled" {
+        theme.status_cancelled()
+    } else if c.status == "done" {
+        theme.status_done()
+    } else if c.status == "in-progress" {
+        theme.status_in_progress()
+    } else if c.status == "blocked" {
+        theme.indicator_blocked()
+    } else {
+        theme.status_open()
+    }
+}
+
+/// `Display`: the icon, then a space and the painted label unless icon-only.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let out = c.icon().to_string()
+    if c.show_text {
+        out.push(" ${gest.ui.yansi.paint(c.label(), c.style())}")
+    }
+    out
+}

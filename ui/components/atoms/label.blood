@@ -1,0 +1,29 @@
+namespace gest.ui.components.atoms.label
+
+// Port of src/ui/components/atoms/label.rs: a styled text label with optional right padding.
+
+/// A styled text label, typically the key in a key-value display.
+pub struct Component {
+    /// Minimum width in bytes of text, filled with trailing spaces; `0` means no padding.
+    pub pad_to: u64 = 0
+    /// Style painted over the text but not the padding.
+    pub style: gest.ui.yansi.Style
+    /// Label text, never truncated.
+    pub text: str
+}
+
+/// Create a label with the given text and style, initially unpadded.
+pub fn Component.new(text: str, style: gest.ui.yansi.Style) -> Component {
+    Component { pad_to: 0, style, text: text.clone() }
+}
+
+/// Right-pad with spaces so the label occupies at least `width` bytes of text.
+pub fn Component.pad_to(move c: Component, width: u64) -> Component {
+    Component { pad_to: width, ..c }
+}
+
+/// `Display`: the painted text, then spaces up to `pad_to` bytes.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.yansi.Switch } {
+    let padding = if c.pad_to > c.text.len() { c.pad_to - c.text.len() } else { 0 }
+    "${gest.ui.yansi.paint(c.text, c.style)}${" ".repeat(padding)}"
+}

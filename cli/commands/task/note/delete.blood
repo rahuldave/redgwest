@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.note.delete
+
+// Port of src/cli/commands/task/note/delete.rs: `gest task note delete <note-id> [--yes]`.
+
+/// Delete the note after a confirmation that `--yes` skips.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task note delete: entry")
+    let args = m.leaf()
+    gest.actions.note.delete(context, args.one("id") ?? "", args.flag("yes"), "task", gest.ui.json_output.Flags.from_level(args))?
+}

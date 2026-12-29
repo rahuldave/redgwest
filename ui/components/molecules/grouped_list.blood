@@ -1,0 +1,39 @@
+namespace gest.ui.components.molecules.grouped_list
+
+// Port of src/ui/components/molecules/grouped_list.rs: a headed list with a summary line and
+// pre-rendered rows.
+
+/// A headed list section with heading, summary, and rows.
+pub struct Component {
+    /// Section heading, in the `list.heading` style.
+    pub heading: str
+    /// Pre-rendered rows, printed as is after a blank line.
+    pub rows: Vec<str> = []
+    /// Text beside the heading, such as a count, in the `list.summary` style.
+    pub summary: str
+}
+
+/// Create a grouped list with the given heading and summary line, and no rows.
+pub fn Component.new(heading: str, summary: str) -> Component {
+    Component { heading: heading.clone(), rows: [], summary: summary.clone() }
+}
+
+/// Add a pre-rendered row to the list.
+pub fn Component.row(move c: Component, row: str) -> Component {
+    let rows = c.rows
+    rows.push(row.clone())
+    Component { heading: c.heading, rows, summary: c.summary }
+}
+
+/// `Display`: heading, two spaces, summary; with rows, `\n` and then `\n<row>` for each row.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let out = "${gest.ui.yansi.paint(c.heading, theme.list_heading())}  ${gest.ui.yansi.paint(c.summary, theme.list_summary())}"
+    if !c.rows.is_empty() {
+        out.push("\n")
+        for row in c.rows {
+            out.push("\n${row}")
+        }
+    }
+    out
+}

@@ -1,0 +1,11 @@
+cmd: gest search parser
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 1 result for 'parser'
+
+  ────────────────────────────────── tasks (1) ───────────────────────────────────
+
+  task  <id2>  Write the parser v2  in-progress
+--- stderr ---

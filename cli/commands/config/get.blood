@@ -1,0 +1,72 @@
+namespace gest.cmdline.commands.config.get
+
+// Port of src/cli/commands/config/get.rs: `gest config get <key>` prints one configuration value
+// by its dot-delimited key.
+
+/// `Command::call`: look `key` up in the merged settings (`Value::try_from(settings)`, whose tables
+/// are sorted) and print it, `(not set)` when absent, or JSON with `--json`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("config get: entry")
+    let args = m.leaf()
+    let key = args.one("key") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let toml_value = gest.config.serde.sorted(context.settings.to_value())
+    let value = resolve_dotted_key(toml_value, key)
+
+    let human = match value {
+        .Some(v) => display_toml_value(v),
+        .None => "(not set)",
+    }
+    let entity = match value {
+        .Some(v) => toml_to_json(v),
+        .None => gest.serde_json.Value.Null,
+    }
+    output.print_entity(entity, human, { => human.clone() })?
+}
+
+/// Display a TOML value in a human-friendly way: a string without its quotes, anything else as
+/// toml writes the value inline (`{ level = "warn" }`).
+pub fn display_toml_value(v: toml.Value) -> str {
+    match v {
+        .Str { v: s } => s.clone(),
+        other => gest.config.serde.value(other, false),
+    }
+}
+
+/// Walk `value` along the `.`-separated parts of `key` (`Value::get` with a `&str` index, which
+/// only finds members of tables).
+pub fn resolve_dotted_key(value: toml.Value, key: str) -> Option<toml.Value> {
+    let current = value.clone()
+    for part in key.split(".") {
+        let .Some(next) = gest.config.serde.get(current, part) else {
+            return .None
+        }
+        current = next
+    }
+    .Some(current)
+}
+
+/// `serde_json::to_value(&toml::Value)`: strings, integers, floats, booleans and arrays map to
+/// their JSON forms; a table becomes an object (sorted, as serde_json's map is); a datetime
+/// serializes as toml's private wrapper object.
+pub fn toml_to_json(v: toml.Value) -> gest.serde_json.Value {
+    match v {
+        .Str { v: s } => gest.serde_json.Value.String { s: s.clone() },
+        .Int { v: n } => gest.serde_json.Value.from_i64(n),
+        .Float { v: x } => gest.serde_json.Value.from_f64(x),
+        .Bool { v: b } => gest.serde_json.Value.Bool { v: b },
+        .DateTime { raw, .. } => {
+            let entries: Vec<gest.serde_json.Entry> = []
+            let _ = gest.serde_json.map_insert(mut entries, "$$__toml_private_datetime", gest.serde_json.Value.String { s: gest.config.serde.display_datetime(raw) })
+            gest.serde_json.Value.Object { entries }
+        },
+        .Array { items } => gest.serde_json.Value.Array { items: [toml_to_json(i) for i in items] },
+        .Table { entries } => {
+            let out: Vec<gest.serde_json.Entry> = []
+            for e in entries {
+                let _ = gest.serde_json.map_insert(mut out, e.key, toml_to_json(e.value))
+            }
+            gest.serde_json.Value.Object { entries: out }
+        },
+    }
+}

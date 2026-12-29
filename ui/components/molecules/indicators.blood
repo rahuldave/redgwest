@@ -1,0 +1,54 @@
+namespace gest.ui.components.molecules.indicators
+
+// Port of src/ui/components/molecules/indicators.rs: inline blocked/blocking indicators for task
+// rows.
+
+/// Renders inline blocked/blocking status indicators for a task.
+@derive(Eq, Show)
+pub struct Component {
+    /// IDs of the tasks that block this one; each gets a `blocked-by <id>` part.
+    pub blocked_by: Vec<str> = []
+    /// Whether to show the `! blocking` part first.
+    pub is_blocking: bool = false
+    /// Highlighted prefix length for each blocker ID.
+    pub prefix_len: u64 = 2
+}
+
+/// Create an empty indicators block, which displays as an empty string, with a 2-character ID
+/// prefix.
+pub fn Component.new() -> Component {
+    Component { blocked_by: [], is_blocking: false, prefix_len: 2 }
+}
+
+/// Sets the IDs of tasks blocking this one, shown in this order.
+pub fn Component.blocked_by(move c: Component, ids: Vec<str>) -> Component {
+    Component { blocked_by: ids.clone(), ..c }
+}
+
+/// Marks this task as blocking other tasks.
+pub fn Component.blocking(move c: Component, v: bool) -> Component {
+    Component { is_blocking: v, ..c }
+}
+
+/// Set the highlighted prefix length passed to rendered IDs.
+pub fn Component.prefix_len(move c: Component, len: u64) -> Component {
+    Component { prefix_len: len, ..c }
+}
+
+/// `Display`: `! blocking` (when blocking) and one `blocked-by <Id>` per blocker, joined by two
+/// spaces.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let parts: Vec<str> = []
+    if c.is_blocking {
+        let icon = gest.ui.components.atoms.icon.Component.blocking()
+        let label = gest.ui.yansi.paint("blocking", theme.indicator_blocking())
+        parts.push("${icon.to_string()} ${label}")
+    }
+    for id in c.blocked_by {
+        let label = gest.ui.yansi.paint("blocked-by", theme.indicator_blocked_by_label())
+        let shown = gest.ui.components.atoms.id.Component.new(id).prefix_len(c.prefix_len)
+        parts.push("${label} ${shown.to_string()}")
+    }
+    std.text.join(parts, "  ")
+}

@@ -1,0 +1,286 @@
+namespace gest.store.sync.yaml_file
+
+// Port of the tests in src/store/sync/yaml.rs. `Sample` and its serde derive become a struct with
+// a hand-written serializer (`sample_node`) and deserializer (`sample_from`).
+
+@derive(Eq, Show)
+priv struct Sample {
+    title: str
+    count: u32
+    tags: Vec<str>
+}
+
+priv fn sample_node(s: Sample) -> gest.yaml_serde.Node {
+    gest.yaml_serde.struct_node([
+        gest.yaml_serde.field("title", gest.yaml_serde.str_node(s.title)),
+        gest.yaml_serde.field("count", gest.yaml_serde.u64_node(s.count.to_u64())),
+        gest.yaml_serde.field("tags", gest.yaml_serde.Node.Seq { items: [gest.yaml_serde.str_node(t) for t in s.tags] }),
+    ])
+}
+
+priv fn sample_from(mut de: gest.yaml_serde.De) -> Sample fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct Sample")?
+    let r: Result<Sample, gest.yaml_serde.Error> = try sample_visit(mut de, mut c)
+    let v = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    de.finish()?
+    v
+}
+
+priv fn sample_visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> Sample fails { gest.yaml_serde.Error } {
+    let title: Option<str> = .None
+    let count: Option<u64> = .None
+    let tags: Option<Vec<str>> = .None
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let name = key.name
+        let saved = de.enter_key(key.key)
+        if name == "title" {
+            if title.is_some() {
+                fail gest.yaml_serde.duplicate_field("title")
+            }
+            title = .Some(de.de_string()?)
+        } else if name == "count" {
+            if count.is_some() {
+                fail gest.yaml_serde.duplicate_field("count")
+            }
+            count = .Some(de.de_unsigned("u32", 4294967295)?)
+        } else if name == "tags" {
+            if tags.is_some() {
+                fail gest.yaml_serde.duplicate_field("tags")
+            }
+            tags = .Some(de.de_string_vec()?)
+        } else {
+            de.skip_value()?
+        }
+        de.leave(saved)
+    }
+    let .Some(t) = title else { fail gest.yaml_serde.missing_field("title") }
+    let .Some(n) = count else { fail gest.yaml_serde.missing_field("count") }
+    let .Some(g) = tags else { fail gest.yaml_serde.missing_field("tags") }
+    Sample { title: t, count: n.to_u32(), tags: g }
+}
+
+priv fn read_sample(path: str) -> Option<Sample> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = read(path)? else {
+        return .None
+    }
+    match (try sample_from(mut de)) {
+        .Ok(s) => .Some(s),
+        .Err(e) => fail yaml_error(e),
+    }
+}
+
+test "gest::store::sync::yaml::tests::read::it_returns_none_for_a_missing_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/missing.yaml"
+        let result = read_sample(path)?
+        assert result.is_none()
+    }
+}
+
+test "gest::store::sync::yaml::tests::read::it_roundtrips_a_struct_through_disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/sample.yaml"
+        let value = Sample { title: "demo", count: 7, tags: ["a", "b"] }
+        write(path, sample_node(value))?
+        let parsed = read_sample(path)?
+        assert parsed == .Some(value)
+    }
+}
+
+test "gest::store::sync::yaml::tests::walk_files::it_returns_empty_for_a_missing_directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = "${dir.path()}/nope"
+        let files = walk_files(missing, "yaml")?
+        assert files.is_empty()
+    }
+}
+
+test "gest::store::sync::yaml::tests::walk_files::it_walks_recursively_and_filters_by_extension" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/a/b")?
+        std.sys.Fs.write("${root}/a/one.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/a/skip.txt", std.bytes.of_str("ignore me"))?
+        std.sys.Fs.write("${root}/a/b/two.yaml", std.bytes.of_str("x: 2\n"))?
+        let files = walk_files(root, "yaml")?
+        assert files.len() == 2
+        assert files[0].ends_with("a/b/two.yaml") || files[0].ends_with("a/one.yaml")
+    }
+}
+
+test "gest::store::sync::yaml::tests::write::it_creates_missing_parent_directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/nested/deep/sample.yaml"
+        write(path, sample_node(Sample { title: "x", count: 0, tags: [] }))?
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "gest::store::sync::yaml::tests::write::it_ensures_a_trailing_newline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/sample.yaml"
+        write(path, sample_node(Sample { title: "x", count: 0, tags: [] }))?
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.ends_with("\n")
+    }
+}
+
+test "gest::store::sync::yaml::tests::write::it_preserves_struct_field_declaration_order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/sample.yaml"
+        write(path, sample_node(Sample { title: "demo", count: 1, tags: ["t"] }))?
+        let raw = std.sys.Fs.read_text(path)?
+        let title_idx = raw.find("title")?
+        let count_idx = raw.find("count")?
+        let tags_idx = raw.find("tags")?
+        assert title_idx < count_idx
+        assert count_idx < tags_idx
+    }
+}
+
+test "extra::sync::yaml::write writes yaml_serde's bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/sample.yaml"
+        write(path, sample_node(Sample { title: "x", count: 0, tags: [] }))?
+        assert std.sys.Fs.read_text(path)? == "title: x\ncount: 0\ntags: []\n"
+    }
+}
+
+test "extra::sync::yaml::walk_files sorts by path components and skips other entries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("${root}/a/b")?
+        std.sys.Fs.make_dir_all("${root}/a-b")?
+        std.sys.Fs.make_dir_all("${root}/dir.yaml")?
+        std.sys.Fs.write("${root}/a-b/x.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/a/b/y.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/a/z.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/a/UP.YAML", std.bytes.of_str("x: 1\n"))?
+        let files = walk_files(root, "yaml")?
+        assert files == ["${root}/a/b/y.yaml", "${root}/a/z.yaml", "${root}/a-b/x.yaml"]
+    }
+}
+
+test "extra::sync::yaml::read surfaces parse and utf-8 errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad = "${dir.path()}/bad.yaml"
+        std.sys.Fs.write(bad, std.bytes.of_str("a: [\n"))?
+        let r: Result<Option<Sample>, gest.store.Error> = try read_sample(bad)
+        assert r == .Err(gest.store.Error.Yaml { msg: "did not find expected node content at line 2 column 1, while parsing a flow node" })
+        let bin = "${dir.path()}/bin.yaml"
+        std.sys.Fs.write(bin, [0xFF, 0xFE, 0x41])?
+        let r2: Result<Option<Sample>, gest.store.Error> = try read_sample(bin)
+        assert r2 == .Err(gest.store.Error.Io { kind: .Invalid, msg: "stream did not contain valid UTF-8" })
+        let wrong = "${dir.path()}/wrong.yaml"
+        std.sys.Fs.write(wrong, std.bytes.of_str("title: x\ncount: 300000000000\ntags: []\n"))?
+        let r3: Result<Option<Sample>, gest.store.Error> = try read_sample(wrong)
+        assert r3 == .Err(gest.store.Error.Yaml { msg: "count: invalid value: integer `300000000000`, expected u32 at line 2 column 8" })
+    }
+}
+
+test "extra::sync::yaml::is_tombstoned_yaml_file needs a non-null deleted_at in a mapping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cases: Vec<(str, bool)> = [
+            ("id: x\ndeleted_at: 2026-01-01T00:00:00+00:00\n", true),
+            ("deleted_at: ~\n", false),
+            ("deleted_at:\n", false),
+            ("deleted_at: ''\n", true),
+            ("deleted_at: false\n", true),
+            ("- deleted_at: x\n", false),
+            ("deleted_at: 1\ndeleted_at: 2\n", false),
+            ("a: [\n", false),
+            ("x: deleted_at\n", false),
+        ]
+        let i: u64 = 0
+        for (text, want) in cases {
+            let p = "${dir.path()}/c${i}.yaml"
+            std.sys.Fs.write(p, std.bytes.of_str(text))?
+            assert is_tombstoned_yaml_file(p) == want
+            i += 1
+        }
+        assert !is_tombstoned_yaml_file("${dir.path()}/missing.yaml")
+    }
+}
+
+test "extra::sync::yaml::write_cached skips unchanged content and cleanup_orphans spares tombstones" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-yaml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let gest_dir = "${tmp.path()}/.gest"
+        let path = "${gest_dir}/tag/a.yaml"
+        write_cached(conn, pid, gest_dir, path, gest.yaml_serde.struct_node([gest.yaml_serde.field("label", gest.yaml_serde.str_node("x"))]))?
+        assert std.sys.Fs.read_text(path)? == "label: x\n"
+        // Same content: the digest matches, so a hand edit survives.
+        std.sys.Fs.write(path, std.bytes.of_str("label: edited\n"))?
+        write_cached(conn, pid, gest_dir, path, gest.yaml_serde.struct_node([gest.yaml_serde.field("label", gest.yaml_serde.str_node("x"))]))?
+        assert std.sys.Fs.read_text(path)? == "label: edited\n"
+        let outside_err: Result<(), gest.store.Error> = try write_cached(conn, pid, gest_dir, "${tmp.path()}/elsewhere.yaml", gest.yaml_serde.null_node())
+        let .Err(oe) = outside_err else {
+            assert false
+            return
+        }
+        assert oe == gest.store.Error.Io { kind: .Other { code: 0 }, msg: "path ${tmp.path()}/elsewhere.yaml is outside ${gest_dir}" }
+
+        std.sys.Fs.write("${gest_dir}/tag/b.yaml", std.bytes.of_str("deleted_at: 2026-01-01T00:00:00+00:00\n"))?
+        std.sys.Fs.write("${gest_dir}/tag/c.yaml", std.bytes.of_str("label: c\n"))?
+        cleanup_orphans(conn, pid, gest_dir, "${gest_dir}/tag", "yaml", ["c"])?
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.exists("${gest_dir}/tag/b.yaml")?
+        assert std.sys.Fs.exists("${gest_dir}/tag/c.yaml")?
+        let rows = conn.query("SELECT count(*) FROM sync_digests", [])?
+        assert rows[0][0] == .Int(0)
+    }
+}
+
+/// WP03 review finding 2: `walk_files` keeps only regular files, as Rust's
+/// `entry.file_type()?.is_file()` does: a symlink to a sidecar, a dangling symlink and a symlink
+/// to a directory are all skipped (a mutant `kind != .Dir` would import and prune them).
+test "extra::sync::yaml::walk_files_skips_symlinks_as_rust_file_type_does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-walk-links")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all("${root}/task/sub")?
+        std.sys.Fs.make_dir_all("${root}/other")?
+        std.sys.Fs.write("${root}/task/a.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/task/sub/b.yaml", std.bytes.of_str("x: 1\n"))?
+        std.sys.Fs.write("${root}/other/c.yaml", std.bytes.of_str("x: 1\n"))?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "cd \"$$0/task\" && ln -s a.yaml link.yaml && ln -s missing.yaml dangling.yaml && ln -s ../other linked_dir", root.clone()]
+        assert std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0 }
+        let got = walk_files("${root}/task", "yaml")?
+        assert got == ["${root}/task/a.yaml", "${root}/task/sub/b.yaml"]
+    }
+}

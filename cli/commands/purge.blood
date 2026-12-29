@@ -1,0 +1,233 @@
+namespace gest.cmdline.commands.purge
+
+// Port of src/cli/commands/purge.rs: `gest purge` removes terminal tasks and iterations,
+// archived artifacts and projects, dangling relationships and orphan tombstone files, after a
+// summary and a confirmation. With no selector flag every selector runs.
+
+/// Which selectors run and how (`Command`'s flags).
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub all_projects: bool = false
+    pub dry_run: bool = false
+    pub artifacts: bool = false
+    pub iterations: bool = false
+    pub projects: bool = false
+    pub relationships: bool = false
+    pub tasks: bool = false
+    pub tombstones: bool = false
+    pub yes: bool = false
+}
+
+/// The selectors' results.
+@derive(Eq, Show)
+pub struct Found {
+    pub tasks: gest.store.repo.purge.TerminalTasks
+    pub iterations: gest.store.repo.purge.TerminalIterations
+    pub artifacts: gest.store.repo.purge.ArchivedArtifacts
+    pub projects: gest.store.repo.purge.ArchivedProjects
+    pub relationships: gest.store.repo.purge.DanglingRelationships
+    pub tombstones: gest.store.repo.purge.OrphanTombstones
+}
+
+/// The flags of the `purge` level of `m`.
+pub fn Options.from_level(l: gest.cmdline.matches.Level) -> Options {
+    Options {
+        all_projects: l.flag("all_projects"),
+        dry_run: l.flag("dry_run"),
+        artifacts: l.flag("artifacts"),
+        iterations: l.flag("iterations"),
+        projects: l.flag("projects"),
+        relationships: l.flag("relationships"),
+        tasks: l.flag("tasks"),
+        tombstones: l.flag("tombstones"),
+        yes: l.flag("yes"),
+    }
+}
+
+/// `Command::call`: run the selectors, print the summary, and unless it is empty, a dry run or
+/// declined, delete everything listed in one `purge` transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("purge: entry")
+    let o = Options.from_level(m.leaf())
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let scope = if o.all_projects {
+        gest.store.repo.purge.Scope.AllProjects
+    } else {
+        let project_id = gest.cmdline.require_project(context)?
+        gest.store.repo.purge.Scope.Project { id: project_id }
+    }
+
+    // When no selector flags are given, default to all selectors.
+    let all = !(o.tasks || o.iterations || o.artifacts || o.projects || o.relationships || o.tombstones)
+    let found = match (try select(conn, scope, o, all)) {
+        .Ok(f) => f,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let gest_dirs = found.1
+    let f = found.0
+
+    let total = f.tasks.total() + f.iterations.total() + f.artifacts.count + f.projects.count + f.relationships.count + f.tombstones.count
+
+    gest.cmdline.println(build_summary(f).to_string())?
+
+    if total == 0 {
+        return
+    }
+    if o.dry_run {
+        return
+    }
+    if !gest.cmdline.prompt.confirm_destructive("purge", "the items listed above", o.yes)? {
+        gest.logging.info("purge: aborted by user")
+        return
+    }
+
+    // Determine the project id for the transaction. For --all-projects we use the current
+    // project if available; otherwise pick the first project.
+    let tx_project_id = match scope {
+        .Project { id } => id.clone(),
+        .AllProjects => match context.project_id {
+            .Some(pid) => pid.clone(),
+            .None => {
+                let projects = match (try gest.store.repo.project.all(conn, true)) {
+                    .Ok(p) => p,
+                    .Err(e) => fail gest.cmdline.Error.from_store(e),
+                }
+                if projects.is_empty() {
+                    fail gest.cmdline.Error.NotFound { msg: "no projects in store" }
+                }
+                projects[0].id.clone()
+            },
+        },
+    }
+
+    match (try delete_all(conn, context.gest_dir, tx_project_id, f, gest_dirs)) {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+
+    let completion = gest.ui.components.molecules.summary.Component.new()
+        .success(gest.ui.components.molecules.success_message.Component.new("Purged").field("total", "${total}"))
+        .hint("Run `gest undo` to restore.")
+    gest.cmdline.println(completion.to_string())?
+}
+
+/// `collect_gest_dirs`, then every selector that runs; the others give empty results.
+priv fn select(conn: gest.store.sqlite.Conn, scope: gest.store.repo.purge.Scope, o: Options, all: bool) -> (Found, Vec<(gest.store.model.primitives.id.Id, str)>) needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger } fails { gest.store.Error } {
+    let gest_dirs = collect_gest_dirs(conn, scope)?
+    let tasks = if all || o.tasks { gest.store.repo.purge.terminal_tasks(conn, scope)? } else { gest.store.repo.purge.TerminalTasks { cancelled: 0, done: 0, ids: [] } }
+    let iterations = if all || o.iterations { gest.store.repo.purge.terminal_iterations(conn, scope)? } else { gest.store.repo.purge.TerminalIterations { cancelled: 0, completed: 0, ids: [] } }
+    let artifacts = if all || o.artifacts { gest.store.repo.purge.archived_artifacts(conn, scope)? } else { gest.store.repo.purge.ArchivedArtifacts { count: 0, ids: [] } }
+    let projects = if all || o.projects { gest.store.repo.purge.archived_projects(conn, scope)? } else { gest.store.repo.purge.ArchivedProjects { count: 0, ids: [] } }
+    let relationships = if all || o.relationships { gest.store.repo.purge.dangling_relationships(conn, scope)? } else { gest.store.repo.purge.DanglingRelationships { count: 0, ids: [] } }
+    let tombstones = if all || o.tombstones { gest.store.repo.purge.orphan_tombstones(conn, scope, gest_dirs)? } else { gest.store.repo.purge.OrphanTombstones { count: 0, paths: [] } }
+    (Found { tasks, iterations, artifacts, projects, relationships, tombstones }, gest_dirs)
+}
+
+/// The deletes, in Rust's order: tasks, iterations and artifacts (each batch cascaded, then its
+/// tombstones), archived projects (not undoable), dangling relationships, then the orphan
+/// tombstone files that still exist.
+priv fn delete_all(conn: gest.store.sqlite.Conn, gest_dir: Option<str>, tx_project_id: gest.store.model.primitives.id.Id, f: Found, gest_dirs: Vec<(gest.store.model.primitives.id.Id, str)>) needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, std.sys.Clock, gest.logging.Logger } fails { gest.cmdline.Error } {
+    let tx = store(try gest.store.repo.transaction.begin(conn, tx_project_id, "purge"))?
+    let deleted_at = gest.chrono.DateTime.now()
+
+    if !f.tasks.ids.is_empty() {
+        let _ = store(try gest.store.repo.entity.delete.delete_many_with_cascade(conn, tx.id, .Task, f.tasks.ids))?
+        for id in f.tasks.ids {
+            let _ = store(try gest.store.sync.tombstone.tombstone_task(gest_dir, id, deleted_at))?
+        }
+    }
+    if !f.iterations.ids.is_empty() {
+        let _ = store(try gest.store.repo.entity.delete.delete_many_with_cascade(conn, tx.id, .Iteration, f.iterations.ids))?
+        for id in f.iterations.ids {
+            let _ = store(try gest.store.sync.tombstone.tombstone_iteration(gest_dir, id, deleted_at))?
+        }
+    }
+    if !f.artifacts.ids.is_empty() {
+        let _ = store(try gest.store.repo.entity.delete.delete_many_with_cascade(conn, tx.id, .Artifact, f.artifacts.ids))?
+        for id in f.artifacts.ids {
+            let _ = store(try gest.store.sync.tombstone.tombstone_artifact(gest_dir, id, deleted_at))?
+        }
+    }
+    for project_id in f.projects.ids {
+        let dir: Option<str> = .None
+        for (id, path) in gest_dirs {
+            if dir.is_none() && id == project_id {
+                dir = .Some(path.clone())
+            }
+        }
+        let _ = store(try gest.store.repo.project.delete(conn, project_id, dir, deleted_at))?
+    }
+    for rel_id in f.relationships.ids {
+        let _ = store(try gest.store.repo.relationship.delete(conn, rel_id))?
+    }
+    for path in f.tombstones.paths {
+        if exists(path) {
+            match (try gest.rust_fs.remove_file(path)) {
+                .Ok(_) => {},
+                .Err(e) => fail gest.cmdline.Error.from_io(e),
+            }
+        }
+    }
+}
+
+/// A store result with its failure as `Error::Store`.
+priv fn store<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}
+
+/// `Path::exists`: whether `path` names anything, following links.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st.is_some()
+}
+
+/// `build_summary`: one row per non-empty selector, under `Purge summary:`.
+pub fn build_summary(f: Found) -> gest.ui.components.molecules.summary.Component {
+    let summary = gest.ui.components.molecules.summary.Component.new()
+        .title("Purge summary:")
+        .empty_message("Nothing to purge.")
+    if f.tasks.total() > 0 {
+        summary = summary.row_with_detail("tasks", f.tasks.total(), .Some("${f.tasks.done} done, ${f.tasks.cancelled} cancelled"))
+    }
+    if f.iterations.total() > 0 {
+        summary = summary.row_with_detail("iterations", f.iterations.total(), .Some("${f.iterations.completed} completed, ${f.iterations.cancelled} cancelled"))
+    }
+    if f.artifacts.count > 0 {
+        summary = summary.row("artifacts", f.artifacts.count)
+    }
+    if f.projects.count > 0 {
+        summary = summary.row_with_detail("projects", f.projects.count, .Some("non-undoable"))
+    }
+    if f.relationships.count > 0 {
+        summary = summary.row("relationships", f.relationships.count)
+    }
+    if f.tombstones.count > 0 {
+        summary = summary.row("tombstones", f.tombstones.count)
+    }
+    summary
+}
+
+/// `collect_gest_dirs`: each project in scope whose root holds a `.gest` directory, with that
+/// directory.
+pub fn collect_gest_dirs(conn: gest.store.sqlite.Conn, scope: gest.store.repo.purge.Scope) -> Vec<(gest.store.model.primitives.id.Id, str)> needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger } fails { gest.store.Error } {
+    let projects: Vec<gest.store.model.project.Model> = match scope {
+        .AllProjects => gest.store.repo.project.all(conn, true)?,
+        .Project { id } => match gest.store.repo.project.find_by_id(conn, id)? {
+            .Some(p) => [p],
+            .None => [],
+        },
+    }
+    let dirs: Vec<(gest.store.model.primitives.id.Id, str)> = []
+    for project in projects {
+        let gest_dir = gest.path_join(project.root, ".gest")
+        if gest.is_dir(gest_dir) {
+            dirs.push((project.id.clone(), gest_dir))
+        }
+    }
+    dirs
+}

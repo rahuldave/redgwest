@@ -1,0 +1,62 @@
+namespace gest.web.handlers.dashboard
+
+// Port of the tests in src/web/handlers/dashboard.rs.
+
+test "gest::web::handlers::dashboard::tests::dashboard_counts::it_includes_terminal_state_tasks_and_iterations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task_rows: Vec<(str, gest.store.model.primitives.task_status.TaskStatus)> = [
+            ("Open", .Open), ("In progress", .InProgress), ("Done", .Done), ("Cancelled", .Cancelled),
+        ]
+        for (title, status) in task_rows {
+            let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone(), status: .Some(status) })?
+        }
+        let iter_rows: Vec<(str, gest.store.model.primitives.iteration_status.IterationStatus)> = [
+            ("Active", .Active), ("Completed", .Completed), ("Cancelled", .Cancelled),
+        ]
+        for (title, status) in iter_rows {
+            let it = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: title.clone() })?
+            if status != .Active {
+                let _ = gest.store.repo.iteration.update(conn, it.id, gest.store.model.iteration.Patch { status: .Some(status) })?
+            }
+        }
+        let tasks = gest.store.repo.task.all(conn, pid, gest.store.model.task.Filter.all())?
+        let artifacts = gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter {})?
+        let iterations = gest.store.repo.iteration.all(conn, pid, gest.store.model.iteration.Filter.all())?
+        let c = dashboard_counts(tasks, artifacts, iterations)
+        assert c.task_count == 2
+        assert c.open_count == 1
+        assert c.in_progress_count == 1
+        assert c.done_count == 1
+        assert c.cancelled_count == 1
+        assert c.iteration_count == 1
+        assert c.active_iteration_count == 1
+        assert c.completed_iteration_count == 1
+        assert c.cancelled_iteration_count == 1
+    }
+}
+
+test "extra::web::dashboard::the_page_shows_each_count_in_template_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "a", status: .Some(.Done) })?
+            let _ = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "doc" })?
+            let state = gest.web.state.AppState.new(store, pid)
+            let r = dashboard_fragment(state)
+            assert r.status == 200
+            let body = r.body_text() ?? ""
+            assert body.starts_with("<h1 class=\"section-heading\">Dashboard</h1>")
+            assert !body.contains("<html")
+            let full = dashboard(state).body_text() ?? ""
+            assert full.contains("<title>gest -- dashboard</title>")
+            assert full.contains(body)
+        }
+    }
+}

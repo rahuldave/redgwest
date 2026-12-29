@@ -1,0 +1,223 @@
+namespace gest.store.sync.yaml_file
+
+// Port of src/store/sync/yaml.rs: YAML file read/write helpers shared by the per-entity sync
+// adapters. Every entity file is written through `write_cached` so that the `sync_digests` cache
+// suppresses rewrites when the serialized content matches what was last written.
+//
+// Rust's generic `read::<T>` / `write::<T>` take any serde type. Here `read` hands back the loaded
+// document (`gest.yaml_serde.De`) for the caller's typed decoder, and the writers take the
+// serialized tree (`gest.yaml_serde.Node`) that the caller's `Serialize` port builds.
+
+/// `Error::Io(std::io::Error::other(msg))`.
+pub fn io_other(msg: str) -> gest.store.Error {
+    gest.store.Error.Io { kind: .Other { code: 0 }, msg: msg.clone() }
+}
+
+/// `Error::Yaml` from a yaml_serde error; a panic inside a visitor stays a panic
+/// (`Error::Panic`).
+pub fn yaml_error(e: gest.yaml_serde.Error) -> gest.store.Error {
+    if e.is_panic() {
+        return gest.store.Error.Panic { location: e.panic_at.clone(), payload: e.msg.clone() }
+    }
+    gest.store.Error.Yaml { msg: e.msg.clone() }
+}
+
+/// `fs::read_to_string`, with the `io::Error` that Rust gives for a file that is not UTF-8.
+pub fn read_to_string(path: str) -> str needs { std.sys.Fs } fails { gest.store.Error } {
+    let text = match (try gest.rust_fs.read_to_string(path)) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+    let .Some(s) = text else {
+        fail gest.store.Error.Io { kind: .Invalid, msg: gest.io.INVALID_UTF8_MESSAGE }
+    }
+    s
+}
+
+/// Read and parse a YAML file. Returns `None` if the file does not exist; any other I/O error or
+/// a parse failure is surfaced.
+pub fn read(path: str) -> Option<gest.yaml_serde.De> needs { std.sys.Fs } fails { gest.store.Error } {
+    let content = match (try read_text_or_missing(path)) {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+    let .Some(text) = content else {
+        return .None
+    }
+    // `yaml_serde::from_str` loads the first document here; the caller's decoder walks it and
+    // reports parse errors in the order the Rust deserializer meets them.
+    .Some(gest.yaml_serde.De.from_str(text))
+}
+
+/// `fs::read_to_string` with `NotFound` as `None`.
+priv fn read_text_or_missing(path: str) -> Option<str> needs { std.sys.Fs } fails { gest.store.Error } {
+    let r: Result<str, gest.store.Error> = try read_to_string(path)
+    match r {
+        .Ok(s) => .Some(s),
+        .Err(e) => {
+            if e is .Io { kind: .NotFound, .. } {
+                return .None
+            }
+            fail e
+        },
+    }
+}
+
+/// `yaml_serde::to_string(value)` with a trailing `\n` added when missing.
+pub fn serialize(node: gest.yaml_serde.Node) -> str {
+    let content = gest.yaml_serde.emit(node)
+    if !content.ends_with("\n") {
+        content.push("\n")
+    }
+    content
+}
+
+/// `fs::create_dir_all(path.parent())`, for a path with a parent.
+pub fn create_parent(path: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    if gest.store.sync.paths.parent(path) is .Some(p) {
+        match (try gest.rust_fs.create_dir_all(p)) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.store.Error.from_io(e),
+        }
+    }
+}
+
+/// `fs::write`: open-truncate-write in place (`gest.rust_fs.write`), not an atomic replace.
+pub fn write_file(path: str, content: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    match (try gest.rust_fs.write_str(path, content)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// `fs::remove_file`.
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    match (try gest.rust_fs.remove_file(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// The alive ids as a set, so that each file's check is O(1) (a `HashSet` in Rust).
+pub fn id_set(ids: Vec<str>) -> std.Set<str> {
+    let s: std.Set<str> = std.Set.new()
+    for id in ids {
+        let _ = s.insert(id.clone())
+    }
+    s
+}
+
+/// Write a value to disk as YAML, creating parent directories as needed and ensuring the file
+/// ends with a trailing newline (`#[cfg(test)]` in Rust).
+pub fn write(path: str, node: gest.yaml_serde.Node) needs { std.sys.Fs } fails { gest.store.Error } {
+    create_parent(path)?
+    let content = serialize(node)
+    write_file(path, content)?
+}
+
+/// `path {} is outside {}`.
+pub fn outside(path: str, gest_dir: str) -> gest.store.Error {
+    io_other("path ${path} is outside ${gest_dir}")
+}
+
+/// Serialize `node` and write it to `path` only if the digest differs from the cached one.
+///
+/// After a successful write, the new digest is recorded in `sync_digests` so the next export can
+/// skip the file when nothing has changed. The cache key is `paths.relative(gest_dir, path)` —
+/// forward slashes, no leading `./`.
+pub fn write_cached(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str, path: str, node: gest.yaml_serde.Node)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let serialized = serialize(node)
+    let new_digest = gest.store.sync.digest.compute(std.bytes.of_str(serialized))
+    let .Some(relative) = gest.store.sync.paths.relative(gest_dir, path) else {
+        fail outside(path, gest_dir)
+    }
+    if gest.store.sync.digest.is_unchanged(conn, project_id, relative, new_digest)? {
+        return
+    }
+    create_parent(path)?
+    write_file(path, serialized)?
+    gest.store.sync.digest.record(conn, project_id, relative, new_digest)?
+}
+
+/// Remove files in `dir` (recursively) whose stem is not in `alive_ids`, and drop the matching
+/// `sync_digests` rows.
+///
+/// Files whose top-level YAML carries a non-null `deleted_at` are tombstones and are left alone —
+/// they are the cross-clone deletion signal and must survive a local export that no longer has
+/// the row.
+pub fn cleanup_orphans(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str, dir: str, extension: str, alive_ids: Vec<str>)
+    needs { gest.store.sqlite.Lite, std.sys.Fs }
+    fails { gest.store.Error }
+{
+    let alive = id_set(alive_ids)
+    for path in walk_files(dir, extension)? {
+        let stem = gest.store.sync.paths.file_stem(path) ?? ""
+        if alive.contains(stem) {
+            continue
+        }
+        if is_tombstoned_yaml_file(path) {
+            // Tombstoned files are intentional delete markers; leave them on disk so that
+            // downstream clones can pick up the deletion on their next import.
+            continue
+        }
+        let .Some(relative) = gest.store.sync.paths.relative(gest_dir, path) else {
+            fail outside(path, gest_dir)
+        }
+        remove_file(path)?
+        match (try conn.execute("DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2", [.Text(relative), .Text(project_id.to_string())])) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.store.Error.from_sql(e),
+        }
+    }
+}
+
+/// Return `true` when the YAML file at `path` parses to a mapping whose `deleted_at` key holds a
+/// non-null value. Read or parse failures return `false` so that a malformed file is not mistaken
+/// for a tombstone.
+pub fn is_tombstoned_yaml_file(path: str) -> bool needs { std.sys.Fs } {
+    let raw: Option<str> = try read_to_string(path)
+    let .Some(text) = raw else {
+        return false
+    }
+    let value: Option<gest.yaml_serde.Value> = try gest.yaml_serde.from_str(text)
+    let .Some(v) = value else {
+        return false
+    }
+    match v.get("deleted_at") {
+        .Some(d) => !d.is_null(),
+        .None => false,
+    }
+}
+
+/// Recursively collect every file under `dir` whose extension matches `extension`. Returns paths
+/// sorted (component-wise, as `PathBuf` sorts) for deterministic import order. A missing `dir` is
+/// treated as empty.
+pub fn walk_files(dir: str, extension: str) -> Vec<str> needs { std.sys.Fs } fails { gest.store.Error } {
+    let out: Vec<str> = []
+    walk_files_into(dir, extension, mut out)?
+    out.sort_by(|a, b| gest.store.sync.paths.compare_paths(a, b))
+    out
+}
+
+priv fn walk_files_into(dir: str, extension: str, mut out: Vec<str>) needs { std.sys.Fs } fails { gest.store.Error } {
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es,
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return
+            }
+            fail gest.store.Error.from_io(e)
+        },
+    }
+    for entry in entries {
+        let path = gest.store.sync.paths.join(dir, entry.name)
+        if entry.kind == .Dir {
+            walk_files_into(path, extension, mut out)?
+        } else if entry.kind == .File && gest.store.sync.paths.extension(path) == .Some(extension.clone()) {
+            out.push(path)
+        }
+    }
+}

@@ -1,0 +1,6 @@
+namespace gest.ui.components
+
+// Port of src/ui/components.rs. Reusable UI components organized by granularity: atoms, molecules,
+// views. Rust re-exports the components under short names (`Banner`, `TaskDetail`, ...); Blood has
+// no re-exports, so callers name the defining namespace, such as
+// `gest.ui.components.views.task_detail.Component`.

@@ -1,0 +1,23 @@
+namespace gest.ui.components.molecules.update_notice
+
+// Port of src/ui/components/molecules/update_notice.rs: the "a newer version is available"
+// notice shown beneath the banner.
+
+/// Renders the update notice for a newer `gest` release.
+pub struct Component {
+    /// Version of the newer release, shown as given.
+    pub new_version: str
+}
+
+/// Create an update notice for the given new version string.
+pub fn Component.new(new_version: str) -> Component {
+    Component { new_version: new_version.clone() }
+}
+
+/// `Display`: a line naming the version, then a line suggesting `gest self-update`.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let out = "${gest.ui.yansi.paint("a newer version is available", theme.banner_update_message())} ${gest.ui.yansi.paint(c.new_version, theme.banner_update_version())}"
+    out.push("\n${gest.ui.yansi.paint("run ", theme.banner_update_hint())}${gest.ui.yansi.paint("gest self-update", theme.banner_update_command())}${gest.ui.yansi.paint(" to upgrade", theme.banner_update_hint())}")
+    out
+}

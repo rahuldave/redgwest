@@ -1,0 +1,22 @@
+Package {
+    name: "gest"
+    version: "0.6.0"
+    entry: "gest.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["gs_*"]
+        common: Link { c_sources: ["c/gest_sqlite.c", "c/gest_sys.c"], libs: ["sqlite3"] }
+    }
+}

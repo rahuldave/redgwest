@@ -1,0 +1,27 @@
+namespace gest.cmdline.commands.iteration.link
+
+// Precedence of the positional `<rel>` and `--rel` in `iteration link`.
+
+priv fn outcome(args: Vec<str>, rel: Option<str>) -> str needs { std.sys.Stdio, std.sys.Env } {
+    try {
+        let (r, t) = resolve_rel_and_target(args, rel)?
+        "${r.to_string()} ${t}"
+    } catch {
+        gest.io.Panic { text } => text,
+        e => e.message(),
+    }
+}
+
+test "extra::iteration::link::rel comes from --rel, the positional form, or relates-to" {
+    provide { std.sys.Host } {
+        assert outcome(["t"], .None) == "relates-to t"
+        assert outcome(["t"], .Some("blocks")) == "blocks t"
+        assert outcome(["blocked-by", "t"], .None) == "blocked-by t"
+        assert outcome(["blocks", "t"], .Some("blocks")) == "cannot specify rel both as a positional argument and via --rel"
+        assert outcome(["t"], .Some("bogus")) == "invalid relationship type: bogus"
+        assert outcome(["bogus", "t"], .None) == "invalid relationship type: bogus"
+        let none: Vec<str> = []
+        assert outcome(none, .None) == "iteration link requires <target> or <rel> <target>"
+        assert outcome(["a", "b", "c"], .None) == "iteration link requires <target> or <rel> <target>"
+    }
+}

@@ -1,0 +1,3350 @@
+namespace gest.yaml_serde
+
+// Port of the parts of `yaml_serde` 0.10.7 (the serde_yaml fork that gest uses) and of the
+// `libyaml-rs` 0.3.0 emitter under it that the `.gest/` sync files need.
+//
+// Writing. `Node` is the event stream a serde `Serialize` impl produces: scalars carry the style
+// that `yaml_serde::Serializer` asks for (`serialize_str` asks for a literal block when the text
+// holds `\n`, single quotes when the text would read back as null, a bool or a number, and lets
+// libyaml choose otherwise; numbers, bools and null ask for plain). `emit` runs libyaml's emitter
+// state machine over the tree with yaml_serde's settings (unicode on, no line width, indent 2), so
+// the bytes match `yaml_serde::to_string`.
+//
+// Reading. `gest.yaml_serde.libyaml` is a port of the libyaml reader, scanner and parser; `load`
+// collects the events of the first document as yaml_serde's loader does, and `De` walks them as
+// `DeserializerFromEvents` does: the `de_*` methods are the typed deserializers that derived
+// structs call (`deserialize_str`, `deserialize_option`, `deserialize_u64`, ...), with serde's
+// error texts, the value's path and libyaml's ` at line L column C` suffix (`fix_mark`).
+
+// ---------------------------------------------------------------------------------------------
+// Values
+
+/// `yaml_serde::Value`. A mapping keeps its entries in document order (`IndexMap`).
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool { v: bool }
+    Number { n: gest.serde_json.Number }
+    String { s: str }
+    Sequence { items: Vec<Value> }
+    Mapping { entries: Vec<Entry> }
+    /// `Value::Tagged`: a node with a local tag (`!foo`), `tag` without the `!`.
+    Tagged { tag: str, value: Value }
+}
+
+/// One `key: value` pair of a `Value.Mapping`.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: Value
+    pub value: Value
+}
+
+/// `Value::untag_ref()`: the value under every `Tagged` wrapper.
+pub fn Value.untag(v: Value) -> Value {
+    match v {
+        .Tagged { value, .. } => value.untag(),
+        other => other.clone(),
+    }
+}
+
+/// `Value::as_mapping().is_some()`: a mapping, under any tags.
+pub fn Value.is_mapping(v: Value) -> bool {
+    v.untag() is .Mapping { .. }
+}
+
+/// `Value::is_null()`: null, under any tags (`!x ~` is null).
+pub fn Value.is_null(v: Value) -> bool {
+    v.untag() is .Null
+}
+
+/// `Value::as_str()`: a string, under any tags.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v.untag() {
+        .String { s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// `mapping.get(Value::String(key))` on `value.as_mapping()`: the value of the string key `key`
+/// in a mapping, under any tags of the mapping (a tagged key is another key).
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    let .Mapping { entries } = v.untag() else {
+        return .None
+    }
+    for e in entries {
+        if e.key is .String { s } {
+            if s == key {
+                return .Some(e.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `Mapping::insert(Value::String(key), value)`: overwrite the value of `key` in place, or add
+/// the pair at the end (IndexMap keeps the first position of a key).
+pub fn insert_str_key(mut entries: Vec<Entry>, key: str, move value: Value) {
+    let i: u64 = 0
+    while i < entries.len() {
+        let hit = entries[i].key is .String { s } && s == key
+        if hit {
+            entries[i].value = value
+            return
+        }
+        i += 1
+    }
+    entries.push(Entry { key: Value.String { s: key.clone() }, value })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serialization: the events a `Serialize` impl sends, as a tree.
+
+/// The scalar style yaml_serde asks libyaml for.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Any
+    Plain
+    SingleQuoted
+    DoubleQuoted
+    Literal
+}
+
+/// One node of the serialized event stream.
+@derive(Eq, Show)
+pub enum Node {
+    Scalar { text: str, style: Style, tag: str = "" }
+    Seq { items: Vec<Node>, tag: str = "" }
+    Map { entries: Vec<NodeEntry>, tag: str = "" }
+}
+
+/// One `key: value` pair of a `Node.Map`.
+@derive(Eq, Show)
+pub struct NodeEntry {
+    pub key: Node
+    pub value: Node
+}
+
+/// `serialize_str`: a literal block when `s` holds `\n`; single quotes when serde_yaml would read
+/// the plain text back as something other than this string; else libyaml's choice.
+pub fn str_node(s: str) -> Node {
+    let style: Style = if s.contains("\n") {
+        .Literal
+    } else {
+        infer_scalar_style(s)
+    }
+    Node.Scalar { text: s.clone(), style }
+}
+
+/// `InferScalarStyle` run through `visit_untagged_scalar`.
+priv fn infer_scalar_style(s: str) -> Style {
+    match resolve_untagged(s) {
+        .Str => if digits_but_not_number(s) { .SingleQuoted } else { .Any },
+        _ => .SingleQuoted,
+    }
+}
+
+/// `serialize_u64` and the other unsigned integers.
+pub fn u64_node(v: u64) -> Node {
+    Node.Scalar { text: "${v}", style: .Plain }
+}
+
+/// `serialize_i64` and the other signed integers.
+pub fn i64_node(v: i64) -> Node {
+    Node.Scalar { text: "${v}", style: .Plain }
+}
+
+/// `serialize_f64`: `.inf`, `-.inf`, `.nan`, or ryu's shortest form.
+pub fn f64_node(v: f64) -> Node {
+    let text: str = if v != v {
+        ".nan"
+    } else if v == std.f64.INFINITY {
+        ".inf"
+    } else if v == -std.f64.INFINITY {
+        "-.inf"
+    } else {
+        ryu_format(v)
+    }
+    Node.Scalar { text, style: .Plain }
+}
+
+/// `serialize_bool`.
+pub fn bool_node(v: bool) -> Node {
+    Node.Scalar { text: if v { "true" } else { "false" }, style: .Plain }
+}
+
+/// `serialize_unit` / `serialize_none`.
+pub fn null_node() -> Node {
+    Node.Scalar { text: "null", style: .Plain }
+}
+
+/// A mapping from `(field name, value)` pairs, as `serialize_struct` writes a struct.
+pub fn struct_node(move fields: Vec<NodeEntry>) -> Node {
+    Node.Map { entries: fields }
+}
+
+/// One struct field: the name goes through `serialize_str`.
+pub fn field(name: str, move value: Node) -> NodeEntry {
+    NodeEntry { key: str_node(name), value }
+}
+
+/// A number as serde's `Serialize` for `serde_json::Number` / `yaml_serde::Number` writes it.
+pub fn number_node(n: gest.serde_json.Number) -> Node {
+    match n {
+        .PosInt { v } => u64_node(v),
+        .NegInt { v } => i64_node(v),
+        .Float { v } => f64_node(v),
+    }
+}
+
+/// `serde_json::Value::serialize` into YAML: objects keep their sorted keys.
+pub fn json_node(value: gest.serde_json.Value) -> Node {
+    match value {
+        .Null => null_node(),
+        .Bool { v } => bool_node(v),
+        .Number { n } => number_node(n),
+        .String { s } => str_node(s),
+        .Array { items } => Node.Seq { items: [json_node(x) for x in items] },
+        .Object { entries } => Node.Map { entries: [NodeEntry { key: str_node(e.key), value: json_node(e.value) } for e in entries] },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `yaml_serde::to_string(&Value)`: the `Serializer` state machine that turns a single-entry
+// mapping with a tag key (`Value::Tagged`) into a tag on the value. It sends libyaml events; a
+// mapping of one entry whose key is itself tagged, or is a one-entry mapping, loses its
+// `MAPPING-START` there, and libyaml's emitter then rejects the stream.
+
+@derive(Copy, Eq, Show)
+priv enum SK {
+    DocStart
+    DocEnd
+    Scalar
+    SeqStart
+    SeqEnd
+    MapStart
+    MapEnd
+}
+
+priv struct SEv {
+    kind: SK
+    text: str = ""
+    style: Style = .Any
+    tag: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum SerState {
+    Nothing
+    CheckForTag
+    CheckForDuplicateTag
+    FoundTag
+    AlreadyTagged
+}
+
+priv struct Ser {
+    depth: i64 = 0
+    state: SerState = .Nothing
+    found: str = ""
+    events: Vec<SEv> = []
+    error: Option<str> = .None
+}
+
+priv fn Ser.take_tag(mut s: Ser) -> str {
+    if s.state == .FoundTag {
+        s.state = .Nothing
+        let t = s.found.clone()
+        return if t.starts_with("!") { t } else { "!${t}" }
+    }
+    ""
+}
+
+priv fn Ser.flush_mapping_start(mut s: Ser) {
+    if s.state == .CheckForTag {
+        s.state = .Nothing
+        s.emit_mapping_start()
+    } else if s.state == .CheckForDuplicateTag {
+        s.state = .Nothing
+    }
+}
+
+priv fn Ser.value_start(mut s: Ser) {
+    if s.depth == 0 {
+        s.events.push(SEv { kind: .DocStart })
+    }
+    s.depth += 1
+}
+
+priv fn Ser.value_end(mut s: Ser) {
+    s.depth -= 1
+    if s.depth == 0 {
+        s.events.push(SEv { kind: .DocEnd })
+    }
+}
+
+priv fn Ser.emit_scalar(mut s: Ser, text: str, style: Style) {
+    s.flush_mapping_start()
+    let tag = s.take_tag()
+    s.value_start()
+    s.events.push(SEv { kind: .Scalar, text: text.clone(), style, tag })
+    s.value_end()
+}
+
+priv fn Ser.emit_mapping_start(mut s: Ser) {
+    s.flush_mapping_start()
+    s.value_start()
+    let tag = s.take_tag()
+    s.events.push(SEv { kind: .MapStart, tag })
+}
+
+priv fn Ser.emit_mapping_end(mut s: Ser) {
+    s.events.push(SEv { kind: .MapEnd })
+    s.value_end()
+}
+
+/// `Serialize for Value` into the serializer.
+priv fn Ser.value(mut s: Ser, v: Value) {
+    if s.error.is_some() {
+        return
+    }
+    match v {
+        .Null => s.emit_scalar("null", .Plain),
+        .Bool { v: b } => s.emit_scalar(if b { "true" } else { "false" }, .Plain),
+        .Number { n } => {
+            let node = number_node(n)
+            if node is .Scalar { text, .. } {
+                s.emit_scalar(text, .Plain)
+            }
+        },
+        .String { s: text } => {
+            if str_node(text) is .Scalar { style, .. } {
+                s.emit_scalar(text, style)
+            }
+        },
+        .Sequence { items } => {
+            s.flush_mapping_start()
+            s.value_start()
+            let tag = s.take_tag()
+            s.events.push(SEv { kind: .SeqStart, tag })
+            for x in items {
+                s.value(x)
+            }
+            s.events.push(SEv { kind: .SeqEnd })
+            s.value_end()
+        },
+        .Mapping { entries } => {
+            s.serialize_map(entries.len())
+            for e in entries {
+                s.entry_value_key(e.key, e.value)
+            }
+            s.map_end()
+        },
+        .Tagged { tag, value } => {
+            s.serialize_map(1)
+            // `serialize_entry(&SerializeTag(tag), value)`: `collect_str` of `!` + `nobang(tag)`.
+            if s.state == .CheckForTag {
+                s.state = .FoundTag
+                s.found = nobang(tag)
+            } else if s.state == .CheckForDuplicateTag {
+                s.error = .Some("serializing nested enums in YAML is not supported yet")
+                return
+            } else {
+                s.emit_scalar("!${nobang(tag)}", .Any)
+            }
+            let tagged = s.state == .FoundTag
+            s.value(value)
+            if tagged {
+                s.state = .AlreadyTagged
+            }
+            s.map_end()
+        },
+    }
+}
+
+priv fn Ser.serialize_map(mut s: Ser, len: u64) {
+    if len == 1 {
+        if s.state == .FoundTag {
+            s.emit_mapping_start()
+            s.state = .CheckForDuplicateTag
+        } else {
+            s.state = .CheckForTag
+        }
+    } else {
+        s.emit_mapping_start()
+    }
+}
+
+/// `SerializeMap::serialize_entry` for a `Value` key and value.
+priv fn Ser.entry_value_key(mut s: Ser, k: Value, v: Value) {
+    s.value(k)
+    let tagged = s.state == .FoundTag
+    s.value(v)
+    if tagged {
+        s.state = .AlreadyTagged
+    }
+}
+
+/// `SerializeMap::end`.
+priv fn Ser.map_end(mut s: Ser) {
+    if s.state == .CheckForTag {
+        s.emit_mapping_start()
+    }
+    if s.state != .AlreadyTagged {
+        s.emit_mapping_end()
+    }
+    s.state = .Nothing
+}
+
+/// libyaml's emitter states, enough to find the first event it rejects.
+@derive(Copy, Eq, Show)
+priv enum ES {
+    DocStart
+    DocContent
+    DocEnd
+    FlowSeqItem
+    FlowMapKey
+    BlockSeqItem
+    BlockMapKey
+    BlockMapValue
+}
+
+/// `yaml_emitter_need_more_events` with all of `events` sent: whether event `i` waits for more.
+priv fn waits_for_more(events: Vec<SEv>, i: u64) -> bool {
+    let acc: u64 = match events[i].kind {
+        .DocStart => 1,
+        .SeqStart => 2,
+        .MapStart => 3,
+        _ => return false,
+    }
+    if events.len() - i > acc {
+        return false
+    }
+    let level: i64 = 0
+    let j = i
+    while j < events.len() {
+        match events[j].kind {
+            .DocStart => level += 1,
+            .SeqStart => level += 1,
+            .MapStart => level += 1,
+            _ => level -= 1,
+        }
+        if level == 0 {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+/// The error libyaml's emitter state machine reports for `events`, if any.
+priv fn emitter_error(events: Vec<SEv>) -> Option<str> {
+    let state: ES = .DocStart
+    let states: Vec<ES> = []
+    let i: u64 = 0
+    while i < events.len() {
+        if waits_for_more(events, i) {
+            return .None
+        }
+        let k = events[i].kind
+        let node = false
+        match state {
+            .DocStart => {
+                if k != .DocStart {
+                    return .Some("expected DOCUMENT-START or STREAM-END")
+                }
+                state = .DocContent
+            },
+            .DocContent => {
+                states.push(.DocEnd)
+                node = true
+            },
+            .DocEnd => {
+                if k != .DocEnd {
+                    return .Some("expected DOCUMENT-END")
+                }
+                state = .DocStart
+            },
+            .FlowSeqItem => {
+                if k == .SeqEnd {
+                    state = states.try_pop() ?? .DocStart
+                } else {
+                    states.push(.FlowSeqItem)
+                    node = true
+                }
+            },
+            .FlowMapKey => {
+                if k == .MapEnd {
+                    state = states.try_pop() ?? .DocStart
+                } else {
+                    states.push(.FlowMapKey)
+                    node = true
+                }
+            },
+            .BlockSeqItem => {
+                if k == .SeqEnd {
+                    state = states.try_pop() ?? .DocStart
+                } else {
+                    states.push(.BlockSeqItem)
+                    node = true
+                }
+            },
+            .BlockMapKey => {
+                if k == .MapEnd {
+                    state = states.try_pop() ?? .DocStart
+                } else {
+                    states.push(.BlockMapValue)
+                    node = true
+                }
+            },
+            .BlockMapValue => {
+                states.push(.BlockMapKey)
+                node = true
+            },
+        }
+        if node {
+            let next: Option<SK> = if i + 1 < events.len() { .Some(events[i + 1].kind) } else { .None }
+            match k {
+                .Scalar => state = states.try_pop() ?? .DocStart,
+                .SeqStart => state = if next == .Some(SK.SeqEnd) { .FlowSeqItem } else { .BlockSeqItem },
+                .MapStart => state = if next == .Some(SK.MapEnd) { .FlowMapKey } else { .BlockMapKey },
+                _ => return .Some("expected SCALAR, SEQUENCE-START, MAPPING-START, or ALIAS"),
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The tree of the first document of a stream the emitter accepted.
+priv fn tree_of(events: Vec<SEv>, mut i: u64) -> Node {
+    let e = events[i].clone()
+    i += 1
+    match e.kind {
+        .SeqStart => {
+            let items: Vec<Node> = []
+            while events[i].kind != .SeqEnd {
+                items.push(tree_of(events, mut i))
+            }
+            i += 1
+            Node.Seq { items, tag: e.tag }
+        },
+        .MapStart => {
+            let entries: Vec<NodeEntry> = []
+            while events[i].kind != .MapEnd {
+                let key = tree_of(events, mut i)
+                let value = tree_of(events, mut i)
+                entries.push(NodeEntry { key, value })
+            }
+            i += 1
+            Node.Map { entries, tag: e.tag }
+        },
+        _ => Node.Scalar { text: e.text, style: e.style, tag: e.tag },
+    }
+}
+
+/// `yaml_serde::to_string(&value)`.
+pub fn Value.to_yaml(v: Value) -> str fails { Error } {
+    let s = Ser {}
+    s.value(v)
+    if emitter_error(s.events) is .Some(m) {
+        fail err(m)
+    }
+    if s.error is .Some(m) {
+        fail err(m)
+    }
+    let i: u64 = 1
+    emit(tree_of(s.events, mut i))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ryu
+//
+// Licence note (Apache License 2.0, section 4(b)): `ryu_format` is a modified translation of the
+// layout code of ryu 1.0.23 (src/pretty/mod.rs, by David Tolnay), used under the Apache License
+// 2.0, whose text is in LICENSES/Apache-2.0.txt. The change: it is written in Blood and takes
+// the shortest digits from the Blood runtime in place of ryu's own digit search.
+
+/// `ryu::Buffer::format_finite`: the shortest digits that read back as `v`, laid out as ryu does
+/// (`1.0`, `0.001`, `1e16`, `1.5e-7`).
+pub fn ryu_format(v: f64) -> str {
+    let (neg, digits, exp) = decompose(v)
+    let out: str = if neg { "-" } else { "" }
+    if digits == "0" {
+        out.push("0.0")
+        return out
+    }
+    let length = digits.len().to_i64()
+    let kk = length + exp
+    if 0 <= exp && kk <= 16 {
+        out.push(digits)
+        for _ in 0..exp.to_u64() {
+            out.push("0")
+        }
+        out.push(".0")
+    } else if 0 < kk && kk <= 16 {
+        let k = kk.to_u64()
+        out.push(digits[0..k])
+        out.push(".")
+        out.push(digits[k..digits.len()])
+    } else if -5 < kk && kk <= 0 {
+        out.push("0.")
+        for _ in 0..(-kk).to_u64() {
+            out.push("0")
+        }
+        out.push(digits)
+    } else if length == 1 {
+        out.push(digits)
+        out.push("e${kk - 1}")
+    } else {
+        out.push(digits[0..1])
+        out.push(".")
+        out.push(digits[1..digits.len()])
+        out.push("e${kk - 1}")
+    }
+    out
+}
+
+/// Rust's `Display` for a finite `f64`: the shortest digits, never in exponent form.
+pub fn rust_display_f64(v: f64) -> str {
+    let (neg, digits, exp) = decompose(v)
+    let out: str = if neg { "-" } else { "" }
+    if digits == "0" {
+        out.push("0")
+        return out
+    }
+    let length = digits.len().to_i64()
+    let kk = length + exp
+    if exp >= 0 {
+        out.push(digits)
+        for _ in 0..exp.to_u64() {
+            out.push("0")
+        }
+    } else if kk > 0 {
+        let k = kk.to_u64()
+        out.push(digits[0..k])
+        out.push(".")
+        out.push(digits[k..digits.len()])
+    } else {
+        out.push("0.")
+        for _ in 0..(-kk).to_u64() {
+            out.push("0")
+        }
+        out.push(digits)
+    }
+    out
+}
+
+/// The sign, the shortest decimal digits (no leading or trailing zeros, `0` for zero) and the
+/// exponent of the last digit, read off the shortest round-trip text of `v`.
+priv fn decompose(v: f64) -> (bool, str, i64) {
+    let t = gest.serde_json.format_f64(v)
+    let neg = t.starts_with("-")
+    let body: str = if neg { t[1..t.len()].clone() } else { t.clone() }
+    let mant: str = body.clone()
+    let e10: i64 = 0
+    let e_at: Option<u64> = try body.find("e")
+    if e_at is .Some(at) {
+        mant = body[0..at].clone()
+        let es: str = body[at + 1..body.len()].clone()
+        let eneg = es.starts_with("-")
+        let digits_text: str = if es.starts_with("-") || es.starts_with("+") { es[1..es.len()].clone() } else { es.clone() }
+        let parsed: Option<u64> = try std.num.parse_u64(digits_text)
+        let mag = (parsed ?? 0).to_i64()
+        e10 = if eneg { -mag } else { mag }
+    }
+    let int_part: str = mant.clone()
+    let frac: str = ""
+    let dot_at: Option<u64> = try mant.find(".")
+    if dot_at is .Some(dot) {
+        int_part = mant[0..dot].clone()
+        frac = mant[dot + 1..mant.len()].clone()
+    }
+    let all = "${int_part}${frac}"
+    let exp = e10 - frac.len().to_i64()
+    // Drop leading zeros.
+    let start: u64 = 0
+    while start + 1 < all.len() && all.byte(start) == '0' {
+        start += 1
+    }
+    let d: str = all[start..all.len()].clone()
+    // Drop trailing zeros into the exponent.
+    let end = d.len()
+    while end > 1 && d.byte(end - 1) == '0' {
+        end -= 1
+        exp += 1
+    }
+    let digits: str = d[0..end].clone()
+    if digits == "0" {
+        return (neg, "0", 0)
+    }
+    (neg, digits, exp)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The emitter (libyaml-rs `emitter.rs`), for block style with yaml_serde's settings.
+
+priv struct Em {
+    // A byte buffer: copying a character is a range copy, not a new `str` slice per character.
+    out: std.bytes.Bytes
+    column: u64
+    whitespace: bool
+    indention: bool
+    indent: i64
+    indents: Vec<i64>
+    open_ended: u8
+    mapping_context: bool
+    simple_key_context: bool
+}
+
+/// `yaml_serde::to_string` of a serialized tree: one implicit document, block style.
+pub fn emit(node: Node) -> str {
+    let em = Em {
+        out: std.bytes.Bytes.new(),
+        column: 0,
+        whitespace: true,
+        indention: true,
+        indent: -1,
+        indents: [],
+        open_ended: 0,
+        mapping_context: false,
+        simple_key_context: false,
+    }
+    emit_node(mut em, node, false, false)
+    // DOCUMENT-END (implicit).
+    write_indent(mut em)
+    if em.open_ended == 0 {
+        em.open_ended = 1
+    }
+    // `to_writer` drops the serializer without a STREAM-END event, so the `...` that libyaml
+    // writes there after an open-ended `|+` block never appears. The bytes are whole UTF-8
+    // characters copied from `str`s, so the lossy conversion never replaces anything.
+    std.bytes.Bytes.into_str_lossy(em.out)
+}
+
+priv fn put(mut em: Em, c: str) {
+    em.out.push_str(c)
+    em.column += 1
+}
+
+priv fn put_break(mut em: Em) {
+    em.out.push_byte('\n')
+    em.column = 0
+}
+
+/// `WRITE`: copy one UTF-8 character starting at byte `i`, returning the next index.
+priv fn write_char(mut em: Em, s: str, i: u64) -> u64 {
+    let w = width_at(s, i)
+    let end = std.num.min(i + std.num.max(w, 1), s.len())
+    em.out.push_str_range(s, i, end - i)
+    em.column += 1
+    end
+}
+
+/// `WRITE_BREAK`.
+priv fn write_break(mut em: Em, s: str, i: u64) -> u64 {
+    if s.byte(i) == '\n' {
+        put_break(mut em)
+        return i + 1
+    }
+    let w = width_at(s, i)
+    let end = std.num.min(i + std.num.max(w, 1), s.len())
+    em.out.push_str_range(s, i, end - i)
+    em.column = 0
+    end
+}
+
+priv fn increase_indent(mut em: Em, flow: bool, indentless: bool) {
+    em.indents.push(em.indent)
+    if em.indent < 0 {
+        em.indent = if flow { 2 } else { 0 }
+    } else if !indentless {
+        em.indent += 2
+    }
+}
+
+priv fn pop_indent(mut em: Em) {
+    let got: Option<i64> = try em.indents.pop()
+    em.indent = got ?? -1
+}
+
+priv fn write_indent(mut em: Em) {
+    let indent: u64 = if em.indent >= 0 { em.indent.to_u64() } else { 0 }
+    if !em.indention || em.column > indent || (em.column == indent && !em.whitespace) {
+        put_break(mut em)
+    }
+    while em.column < indent {
+        put(mut em, " ")
+    }
+    em.whitespace = true
+    em.indention = true
+}
+
+priv fn write_indicator(mut em: Em, indicator: str, need_whitespace: bool, is_whitespace: bool, is_indention: bool) {
+    if need_whitespace && !em.whitespace {
+        put(mut em, " ")
+    }
+    let i: u64 = 0
+    while i < indicator.len() {
+        i = write_char(mut em, indicator, i)
+    }
+    em.whitespace = is_whitespace
+    em.indention = em.indention && is_indention
+}
+
+priv fn emit_node(mut em: Em, node: Node, mapping: bool, simple_key: bool) {
+    em.mapping_context = mapping
+    em.simple_key_context = simple_key
+    match node {
+        .Scalar { text, style, tag } => emit_scalar(mut em, text, style, tag),
+        .Seq { items, tag } => {
+            process_tag(mut em, tag)
+            if items.is_empty() {
+                emit_flow_empty(mut em, "[", "]")
+            } else {
+                emit_block_sequence(mut em, items)
+            }
+        },
+        .Map { entries, tag } => {
+            process_tag(mut em, tag)
+            if entries.is_empty() {
+                emit_flow_empty(mut em, "{", "}")
+            } else {
+                emit_block_mapping(mut em, entries)
+            }
+        },
+    }
+}
+
+priv fn emit_flow_empty(mut em: Em, open: str, close: str) {
+    write_indicator(mut em, open, true, true, false)
+    increase_indent(mut em, true, false)
+    pop_indent(mut em)
+    write_indicator(mut em, close, false, false, false)
+}
+
+priv fn emit_block_sequence(mut em: Em, items: Vec<Node>) {
+    let indentless = em.mapping_context && !em.indention
+    increase_indent(mut em, false, indentless)
+    for item in items {
+        write_indent(mut em)
+        write_indicator(mut em, "-", true, false, true)
+        emit_node(mut em, item, false, false)
+    }
+    pop_indent(mut em)
+}
+
+priv fn emit_block_mapping(mut em: Em, entries: Vec<NodeEntry>) {
+    increase_indent(mut em, false, false)
+    for e in entries {
+        write_indent(mut em)
+        if check_simple_key(e.key) {
+            emit_node(mut em, e.key, true, true)
+            write_indicator(mut em, ":", false, false, false)
+        } else {
+            write_indicator(mut em, "?", true, false, true)
+            emit_node(mut em, e.key, true, false)
+            write_indent(mut em)
+            write_indicator(mut em, ":", true, false, true)
+        }
+        emit_node(mut em, e.value, true, false)
+    }
+    pop_indent(mut em)
+}
+
+/// `yaml_emitter_check_simple_key`.
+priv fn check_simple_key(key: Node) -> bool {
+    match key {
+        .Scalar { text, tag, .. } => {
+            let a = analyze(text)
+            !a.multiline && tag_length(tag) + text.len() <= 128
+        },
+        .Seq { items, tag } => items.is_empty() && tag_length(tag) <= 128,
+        .Map { entries, tag } => entries.is_empty() && tag_length(tag) <= 128,
+    }
+}
+
+/// `yaml_emitter_analyze_tag` with the default tag directives: the handle (`!`, `!!` or none for
+/// a verbatim `!<...>` tag) and the suffix.
+priv fn analyze_tag(tag: str) -> (str, str) {
+    let yaml = "tag:yaml.org,2002:"
+    if tag.len() > 1 && tag.byte(0) == '!' {
+        return ("!", tag[1..tag.len()].clone())
+    }
+    if tag.len() > yaml.len() && tag.starts_with(yaml) {
+        return ("!!", tag[yaml.len()..tag.len()].clone())
+    }
+    ("", tag.clone())
+}
+
+/// `handle_length + suffix_length` for `yaml_emitter_check_simple_key`.
+priv fn tag_length(tag: str) -> u64 {
+    if tag.is_empty() {
+        return 0
+    }
+    let (h, suffix) = analyze_tag(tag)
+    h.len() + suffix.len()
+}
+
+/// `yaml_emitter_process_tag`.
+priv fn process_tag(mut em: Em, tag: str) {
+    if tag.is_empty() {
+        return
+    }
+    let (handle, suffix) = analyze_tag(tag)
+    if !handle.is_empty() {
+        if !em.whitespace {
+            put(mut em, " ")
+        }
+        let i: u64 = 0
+        while i < handle.len() {
+            i = write_char(mut em, handle, i)
+        }
+        em.whitespace = false
+        em.indention = false
+        write_tag_content(mut em, suffix)
+    } else {
+        write_indicator(mut em, "!<", true, false, false)
+        write_tag_content(mut em, suffix)
+        write_indicator(mut em, ">", false, false, false)
+    }
+}
+
+/// `yaml_emitter_write_tag_content`: URI characters as they are, anything else `%XX`-escaped.
+priv fn write_tag_content(mut em: Em, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '.' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' || c == '[' || c == ']'
+        if plain {
+            i = write_char(mut em, s, i)
+        } else {
+            let w = std.num.max(width_at(s, i), 1)
+            let k: u64 = 0
+            while k < w && i < s.len() {
+                let b = s.byte(i)
+                put(mut em, "%")
+                put(mut em, hex_digit((b >> 4).to_u32()))
+                put(mut em, hex_digit((b & 0x0F).to_u32()))
+                i += 1
+                k += 1
+            }
+        }
+    }
+    em.whitespace = false
+    em.indention = false
+}
+
+/// What `yaml_emitter_analyze_scalar` finds out about a scalar.
+@derive(Copy)
+priv struct Analysis {
+    multiline: bool
+    block_plain_allowed: bool
+    single_quoted_allowed: bool
+    block_allowed: bool
+}
+
+/// The byte at `i`, or 0 past the end (libyaml's copy of the value is NUL-terminated).
+priv fn at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn width_at(s: str, i: u64) -> u64 {
+    let b = at(s, i)
+    if (b & 0x80) == 0 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn is_break_at(s: str, i: u64) -> bool {
+    let b = at(s, i)
+    b == '\r' || b == '\n' || (b == 0xC2 && at(s, i + 1) == 0x85) || (b == 0xE2 && at(s, i + 1) == 0x80 && (at(s, i + 2) == 0xA8 || at(s, i + 2) == 0xA9))
+}
+
+priv fn is_blankz_at(s: str, i: u64) -> bool {
+    let b = at(s, i)
+    b == ' ' || b == '\t' || b == 0 || is_break_at(s, i)
+}
+
+priv fn is_printable_at(s: str, i: u64) -> bool {
+    let b = at(s, i)
+    if b == 0x0A || (b >= 0x20 && b <= 0x7E) {
+        return true
+    }
+    if b == 0xC2 {
+        let b1 = at(s, i + 1)
+        return b1 >= 0xA0 && b1 <= 0xBF
+    }
+    if b >= 0xC3 && b <= 0xEC {
+        return true
+    }
+    if b == 0xED {
+        return at(s, i + 1) <= 0x9F
+    }
+    if b == 0xEE {
+        return true
+    }
+    if b == 0xEF {
+        let b1 = at(s, i + 1)
+        let b2 = at(s, i + 2)
+        if b1 == 0xBB && b2 == 0xBF {
+            return false
+        }
+        if b1 == 0xBF && (b2 == 0xBE || b2 == 0xBF) {
+            return false
+        }
+        return true
+    }
+    b >= 0xF0 && b <= 0xF4
+}
+
+priv fn is_bom_at(s: str, i: u64) -> bool {
+    at(s, i) == 0xEF && at(s, i + 1) == 0xBB && at(s, i + 2) == 0xBF
+}
+
+/// A printable ASCII byte that is no indicator, space or break: `analyze` sets no flag for it.
+priv fn is_plain_ascii(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '/' || c == '(' || c == ')' || c == ';' || c == '=' || c == '+'
+}
+
+/// `yaml_emitter_analyze_scalar` with `unicode` on.
+priv fn analyze(s: str) -> Analysis {
+    if s.is_empty() {
+        return Analysis { multiline: false, block_plain_allowed: true, single_quoted_allowed: true, block_allowed: false }
+    }
+    let block_indicators = false
+    let line_breaks = false
+    let special_characters = false
+    let leading_space = false
+    let leading_break = false
+    let trailing_space = false
+    let trailing_break = false
+    let break_space = false
+    let space_break = false
+    let previous_space = false
+    let previous_break = false
+    if (at(s, 0) == '-' && at(s, 1) == '-' && at(s, 2) == '-') || (at(s, 0) == '.' && at(s, 1) == '.' && at(s, 2) == '.') {
+        block_indicators = true
+    }
+    let preceded_by_whitespace = true
+    let followed_by_whitespace = is_blankz_at(s, width_at(s, 0))
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        // A run of plain ASCII letters, digits and inner spaces changes no flag but the
+        // space/break history, so it is skipped without the per-character checks below.
+        if i > 0 && is_plain_ascii(c) && i + 1 < n && is_plain_ascii(s.byte(i + 1)) {
+            previous_space = false
+            previous_break = false
+            preceded_by_whitespace = false
+            i += 1
+            followed_by_whitespace = is_blankz_at(s, i + std.num.max(width_at(s, i), 1))
+            continue
+        }
+        if i == 0 {
+            if c == '#' || c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`' {
+                block_indicators = true
+            }
+            if (c == '?' || c == ':') && followed_by_whitespace {
+                block_indicators = true
+            }
+            if c == '-' && followed_by_whitespace {
+                block_indicators = true
+            }
+        } else {
+            if c == ':' && followed_by_whitespace {
+                block_indicators = true
+            }
+            if c == '#' && preceded_by_whitespace {
+                block_indicators = true
+            }
+        }
+        if !is_printable_at(s, i) {
+            special_characters = true
+        }
+        let w = std.num.max(width_at(s, i), 1)
+        if is_break_at(s, i) {
+            line_breaks = true
+        }
+        if c == ' ' {
+            if i == 0 {
+                leading_space = true
+            }
+            if i + w == n {
+                trailing_space = true
+            }
+            if previous_break {
+                break_space = true
+            }
+            previous_space = true
+            previous_break = false
+        } else if is_break_at(s, i) {
+            if i == 0 {
+                leading_break = true
+            }
+            if i + w == n {
+                trailing_break = true
+            }
+            if previous_space {
+                space_break = true
+            }
+            previous_space = false
+            previous_break = true
+        } else {
+            previous_space = false
+            previous_break = false
+        }
+        preceded_by_whitespace = is_blankz_at(s, i)
+        i += w
+        if i < n {
+            followed_by_whitespace = is_blankz_at(s, i + std.num.max(width_at(s, i), 1))
+        }
+    }
+    let block_plain_allowed = true
+    let single_quoted_allowed = true
+    let block_allowed = true
+    if leading_space || leading_break || trailing_space || trailing_break {
+        block_plain_allowed = false
+    }
+    if trailing_space {
+        block_allowed = false
+    }
+    if break_space {
+        block_plain_allowed = false
+        single_quoted_allowed = false
+    }
+    if space_break || special_characters {
+        block_plain_allowed = false
+        single_quoted_allowed = false
+        block_allowed = false
+    }
+    if line_breaks {
+        block_plain_allowed = false
+    }
+    if block_indicators {
+        block_plain_allowed = false
+    }
+    Analysis { multiline: line_breaks, block_plain_allowed, single_quoted_allowed, block_allowed }
+}
+
+/// `yaml_emitter_emit_scalar`: pick the style libyaml writes, then write it.
+priv fn emit_scalar(mut em: Em, text: str, requested: Style, tag: str) {
+    let a = analyze(text)
+    let style: Style = requested
+    if style == .Any {
+        style = .Plain
+    }
+    if em.simple_key_context && a.multiline {
+        style = .DoubleQuoted
+    }
+    if style == .Plain {
+        if !a.block_plain_allowed {
+            style = .SingleQuoted
+        }
+        if text.is_empty() && em.simple_key_context {
+            style = .SingleQuoted
+        }
+    }
+    if style == .SingleQuoted && !a.single_quoted_allowed {
+        style = .DoubleQuoted
+    }
+    if style == .Literal && (!a.block_allowed || em.simple_key_context) {
+        style = .DoubleQuoted
+    }
+    process_tag(mut em, tag)
+    increase_indent(mut em, true, false)
+    match style {
+        .Plain => write_plain(mut em, text),
+        .SingleQuoted => write_single_quoted(mut em, text),
+        .DoubleQuoted => write_double_quoted(mut em, text),
+        .Literal => write_literal(mut em, text),
+        .Any => write_plain(mut em, text),
+    }
+    pop_indent(mut em)
+}
+
+priv fn write_plain(mut em: Em, s: str) {
+    if !em.whitespace && !s.is_empty() {
+        put(mut em, " ")
+    }
+    let breaks = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ' ' {
+            i = write_char(mut em, s, i)
+        } else if is_break_at(s, i) {
+            if !breaks && s.byte(i) == '\n' {
+                put_break(mut em)
+            }
+            i = write_break(mut em, s, i)
+            em.indention = true
+            breaks = true
+        } else {
+            if breaks {
+                write_indent(mut em)
+            }
+            i = write_char(mut em, s, i)
+            em.indention = false
+            breaks = false
+        }
+    }
+    em.whitespace = false
+    em.indention = false
+}
+
+priv fn write_single_quoted(mut em: Em, s: str) {
+    write_indicator(mut em, "'", true, false, false)
+    let breaks = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ' ' {
+            i = write_char(mut em, s, i)
+        } else if is_break_at(s, i) {
+            if !breaks && s.byte(i) == '\n' {
+                put_break(mut em)
+            }
+            i = write_break(mut em, s, i)
+            em.indention = true
+            breaks = true
+        } else {
+            if breaks {
+                write_indent(mut em)
+            }
+            if s.byte(i) == '\'' {
+                put(mut em, "'")
+            }
+            i = write_char(mut em, s, i)
+            em.indention = false
+            breaks = false
+        }
+    }
+    if breaks {
+        write_indent(mut em)
+    }
+    write_indicator(mut em, "'", false, false, false)
+    em.whitespace = false
+    em.indention = false
+}
+
+priv fn hex_digit(d: u32) -> str {
+    let h = "0123456789ABCDEF"
+    let k = d.to_u64()
+    h[k..k + 1].clone()
+}
+
+priv fn write_double_quoted(mut em: Em, s: str) {
+    write_indicator(mut em, "\"", true, false, false)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !is_printable_at(s, i) || is_bom_at(s, i) || is_break_at(s, i) || c == '"' || c == '\\' {
+            let w = width_at(s, i)
+            let value: u32 = if (c & 0x80) == 0 {
+                (c & 0x7F).to_u32()
+            } else if (c & 0xE0) == 0xC0 {
+                (c & 0x1F).to_u32()
+            } else if (c & 0xF0) == 0xE0 {
+                (c & 0x0F).to_u32()
+            } else if (c & 0xF8) == 0xF0 {
+                (c & 0x07).to_u32()
+            } else {
+                0
+            }
+            let k: u64 = 1
+            while k < w {
+                value = (value << 6) + (at(s, i + k) & 0x3F).to_u32()
+                k += 1
+            }
+            i = std.num.min(i + w, s.len())
+            if w == 0 {
+                // An invalid lead byte: libyaml does not advance; a `str` here is always UTF-8.
+                i = s.len()
+            }
+            put(mut em, "\\")
+            if value == 0x00 {
+                put(mut em, "0")
+            } else if value == 0x07 {
+                put(mut em, "a")
+            } else if value == 0x08 {
+                put(mut em, "b")
+            } else if value == 0x09 {
+                put(mut em, "t")
+            } else if value == 0x0A {
+                put(mut em, "n")
+            } else if value == 0x0B {
+                put(mut em, "v")
+            } else if value == 0x0C {
+                put(mut em, "f")
+            } else if value == 0x0D {
+                put(mut em, "r")
+            } else if value == 0x1B {
+                put(mut em, "e")
+            } else if value == 0x22 {
+                put(mut em, "\"")
+            } else if value == 0x5C {
+                put(mut em, "\\")
+            } else if value == 0x85 {
+                put(mut em, "N")
+            } else if value == 0xA0 {
+                put(mut em, "_")
+            } else if value == 0x2028 {
+                put(mut em, "L")
+            } else if value == 0x2029 {
+                put(mut em, "P")
+            } else {
+                let digits: u32 = if value <= 0xFF {
+                    put(mut em, "x")
+                    2
+                } else if value <= 0xFFFF {
+                    put(mut em, "u")
+                    4
+                } else {
+                    put(mut em, "U")
+                    8
+                }
+                let shift: i64 = ((digits - 1) * 4).to_i64()
+                while shift >= 0 {
+                    put(mut em, hex_digit((value >> shift.to_u32()) & 0x0F))
+                    shift -= 4
+                }
+            }
+        } else {
+            i = write_char(mut em, s, i)
+        }
+    }
+    write_indicator(mut em, "\"", false, false, false)
+    em.whitespace = false
+    em.indention = false
+}
+
+/// `yaml_emitter_write_block_scalar_hints`.
+priv fn write_block_scalar_hints(mut em: Em, s: str) {
+    if (!s.is_empty() && s.byte(0) == ' ') || is_break_at(s, 0) {
+        write_indicator(mut em, "2", false, false, false)
+    }
+    em.open_ended = 0
+    let chomp: str = ""
+    if s.is_empty() {
+        chomp = "-"
+    } else {
+        let p = s.len() - 1
+        while p > 0 && (s.byte(p) & 0xC0) == 0x80 {
+            p -= 1
+        }
+        if !is_break_at(s, p) {
+            chomp = "-"
+        } else if p == 0 {
+            chomp = "+"
+            em.open_ended = 2
+        } else {
+            p -= 1
+            while p > 0 && (s.byte(p) & 0xC0) == 0x80 {
+                p -= 1
+            }
+            if is_break_at(s, p) {
+                chomp = "+"
+                em.open_ended = 2
+            }
+        }
+    }
+    if !chomp.is_empty() {
+        write_indicator(mut em, chomp, false, false, false)
+    }
+}
+
+priv fn write_literal(mut em: Em, s: str) {
+    write_indicator(mut em, "|", true, false, false)
+    write_block_scalar_hints(mut em, s)
+    put_break(mut em)
+    em.indention = true
+    em.whitespace = true
+    let breaks = true
+    let i: u64 = 0
+    while i < s.len() {
+        if is_break_at(s, i) {
+            i = write_break(mut em, s, i)
+            em.indention = true
+            breaks = true
+        } else {
+            if breaks {
+                write_indent(mut em)
+            }
+            // `WRITE` for each character up to the next break, copied as one run.
+            let j = i
+            let chars: u64 = 0
+            while j < s.len() {
+                let c = s.byte(j)
+                if c < 0x80 {
+                    if c == '\n' || c == '\r' {
+                        break
+                    }
+                    j += 1
+                } else {
+                    if is_break_at(s, j) {
+                        break
+                    }
+                    j = std.num.min(j + std.num.max(width_at(s, j), 1), s.len())
+                }
+                chars += 1
+            }
+            em.out.push_str_range(s, i, j - i)
+            em.column += chars
+            i = j
+            em.indention = false
+            breaks = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scalar parsing (`de.rs`)
+
+pub fn parse_null(s: str) -> bool {
+    s == "null" || s == "Null" || s == "NULL" || s == "~"
+}
+
+pub fn parse_bool(s: str) -> Option<bool> {
+    if s == "true" || s == "True" || s == "TRUE" {
+        return .Some(true)
+    }
+    if s == "false" || s == "False" || s == "FALSE" {
+        return .Some(false)
+    }
+    .None
+}
+
+/// `digits_but_not_number`: a leading zero followed by more digits is a string in YAML 1.2.
+pub fn digits_but_not_number(scalar: str) -> bool {
+    let s: str = if scalar.starts_with("-") || scalar.starts_with("+") { scalar[1..scalar.len()].clone() } else { scalar.clone() }
+    if s.len() <= 1 || s.byte(0) != '0' {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn digit_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_u64() + 10
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u64() + 10
+    } else {
+        99
+    }
+}
+
+/// `u64::from_str_radix(s, radix)`: an optional `+`, then at least one digit of the radix.
+priv fn u64_radix(s: str, radix: u64) -> Option<u64> {
+    let t: str = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if t.is_empty() {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..t.len() {
+        let d = digit_value(t.byte(i))
+        if d >= radix {
+            return .None
+        }
+        if v > (std.u64.MAX - d) / radix {
+            return .None
+        }
+        v = v * radix + d
+    }
+    .Some(v)
+}
+
+/// `i64::from_str_radix(s, radix)`: an optional sign, then digits of the radix.
+priv fn i64_radix(s: str, radix: u64) -> Option<i64> {
+    let neg = s.starts_with("-")
+    let t: str = if s.starts_with("-") || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if t.is_empty() {
+        return .None
+    }
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let v: u64 = 0
+    for i in 0..t.len() {
+        let d = digit_value(t.byte(i))
+        if d >= radix {
+            return .None
+        }
+        if v > (limit - d) / radix {
+            return .None
+        }
+        v = v * radix + d
+    }
+    if neg {
+        if v == 9223372036854775808 {
+            return .Some(std.i64.MIN)
+        }
+        return .Some(-(v.to_i64()))
+    }
+    .Some(v.to_i64())
+}
+
+priv fn starts_with_sign(s: str) -> bool {
+    s.starts_with("+") || s.starts_with("-")
+}
+
+/// `parse_unsigned_int(scalar, u64::from_str_radix)`.
+pub fn parse_unsigned_int(scalar: str) -> Option<u64> {
+    let unpositive: str = if scalar.starts_with("+") { scalar[1..scalar.len()].clone() } else { scalar.clone() }
+    let table: Vec<(str, u64)> = [("0x", 16), ("0o", 8), ("0b", 2)]
+    for (prefix, radix) in table {
+        if unpositive.starts_with(prefix) {
+            let rest: str = unpositive[2..unpositive.len()]
+            if starts_with_sign(rest) {
+                return .None
+            }
+            if u64_radix(rest, radix) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if starts_with_sign(unpositive) {
+        return .None
+    }
+    if digits_but_not_number(scalar) {
+        return .None
+    }
+    u64_radix(unpositive, 10)
+}
+
+/// `parse_negative_int(scalar, i64::from_str_radix)`.
+pub fn parse_negative_int(scalar: str) -> Option<i64> {
+    let table: Vec<(str, u64)> = [("-0x", 16), ("-0o", 8), ("-0b", 2)]
+    for (prefix, radix) in table {
+        if scalar.starts_with(prefix) {
+            let rest: str = scalar[3..scalar.len()]
+            if i64_radix("-${rest}", radix) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if digits_but_not_number(scalar) {
+        return .None
+    }
+    i64_radix(scalar, 10)
+}
+
+/// `parse_signed_int(scalar, i64::from_str_radix)`, which `deserialize_i64` uses.
+pub fn parse_signed_int(scalar: str) -> Option<i64> {
+    let unpositive: str = scalar.clone()
+    if scalar.starts_with("+") {
+        unpositive = scalar[1..scalar.len()].clone()
+        if starts_with_sign(unpositive) {
+            return .None
+        }
+    }
+    let table: Vec<(str, u64)> = [("0x", 16), ("0o", 8), ("0b", 2)]
+    for (prefix, radix) in table {
+        if unpositive.starts_with(prefix) {
+            let rest: str = unpositive[2..unpositive.len()]
+            if starts_with_sign(rest) {
+                return .None
+            }
+            if i64_radix(rest, radix) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        let neg_prefix = "-${prefix}"
+        if scalar.starts_with(neg_prefix) {
+            let rest: str = scalar[3..scalar.len()]
+            if i64_radix("-${rest}", radix) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    if digits_but_not_number(scalar) {
+        return .None
+    }
+    i64_radix(unpositive, 10)
+}
+
+/// `parse_f64`: `.inf`, `-.inf`, `.nan` and Rust's finite float syntax.
+pub fn parse_f64(scalar: str) -> Option<f64> {
+    let unpositive: str = scalar.clone()
+    if scalar.starts_with("+") {
+        unpositive = scalar[1..scalar.len()].clone()
+        if starts_with_sign(unpositive) {
+            return .None
+        }
+    }
+    if unpositive == ".inf" || unpositive == ".Inf" || unpositive == ".INF" {
+        return .Some(std.f64.INFINITY)
+    }
+    if scalar == "-.inf" || scalar == "-.Inf" || scalar == "-.INF" {
+        return .Some(-std.f64.INFINITY)
+    }
+    if scalar == ".nan" || scalar == ".NaN" || scalar == ".NAN" {
+        return .Some(std.f64.NAN)
+    }
+    if !rust_float_syntax(unpositive) {
+        return .None
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(unpositive)
+    let .Some(f) = parsed else {
+        return .None
+    }
+    if f != f || f == std.f64.INFINITY || f == -std.f64.INFINITY {
+        return .None
+    }
+    .Some(f)
+}
+
+/// Rust's `f64::from_str` grammar for finite numbers: `[+-]? (D+ | D+ '.' D* | '.' D+) ([eE] [+-]? D+)?`.
+priv fn rust_float_syntax(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        i += 1
+    }
+    let int_digits: u64 = 0
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+        int_digits += 1
+    }
+    let frac_digits: u64 = 0
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+            frac_digits += 1
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+            exp_digits += 1
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    i == n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wide integers: `u128::from_str_radix` / `i128::from_str_radix`, which `visit_int` falls back to.
+
+/// A 128-bit magnitude in four 32-bit limbs, least significant first.
+@derive(Copy, Eq)
+priv struct Wide {
+    l0: u64
+    l1: u64
+    l2: u64
+    l3: u64
+}
+
+priv fn wide_zero() -> Wide {
+    Wide { l0: 0, l1: 0, l2: 0, l3: 0 }
+}
+
+/// `w * radix + d`, or `None` past 128 bits.
+priv fn wide_mul_add(w: Wide, radix: u64, d: u64) -> Option<Wide> {
+    let m = 4294967296
+    let a0 = w.l0 * radix + d
+    let a1 = w.l1 * radix + a0 / m
+    let a2 = w.l2 * radix + a1 / m
+    let a3 = w.l3 * radix + a2 / m
+    if a3 >= m {
+        return .None
+    }
+    .Some(Wide { l0: a0 % m, l1: a1 % m, l2: a2 % m, l3: a3 })
+}
+
+priv fn wide_is_zero(w: Wide) -> bool {
+    w.l0 == 0 && w.l1 == 0 && w.l2 == 0 && w.l3 == 0
+}
+
+/// The decimal digits of `w`.
+priv fn wide_decimal(w: Wide) -> str {
+    if wide_is_zero(w) {
+        return "0"
+    }
+    let m = 4294967296
+    let cur = w
+    let digits: Vec<u8> = []
+    while !wide_is_zero(cur) {
+        let r3 = cur.l3 % 10
+        let q3 = cur.l3 / 10
+        let x2 = r3 * m + cur.l2
+        let q2 = x2 / 10
+        let r2 = x2 % 10
+        let x1 = r2 * m + cur.l1
+        let q1 = x1 / 10
+        let r1 = x1 % 10
+        let x0 = r1 * m + cur.l0
+        let q0 = x0 / 10
+        let r0 = x0 % 10
+        let zero: u8 = '0'
+        digits.push((zero.to_u64() + r0).to_u8())
+        cur = Wide { l0: q0, l1: q1, l2: q2, l3: q3 }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    let s: Option<str> = try out.to_str()
+    s ?? "0"
+}
+
+/// Digits of `radix` with an optional leading `+` (and `-` when `signed`): the magnitude and
+/// whether it was negative. `limit_bits` is 128 for `u128`, 127 for `i128`.
+priv fn wide_radix(s: str, radix: u64, signed: bool) -> Option<(Wide, bool)> {
+    let neg = signed && s.starts_with("-")
+    let t: str = if s.starts_with("+") || (signed && s.starts_with("-")) { s[1..s.len()].clone() } else { s.clone() }
+    if t.is_empty() {
+        return .None
+    }
+    let w = wide_zero()
+    for i in 0..t.len() {
+        let d = digit_value(t.byte(i))
+        if d >= radix {
+            return .None
+        }
+        let next: Option<Wide> = wide_mul_add(w, radix, d)
+        let .Some(n) = next else {
+            return .None
+        }
+        w = n
+    }
+    if signed {
+        // i128: at most 2^127 - 1, or 2^127 when negative.
+        let top = 2147483648
+        if w.l3 > top || (w.l3 == top && (!neg || w.l2 != 0 || w.l1 != 0 || w.l0 != 0)) {
+            return .None
+        }
+    }
+    .Some((w, neg))
+}
+
+/// `parse_unsigned_int(scalar, u128::from_str_radix)`, as decimal text.
+priv fn parse_unsigned_wide(scalar: str) -> Option<str> {
+    let unpositive: str = if scalar.starts_with("+") { scalar[1..scalar.len()].clone() } else { scalar.clone() }
+    let table: Vec<(str, u64)> = [("0x", 16), ("0o", 8), ("0b", 2)]
+    for (prefix, radix) in table {
+        if unpositive.starts_with(prefix) {
+            let rest: str = unpositive[2..unpositive.len()]
+            if starts_with_sign(rest) {
+                return .None
+            }
+            if wide_radix(rest, radix, false) is .Some((w, _)) {
+                return .Some(wide_decimal(w))
+            }
+        }
+    }
+    if starts_with_sign(unpositive) {
+        return .None
+    }
+    if digits_but_not_number(scalar) {
+        return .None
+    }
+    match wide_radix(unpositive, 10, false) {
+        .Some((w, _)) => .Some(wide_decimal(w)),
+        .None => .None,
+    }
+}
+
+/// `parse_negative_int(scalar, i128::from_str_radix)`, as decimal text.
+priv fn parse_negative_wide(scalar: str) -> Option<str> {
+    let table: Vec<(str, u64)> = [("-0x", 16), ("-0o", 8), ("-0b", 2)]
+    for (prefix, radix) in table {
+        if scalar.starts_with(prefix) {
+            let rest: str = scalar[3..scalar.len()]
+            if wide_radix("-${rest}", radix, true) is .Some((w, neg)) {
+                return .Some(signed_text(w, neg))
+            }
+        }
+    }
+    if digits_but_not_number(scalar) {
+        return .None
+    }
+    match wide_radix(scalar, 10, true) {
+        .Some((w, neg)) => .Some(signed_text(w, neg)),
+        .None => .None,
+    }
+}
+
+priv fn signed_text(w: Wide, neg: bool) -> str {
+    if neg && !wide_is_zero(w) { "-${wide_decimal(w)}" } else { wide_decimal(w) }
+}
+
+/// What `visit_int` hands the visitor.
+@derive(Eq, Show)
+priv enum IntKind {
+    U64 { v: u64 }
+    I64 { v: i64 }
+    U128 { text: str }
+    I128 { text: str }
+}
+
+/// `visit_int`: `None` when the scalar is no integer of any width.
+priv fn visit_int(v: str) -> Option<IntKind> {
+    if parse_unsigned_int(v) is .Some(u) {
+        return .Some(.U64 { v: u })
+    }
+    if parse_negative_int(v) is .Some(n) {
+        return .Some(.I64 { v: n })
+    }
+    if parse_unsigned_wide(v) is .Some(t) {
+        return .Some(.U128 { text: t })
+    }
+    if parse_negative_wide(v) is .Some(t) {
+        return .Some(.I128 { text: t })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors (`yaml_serde::Error`)
+
+/// A failed `yaml_serde::from_str` or `to_string`: `msg` is the error's `Display` text. An error
+/// that serde's `custom` made (`ErrorImpl::Message(_, None)`) is `unmarked` until `fix_mark`
+/// gives it the path and position of the value being read.
+///
+/// A non-empty `panic_at` marks a Rust panic inside a visitor instead (such as `Id::from` on a
+/// malformed id): `panic_at` is the panic's `file:line:col` and `msg` its payload. It is never
+/// marked, and every caller passes it up unchanged (`gest.store.Error.Panic`).
+@derive(Eq, Show)
+pub struct Error {
+    pub msg: str
+    pub unmarked: bool = false
+    pub panic_at: str = ""
+}
+
+/// A Rust panic at `location` with message `payload`, raised while a visitor runs.
+pub fn panic(location: str, payload: str) -> Error {
+    Error { msg: payload.clone(), unmarked: false, panic_at: location.clone() }
+}
+
+/// Whether the error is a panic (`panic`), not a serde error.
+pub fn Error.is_panic(e: Error) -> bool {
+    !e.panic_at.is_empty()
+}
+
+pub fn Error.message(e: Error) -> str {
+    e.msg.clone()
+}
+
+/// An error with its final text (`Libyaml`, `EndOfStream`, `RecursionLimitExceeded`, ...).
+priv fn err(msg: str) -> Error {
+    Error { msg: msg.clone() }
+}
+
+/// `de::Error::custom(msg)`: waiting for `fix_mark`.
+pub fn custom(msg: str) -> Error {
+    Error { msg: msg.clone(), unmarked: true }
+}
+
+/// ` at line L column C` for a mark past the very start, as `ErrorImpl::display` adds it.
+priv fn mark_suffix(m: gest.yaml_serde.libyaml.Mark) -> str {
+    if m.line != 0 || m.column != 0 {
+        " at line ${m.line + 1} column ${m.column + 1}"
+    } else {
+        ""
+    }
+}
+
+/// `error::fix_mark`: an unmarked error gets `path: ` (unless the path is `.`) and the mark.
+priv fn fix_mark(e: Error, mark: gest.yaml_serde.libyaml.Mark, path: str) -> Error {
+    if !e.unmarked || e.is_panic() {
+        return e.clone()
+    }
+    let prefix: str = if path == "." { "" } else { "${path}: " }
+    Error { msg: "${prefix}${e.msg}${mark_suffix(mark)}", unmarked: false }
+}
+
+priv fn end_of_stream() -> Error {
+    err("EOF while parsing a value")
+}
+
+/// `invalid type: <unexpected>, expected <exp>`.
+priv fn invalid_type_msg(unexp: str, exp: str) -> Error {
+    custom("invalid type: ${unexp}, expected ${exp}")
+}
+
+/// `invalid value: <unexpected>, expected <exp>`.
+priv fn invalid_value_msg(unexp: str, exp: str) -> Error {
+    custom("invalid value: ${unexp}, expected ${exp}")
+}
+
+/// serde's `WithDecimalPoint` for `Unexpected::Float`.
+priv fn float_unexpected(v: f64) -> str {
+    if v != v {
+        return "NaN"
+    }
+    if v == std.f64.INFINITY {
+        return "inf"
+    }
+    if v == -std.f64.INFINITY {
+        return "-inf"
+    }
+    let t = rust_display_f64(v)
+    if t.contains(".") { t } else { "${t}.0" }
+}
+
+priv fn str_unexpected(v: str) -> str {
+    "string ${gest.io.debug_str(v)}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// The loader (`loader.rs`): the events of the first document.
+
+@derive(Copy, Eq, Show)
+pub enum EK {
+    Alias
+    Scalar
+    SeqStart
+    SeqEnd
+    MapStart
+    MapEnd
+    Void
+}
+
+/// One event as the deserializer sees it, with the mark of its start. `alias` is the anchor id of
+/// an `Alias`; `tag_ok` is false when the tag's bytes are not UTF-8 (`parse_tag` then ignores it).
+@derive(Eq, Show)
+pub struct Ev {
+    pub kind: EK
+    pub mark: gest.yaml_serde.libyaml.Mark
+    pub tag: Option<str> = .None
+    pub tag_ok: bool = true
+    pub value: str = ""
+    pub style: gest.yaml_serde.libyaml.ScalarStyle = .Plain
+    pub alias: u64 = 0
+}
+
+/// `loader::Document` plus what the next `next_document` call would say: `more` when the input
+/// holds another document (or fails while looking for one).
+pub struct Doc {
+    events: Vec<Ev>
+    error: Option<Error>
+    aliases: std.Map<u64, u64>
+    more: bool
+}
+
+/// `Loader::next_document` for the first document of `text`.
+pub fn load(text: str) -> Doc {
+    let p = gest.yaml_serde.libyaml.Parser.new(text)
+    let anchors: std.Map<str, u64> = std.Map.new()
+    let doc = Doc { events: [], error: .None, aliases: std.Map.new(), more: false }
+    loop {
+        let r: Result<gest.yaml_serde.libyaml.Event, gest.yaml_serde.libyaml.YamlError> = try p.next()
+        let e = match r {
+            .Ok(x) => x,
+            .Err(ye) => {
+                doc.error = .Some(err(ye.display()))
+                return doc
+            },
+        }
+        let mark = e.start
+        match e.kind {
+            .StreamStart => continue,
+            .DocumentStart => continue,
+            .StreamEnd => {
+                if doc.events.is_empty() {
+                    doc.events.push(Ev { kind: .Void, mark })
+                }
+                return doc
+            },
+            .DocumentEnd => {
+                doc.more = second_document(mut p)
+                return doc
+            },
+            .Alias => {
+                let name = e.anchor ?? ""
+                let found: Option<u64> = anchors.get_cloned(name)
+                let .Some(id) = found else {
+                    doc.error = .Some(err("unknown anchor${mark_suffix(mark)}"))
+                    return doc
+                }
+                doc.events.push(Ev { kind: .Alias, mark, alias: id })
+            },
+            .Scalar => {
+                record_anchor(mut doc, mut anchors, e.anchor)
+                let (tag, ok) = tag_of(e)
+                doc.events.push(Ev { kind: .Scalar, mark, tag, tag_ok: ok, value: e.value.clone(), style: e.style })
+            },
+            .SequenceStart => {
+                record_anchor(mut doc, mut anchors, e.anchor)
+                let (tag, ok) = tag_of(e)
+                doc.events.push(Ev { kind: .SeqStart, mark, tag, tag_ok: ok })
+            },
+            .SequenceEnd => doc.events.push(Ev { kind: .SeqEnd, mark }),
+            .MappingStart => {
+                record_anchor(mut doc, mut anchors, e.anchor)
+                let (tag, ok) = tag_of(e)
+                doc.events.push(Ev { kind: .MapStart, mark, tag, tag_ok: ok })
+            },
+            .MappingEnd => doc.events.push(Ev { kind: .MapEnd, mark }),
+        }
+    }
+    doc
+}
+
+priv fn tag_of(e: gest.yaml_serde.libyaml.Event) -> (Option<str>, bool) {
+    (e.tag.clone(), !e.tag_bad_utf8)
+}
+
+/// `anchors.insert(anchor, anchors.len())`: a redefined anchor takes the current count as its id,
+/// so it can share an id with the next new anchor, as in yaml_serde.
+priv fn record_anchor(mut doc: Doc, mut anchors: std.Map<str, u64>, anchor: Option<str>) {
+    if anchor is .Some(a) {
+        let id = anchors.len()
+        anchors.insert(a.clone(), id)
+        doc.aliases.insert(id, doc.events.len())
+    }
+}
+
+/// Whether a second `next_document` call would return a document: anything but the stream end.
+priv fn second_document(mut p: gest.yaml_serde.libyaml.Parser) -> bool {
+    let r: Result<gest.yaml_serde.libyaml.Event, gest.yaml_serde.libyaml.YamlError> = try p.next()
+    match r {
+        .Ok(e) => e.kind != .StreamEnd,
+        .Err(_) => true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deserializer (`DeserializerFromEvents`)
+
+/// A cursor over a loaded document. `path` is the `Path` display of the value being read and
+/// `root` whether it is `Path::Root` (only `Root` gives no `parent.` prefix to its children).
+pub struct De {
+    doc: Doc
+    pos: u64 = 0
+    jumpcount: u64 = 0
+    path: str = "."
+    root: bool = true
+    depth: u64 = 128
+    tagged: bool = false
+}
+
+/// `Deserializer::from_str`: load the first document.
+pub fn De.from_str(text: str) -> De {
+    De { doc: load(text) }
+}
+
+/// The end of `Deserializer::de` after the value was read: the parse error that cut the document
+/// short, or more than one document.
+pub fn De.finish(de: De) fails { Error } {
+    if de.doc.error is .Some(e) {
+        fail e.clone()
+    }
+    if de.doc.more {
+        fail err("deserializing from YAML containing more than one document is not supported")
+    }
+}
+
+/// `peek_event_mark`.
+pub fn De.peek(de: De) -> Ev fails { Error } {
+    if de.pos < de.doc.events.len() {
+        return de.doc.events[de.pos].clone()
+    }
+    match de.doc.error {
+        .Some(e) => fail e.clone(),
+        .None => fail end_of_stream(),
+    }
+}
+
+/// `next_event_mark`.
+pub fn De.next(mut de: De) -> Ev fails { Error } {
+    let e = de.peek()?
+    de.pos += 1
+    de.tagged = false
+    e
+}
+
+/// Where a reader stood before an alias jump or a child value.
+@derive(Eq, Show)
+pub struct Saved {
+    pos: u64
+    path: str
+    root: bool
+    depth: u64
+    jumped: bool
+}
+
+priv fn De.save(de: De) -> Saved {
+    Saved { pos: de.pos, path: de.path.clone(), root: de.root, depth: de.depth, jumped: false }
+}
+
+/// `jump`: follow an alias to its anchored event. The caller already moved past the alias.
+priv fn De.jump(mut de: De, alias: u64) -> Saved fails { Error } {
+    de.jumpcount += 1
+    if de.jumpcount > de.doc.events.len() * 100 {
+        fail err("repetition limit exceeded")
+    }
+    let s = de.save()
+    let target: Option<u64> = de.doc.aliases.get_cloned(alias)
+    de.pos = target ?? 0
+    de.root = false
+    de.tagged = false
+    Saved { pos: s.pos, path: s.path, root: s.root, depth: s.depth, jumped: true }
+}
+
+/// Back from a jump: the outer reader's position, path and depth.
+priv fn De.unjump(mut de: De, s: Saved) {
+    if s.jumped {
+        de.pos = s.pos
+        de.path = s.path.clone()
+        de.root = s.root
+        de.depth = s.depth
+        de.tagged = false
+    }
+}
+
+/// The path of a mapping value: `Path::Map` for a scalar key, else `Path::Unknown`.
+priv fn child_key_path(parent: str, parent_root: bool, key: Option<str>) -> str {
+    let pre: str = if parent_root { "" } else { "${parent}." }
+    match key {
+        .Some(k) => "${pre}${k}",
+        .None => "${pre}?",
+    }
+}
+
+/// Enter the value of a mapping entry (`next_value_seed`).
+pub fn De.enter_key(mut de: De, key: Option<str>) -> Saved {
+    let s = de.save()
+    de.path = child_key_path(s.path, s.root, key)
+    de.root = false
+    de.tagged = false
+    s
+}
+
+/// Enter a sequence element (`next_element_seed`).
+pub fn De.enter_index(mut de: De, i: u64) -> Saved {
+    let s = de.save()
+    de.path = "${s.path}[${i}]"
+    de.root = false
+    de.tagged = false
+    s
+}
+
+/// Back to the parent after a child value.
+pub fn De.leave(mut de: De, s: Saved) {
+    de.path = s.path.clone()
+    de.root = s.root
+    de.depth = s.depth
+    de.tagged = false
+}
+
+/// `ignore_any`: skip one value without following aliases.
+pub fn De.ignore_any(mut de: De) fails { Error } {
+    let level: u64 = 0
+    loop {
+        let e = de.next()?
+        match e.kind {
+            .SeqStart => level += 1,
+            .MapStart => level += 1,
+            .SeqEnd => level -= 1,
+            .MapEnd => level -= 1,
+            _ => {},
+        }
+        if level == 0 {
+            return
+        }
+    }
+}
+
+/// `parse_tag`: a tag that starts with `!`, without it (a lone `!` stays `!`).
+pub fn parse_tag(e: Ev) -> Option<str> {
+    let .Some(t) = e.tag else {
+        return .None
+    }
+    if !e.tag_ok || t.is_empty() || t.byte(0) != '!' {
+        return .None
+    }
+    if t.len() == 1 {
+        return .Some(t.clone())
+    }
+    .Some(t[1..t.len()].clone())
+}
+
+/// The error `invalid_type(event, exp)` makes for an event that does not fit.
+priv fn invalid_type_ev(e: Ev, exp: str) -> Error {
+    match e.kind {
+        .Scalar => scalar_invalid_type(e, exp),
+        .SeqStart => invalid_type_msg("sequence", exp),
+        .MapStart => invalid_type_msg("map", exp),
+        _ => end_of_stream(),
+    }
+}
+
+/// `visit_scalar(InvalidType { exp }, scalar, false)`: the type the scalar would have been.
+priv fn scalar_invalid_type(e: Ev, exp: str) -> Error {
+    let v = e.value
+    if e.tag is .Some(t) {
+        if t == TAG_BOOL {
+            return match parse_bool(v) {
+                .Some(b) => invalid_type_msg("boolean `${b}`", exp),
+                .None => invalid_value_msg(str_unexpected(v), "a boolean"),
+            }
+        }
+        if t == TAG_INT {
+            return match visit_int(v) {
+                .Some(k) => invalid_type_msg(int_unexpected(k), exp),
+                .None => invalid_value_msg(str_unexpected(v), "an integer"),
+            }
+        }
+        if t == TAG_FLOAT {
+            return match parse_f64(v) {
+                .Some(f) => invalid_type_msg("floating point `${float_unexpected(f)}`", exp),
+                .None => invalid_value_msg(str_unexpected(v), "a float"),
+            }
+        }
+        if t == TAG_NULL {
+            return if parse_null(v) { invalid_type_msg("unit value", exp) } else { invalid_value_msg(str_unexpected(v), "null") }
+        }
+        if t.starts_with("!") && e.style == .Plain {
+            return untagged_invalid_type(v, exp)
+        }
+        return invalid_type_msg(str_unexpected(v), exp)
+    }
+    if e.style == .Plain {
+        return untagged_invalid_type(v, exp)
+    }
+    invalid_type_msg(str_unexpected(v), exp)
+}
+
+priv fn int_unexpected(k: IntKind) -> str {
+    match k {
+        .U64 { v } => "integer `${v}`",
+        .I64 { v } => "integer `${v}`",
+        .U128 { text } => "integer `${text}` as u128",
+        .I128 { text } => "integer `${text}` as i128",
+    }
+}
+
+/// `visit_untagged_scalar(InvalidType)`.
+priv fn untagged_invalid_type(v: str, exp: str) -> Error {
+    if v.is_empty() || parse_null(v) {
+        return invalid_type_msg("unit value", exp)
+    }
+    if parse_bool(v) is .Some(b) {
+        return invalid_type_msg("boolean `${b}`", exp)
+    }
+    if visit_int(v) is .Some(k) {
+        return invalid_type_msg(int_unexpected(k), exp)
+    }
+    if !digits_but_not_number(v) {
+        if parse_f64(v) is .Some(f) {
+            return invalid_type_msg("floating point `${float_unexpected(f)}`", exp)
+        }
+    }
+    invalid_type_msg(str_unexpected(v), exp)
+}
+
+const TAG_NULL: str = "tag:yaml.org,2002:null"
+
+const TAG_BOOL: str = "tag:yaml.org,2002:bool"
+
+const TAG_INT: str = "tag:yaml.org,2002:int"
+
+const TAG_FLOAT: str = "tag:yaml.org,2002:float"
+
+// ---------------------------------------------------------------------------------------------
+// Primitive deserializers. Each is the `deserialize_*` method with the visitor gest uses, and
+// fixes the mark of its own errors as the method's `map_err` does.
+
+/// `deserialize_str` with a visitor that takes any string; `exp` is what it expects.
+pub fn De.de_str(mut de: De, exp: str) -> str fails { Error } {
+    let e = de.next()?
+    match e.kind {
+        .Scalar => e.value.clone(),
+        .Alias => {
+            let s = de.jump(e.alias)?
+            let v = de.de_str(exp)?
+            de.unjump(s)
+            v
+        },
+        _ => fail fix_mark(invalid_type_ev(e, exp), e.mark, de.path),
+    }
+}
+
+/// `String`.
+pub fn De.de_string(mut de: De) -> str fails { Error } {
+    de.de_str("a string")?
+}
+
+/// `chrono::DateTime<Utc>`: `deserialize_str` and chrono's relaxed RFC 3339 parser.
+pub fn De.de_datetime(mut de: De) -> gest.chrono.DateTime fails { Error } {
+    let e = de.next()?
+    match e.kind {
+        .Scalar => match (try parse_datetime_relaxed(e.value)) {
+            .Ok(t) => t,
+            .Err(pe) => fail fix_mark(custom(pe.message()), e.mark, de.path),
+        },
+        .Alias => {
+            let s = de.jump(e.alias)?
+            let v = de.de_datetime()?
+            de.unjump(s)
+            v
+        },
+        _ => fail fix_mark(invalid_type_ev(e, "an RFC 3339 formatted date and time string"), e.mark, de.path),
+    }
+}
+
+/// `deserialize_u64` with the visitor of `ty` (`u8`, `u32`), which rejects values above `max`.
+pub fn De.de_unsigned(mut de: De, ty: str, max: u64) -> u64 fails { Error } {
+    let tagged_already = de.tagged
+    let e = de.next()?
+    if e.kind == .Alias {
+        let s = de.jump(e.alias)?
+        let v = de.de_unsigned(ty, max)?
+        de.unjump(s)
+        return v
+    }
+    if e.kind == .Scalar && plain_or_tagged_literal(TAG_INT, e, tagged_already) {
+        if parse_unsigned_int(e.value) is .Some(v) {
+            if v > max {
+                fail fix_mark(invalid_value_msg("integer `${v}`", ty), e.mark, de.path)
+            }
+            return v
+        }
+    }
+    fail fix_mark(invalid_type_ev(e, ty), e.mark, de.path)
+}
+
+priv fn plain_or_tagged_literal(expected: str, e: Ev, tagged_already: bool) -> bool {
+    if e.style == .Plain {
+        return true
+    }
+    if e.style == .Literal && !tagged_already {
+        if e.tag is .Some(t) {
+            return t == expected
+        }
+    }
+    false
+}
+
+/// `deserialize_option` up to `visit_some` / `visit_none`. An alias is followed first; the
+/// returned `Saved` undoes that jump once the caller has read the value (`opt_end`).
+pub struct Opt {
+    pub some: bool
+    saved: Saved
+}
+
+pub fn De.opt_begin(mut de: De) -> Opt fails { Error } {
+    let e = de.peek()?
+    if e.kind == .Alias {
+        de.pos += 1
+        let s = de.jump(e.alias)?
+        let inner = de.opt_begin()?
+        return Opt { some: inner.some, saved: s }
+    }
+    let some: bool = match e.kind {
+        .Scalar => {
+            if e.style != .Plain {
+                true
+            } else if e.tag.is_some() && !de.tagged {
+                let t = e.tag ?? ""
+                if t == TAG_NULL {
+                    if parse_null(e.value) {
+                        false
+                    } else {
+                        fail invalid_value_msg(str_unexpected(e.value), "null")
+                    }
+                } else {
+                    true
+                }
+            } else {
+                !e.value.is_empty() && !parse_null(e.value)
+            }
+        },
+        .SeqStart => true,
+        .MapStart => true,
+        _ => false,
+    }
+    if !some {
+        de.pos += 1
+        de.tagged = false
+    }
+    Opt { some, saved: Saved { pos: 0, path: "", root: false, depth: 0, jumped: false } }
+}
+
+pub fn De.opt_end(mut de: De, o: Opt) {
+    de.unjump(o.saved)
+}
+
+/// `Option<String>`.
+pub fn De.de_opt_string(mut de: De) -> Option<str> fails { Error } {
+    let o = de.opt_begin()?
+    let r: Option<str> = if o.some { .Some(de.de_string()?) } else { .None }
+    de.opt_end(o)
+    r
+}
+
+/// `Option<DateTime<Utc>>`.
+pub fn De.de_opt_datetime(mut de: De) -> Option<gest.chrono.DateTime> fails { Error } {
+    let o = de.opt_begin()?
+    let r: Option<gest.chrono.DateTime> = if o.some { .Some(de.de_datetime()?) } else { .None }
+    de.opt_end(o)
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// Structs and sequences: `deserialize_map` / `deserialize_seq` around the visitor's loop.
+
+/// A mapping or sequence being read: its start mark and path (for `fix_mark`), whether it is the
+/// empty form (`~`-less empty scalar or empty document), the entries seen, and the outer state.
+pub struct Coll {
+    mark: gest.yaml_serde.libyaml.Mark
+    path: str
+    empty: bool
+    len: u64 = 0
+    outer: Saved
+    jump: Saved
+}
+
+/// `deserialize_map` / `deserialize_struct` up to `visit_map`. `exp` is the visitor's
+/// expectation (`struct TaskFile`).
+pub fn De.map_begin(mut de: De, exp: str) -> Coll fails { Error } {
+    let e = de.next()?
+    if e.kind == .Alias {
+        let s = de.jump(e.alias)?
+        let c = de.map_begin(exp)?
+        return Coll { mark: c.mark, path: c.path.clone(), empty: c.empty, outer: c.outer, jump: s }
+    }
+    let none = Saved { pos: 0, path: "", root: false, depth: 0, jumped: false }
+    if e.kind == .MapStart {
+        if de.depth == 0 {
+            fail err("recursion limit exceeded${mark_suffix(e.mark)}")
+        }
+        let outer = de.save()
+        de.depth -= 1
+        return Coll { mark: e.mark, path: de.path.clone(), empty: false, outer, jump: none }
+    }
+    if e.kind == .Void || (e.kind == .Scalar && e.value.is_empty() && e.style == .Plain) {
+        return Coll { mark: e.mark, path: de.path.clone(), empty: true, outer: de.save(), jump: none }
+    }
+    fail fix_mark(invalid_type_ev(e, exp), e.mark, de.path)
+}
+
+/// `MapAccess::next_key_seed` for a struct: the field name (`deserialize_identifier`), and the
+/// key text that names the value's path (`None` for a key that is not a scalar).
+pub struct Key {
+    pub name: str
+    pub key: Option<str>
+}
+
+pub fn De.next_key(mut de: De, mut c: Coll) -> Option<Key> fails { Error } {
+    if c.empty {
+        return .None
+    }
+    let e = de.peek()?
+    match e.kind {
+        .MapEnd => return .None,
+        .Void => return .None,
+        _ => {},
+    }
+    c.len += 1
+    let key: Option<str> = if e.kind == .Scalar { .Some(e.value.clone()) } else { .None }
+    let name = de.de_str("field identifier")?
+    .Some(Key { name, key })
+}
+
+/// The end of `visit_mapping`: `end_mapping` and the depth back; then out of an alias jump.
+pub fn De.map_end(mut de: De, c: Coll) fails { Error } {
+    if !c.empty {
+        loop {
+            let e = de.peek()?
+            if e.kind == .MapEnd || e.kind == .Void {
+                break
+            }
+            de.ignore_any()?
+            de.ignore_any()?
+        }
+        let _ = de.next()?
+        de.depth = c.outer.depth
+    }
+    de.unjump(c.jump)
+}
+
+/// `map_err(fix_mark)` of `deserialize_map` for an error out of the visitor.
+pub fn Coll.fail(c: Coll, e: Error) -> Error {
+    fix_mark(e, c.mark, c.path)
+}
+
+/// `deserialize_seq` up to `visit_seq`.
+pub fn De.seq_begin(mut de: De, exp: str) -> Coll fails { Error } {
+    let e = de.next()?
+    if e.kind == .Alias {
+        let s = de.jump(e.alias)?
+        let c = de.seq_begin(exp)?
+        return Coll { mark: c.mark, path: c.path.clone(), empty: c.empty, outer: c.outer, jump: s }
+    }
+    let none = Saved { pos: 0, path: "", root: false, depth: 0, jumped: false }
+    if e.kind == .SeqStart {
+        if de.depth == 0 {
+            fail err("recursion limit exceeded${mark_suffix(e.mark)}")
+        }
+        let outer = de.save()
+        de.depth -= 1
+        return Coll { mark: e.mark, path: de.path.clone(), empty: false, outer, jump: none }
+    }
+    if e.kind == .Void || (e.kind == .Scalar && e.value.is_empty() && e.style == .Plain) {
+        return Coll { mark: e.mark, path: de.path.clone(), empty: true, outer: de.save(), jump: none }
+    }
+    fail fix_mark(invalid_type_ev(e, exp), e.mark, de.path)
+}
+
+/// `SeqAccess::next_element_seed`: whether another element follows; if so the reader is on it,
+/// with the element's path (`leave` with the returned state after reading it).
+pub fn De.next_elem(mut de: De, mut c: Coll) -> Option<Saved> fails { Error } {
+    if c.empty {
+        return .None
+    }
+    let e = de.peek()?
+    if e.kind == .SeqEnd || e.kind == .Void {
+        return .None
+    }
+    let s = de.enter_index(c.len)
+    c.len += 1
+    .Some(s)
+}
+
+/// The end of `visit_sequence`.
+pub fn De.seq_end(mut de: De, c: Coll) fails { Error } {
+    if !c.empty {
+        loop {
+            let e = de.peek()?
+            if e.kind == .SeqEnd || e.kind == .Void {
+                break
+            }
+            de.ignore_any()?
+        }
+        let _ = de.next()?
+        de.depth = c.outer.depth
+    }
+    de.unjump(c.jump)
+}
+
+/// `Vec<String>`.
+pub fn De.de_string_vec(mut de: De) -> Vec<str> fails { Error } {
+    let c = de.seq_begin("a sequence")?
+    let out: Vec<str> = []
+    loop {
+        let r: Result<Option<Saved>, Error> = try de.next_elem(mut c)
+        let s = match r {
+            .Ok(.Some(x)) => x,
+            .Ok(.None) => break,
+            .Err(e) => fail c.fail(e),
+        }
+        let v: Result<str, Error> = try de.de_string()
+        match v {
+            .Ok(x) => out.push(x),
+            .Err(e) => fail c.fail(e),
+        }
+        de.leave(s)
+    }
+    de.seq_end(c)?
+    out
+}
+
+/// A struct field the derived visitor does not know: `next_value::<IgnoredAny>()`.
+pub fn De.skip_value(mut de: De) fails { Error } {
+    de.ignore_any()?
+}
+
+/// `missing field `name``.
+pub fn missing_field(name: str) -> Error {
+    custom("missing field `${name}`")
+}
+
+/// `duplicate field `name``.
+pub fn duplicate_field(name: str) -> Error {
+    custom("duplicate field `${name}`")
+}
+
+/// `unknown variant `v`, expected `a` or `b``, as serde lists the variants.
+pub fn unknown_variant(v: str, variants: [str]) -> Error {
+    let n = variants.len()
+    let exp: str = if n == 0 {
+        "there are no variants"
+    } else if n == 1 {
+        "expected `${variants[0]}`"
+    } else if n == 2 {
+        "expected `${variants[0]}` or `${variants[1]}`"
+    } else {
+        let parts: Vec<str> = []
+        for x in variants {
+            parts.push("`${x}`")
+        }
+        "expected one of ${std.text.join(parts, ", ")}"
+    }
+    custom("unknown variant `${v}`, ${exp}")
+}
+
+/// `deserialize_enum` for a unit-only enum with `variants`: the index of the variant. A tagged
+/// node (`!agent`) names the variant through its tag and must itself be null; an untagged scalar
+/// names it by its text.
+pub fn De.de_unit_enum(mut de: De, variants: [str]) -> u64 fails { Error } {
+    let e = de.peek()?
+    if e.kind == .Alias {
+        de.pos += 1
+        let s = de.jump(e.alias)?
+        let v = de.de_unit_enum(variants)?
+        de.unjump(s)
+        return v
+    }
+    if e.kind == .Void {
+        fail end_of_stream()
+    }
+    if parse_tag(e) is .Some(tag) {
+        // `EnumAccess`: the variant from the tag (its error is returned without a mark), then
+        // `unit_variant`, which reads the node as `()` with the tag already used.
+        let .Some(i) = variant_index(tag, variants) else {
+            fail unknown_variant(tag, variants)
+        }
+        de.tagged = true
+        de.de_unit()?
+        return i
+    }
+    if e.kind == .Scalar {
+        // `UnitVariantAccess`: the variant identifier is the scalar itself.
+        let name = de.de_str("variant identifier")?
+        let .Some(i) = variant_index(name, variants) else {
+            fail fix_mark(unknown_variant(name, variants), e.mark, de.path)
+        }
+        return i
+    }
+    let what = if e.kind == .MapStart { "map" } else { "sequence" }
+    fail fix_mark(invalid_type_msg(what, "a YAML tag starting with '!'"), e.mark, de.path)
+}
+
+priv fn variant_index(name: str, variants: [str]) -> Option<u64> {
+    let i: u64 = 0
+    for v in variants {
+        if v == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `deserialize_unit` with `()`'s visitor.
+priv fn De.de_unit(mut de: De) fails { Error } {
+    let tagged_already = de.tagged
+    let e = de.next()?
+    match e.kind {
+        .Scalar => {
+            let is_null = if e.style != .Plain {
+                false
+            } else if e.tag.is_some() && !tagged_already {
+                (e.tag ?? "") == TAG_NULL && parse_null(e.value)
+            } else {
+                e.value.is_empty() || parse_null(e.value)
+            }
+            if !is_null {
+                fail fix_mark(invalid_value_msg(str_unexpected(e.value), "null"), e.mark, de.path)
+            }
+        },
+        .Alias => {
+            let s = de.jump(e.alias)?
+            de.de_unit()?
+            de.unjump(s)
+        },
+        .Void => {},
+        _ => fail fix_mark(invalid_type_ev(e, "unit"), e.mark, de.path),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scalars as `deserialize_any` reads them (`visit_scalar`).
+
+/// What a scalar resolves to for a self-describing visitor.
+@derive(Eq, Show)
+priv enum Resolved {
+    Unit
+    Bool { v: bool }
+    U64 { v: u64 }
+    I64 { v: i64 }
+    U128 { text: str }
+    I128 { text: str }
+    F64 { v: f64 }
+    Str
+}
+
+/// `visit_untagged_scalar`.
+priv fn resolve_untagged(v: str) -> Resolved {
+    if v.is_empty() || parse_null(v) {
+        return .Unit
+    }
+    if parse_bool(v) is .Some(b) {
+        return .Bool { v: b }
+    }
+    if visit_int(v) is .Some(k) {
+        return int_resolved(k)
+    }
+    if !digits_but_not_number(v) {
+        if parse_f64(v) is .Some(f) {
+            return .F64 { v: f }
+        }
+    }
+    .Str
+}
+
+priv fn int_resolved(k: IntKind) -> Resolved {
+    match k {
+        .U64 { v } => .U64 { v },
+        .I64 { v } => .I64 { v },
+        .U128 { text } => .U128 { text: text.clone() },
+        .I128 { text } => .I128 { text: text.clone() },
+    }
+}
+
+/// `visit_scalar`: the core-schema tags (unless the tag was used for an enum), else the plain
+/// scalar resolution, else a string. Invalid tagged values fail unmarked.
+priv fn resolve_scalar(e: Ev, tagged_already: bool) -> Resolved fails { Error } {
+    let v = e.value
+    if e.tag.is_some() && !tagged_already {
+        let t = e.tag ?? ""
+        if t == TAG_BOOL {
+            let .Some(b) = parse_bool(v) else {
+                fail invalid_value_msg(str_unexpected(v), "a boolean")
+            }
+            return .Bool { v: b }
+        }
+        if t == TAG_INT {
+            let .Some(k) = visit_int(v) else {
+                fail invalid_value_msg(str_unexpected(v), "an integer")
+            }
+            return int_resolved(k)
+        }
+        if t == TAG_FLOAT {
+            let .Some(f) = parse_f64(v) else {
+                fail invalid_value_msg(str_unexpected(v), "a float")
+            }
+            return .F64 { v: f }
+        }
+        if t == TAG_NULL {
+            if !parse_null(v) {
+                fail invalid_value_msg(str_unexpected(v), "null")
+            }
+            return .Unit
+        }
+        if t.starts_with("!") && e.style == .Plain {
+            return resolve_untagged(v)
+        }
+        return .Str
+    }
+    if e.style == .Plain {
+        return resolve_untagged(v)
+    }
+    .Str
+}
+
+// ---------------------------------------------------------------------------------------------
+// `serde_json::Value` from YAML
+
+/// `serde_json::Value::deserialize` (`deserialize_any` with serde_json's `ValueVisitor`).
+pub fn De.de_json(mut de: De) -> gest.serde_json.Value fails { Error } {
+    let tagged_already = de.tagged
+    let e = de.next()?
+    if e.kind == .Alias {
+        let s = de.jump(e.alias)?
+        let v = de.de_json()?
+        de.unjump(s)
+        return v
+    }
+    if e.kind == .Void {
+        return gest.serde_json.Value.Null
+    }
+    if !tagged_already && parse_tag(e).is_some() {
+        // `visit_enum`, which serde_json's visitor does not have.
+        fail fix_mark(invalid_type_msg("enum", "any valid JSON value"), e.mark, de.path)
+    }
+    if e.kind == .Scalar {
+        let r: Result<Resolved, Error> = try resolve_scalar(e, tagged_already)
+        let k = match r {
+            .Ok(x) => x,
+            .Err(x) => fail fix_mark(x, e.mark, de.path),
+        }
+        return match k {
+            .Unit => gest.serde_json.Value.Null,
+            .Bool { v } => gest.serde_json.Value.Bool { v },
+            .U64 { v } => gest.serde_json.Value.from_u64(v),
+            .I64 { v } => gest.serde_json.Value.from_i64(v),
+            .U128 { .. } => fail fix_mark(custom("JSON number out of range"), e.mark, de.path),
+            .I128 { .. } => fail fix_mark(custom("JSON number out of range"), e.mark, de.path),
+            .F64 { v } => gest.serde_json.Value.from_f64(v),
+            .Str => gest.serde_json.Value.String { s: e.value.clone() },
+        }
+    }
+    if de.depth == 0 {
+        fail err("recursion limit exceeded${mark_suffix(e.mark)}")
+    }
+    let outer = de.save()
+    de.depth -= 1
+    let out: gest.serde_json.Value = if e.kind == .SeqStart {
+        let items: Vec<gest.serde_json.Value> = []
+        let i: u64 = 0
+        loop {
+            let p = de.peek()?
+            if p.kind == .SeqEnd || p.kind == .Void {
+                break
+            }
+            let s = de.enter_index(i)
+            items.push(de.de_json()?)
+            de.leave(s)
+            i += 1
+        }
+        let _ = de.next()?
+        gest.serde_json.Value.Array { items }
+    } else {
+        let entries: Vec<gest.serde_json.Entry> = []
+        let first = true
+        loop {
+            let p = de.peek()?
+            if p.kind == .MapEnd || p.kind == .Void {
+                break
+            }
+            let key_text: Option<str> = if p.kind == .Scalar { .Some(p.value.clone()) } else { .None }
+            let key = de.de_str(if first { "a string key" } else { "a string" })?
+            first = false
+            let s = de.enter_key(key_text)
+            let v = de.de_json()?
+            de.leave(s)
+            let _ = gest.serde_json.map_insert(mut entries, key, v)
+        }
+        let _ = de.next()?
+        gest.serde_json.Value.Object { entries }
+    }
+    de.depth = outer.depth
+    out
+}
+
+/// A `#[serde(default)]` `serde_json::Value` field.
+pub fn De.de_json_field(mut de: De) -> gest.serde_json.Value fails { Error } {
+    de.de_json()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// `yaml_serde::Value` from YAML
+
+/// `yaml_serde::Value::deserialize`.
+pub fn De.de_value(mut de: De) -> Value fails { Error } {
+    let tagged_already = de.tagged
+    let e = de.next()?
+    if e.kind == .Alias {
+        let s = de.jump(e.alias)?
+        let v = de.de_value()?
+        de.unjump(s)
+        return v
+    }
+    if e.kind == .Void {
+        return Value.Null
+    }
+    if !tagged_already {
+        if parse_tag(e) is .Some(tag) {
+            // `visit_enum`: the tag, then the same node read again with the tag used up.
+            de.pos -= 1
+            de.tagged = true
+            let inner = de.de_value()?
+            return Value.Tagged { tag, value: inner }
+        }
+    }
+    if e.kind == .Scalar {
+        let r: Result<Resolved, Error> = try resolve_scalar(e, tagged_already)
+        let k = match r {
+            .Ok(x) => x,
+            .Err(x) => fail fix_mark(x, e.mark, de.path),
+        }
+        return match k {
+            .Unit => Value.Null,
+            .Bool { v } => Value.Bool { v },
+            .U64 { v } => Value.Number { n: .PosInt { v } },
+            .I64 { v } => if v < 0 { Value.Number { n: .NegInt { v } } } else { Value.Number { n: .PosInt { v: v.to_u64() } } },
+            .U128 { text } => fail fix_mark(invalid_type_msg("integer `${text}` as u128", "any YAML value"), e.mark, de.path),
+            .I128 { text } => fail fix_mark(invalid_type_msg("integer `${text}` as i128", "any YAML value"), e.mark, de.path),
+            .F64 { v } => Value.Number { n: .Float { v } },
+            .Str => Value.String { s: e.value.clone() },
+        }
+    }
+    if de.depth == 0 {
+        fail err("recursion limit exceeded${mark_suffix(e.mark)}")
+    }
+    let outer = de.save()
+    de.depth -= 1
+    let out: Value = if e.kind == .SeqStart {
+        let items: Vec<Value> = []
+        let i: u64 = 0
+        loop {
+            let p = de.peek()?
+            if p.kind == .SeqEnd || p.kind == .Void {
+                break
+            }
+            let s = de.enter_index(i)
+            items.push(de.de_value()?)
+            de.leave(s)
+            i += 1
+        }
+        let _ = de.next()?
+        Value.Sequence { items }
+    } else {
+        let entries: Vec<Entry> = []
+        loop {
+            let p = de.peek()?
+            if p.kind == .MapEnd || p.kind == .Void {
+                break
+            }
+            let key_text: Option<str> = if p.kind == .Scalar { .Some(p.value.clone()) } else { .None }
+            let key = de.de_value()?
+            for prev in entries {
+                if value_eq(prev.key, key) {
+                    fail fix_mark(custom("duplicate entry ${dup_key_text(key)}"), e.mark, outer.path)
+                }
+            }
+            let s = de.enter_key(key_text)
+            let v = de.de_value()?
+            de.leave(s)
+            entries.push(Entry { key, value: v })
+        }
+        let _ = de.next()?
+        Value.Mapping { entries }
+    }
+    de.depth = outer.depth
+    out
+}
+
+/// `DuplicateKeyError`'s text.
+priv fn dup_key_text(k: Value) -> str {
+    match k {
+        .Null => "with null key",
+        .Bool { v } => "with key `${v}`",
+        .Number { n } => "with key ${number_display(n)}",
+        .String { s } => "with key ${gest.io.debug_str(s)}",
+        _ => "in YAML map",
+    }
+}
+
+/// `Display for yaml_serde::Number`.
+pub fn number_display(n: gest.serde_json.Number) -> str {
+    match n {
+        .PosInt { v } => "${v}",
+        .NegInt { v } => "${v}",
+        .Float { v } => {
+            if v != v {
+                ".nan"
+            } else if v == std.f64.INFINITY {
+                ".inf"
+            } else if v == -std.f64.INFINITY {
+                "-.inf"
+            } else {
+                ryu_format(v)
+            }
+        },
+    }
+}
+
+/// `PartialEq for yaml_serde::Value`: mappings compare without order, NaN equals NaN, tags
+/// compare without their leading `!`.
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { v } => match b {
+            .Bool { v: w } => v == w,
+            _ => false,
+        },
+        .Number { n } => match b {
+            .Number { n: m } => number_eq(n, m),
+            _ => false,
+        },
+        .String { s } => match b {
+            .String { s: t } => s == t,
+            _ => false,
+        },
+        .Sequence { items } => match b {
+            .Sequence { items: other } => {
+                if items.len() != other.len() {
+                    return false
+                }
+                for i in 0..items.len() {
+                    if !value_eq(items[i], other[i]) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Mapping { entries } => match b {
+            .Mapping { entries: other } => {
+                if entries.len() != other.len() {
+                    return false
+                }
+                for x in entries {
+                    let found = false
+                    for y in other {
+                        if value_eq(x.key, y.key) {
+                            found = value_eq(x.value, y.value)
+                            break
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Tagged { tag, value } => match b {
+            .Tagged { tag: t2, value: v2 } => nobang(tag) == nobang(t2) && value_eq(value, v2),
+            _ => false,
+        },
+    }
+}
+
+priv fn number_eq(a: gest.serde_json.Number, b: gest.serde_json.Number) -> bool {
+    match a {
+        .PosInt { v } => match b {
+            .PosInt { v: w } => v == w,
+            _ => false,
+        },
+        .NegInt { v } => match b {
+            .NegInt { v: w } => v == w,
+            _ => false,
+        },
+        .Float { v } => match b {
+            .Float { v: w } => (v != v && w != w) || v == w,
+            _ => false,
+        },
+    }
+}
+
+/// `tagged::nobang`.
+pub fn nobang(t: str) -> str {
+    if t.len() > 1 && t.byte(0) == '!' {
+        return t[1..t.len()].clone()
+    }
+    t.clone()
+}
+
+/// `yaml_serde::from_str::<Value>`.
+pub fn from_str(text: str) -> Value fails { Error } {
+    let de = De.from_str(text)
+    let v = de.de_value()?
+    de.finish()?
+    v
+}
+
+/// `yaml_serde::from_str::<serde_json::Value>`.
+pub fn json_from_str(text: str) -> gest.serde_json.Value fails { Error } {
+    let de = De.from_str(text)
+    let v = de.de_json()?
+    de.finish()?
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// chrono
+
+/// `DateTime<FixedOffset>: FromStr`, chrono's relaxed RFC 3339 parser (`parse_rfc3339_relaxed`,
+/// then `trailing input` unless only whitespace is left), converted to UTC.
+///
+/// Numbers may be unpadded and preceded by whitespace, whitespace may sit around `-` and `:`, the
+/// date and time are split by `T`, `t` or a space, the zone is `Z`, `UTC` (any case) or an offset
+/// whose `:` may be missing or replaced by whitespace. Whitespace is `char::is_whitespace`.
+pub fn parse_datetime_relaxed(s: str) -> gest.chrono.DateTime fails { gest.chrono.ParseError } {
+    let c = Cursor { s: s.clone(), pos: 0 }
+    // Year: signed, width 4 without a sign.
+    skip_ws(mut c)
+    let year: i64 = if peek(c) == '-' {
+        c.pos += 1
+        -scan_number(mut c, 1, 1000)?
+    } else if peek(c) == '+' {
+        c.pos += 1
+        scan_number(mut c, 1, 1000)?
+    } else {
+        scan_number(mut c, 1, 4)?
+    }
+    if year < -2147483648 || year > 2147483647 {
+        fail perr(.OutOfRange)
+    }
+    skip_ws(mut c)
+    literal(mut c, '-')?
+    skip_ws(mut c)
+    let month = scan_number(mut c, 1, 2)?
+    if month < 1 || month > 12 {
+        fail perr(.OutOfRange)
+    }
+    skip_ws(mut c)
+    literal(mut c, '-')?
+    skip_ws(mut c)
+    let day = scan_number(mut c, 1, 2)?
+    if day < 1 || day > 31 {
+        fail perr(.OutOfRange)
+    }
+    if c.pos >= c.s.len() {
+        fail perr(.TooShort)
+    }
+    let sep = c.s.byte(c.pos)
+    if sep != 't' && sep != 'T' && sep != ' ' {
+        fail perr(.Invalid)
+    }
+    c.pos += 1
+    skip_ws(mut c)
+    let hour = scan_number(mut c, 1, 2)?
+    if hour > 23 {
+        fail perr(.OutOfRange)
+    }
+    skip_ws(mut c)
+    literal(mut c, ':')?
+    skip_ws(mut c)
+    let minute = scan_number(mut c, 1, 2)?
+    if minute > 59 {
+        fail perr(.OutOfRange)
+    }
+    skip_ws(mut c)
+    literal(mut c, ':')?
+    skip_ws(mut c)
+    let second = scan_number(mut c, 1, 2)?
+    if second > 60 {
+        fail perr(.OutOfRange)
+    }
+    let nano: i64 = 0
+    if peek(c) == '.' {
+        c.pos += 1
+        // scan::nanosecond: 1 to 9 digits scaled to nanoseconds, further digits skipped.
+        let start = c.pos
+        let v = scan_number(mut c, 1, 9)?
+        let count = c.pos - start
+        let scale: i64 = 1
+        let k = count
+        while k < 9 {
+            scale *= 10
+            k += 1
+        }
+        nano = v * scale
+        while c.pos < c.s.len() && is_digit(c.s.byte(c.pos)) {
+            c.pos += 1
+        }
+    }
+    skip_ws(mut c)
+    // `s.trim_start()`, then `UTC` or an offset.
+    skip_ws(mut c)
+    let offset: i64 = 0
+    let rest = c.s.len() - c.pos
+    // Rust compares the next three bytes ASCII-case-insensitively (`eq_ignore_ascii_case`), so
+    // they need not end on a character boundary.
+    if rest >= 3 && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(c.s), c.pos, c.pos + 3, "utc") {
+        c.pos += 3
+    } else {
+        offset = relaxed_offset(mut c)?
+    }
+    skip_ws(mut c)
+    if c.pos != c.s.len() {
+        fail perr(.TooLong)
+    }
+    // `Parsed::to_datetime`.
+    if day > days_in_month(year, month) || year < -262143 || year > 262142 {
+        fail perr(.OutOfRange)
+    }
+    let sec = if second == 60 { 59 } else { second }
+    if second == 60 {
+        nano += 1000000000
+    }
+    if offset <= -86400 || offset >= 86400 {
+        fail perr(.OutOfRange)
+    }
+    let local = gest.chrono.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + sec
+    gest.chrono.DateTime { secs: local - offset, nanos: nano.to_u32() }
+}
+
+priv struct Cursor {
+    s: str
+    pos: u64
+}
+
+priv fn perr(kind: gest.chrono.ParseErrorKind) -> gest.chrono.ParseError {
+    gest.chrono.ParseError { kind }
+}
+
+priv fn peek(c: Cursor) -> u8 {
+    if c.pos < c.s.len() { c.s.byte(c.pos) } else { 0 }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// The byte length of the character at `i` when it is `char::is_whitespace` (Unicode
+/// `White_Space`), else 0.
+priv fn ws_len(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n {
+        return 0
+    }
+    let b = s.byte(i)
+    if b == ' ' || (b >= 0x09 && b <= 0x0D) {
+        return 1
+    }
+    let b1: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+    let b2: u8 = if i + 2 < n { s.byte(i + 2) } else { 0 }
+    // U+0085, U+00A0.
+    if b == 0xC2 && (b1 == 0x85 || b1 == 0xA0) {
+        return 2
+    }
+    // U+1680.
+    if b == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+        return 3
+    }
+    // U+2000..U+200A, U+2028, U+2029, U+202F, U+205F.
+    if b == 0xE2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+        return 3
+    }
+    if b == 0xE2 && b1 == 0x81 && b2 == 0x9F {
+        return 3
+    }
+    // U+3000.
+    if b == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+        return 3
+    }
+    0
+}
+
+/// `str::trim_start`.
+priv fn skip_ws(mut c: Cursor) {
+    loop {
+        let w = ws_len(c.s, c.pos)
+        if w == 0 {
+            return
+        }
+        c.pos += w
+    }
+}
+
+priv fn literal(mut c: Cursor, b: u8) fails { gest.chrono.ParseError } {
+    if c.pos >= c.s.len() {
+        fail perr(.TooShort)
+    }
+    if c.s.byte(c.pos) != b {
+        fail perr(.Invalid)
+    }
+    c.pos += 1
+}
+
+/// `scan::number(s, min, max)`: at least `min` and at most `max` digits.
+priv fn scan_number(mut c: Cursor, min: u64, max: u64) -> i64 fails { gest.chrono.ParseError } {
+    let n = c.s.len() - c.pos
+    if n < min {
+        fail perr(.TooShort)
+    }
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < max && c.pos < c.s.len() {
+        let b = c.s.byte(c.pos)
+        if !is_digit(b) {
+            if i < min {
+                fail perr(.Invalid)
+            }
+            return v
+        }
+        if v > (9223372036854775807 - (b - '0').to_i64()) / 10 {
+            fail perr(.OutOfRange)
+        }
+        v = v * 10 + (b - '0').to_i64()
+        c.pos += 1
+        i += 1
+    }
+    v
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// `scan::timezone_offset(s, colon_or_space, allow_zulu = true, allow_missing_minutes = false,
+/// allow_tz_minus_sign = true)`.
+priv fn relaxed_offset(mut c: Cursor) -> i64 fails { gest.chrono.ParseError } {
+    let n = c.s.len()
+    if c.pos >= n {
+        fail perr(.TooShort)
+    }
+    let first = c.s.byte(c.pos)
+    if first == 'Z' || first == 'z' {
+        c.pos += 1
+        return 0
+    }
+    let negative = if first == '+' {
+        c.pos += 1
+        false
+    } else if first == '-' {
+        c.pos += 1
+        true
+    } else if first == 0xE2 && c.pos + 2 < n && c.s.byte(c.pos + 1) == 0x88 && c.s.byte(c.pos + 2) == 0x92 {
+        c.pos += 3
+        true
+    } else {
+        fail perr(.Invalid)
+    }
+    if n - c.pos < 2 {
+        fail perr(.TooShort)
+    }
+    let h1 = c.s.byte(c.pos)
+    let h2 = c.s.byte(c.pos + 1)
+    if !is_digit(h1) || !is_digit(h2) {
+        fail perr(.Invalid)
+    }
+    let hours = (h1 - '0').to_i64() * 10 + (h2 - '0').to_i64()
+    c.pos += 2
+    // colon_or_space: any run of `:` and whitespace.
+    loop {
+        if c.pos < n && c.s.byte(c.pos) == ':' {
+            c.pos += 1
+            continue
+        }
+        let w = ws_len(c.s, c.pos)
+        if w == 0 {
+            break
+        }
+        c.pos += w
+    }
+    if n - c.pos < 2 {
+        fail perr(.TooShort)
+    }
+    let m1 = c.s.byte(c.pos)
+    let m2 = c.s.byte(c.pos + 1)
+    let minutes: i64 = if m1 >= '0' && m1 <= '5' && is_digit(m2) {
+        (m1 - '0').to_i64() * 10 + (m2 - '0').to_i64()
+    } else if m1 >= '6' && m1 <= '9' && is_digit(m2) {
+        fail perr(.OutOfRange)
+    } else {
+        fail perr(.Invalid)
+    }
+    c.pos += 2
+    let seconds = hours * 3600 + minutes * 60
+    if negative { -seconds } else { seconds }
+}
+

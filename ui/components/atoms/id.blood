@@ -1,0 +1,167 @@
+namespace gest.ui.components.atoms.id
+
+// Port of src/ui/components/atoms/id.rs: a two-tone entity identifier display, and the helpers
+// that compute the shortest prefix that tells IDs apart.
+
+/// Displays a truncated, two-tone entity identifier (highlighted prefix + dimmed suffix).
+///
+/// At most 8 characters are shown. The first `prefix_len` characters are painted in the
+/// `id.prefix` style and the rest in `id.rest`.
+@derive(Eq, Show)
+pub struct Component {
+    /// Number of leading characters in the prefix style; clamped to the shown length.
+    pub prefix_len: u64 = 2
+    /// Full identifier; only its first 8 characters are shown.
+    pub value: str
+}
+
+/// Create an id display, showing at most 8 characters with a 2-char highlighted prefix.
+pub fn Component.new(value: str) -> Component {
+    Component { prefix_len: 2, value: value.clone() }
+}
+
+/// Set the number of highlighted prefix characters.
+pub fn Component.prefix_len(move c: Component, len: u64) -> Component {
+    Component { prefix_len: len, ..c }
+}
+
+/// `s.chars().take(n).collect::<String>()`: the first `n` characters of `s`.
+pub fn take_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() && count < n {
+        at += std.text.decode_char(s, at).len
+        count += 1
+    }
+    s[0..at].clone()
+}
+
+/// `Display`: the first 8 characters, split at `prefix_len` bytes (clamped to the shown text's
+/// byte length) into an `id.prefix` span and an `id.rest` span. Like Rust's `split_at`, a split
+/// inside a character traps; IDs are ASCII.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let display = take_chars(c.value, 8)
+    let prefix_len = std.num.min(c.prefix_len, display.len())
+    let prefix = display[0..prefix_len].clone()
+    let rest = display[prefix_len..display.len()].clone()
+    "${gest.ui.yansi.paint(prefix, theme.id_prefix())}${gest.ui.yansi.paint(rest, theme.id_rest())}"
+}
+
+/// The number of leading characters `a` and `b` share.
+priv fn common_prefix_chars(a: str, b: str) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let count: u64 = 0
+    while i < a.len() && j < b.len() {
+        let da = std.text.decode_char(a, i)
+        let db = std.text.decode_char(b, j)
+        let ca: u32 = da.c
+        let cb: u32 = db.c
+        if ca != cb {
+            break
+        }
+        count += 1
+        i += da.len
+        j += db.len
+    }
+    count
+}
+
+/// Compute the minimum prefix length that uniquely identifies every short ID in the set (each
+/// ID is first truncated to 8 chars). Returns at least 1 and at most 8. Rust compiles it only
+/// for tests.
+pub fn min_unique_prefix(ids: Vec<str>) -> u64 {
+    let shorts: Vec<str> = [take_chars(id, 8) for id in ids]
+    for len in 1..=8 {
+        let unique: Set<str> = Set.new()
+        for s in shorts {
+            // `&s[..len.min(s.len())]`: a byte slice, as in Rust.
+            let end = std.num.min(len, s.len())
+            unique.insert(s[0..end].clone())
+        }
+        if unique.len() == shorts.len() {
+            return len
+        }
+    }
+    8
+}
+
+/// Compute two-tier prefix lengths: active IDs are resolved against the active pool only, while
+/// archived IDs (those in `all_ids` but not in `active_ids`) are resolved against the full pool.
+/// The result is aligned to `all_ids`.
+pub fn prefix_lengths_two_tier(active_ids: Vec<str>, all_ids: Vec<str>) -> Vec<u64> {
+    let active_lengths = unique_prefix_lengths(active_ids)
+    let all_lengths = unique_prefix_lengths(all_ids)
+
+    // `zip(..).collect::<HashMap>()`: a later duplicate ID overwrites an earlier one.
+    let active_map: Map<str, u64> = Map.new()
+    for i in 0..active_ids.len() {
+        active_map.insert(active_ids[i].clone(), active_lengths[i])
+    }
+
+    let out: Vec<u64> = []
+    for i in 0..all_ids.len() {
+        if active_map.lookup(all_ids[i]) is .Some(len) {
+            out.push(len)
+        } else {
+            out.push(all_lengths[i])
+        }
+    }
+    out
+}
+
+/// Compute the shortest prefix that distinguishes a single target ID from every other ID in the
+/// pool (each ID is first truncated to 8 chars).
+///
+/// The pool may contain `target`; the first entry whose full string equals `target` is skipped,
+/// so callers can pass pools from a narrow `LIKE` query. Entries whose 8-char prefix collides
+/// with `target`'s but whose full IDs differ drive the result up to the 8-char cap.
+pub fn unique_prefix_length_for_id(target: str, pool: Vec<str>) -> u64 {
+    let target_short = take_chars(target, 8)
+    let len: u64 = 1
+    let skipped_self = false
+    for other in pool {
+        if !skipped_self && other == target {
+            skipped_self = true
+            continue
+        }
+        let other_short = take_chars(other, 8)
+        let common = common_prefix_chars(target_short, other_short)
+        len = std.num.max(len, std.num.min(common + 1, 8))
+    }
+    len
+}
+
+/// Compute the shortest prefix that distinguishes each ID from every other ID in the input
+/// (each ID is first truncated to 8 chars). Index-aligned; each length is 1 to 8.
+///
+/// Rust compares every pair, O(n^2). The longest common prefix of one string with any other is
+/// its longest common prefix with a neighbour in sorted order, so the port sorts the 8-char
+/// prefixes once and compares neighbours: the same lengths in O(n log n). Byte order is code
+/// point order for UTF-8, and the shared char count grows with the shared byte count.
+pub fn unique_prefix_lengths(ids: Vec<str>) -> Vec<u64> {
+    let n = ids.len()
+    let shorts: Vec<str> = [take_chars(id, 8) for id in ids]
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b => shorts[a].cmp(shorts[b]) }
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        out.push(1)
+    }
+    for k in 1..n {
+        let a = order[k - 1]
+        let b = order[k]
+        let len = std.num.min(common_prefix_chars(shorts[a], shorts[b]) + 1, 8)
+        if len > out[a] {
+            out[a] = len
+        }
+        if len > out[b] {
+            out[b] = len
+        }
+    }
+    out
+}

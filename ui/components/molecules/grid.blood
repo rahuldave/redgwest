@@ -1,0 +1,87 @@
+namespace gest.ui.components.molecules.grid
+
+// Port of src/ui/components/molecules/grid.rs: a multi-row table that normalizes column widths
+// across all rows.
+
+/// A multi-row table. It pre-scans all rows and, for each column position, promotes every
+/// `natural` column to `fixed` at the widest natural width in that position, then renders each
+/// row with Row.
+@derive(Eq, Show)
+pub struct Component {
+    /// Width limit passed to every rendered row; `.None` lets each row use the terminal width.
+    pub max_width: Option<u64> = .None
+    /// Rows in display order, before natural columns are widened to match.
+    pub rows: Vec<gest.ui.components.molecules.row.Component> = []
+    /// Spaces between adjacent columns in every row.
+    pub spacing: u64 = 2
+}
+
+/// Create an empty grid with default spacing of 2 columns.
+pub fn Component.new() -> Component {
+    Component { max_width: .None, rows: [], spacing: 2 }
+}
+
+/// Set the number of space characters between columns (default 2).
+pub fn Component.spacing(move g: Component, spacing: u64) -> Component {
+    Component { spacing, ..g }
+}
+
+/// Set an explicit maximum width for all rows. Rust compiles it only for tests.
+pub fn Component.max_width(move g: Component, width: u64) -> Component {
+    Component { max_width: .Some(width), ..g }
+}
+
+/// Add a row to the grid; its own spacing and width limit are replaced by the grid's.
+pub fn Component.push(mut g: Component, move row: gest.ui.components.molecules.row.Component) {
+    g.rows.push(row)
+}
+
+/// `Display`: the rows joined by `\n`, nothing when there are none.
+pub fn Component.to_string(g: Component) -> str needs { gest.ui.Terminal } {
+    if g.rows.is_empty() {
+        return ""
+    }
+
+    // Compute max natural width per column position
+    let max_cols: u64 = 0
+    for row in g.rows {
+        max_cols = std.num.max(max_cols, row.columns.len())
+    }
+    let max_widths: Vec<u64> = [0 for _ in 0..max_cols]
+    for row in g.rows {
+        for i in 0..row.columns.len() {
+            if row.columns[i].flex is .Natural {
+                let w = gest.ui.components.molecules.row.display_width(row.columns[i].content)
+                if w > max_widths[i] {
+                    max_widths[i] = w
+                }
+            }
+        }
+    }
+
+    // Render each row with promoted natural columns
+    let out = ""
+    for row_idx in 0..g.rows.len() {
+        if row_idx > 0 {
+            out.push("\n")
+        }
+        let row = g.rows[row_idx].clone()
+        // Build a new row with natural columns promoted to fixed
+        let new_row = gest.ui.components.molecules.row.Component.new().spacing(g.spacing)
+        if g.max_width is .Some(w) {
+            new_row = new_row.max_width(w)
+        }
+        for i in 0..row.columns.len() {
+            let col = row.columns[i].clone()
+            let new_col = match col.flex {
+                .Natural if i < max_widths.len() && max_widths[i] > 0 => gest.ui.components.atoms.column.Component.fixed(max_widths[i], col.content),
+                .Fixed { width } => gest.ui.components.atoms.column.Component.fixed(width, col.content),
+                .Flex { weight } => gest.ui.components.atoms.column.Component.flex(weight, col.content),
+                _ => gest.ui.components.atoms.column.Component.natural(col.content),
+            }
+            new_row = new_row.col(new_col)
+        }
+        out.push(new_row.to_string())
+    }
+    out
+}

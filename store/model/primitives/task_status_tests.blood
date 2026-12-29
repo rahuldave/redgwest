@@ -1,0 +1,55 @@
+namespace gest.store.model.primitives.task_status
+
+// Port of the tests in src/store/model/primitives/task_status.rs.
+
+test "gest::store::model::primitives::task_status::tests::display::it_formats_cancelled" {
+    assert TaskStatus.Cancelled.to_string() == "cancelled"
+}
+
+test "gest::store::model::primitives::task_status::tests::display::it_formats_done" {
+    assert TaskStatus.Done.to_string() == "done"
+}
+
+test "gest::store::model::primitives::task_status::tests::display::it_formats_in_progress" {
+    assert TaskStatus.InProgress.to_string() == "in-progress"
+}
+
+test "gest::store::model::primitives::task_status::tests::display::it_formats_open" {
+    assert TaskStatus.Open.to_string() == "open"
+}
+
+test "gest::store::model::primitives::task_status::tests::is_terminal::it_returns_false_for_in_progress" {
+    assert !TaskStatus.InProgress.is_terminal()
+}
+
+test "gest::store::model::primitives::task_status::tests::is_terminal::it_returns_false_for_open" {
+    assert !TaskStatus.Open.is_terminal()
+}
+
+test "gest::store::model::primitives::task_status::tests::is_terminal::it_returns_true_for_cancelled" {
+    assert TaskStatus.Cancelled.is_terminal()
+}
+
+test "gest::store::model::primitives::task_status::tests::is_terminal::it_returns_true_for_done" {
+    assert TaskStatus.Done.is_terminal()
+}
+
+// Beyond the Rust suite: the parse aliases, the error text and the serde name.
+test "task status parses its aliases and serde writes inprogress" {
+    assert TaskStatus.parse("In_Progress")? == TaskStatus.InProgress
+    assert TaskStatus.parse("INPROGRESS")? == TaskStatus.InProgress
+    let r: Result<TaskStatus, gest.store.model.primitives.Invalid> = try TaskStatus.parse("Nope")
+    assert r is .Err(e) && e.msg == "invalid task status: nope"
+    assert TaskStatus.InProgress.serde_name() == "inprogress"
+    assert TaskStatus.default() == TaskStatus.Open
+}
+
+test "extra::task_status::parse_lowercases_as_rust_to_lowercase" {
+    // Rust's `to_lowercase` gives `i` plus U+0307 for `İ`, so this is no status; a one-to-one
+    // lowercase would read `in-progress`.
+    let r: Result<TaskStatus, gest.store.model.primitives.Invalid> = try TaskStatus.parse("\u{130}n-progress")
+    assert r is .Err(e) && e.msg == "invalid task status: i\u{307}n-progress"
+    // Final_Sigma: the last `Σ` of a word becomes `ς`.
+    let s: Result<TaskStatus, gest.store.model.primitives.Invalid> = try TaskStatus.parse("\u{3A3}\u{391}\u{3A3}")
+    assert s is .Err(e2) && e2.msg == "invalid task status: \u{3C3}\u{3B1}\u{3C2}"
+}

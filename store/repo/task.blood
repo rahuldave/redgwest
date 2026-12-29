@@ -1,0 +1,427 @@
+namespace gest.store.repo.task
+
+// Port of src/store/repo/task.rs: reads and writes the `tasks` table: listing, creation, updates,
+// status counts and id prefix lengths.
+//
+// The SQL text, the parameter order and the ORDER BY clauses are Rust's, character for
+// character. Rust's `HashMap<String, usize>` from `per_id_prefix_lengths` is a `Map<str, u64>`;
+// Rust callers only look entries up by key.
+
+/// The columns of `tasks`, in the order that the task model's `try_from` reads them.
+pub const SELECT_COLUMNS: str = "id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at"
+
+priv fn tasks_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.task.Model> fails { gest.store.Error } {
+    let tasks: Vec<gest.store.model.task.Model> = []
+    for row in rows {
+        tasks.push(gest.store.model.task.Model.try_from(row)?)
+    }
+    tasks
+}
+
+/// Return tasks for a project, applying the given filter.
+///
+/// Tasks that are `done` or `cancelled` are left out unless the filter asks for all. The newest
+/// come first.
+pub fn all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, filter: gest.store.model.task.Filter) -> Vec<gest.store.model.task.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::all")
+    let conditions: Vec<str> = ["project_id = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(project_id.to_string())]
+    let idx: u64 = 2
+
+    if !filter.all {
+        conditions.push("status NOT IN ('done', 'cancelled')")
+    }
+
+    if filter.status is .Some(status) {
+        conditions.push("status = ?${idx}")
+        params.push(gest.store.repo.text(status.to_string()))
+        idx += 1
+    }
+
+    if filter.assigned_to is .Some(assigned) {
+        conditions.push("assigned_to IN (SELECT id FROM authors WHERE name = ?${idx})")
+        params.push(gest.store.repo.text(assigned))
+        idx += 1
+    }
+
+    if filter.tag is .Some(tag) {
+        conditions.push("id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'task' AND t.label = ?${idx})")
+        params.push(gest.store.repo.text(tag))
+    }
+
+    let where_clause = std.text.join(conditions, " AND ")
+    let sql = "SELECT ${SELECT_COLUMNS} FROM tasks WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    tasks_of(rows)?
+}
+
+/// Create a new task in the given project.
+///
+/// The task gets a fresh id and timestamps set to now. Its status defaults to the default status,
+/// and `resolved_at` is set to now when the status is terminal. Metadata defaults to `{}`.
+///
+/// Returns the task as stored, or an error when the insert fails or the row cannot be read back.
+pub fn create(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, new: gest.store.model.task.New) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::create")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now()
+    let status = new.status ?? gest.store.model.primitives.task_status.TaskStatus.default()
+    let resolved_at: gest.store.sqlite.Val = if status.is_terminal() {
+        gest.store.repo.text(now.to_rfc3339())
+    } else {
+        gest.store.sqlite.Val.Null
+    }
+    let metadata: str = match new.metadata {
+        .Some(m) => gest.serde_json.to_string(m),
+        .None => "{}",
+    }
+    let assigned_to: gest.store.sqlite.Val = match new.assigned_to {
+        .Some(a) => gest.store.repo.text(a.to_string()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+    let priority: gest.store.sqlite.Val = match new.priority {
+        .Some(p) => gest.store.sqlite.Val.Int(p.to_i64()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        [
+            gest.store.repo.text(id.to_string()),
+            gest.store.repo.text(project_id.to_string()),
+            gest.store.repo.text(new.title),
+            priority,
+            gest.store.repo.text(status.to_string()),
+            gest.store.repo.text(new.description),
+            assigned_to,
+            gest.store.repo.text(metadata),
+            resolved_at,
+            gest.store.repo.text(now.to_rfc3339()),
+            gest.store.repo.text(now.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(task) = found else {
+        fail gest.store.Error.InvalidValue { msg: "task not found after insert" }
+    }
+    task
+}
+
+/// Delete a task by its id. Returns true if the task was deleted. Rust compiles it only for tests
+/// (`#[cfg(test)]`); the port keeps it public so the tests of other namespaces can call it.
+pub fn delete(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::delete")
+    let affected = gest.store.repo.execute(conn, "DELETE FROM tasks WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+    affected > 0
+}
+
+/// Find a task by its id: `None` when no row has that id, or an error when the query fails.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.task.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM tasks WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.task.Model.try_from(rows[0])?)
+}
+
+/// Find a task by its id, failing `Error.NotFound` (`task <short id>`) when no row matches.
+pub fn find_required_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let found = find_by_id(conn, id)?
+    let .Some(task) = found else {
+        fail gest.store.Error.NotFound { what: "task ${id.short()}" }
+    }
+    task
+}
+
+/// Return the minimum unique prefix length over all active tasks (status not `done` or
+/// `cancelled`) in the project. Rust compiles it only for tests.
+pub fn shortest_active_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::shortest_active_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM tasks WHERE project_id = ?1 AND status NOT IN ('done', 'cancelled')", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Return the minimum unique prefix length over every task in the project, including resolved
+/// rows. Rust compiles it only for tests.
+pub fn shortest_all_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::shortest_all_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM tasks WHERE project_id = ?1", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Return per-id prefix lengths for all tasks in the project using two-tier resolution: active
+/// (non-terminal) ids are resolved against the active pool only, while terminal ids are resolved
+/// against the full pool. Maps each full task id to its minimum unique prefix length.
+pub fn per_id_prefix_lengths(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> Map<str, u64>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::per_id_prefix_lengths")
+    let active_ids = collect_ids(conn, "SELECT id FROM tasks WHERE project_id = ?1 AND status NOT IN ('done', 'cancelled')", project_id)?
+    let all_ids = collect_ids(conn, "SELECT id FROM tasks WHERE project_id = ?1", project_id)?
+
+    let pool_lengths = gest.ui.components.atoms.id.prefix_lengths_two_tier(active_ids, all_ids)
+
+    let map: Map<str, u64> = Map.new()
+    for i in 0..all_ids.len() {
+        map.insert(all_ids[i].clone(), pool_lengths[i])
+    }
+    map
+}
+
+/// The first char of `s` as text, `None` for an empty string (`s.chars().next()`).
+pub fn first_char(s: str) -> Option<str> {
+    if s.is_empty() {
+        return .None
+    }
+    let d = std.text.decode_char(s, 0)
+    .Some(s[0..d.len].clone())
+}
+
+/// Return the minimum unique prefix length for a single task in the project.
+///
+/// Narrows the pool to tasks whose id starts with the first character of `id` (SQLite's `LIKE`,
+/// which ignores ASCII case). A target that is not terminal is resolved against the active pool
+/// only, otherwise against the full pool. Returns 1 when `id` is empty.
+pub fn prefix_length_for_id(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, id: str) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::prefix_length_for_id")
+    let .Some(first) = first_char(id) else {
+        return 1
+    }
+    let like_pattern = "${first}%"
+
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id, status NOT IN ('done', 'cancelled') FROM tasks WHERE project_id = ?1 AND id LIKE ?2",
+        [gest.store.repo.text(project_id.to_string()), gest.store.repo.text(like_pattern)],
+    )?
+
+    let active_ids: Vec<str> = []
+    let all_ids: Vec<str> = []
+    let target_active = false
+    for row in rows {
+        let row_id = gest.store.text_at(row, 0)?
+        let is_active = gest.store.i64_at(row, 1)?
+        if is_active != 0 {
+            if row_id == id {
+                target_active = true
+            }
+            active_ids.push(row_id.clone())
+        }
+        all_ids.push(row_id)
+    }
+
+    if target_active {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, active_ids)
+    } else {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, all_ids)
+    }
+}
+
+/// Return task counts grouped by status for a project in a single query. The counts include
+/// every task in the project, active and terminal, and their total.
+pub fn status_counts(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> gest.store.repo.iteration.StatusCounts
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::status_counts")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT status, COUNT(*) FROM tasks WHERE project_id = ?1 GROUP BY status",
+        [gest.store.repo.text(project_id.to_string())],
+    )?
+
+    let counts = gest.store.repo.iteration.StatusCounts { cancelled: 0, done: 0, in_progress: 0, open: 0, total: 0 }
+    for row in rows {
+        let status = gest.store.text_at(row, 0)?
+        let count = gest.store.i64_at(row, 1)?
+        gest.store.repo.iteration.StatusCounts.add(mut counts, status, count)
+    }
+    counts
+}
+
+/// Run a query that selects one id column, bound to a project id, and collect the ids in the
+/// order the query returns them.
+priv fn collect_ids(conn: gest.store.sqlite.Conn, sql: str, project_id: gest.store.model.primitives.id.Id) -> Vec<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(project_id.to_string())])?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(gest.store.text_at(row, 0)?)
+    }
+    ids
+}
+
+/// Update an existing task with the given patch.
+///
+/// Only the fields that the patch sets change; `updated_at` is always set to now. A status in the
+/// patch, even the current one, sets `resolved_at` to now when it is terminal and clears it
+/// otherwise. Fails `Error.NotFound` (`task <short id>`) when no task has that id.
+pub fn update(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, patch: gest.store.model.task.Patch) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::task::update")
+    let now = gest.chrono.DateTime.now()
+    let sets: Vec<str> = ["updated_at = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(now.to_rfc3339())]
+    let idx: u64 = 2
+
+    if patch.title is .Some(title) {
+        sets.push("title = ?${idx}")
+        params.push(gest.store.repo.text(title))
+        idx += 1
+    }
+
+    if patch.description is .Some(description) {
+        sets.push("description = ?${idx}")
+        params.push(gest.store.repo.text(description))
+        idx += 1
+    }
+
+    if patch.status is .Some(status) {
+        sets.push("status = ?${idx}")
+        params.push(gest.store.repo.text(status.to_string()))
+        idx += 1
+
+        if status.is_terminal() {
+            sets.push("resolved_at = ?${idx}")
+            params.push(gest.store.repo.text(now.to_rfc3339()))
+            idx += 1
+        } else {
+            sets.push("resolved_at = NULL")
+        }
+    }
+
+    if patch.priority is .Some(priority) {
+        sets.push("priority = ?${idx}")
+        let v: gest.store.sqlite.Val = match priority {
+            .Some(p) => gest.store.sqlite.Val.Int(p.to_i64()),
+            .None => gest.store.sqlite.Val.Null,
+        }
+        params.push(v)
+        idx += 1
+    }
+
+    if patch.assigned_to is .Some(assigned_to) {
+        sets.push("assigned_to = ?${idx}")
+        let v: gest.store.sqlite.Val = match assigned_to {
+            .Some(a) => gest.store.repo.text(a.to_string()),
+            .None => gest.store.sqlite.Val.Null,
+        }
+        params.push(v)
+        idx += 1
+    }
+
+    if patch.metadata is .Some(metadata) {
+        sets.push("metadata = ?${idx}")
+        params.push(gest.store.repo.text(gest.serde_json.to_string(metadata)))
+        idx += 1
+    }
+
+    let set_clause = std.text.join(sets, ", ")
+    params.push(gest.store.repo.text(id.to_string()))
+    let sql = "UPDATE tasks SET ${set_clause} WHERE id = ?${idx}"
+
+    let affected = gest.store.repo.execute(conn, sql, params.view_of())?
+
+    if affected == 0 {
+        fail gest.store.Error.NotFound { what: "task ${id.short()}" }
+    }
+
+    let found = find_by_id(conn, id)?
+    let .Some(task) = found else {
+        fail gest.store.Error.NotFound { what: "task ${id.short()}" }
+    }
+    task
+}
+
+/// Record the events for one update of a task, so `gest undo` can restore it.
+///
+/// A status change records a semantic `completed`, `cancelled` or `status-change` event, and a
+/// priority change a `priority-change` event, each carrying the row from before. An update that
+/// changed neither records a plain `modified` event.
+pub fn record_update(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id, before: gest.store.model.task.Model, after: gest.store.model.task.Model)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let before_json = before.to_json()
+    let id = before.id.to_string()
+    let status_changed = before.status != after.status
+    let priority_changed = before.priority != after.priority
+
+    if status_changed {
+        let semantic: str = match after.status {
+            .Done => "completed",
+            .Cancelled => "cancelled",
+            _ => "status-change",
+        }
+        gest.store.repo.transaction.record_semantic_event(
+            conn,
+            transaction_id,
+            "tasks",
+            id,
+            "modified",
+            .Some(before_json.clone()),
+            .Some(semantic),
+            .Some(before.status.to_string()),
+            .Some(after.status.to_string()),
+        )?
+    }
+
+    if priority_changed {
+        let old: Option<str> = match before.priority {
+            .Some(p) => .Some("${p}"),
+            .None => .None,
+        }
+        let new: Option<str> = match after.priority {
+            .Some(p) => .Some("${p}"),
+            .None => .None,
+        }
+        gest.store.repo.transaction.record_semantic_event(
+            conn,
+            transaction_id,
+            "tasks",
+            id,
+            "modified",
+            .Some(before_json.clone()),
+            .Some("priority-change"),
+            old,
+            new,
+        )?
+    }
+
+    if !status_changed && !priority_changed {
+        gest.store.repo.transaction.record_event(conn, transaction_id, "tasks", id, "modified", .Some(before_json))?
+    }
+}

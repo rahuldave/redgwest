@@ -1,0 +1,24 @@
+namespace gest.web.request_log
+
+test "extra::web::request_log::format_duration_switches_to_seconds_at_one_second" {
+    assert format_duration(0) == "0ms"
+    assert format_duration(999_999) == "0ms"
+    assert format_duration(42_700_000) == "42ms"
+    assert format_duration(999_999_999) == "999ms"
+    assert format_duration(1_000_000_000) == "1.0s"
+    assert format_duration(1_049_999_999) == "1.0s"
+    assert format_duration(1_050_000_000) == "1.1s"
+    assert format_duration(1_250_000_000) == "1.2s"
+    assert format_duration(1_350_000_000) == "1.4s"
+    assert format_duration(61_500_000_000) == "61.5s"
+}
+
+test "extra::web::request_log::the_line_has_method_raw_path_status_and_elapsed" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        provide { gest.logging.Logger.Stderr(.Info) } {
+            let s = start(gest.web.axum.Request.new("get", "/a%20b?x=1"))
+            finish(s, 405)
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "INFO  get /a%20b 405 0ms\n"
+    }
+}

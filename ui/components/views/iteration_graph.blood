@@ -1,0 +1,125 @@
+namespace gest.ui.components.views.iteration_graph
+
+// Port of src/ui/components/views/iteration_graph.rs: an iteration's tasks by phase, with
+// branch lines where a phase holds more than one task.
+
+pub const BRANCH_CLOSE_LAST: str = "\u{2570}"
+pub const BRANCH_CLOSE_MID: str = "\u{251C}"
+pub const BRANCH_DASH: str = "\u{2500}"
+pub const BRANCH_OPEN: str = "\u{251C}"
+pub const BRANCH_OPEN_TIP: str = "\u{256E}"
+pub const CLOSE_TIP: str = "\u{256F}"
+pub const CONTINUATION: str = "\u{2502}"
+
+pub struct GraphTask {
+    pub blocked_by: Vec<str>
+    pub id_short: str
+    pub is_blocking: bool
+    pub phase: u32
+    pub prefix_len: u64
+    pub priority: Option<u8>
+    pub status: str
+    pub title: str
+}
+
+pub struct Component {
+    pub iteration_title: str
+    pub tasks: Vec<GraphTask>
+}
+
+pub fn Component.new(iteration_title: str, tasks: Vec<GraphTask>) -> Component {
+    Component { iteration_title: iteration_title.clone(), tasks: tasks.clone() }
+}
+
+/// Rust's `BTreeMap<u32, Vec<&GraphTask>>`: the index of each task under its phase, in task order.
+/// One hash lookup per task; the caller sorts the phase keys, as the `BTreeMap` iterates them.
+priv fn tasks_by_phase(tasks: Vec<GraphTask>) -> Map<u32, Vec<u64>> {
+    let m: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..tasks.len() {
+        m.push_entry(tasks[i].phase, i)
+    }
+    m
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let f = "\n"
+    f.push("  ${gest.ui.yansi.paint(c.iteration_title, theme.iteration_graph_title())}\n")
+    if c.tasks.is_empty() {
+        f.push("\n")
+        f.push("  no tasks in this iteration\n")
+        return f
+    }
+    let groups = tasks_by_phase(c.tasks)
+    let phases = groups.keys()
+    phases.sort()
+    let phase_count = phases.len()
+    let task_count = c.tasks.len()
+    let phase_word = if phase_count == 1 { "phase" } else { "phases" }
+    let task_word = if task_count == 1 { "task" } else { "tasks" }
+    let summary = "${phase_count} ${phase_word} \u{00B7} ${task_count} ${task_word}"
+    f.push("  ${gest.ui.yansi.paint(summary, theme.list_summary())}\n")
+    f.push("\n")
+    for i in 0..phase_count {
+        let phase = phases[i]
+        let is_last_phase = i == phase_count - 1
+        let phase_tasks: Vec<GraphTask> = []
+        for ti in groups.get(phase) ?? [] {
+            phase_tasks.push(c.tasks[ti].clone())
+        }
+        let col_count = phase_tasks.len()
+        f.push("  ${gest.ui.components.molecules.phase_header.Component.new(phase).to_string()}\n")
+        if col_count > 1 {
+            f.push("  ${branch_open(col_count)}\n")
+        }
+        let priorities: Vec<Option<u8>> = []
+        for t in phase_tasks {
+            priorities.push(t.priority)
+        }
+        let priority_pad = gest.ui.components.molecules.task_row.priority_pad_width(priorities)
+        for ti in 0..col_count {
+            let task = phase_tasks[ti]
+            let row = gest.ui.components.molecules.task_row.Component.new(
+                ti,
+                col_count,
+                task.id_short,
+                task.title,
+                task.status,
+                task.priority,
+                priority_pad,
+                task.prefix_len,
+                task.blocked_by,
+                task.is_blocking,
+            )
+            f.push("  ${row.to_string()}\n")
+        }
+        if col_count > 1 {
+            f.push("  ${branch_close(col_count, is_last_phase)}\n")
+        }
+        if !is_last_phase {
+            f.push("  ${gest.ui.yansi.paint(CONTINUATION, theme.iteration_graph_branch())}\n")
+        }
+    }
+    f
+}
+
+priv fn branch_close(cols: u64, is_last_phase: bool) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let branch = gest.ui.style.global().iteration_graph_branch()
+    let start = if is_last_phase { BRANCH_CLOSE_LAST } else { BRANCH_CLOSE_MID }
+    let out = gest.ui.yansi.paint(start, branch)
+    for _k in 1..cols {
+        out.push(gest.ui.yansi.paint(BRANCH_DASH, branch))
+        out.push(gest.ui.yansi.paint(CLOSE_TIP, branch))
+    }
+    out
+}
+
+priv fn branch_open(cols: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let branch = gest.ui.style.global().iteration_graph_branch()
+    let out = gest.ui.yansi.paint(BRANCH_OPEN, branch)
+    for _k in 1..cols {
+        out.push(gest.ui.yansi.paint(BRANCH_DASH, branch))
+        out.push(gest.ui.yansi.paint(BRANCH_OPEN_TIP, branch))
+    }
+    out
+}

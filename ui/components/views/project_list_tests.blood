@@ -1,0 +1,13 @@
+namespace gest.ui.components.views.project_list
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle, piped,
+// without the final newline.
+
+test "extra::project_list::matches_oracle_and_archived" {
+    let p = gest.ui.components.views.project_list.ProjectEntry { archived: false, id: "oltuvyut", prefix_len: 1, root: "/tmp/proj" }
+    let q = gest.ui.components.views.project_list.ProjectEntry { archived: true, id: "aaaaaaaa", prefix_len: 1, root: "/x" }
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        gest.ui.components.views.project_list.Component.new([p, q]).to_string()
+    }
+    assert out == "projects  2 projects\n\noltuvyut  /tmp/proj\naaaaaaaa  /x         [archived]"
+}

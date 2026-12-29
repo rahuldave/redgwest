@@ -1,0 +1,35 @@
+namespace gest.cmdline.commands.project.attach
+
+// Port of src/cli/commands/project/attach.rs: attach the current directory to an existing
+// project as a workspace.
+
+/// `Command::call`: attach the current working directory to the project with the full ID `id`.
+/// A malformed ID and a missing project are `io::Error`s in Rust, so both exit 74.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("project attach: entry")
+    let raw_id = m.leaf().one("id") ?? ""
+    let id = match (try gest.store.model.primitives.id.Id.parse(raw_id)) {
+        .Ok(i) => i,
+        .Err(e) => fail gest.cmdline.Error.Io { msg: e.msg },
+    }
+
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let project = match (try gest.store.repo.project.find_by_id(conn, id)) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => fail gest.cmdline.Error.Io { msg: "project not found" },
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let cwd = gest.cmdline.commands.init.current_dir()?
+    let ws = match (try gest.store.repo.project.attach_workspace(conn, project.id, cwd)) {
+        .Ok(w) => w,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let message = gest.ui.components.molecules.success_message.Component.new("attached workspace")
+        .id(ws.id.short().clone())
+        .field("project", project.id.short().clone())
+        .field("path", cwd)
+    gest.cmdline.println(message.to_string())?
+}

@@ -1,0 +1,50 @@
+namespace gest.ui.components.atoms.icon
+
+// Port of the tests in src/ui/components/atoms/icon.rs. Rust's `render` is
+// `ui::testing::plain`: color off.
+
+priv fn render(icon: Component) -> str {
+    provide { gest.ui.yansi.Switch.Off } { icon.to_string() }
+}
+
+test "gest::ui::components::atoms::icon::tests::it_renders_blocked_icon" {
+    provide { gest.ui.style.Themes.Default } {
+        assert render(Component.blocked()) == "\u{2297}"
+    }
+}
+
+test "gest::ui::components::atoms::icon::tests::it_renders_blocking_icon" {
+    provide { gest.ui.style.Themes.Default } {
+        assert render(Component.blocking()) == "!"
+    }
+}
+
+test "gest::ui::components::atoms::icon::tests::it_renders_phase_icon" {
+    provide { gest.ui.style.Themes.Default } {
+        assert render(Component.phase()) == "\u{25C6}"
+    }
+}
+
+test "gest::ui::components::atoms::icon::tests::it_renders_status_icons" {
+    provide { gest.ui.style.Themes.Default } {
+        assert render(Component.status("open")) == "\u{25CB}"
+        assert render(Component.status("in-progress")) == "\u{25D0}"
+        assert render(Component.status("done")) == "\u{25CF}"
+        assert render(Component.status("cancelled")) == "\u{2298}"
+    }
+}
+
+// Not in the Rust suite: an unknown status falls back to the open glyph and style, and color
+// mode wraps the glyph in the token's SGR bytes.
+test "extra::icon::unknown_status_uses_open_icon_and_color_bytes" {
+    provide { gest.ui.style.Themes.Default } {
+        let unknown = Component.status("blocked")
+        assert unknown == Component.status("open")
+        assert render(unknown) == "\u{25CB}"
+        let colored = provide { gest.ui.yansi.Switch.On } { Component.status("done").to_string() }
+        let style = gest.ui.style.global().task_list_icon_done()
+        assert colored == "${style.prefix()}\u{25CF}\x1b[0m"
+        let in_progress = Component.status("In-Progress")
+        assert in_progress == Component.status("open")
+    }
+}

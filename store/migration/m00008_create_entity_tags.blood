@@ -1,0 +1,12 @@
+namespace gest.store.migration.m00008_create_entity_tags
+
+// Port of src/store/migration/m00008_create_entity_tags.rs: `entity_tags` join table associating tags with arbitrary entity types.
+// The SQL text is copied byte for byte, whitespace included, because SQLite stores it in
+// `sqlite_master` and a database must stay interchangeable with the Rust binary.
+
+/// Creates the `entity_tags` join table and an index on `tag_id`.
+pub const MIGRATION: gest.store.migration.Migration = gest.store.migration.Migration {
+    name: "create_entity_tags",
+    sql: "\n    CREATE TABLE entity_tags (\n      entity_id   TEXT NOT NULL,\n      entity_type TEXT NOT NULL,\n      tag_id      TEXT NOT NULL REFERENCES tags(id),\n      created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),\n      PRIMARY KEY (entity_type, entity_id, tag_id)\n    );\n    CREATE INDEX idx_entity_tags_tag_id ON entity_tags (tag_id);\n  ",
+    version: 8,
+}

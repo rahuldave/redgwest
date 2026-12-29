@@ -1,0 +1,170 @@
+namespace gest.store.sync.entities.project
+
+// Port of src/store/sync/entities/project.rs: the project sync adapter, which writes
+// `.gest/project.yaml`.
+//
+// The `root` field is local-only (it records the absolute path on the current machine) and is
+// never written to disk. On import, `root` comes from the parent of the `gest_dir` when a new row
+// is created, and is left alone when the row already exists.
+
+/// The on-disk shape of `project.yaml` (`ProjectFile`).
+@derive(Eq, Show)
+pub struct ProjectFile {
+    pub archived_at: Option<gest.chrono.DateTime>
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `Serialize` for `ProjectFile`.
+pub fn ProjectFile.to_node(f: ProjectFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "archived_at", f.archived_at)
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `ProjectFile`.
+pub fn ProjectFile.from_de(mut de: gest.yaml_serde.De) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct ProjectFile")?
+    let r: Result<ProjectFile, gest.yaml_serde.Error> = try ProjectFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<ProjectFile>` on a loaded document.
+pub fn ProjectFile.decode(mut de: gest.yaml_serde.De) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let f = ProjectFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `ProjectFile`.
+priv fn ProjectFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> ProjectFile fails { gest.yaml_serde.Error } {
+    let known = ["archived_at", "deleted_at", "id", "created_at", "updated_at"]
+    let seen: Vec<str> = []
+    let f = ProjectFile { archived_at: .None, deleted_at: .None, id: gest.store.sync.entities.zero_id(), created_at: gest.store.sync.entities.zero_time(), updated_at: gest.store.sync.entities.zero_time() }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "archived_at" {
+            f.archived_at = de.de_opt_datetime()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml::read::<ProjectFile>`.
+pub fn read_file(path: str) -> Option<ProjectFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try ProjectFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import `.gest/project.yaml` into SQLite. A tombstoned file hard-deletes the row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let path = gest.store.sync.paths.project_path(gest_dir)
+    let .Some(file) = read_file(path)? else {
+        return
+    }
+    if file.deleted_at.is_some() {
+        gest.logging.info("sync import: tombstone for project ${file.id.short()}")
+        gest.store.sync.entities.execute(conn, "DELETE FROM projects WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+        return
+    }
+    // Upsert the project row, preserving the local `root` if the row already exists. New rows take
+    // their root from the parent of `gest_dir`.
+    // Rust keeps `existing` open to the end: the UPDATE runs inside its read transaction.
+    let existing = gest.store.sync.entities.open_rows(conn, "SELECT root FROM projects WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+    defer gest.store.sqlite.Rows.close(move existing)
+    let archived_at_str = gest.store.sync.entities.opt_time(file.archived_at)
+    let found = gest.store.sync.entities.next_row(mut existing)?
+    if found is .Some(row) {
+        let root = gest.store.text_at(row, 0)?
+        gest.store.sync.entities.execute(
+            conn,
+            "UPDATE projects SET archived_at = ?2, created_at = ?3, updated_at = ?4, root = ?5 WHERE id = ?1",
+            [
+                gest.store.sync.entities.text(file.id.to_string()),
+                archived_at_str,
+                gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+                gest.store.sync.entities.text(file.updated_at.to_rfc3339()),
+                gest.store.sync.entities.text(root),
+            ],
+        )?
+    } else {
+        let root = gest.store.sync.paths.parent(gest_dir) ?? ""
+        gest.store.sync.entities.execute(
+            conn,
+            "INSERT INTO projects (id, root, archived_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [
+                gest.store.sync.entities.text(file.id.to_string()),
+                gest.store.sync.entities.text(root),
+                archived_at_str,
+                gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+                gest.store.sync.entities.text(file.updated_at.to_rfc3339()),
+            ],
+        )?
+    }
+    let _ = project_id
+}
+
+/// Export the project row identified by `project_id` to `.gest/project.yaml`.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    // Rust keeps `rows` open to the end: the digest write runs inside its read transaction.
+    let rows = gest.store.sync.entities.open_rows(conn, "SELECT id, archived_at, created_at, updated_at FROM projects WHERE id = ?1", [gest.store.sync.entities.text(project_id.to_string())])?
+    defer gest.store.sqlite.Rows.close(move rows)
+    let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+        return
+    }
+    let id_str = gest.store.text_at(row, 0)?
+    let archived_at = gest.store.opt_text_at(row, 1)
+    let created_at = gest.store.text_at(row, 2)?
+    let updated_at = gest.store.text_at(row, 3)?
+    let id = gest.store.sync.entities.parse_id(id_str)?
+    let file = ProjectFile {
+        archived_at: gest.store.sync.entities.parse_opt_dt(archived_at)?,
+        deleted_at: .None,
+        id,
+        created_at: gest.store.sync.entities.parse_dt(created_at)?,
+        updated_at: gest.store.sync.entities.parse_dt(updated_at)?,
+    }
+    let path = gest.store.sync.paths.project_path(gest_dir)
+    gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+}

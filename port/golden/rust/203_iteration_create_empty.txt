@@ -1,0 +1,6 @@
+cmd: gest iteration create Empty\ sprint -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id40>
+--- stderr ---

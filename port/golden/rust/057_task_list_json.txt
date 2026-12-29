@@ -1,0 +1,225 @@
+cmd: gest task list --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "assigned_to": null,
+    "created_at": "<TS1:T.6Z>",
+    "description": "",
+    "id": "<ID11>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Bad",
+    "updated_at": "<TS1:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS2:T.6Z>",
+    "description": "",
+    "id": "<ID12>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Batch two",
+    "updated_at": "<TS2:T.6Z>",
+    "relationships": [],
+    "tags": [
+      "batch"
+    ]
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS3:T.6Z>",
+    "description": "",
+    "id": "<ID13>",
+    "metadata": {},
+    "priority": 2,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Batch one",
+    "updated_at": "<TS3:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS4:T.6Z>",
+    "description": "# Piped heading title\n\nBody from **stdin**.\n- item one\n- item two\n",
+    "id": "<ID10>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Piped heading title",
+    "updated_at": "<TS4:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS5:T.6Z>",
+    "description": "",
+    "id": "<ID9>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Child task",
+    "updated_at": "<TS5:T.6Z>",
+    "relationships": [
+      {
+        "created_at": "<TS6:T.6Z>",
+        "id": "<ID14>",
+        "rel_type": "child-of",
+        "source_id": "<ID9>",
+        "target_id": "<ID2>",
+        "target_type": "task",
+        "updated_at": "<TS6:T.6Z>"
+      }
+    ],
+    "tags": []
+  },
+  {
+    "assigned_to": "<ID15>",
+    "created_at": "<TS7:T.6Z>",
+    "description": "",
+    "id": "<ID8>",
+    "metadata": {
+      "a": {
+        "b": [
+          1,
+          2
+        ]
+      },
+      "flag": true
+    },
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Meta JSON",
+    "updated_at": "<TS7:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS8:T.6Z>",
+    "description": "body",
+    "id": "<ID7>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Raw shaped",
+    "updated_at": "<TS8:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS9:T.6Z>",
+    "description": "body",
+    "id": "<ID6>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "JSON shaped",
+    "updated_at": "<TS9:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS10:T.6Z>",
+    "description": "",
+    "id": "<ID5>",
+    "metadata": {
+      "owner": "ops",
+      "size": {
+        "points": 3
+      }
+    },
+    "priority": 0,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "inprogress",
+    "title": "Ship release",
+    "updated_at": "<TS10:T.6Z>",
+    "relationships": [],
+    "tags": [
+      "release",
+      "urgent"
+    ]
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS11:T.6Z>",
+    "description": "Shown in human form",
+    "id": "<ID4>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Plain human create",
+    "updated_at": "<TS11:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS12:T.6Z>",
+    "description": "Tables and keys",
+    "id": "<ID3>",
+    "metadata": {},
+    "priority": 1,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Design the schema",
+    "updated_at": "<TS12:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "assigned_to": null,
+    "created_at": "<TS13:T.6Z>",
+    "description": "",
+    "id": "<ID2>",
+    "metadata": {},
+    "priority": null,
+    "project_id": "<ID1>",
+    "resolved_at": null,
+    "status": "open",
+    "title": "Write the parser",
+    "updated_at": "<TS13:T.6Z>",
+    "relationships": [
+      {
+        "created_at": "<TS6:T.6Z>",
+        "id": "<ID14>",
+        "rel_type": "child-of",
+        "source_id": "<ID9>",
+        "target_id": "<ID2>",
+        "target_type": "task",
+        "updated_at": "<TS6:T.6Z>"
+      }
+    ],
+    "tags": []
+  }
+]
+--- stderr ---

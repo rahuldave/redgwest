@@ -1,0 +1,75 @@
+namespace gest.store.model.relationship
+
+// Port of src/store/model/relationship.rs: the `relationships` table, directed links such as
+// `blocks` or `child-of` between two entities.
+
+/// A directed relationship between two entities.
+@derive(Eq, Show)
+pub struct Model {
+    /// When the relationship was first recorded.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Semantic kind of relationship (e.g. blocks, parent-of).
+    pub rel_type: gest.store.model.primitives.relationship_type.RelationshipType
+    /// Identifier of the source (from-side) entity.
+    pub source_id: gest.store.model.primitives.id.Id
+    /// Which domain type `source_id` refers to.
+    pub source_type: gest.store.model.primitives.entity_type.EntityType
+    /// Identifier of the target (to-side) entity.
+    pub target_id: gest.store.model.primitives.id.Id
+    /// Which domain type `target_id` refers to.
+    pub target_type: gest.store.model.primitives.entity_type.EntityType
+    /// When the relationship row was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+priv fn entity_type(s: str) -> gest.store.model.primitives.entity_type.EntityType fails { gest.store.Error } {
+    match (try gest.store.model.primitives.entity_type.EntityType.parse(s)) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.store.Error.invalid(e),
+    }
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `rel_type`, `source_id`, `source_type`, `target_id`,
+/// `target_type`, `created_at`, `updated_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let rel_type = gest.store.text_at(row, 1)?
+    let source_id = gest.store.text_at(row, 2)?
+    let source_type = gest.store.text_at(row, 3)?
+    let target_id = gest.store.text_at(row, 4)?
+    let target_type = gest.store.text_at(row, 5)?
+    let created_at = gest.store.text_at(row, 6)?
+    let updated_at = gest.store.text_at(row, 7)?
+
+    let id = gest.store.parse_id(id)?
+    let rel_type = match (try gest.store.model.primitives.relationship_type.RelationshipType.parse(rel_type)) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.store.Error.invalid(e),
+    }
+    let source_id = gest.store.parse_id(source_id)?
+    let source_type = entity_type(source_type)?
+    let target_id = gest.store.parse_id(target_id)?
+    let target_type = entity_type(target_type)?
+    let created_at = gest.store.parse_time(created_at)?
+    let updated_at = gest.store.parse_time(updated_at)?
+
+    Model { created_at, id, rel_type, source_id, source_type, target_id, target_type, updated_at }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("rel_type", gest.store.json_str(m.rel_type.to_string())),
+        gest.store.json_entry("source_id", gest.store.json_str(m.source_id.to_string())),
+        gest.store.json_entry("source_type", gest.store.json_str(m.source_type.to_string())),
+        gest.store.json_entry("target_id", gest.store.json_str(m.target_id.to_string())),
+        gest.store.json_entry("target_type", gest.store.json_str(m.target_type.to_string())),
+        gest.store.json_entry("updated_at", gest.store.json_time(m.updated_at)),
+    ])
+}

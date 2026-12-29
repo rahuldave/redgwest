@@ -1,0 +1,152 @@
+namespace gest.web.templates.iterations.board_content
+
+/// Generated from templates/iterations/board_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_board_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.iteration.IterationBoardData) {
+    h.raw(r#"<div class="summary">
+  <a href="/iterations/"#)
+    h.text("${ctx.iteration.id.to_string()}")
+    h.raw(r#"">&larr; "#)
+    h.text("${ctx.iteration.title}")
+    h.raw(r#"</a>
+</div>
+
+<h1 class="section-heading">Kanban Board</h1>
+
+<div class="kanban">
+  <div class="kanban-col">
+    <div class="kanban-col-header status-open">&#9675; Open ("#)
+    h.text("${ctx.open_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.open_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id_short}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id_short}")
+        h.raw(r#"</span>
+        &middot; Phase "#)
+        h.text("${task.phase}")
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.open_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-in-progress">&#9680; In Progress ("#)
+    h.text("${ctx.in_progress_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.in_progress_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id_short}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id_short}")
+        h.raw(r#"</span>
+        &middot; Phase "#)
+        h.text("${task.phase}")
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.in_progress_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-done">&#9679; Done ("#)
+    h.text("${ctx.done_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.done_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id_short}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id_short}")
+        h.raw(r#"</span>
+        &middot; Phase "#)
+        h.text("${task.phase}")
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.done_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+
+  <div class="kanban-col">
+    <div class="kanban-col-header status-cancelled">&#10007; Cancelled ("#)
+    h.text("${ctx.cancelled_tasks.len()}")
+    h.raw(r#")</div>
+    "#)
+    for task in ctx.cancelled_tasks {
+        h.raw(r#"
+    <div class="kanban-card">
+      <div class="kanban-card-title">
+        <a href="/tasks/"#)
+        h.text("${task.id_short}")
+        h.raw(r#"">"#)
+        h.text("${task.title}")
+        h.raw(r#"</a>
+      </div>
+      <div class="kanban-card-meta">
+        <span class="id-prefix">"#)
+        h.text("${task.id_short}")
+        h.raw(r#"</span>
+        &middot; Phase "#)
+        h.text("${task.phase}")
+        h.raw(r#"
+      </div>
+    </div>
+    "#)
+    }
+    h.raw(r#"
+    "#)
+    if ctx.cancelled_tasks.is_empty() {
+        h.raw(r#"<div class="empty">no tasks</div>"#)
+    }
+    h.raw(r#"
+  </div>
+</div>"#)
+}

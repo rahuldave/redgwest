@@ -1,0 +1,46 @@
+namespace gest.cmdline.commands.project.list
+
+// Port of src/cli/commands/project/list.rs: list all known projects.
+
+/// `Command::call`: render all known projects, honoring `--all`, `--limit` and the output flags.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("project list: entry")
+    let args = m.leaf()
+    let all = args.flag("all")
+    let limit = gest.cmdline.limit.LimitArgs.from_level(args)
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let projects = match (try gest.store.repo.project.all(conn, all)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    limit.apply(mut projects)
+
+    let id_shorts: Vec<str> = [p.id.short().clone() for p in projects]
+
+    if output.json {
+        let items = [p.to_json() for p in projects]
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.serde_json.Value.Array { items }))?
+        return
+    }
+
+    if output.quiet {
+        for id in id_shorts {
+            gest.cmdline.println(id)?
+        }
+        return
+    }
+
+    let prefix_lens = gest.ui.components.atoms.id.unique_prefix_lengths(id_shorts)
+    let entries: Vec<gest.ui.components.views.project_list.ProjectEntry> = []
+    for i in 0..projects.len() {
+        entries.push(gest.ui.components.views.project_list.ProjectEntry {
+            archived: projects[i].archived_at.is_some(),
+            id: id_shorts[i].clone(),
+            prefix_len: prefix_lens[i],
+            root: projects[i].root.clone(),
+        })
+    }
+    gest.io.pager.page("${gest.ui.components.views.project_list.Component.new(entries).to_string()}\n", context)?
+}

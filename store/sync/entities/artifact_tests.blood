@@ -1,0 +1,149 @@
+namespace gest.store.sync.entities.artifact
+
+// Port of the tests in src/store/sync/entities/artifact.rs.
+
+priv fn insert_artifact(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, title: str, body: str) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, title, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        [.Text(id.to_string()), .Text(project_id.to_string()), .Text(title.clone()), .Text(body.clone()), .Text("2026-04-08T00:00:00Z")],
+    )?
+    id
+}
+
+/// `str::replacen(from, to, 1)`.
+priv fn replace_first(s: str, from: str, to: str) -> str {
+    let at: Option<u64> = try s.find(from)
+    let .Some(i) = at else {
+        return s.clone()
+    }
+    "${s[0..i]}${to}${s[i + from.len()..s.len()]}"
+}
+
+test "gest::store::sync::entities::artifact::tests::read_all::it_hard_deletes_for_a_tombstoned_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_artifact(conn, pid, "Doomed", "body")?
+        write_all(conn, pid, gest_dir)?
+        // Rewrite the file with a deleted_at field at the start of the frontmatter.
+        let path = gest.store.sync.paths.artifact_path(gest_dir, id)
+        let raw = gest.store.sync.entities.testing.read(path)?
+        gest.store.sync.entities.testing.write(path, replace_first(raw, "---\n", "---\ndeleted_at: 2026-04-08T12:00:00Z\n"))?
+        read_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM artifacts WHERE id = ?1", [.Text(id.to_string())])?.is_empty()
+    }
+}
+
+test "gest::store::sync::entities::artifact::tests::read_all::it_roundtrips_artifact_through_disk_preserving_body" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_artifact(conn, pid, "Spec", "# Heading\n\nbody text\n")?
+        write_all(conn, pid, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM artifacts", [])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT title, body FROM artifacts WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "Spec"
+        assert gest.store.text_at(rows[0], 1)? == "# Heading\n\nbody text\n"
+    }
+}
+
+test "gest::store::sync::entities::artifact::tests::split_frontmatter::it_errors_when_the_leading_delimiter_is_missing" {
+    let raw = "title: x\n---\nbody\n"
+    let result: Result<(str, str), gest.store.Error> = try split_frontmatter(raw)
+    assert result is .Err(_)
+}
+
+test "gest::store::sync::entities::artifact::tests::split_frontmatter::it_separates_frontmatter_from_body" {
+    let raw = "---\ntitle: x\n---\nhello world\n"
+    let (front, body) = split_frontmatter(raw)?
+    assert front == "title: x\n"
+    assert body == "hello world\n"
+}
+
+test "gest::store::sync::entities::artifact::tests::write_all::it_does_not_create_a_legacy_index_json_aggregate" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_artifact(conn, pid, "Spec", "body")?
+        write_all(conn, pid, gest_dir)?
+        assert !gest.store.sync.entities.testing.exists("${gest_dir}/artifacts/index.json")
+        assert !gest.store.sync.entities.testing.exists("${gest_dir}/artifact/index.json")
+    }
+}
+
+test "gest::store::sync::entities::artifact::tests::write_all::it_writes_artifact_md_with_frontmatter_and_body" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_artifact(conn, pid, "Spec", "# Heading\n\nbody text\n")?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.artifact_path(gest_dir, id)
+        assert gest.store.sync.entities.testing.exists(path)
+        let raw = gest.store.sync.entities.testing.read(path)?
+        assert raw.starts_with("---\n")
+        assert raw.contains("title: Spec")
+        assert raw.contains("# Heading")
+        assert raw.contains("body text")
+    }
+}
+
+test "extra::sync::artifact::export bytes, empty body and tombstone pruning" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_artifact(conn, pid, "Spec", "")?
+        gest.store.sync.entities.execute(conn, "UPDATE artifacts SET metadata = '{}', archived_at = '2026-04-10T00:00:00+00:00' WHERE id = ?1", [.Text(id.to_string())])?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.artifact_path(gest_dir, id)
+        assert gest.store.sync.entities.testing.read(path)? == "---\nid: ${id.to_string()}\ntitle: Spec\nmetadata: {}\narchived_at: 2026-04-10T00:00:00Z\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n---\n\n"
+        // Re-import: the empty body comes back as the text after the delimiter line (a newline).
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT body, metadata FROM artifacts WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "\n"
+        assert gest.store.text_at(rows[0], 1)? == "{}"
+        // Orphans: an untombstoned .md goes, a tombstoned one stays.
+        let orphan = "${gest_dir}/artifact/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.md"
+        let tomb = "${gest_dir}/artifact/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.md"
+        gest.store.sync.entities.testing.write(orphan, "---\nid: z\n---\nbody\n")?
+        gest.store.sync.entities.testing.write(tomb, "---\ndeleted_at: 2026-01-01T00:00:00Z\n---\nbody\n")?
+        write_all(conn, pid, gest_dir)?
+        assert !gest.store.sync.entities.testing.exists(orphan)
+        assert gest.store.sync.entities.testing.exists(tomb)
+    }
+}
+
+test "extra::sync::artifact::import surfaces a missing delimiter and imports notes" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_artifact(conn, pid, "Spec", "b\n")?
+        let note_id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.execute(conn, "INSERT INTO notes (id, entity_id, entity_type, body, created_at, updated_at) VALUES (?1, ?2, 'artifact', 'n: 1', '2026-04-08T00:00:00Z', '2026-04-08T00:00:00Z')", [.Text(note_id.to_string()), .Text(id.to_string())])?
+        write_all(conn, pid, gest_dir)?
+        let note_path = gest.store.sync.paths.artifact_note_path(gest_dir, note_id)
+        assert gest.store.sync.entities.testing.read(note_path)? == "id: ${note_id.to_string()}\nentity_id: ${id.to_string()}\nbody: 'n: 1'\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n"
+        gest.store.sync.entities.execute(conn, "DELETE FROM notes", [])?
+        read_all(conn, pid, gest_dir)?
+        let notes = gest.store.sync.entities.testing.rows(conn, "SELECT body, entity_type FROM notes WHERE id = ?1", [.Text(note_id.to_string())])?
+        assert gest.store.text_at(notes[0], 0)? == "n: 1"
+        assert gest.store.text_at(notes[0], 1)? == "artifact"
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.artifact_path(gest_dir, id), "id: x\n")?
+        let r: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r) == .Some(gest.store.Error.Io { kind: .Other { code: 0 }, msg: "artifact file is missing the leading `---` frontmatter delimiter" })
+    }
+}

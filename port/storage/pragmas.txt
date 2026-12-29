@@ -1,0 +1,33 @@
+## global store: $XDG_DATA_HOME/gest/gest.db (read with sqlite3 CLI, a new connection)
+user_version     0
+journal_mode     wal
+foreign_keys     0
+page_size        4096
+encoding         UTF-8
+application_id   0
+auto_vacuum      0
+synchronous      1
+schema_version   31
+freelist_count   0
+
+## local store: <project>/.gest/gest.db
+user_version     0
+journal_mode     wal
+foreign_keys     0
+page_size        4096
+encoding         UTF-8
+application_id   0
+auto_vacuum      0
+synchronous      1
+schema_version   31
+freelist_count   0
+
+## per-connection settings the code applies (grep PRAGMA/busy_timeout in src, non-test):
+<gest>/src/store.rs:76:    conn.busy_timeout(BUSY_TIMEOUT)?;
+<gest>/src/store.rs:78:      let mut rows = conn.query("PRAGMA journal_mode = WAL", ()).await?;
+<gest>/src/store.rs:81:    conn.execute("PRAGMA foreign_keys = ON", ()).await?;
+<gest>/src/store.rs:361:      other.busy_timeout(Duration::ZERO).unwrap();
+<gest>/src/store.rs:450:      let mut rows = conn.query("PRAGMA journal_mode", ()).await.unwrap();
+
+## foreign_keys is per-connection; sqlite3 CLI shows 0, gest sets ON in Db::connect (src/store.rs).
+## journal_mode=WAL is persistent in the file; gest also sets it on every connection to a file db.

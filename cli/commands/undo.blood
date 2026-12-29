@@ -1,0 +1,38 @@
+namespace gest.cmdline.commands.undo
+
+// Port of src/cli/commands/undo.rs: `gest undo [steps]` undoes the most recent transactions. A
+// transaction recorded in an older format that undo cannot replay is skipped with a warning, and
+// it does not count as a step. The arguments are declared in cli/app.blood (`cmd_undo`).
+
+/// Undo up to `steps` transactions, newest first, printing `undone` with each command. Fails
+/// with `NothingToUndo` when none was undone.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("undo: entry")
+    let args = m.leaf()
+    let steps = args.number("steps") ?? 1
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let undone: u64 = 0
+    while undone < steps {
+        let latest = gest.cmdline.commands.task.create.lift(try gest.store.repo.transaction.latest_undoable(conn, project_id))?
+        let .Some(tx) = latest else {
+            break
+        }
+        let missing = gest.cmdline.commands.task.create.lift(try gest.store.repo.transaction.missing_join_key(conn, tx.id))?
+        if missing is .Some(reason) {
+            gest.cmdline.commands.task.create.lift(try gest.store.repo.transaction.mark_skipped(conn, tx.id))?
+            gest.logging.warn("skipped ${tx.id.short()} (${tx.command}): it cannot be undone, because gest recorded it in an older format (${reason}); its changes stay")
+            continue
+        }
+        let command = gest.cmdline.commands.task.create.lift(try gest.store.repo.transaction.undo(conn, tx.id))?
+        let message = gest.ui.components.molecules.success_message.Component.new("undone").field("command", command)
+        gest.cmdline.println(message.to_string())?
+        undone += 1
+    }
+
+    if undone == 0 {
+        fail gest.cmdline.Error.from_store(gest.store.Error.NothingToUndo)
+    }
+}

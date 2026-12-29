@@ -1,0 +1,456 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/project/*.rs. The local helpers `project_id_by_root_suffix`
+// and `primary_project_id` are `wp10_project_id_by_root_suffix` and `wp10_primary_project_id`.
+
+priv fn wp10_quiet_prefix_ok(id: str, stdout: str) -> bool {
+    let trimmed = stdout.trim()
+    id.starts_with(trimmed)
+}
+
+// ---- when_archiving ---------------------------------------------------------------------------
+
+test "integration::commands::project::when_archiving::it_emits_envelope_shape_in_json_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/env-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "env-archive")?
+        let r = g.run(["project", "archive", id.clone(), "--yes", "--json"])?
+        assert r.code == 0
+        let v = wp10_json(r.stdout)?
+        assert wp10_str(v, "id") == .Some(id)
+        assert wp10_get(v, "root").is_str()
+        assert wp10_get(v, "archived_at").is_str()
+        assert wp10_get(v, "created_at").is_str()
+        assert wp10_get(v, "updated_at").is_str()
+        assert wp10_get(v, "tags").is_array()
+        assert wp10_get(v, "relationships").is_array()
+        let w: Option<std.json.Value> = try v.get("workspaces_detached")
+        assert w.is_none()
+    }
+}
+
+test "integration::commands::project::when_archiving::it_emits_short_id_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/quiet-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "quiet-archive")?
+        let r = g.run(["project", "archive", id.clone(), "--yes", "--quiet"])?
+        assert r.code == 0
+        assert wp10_quiet_prefix_ok(id, r.stdout)
+    }
+}
+
+test "integration::commands::project::when_archiving::it_emits_human_message_by_default" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/human-archive")?
+        let id = wp10_project_id_by_root_suffix(g, "human-archive")?
+        let r = g.run(["project", "archive", id, "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("archived project")
+    }
+}
+
+// ---- when_attaching ---------------------------------------------------------------------------
+
+test "integration::commands::project::when_attaching::it_attaches_additional_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let primary = wp10_primary_project_id(g)?
+        let extra = "${g.temp_dir_path()}/extra"
+        std.sys.Fs.make_dir_all(extra)?
+        let r = wp10_run_in(g, extra, ["project", "attach", primary])?
+        assert r.code == 0
+    }
+}
+
+test "integration::commands::project::when_attaching::it_errors_on_duplicate_attach" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let primary = wp10_primary_project_id(g)?
+        let extra = "${g.temp_dir_path()}/dup-attach"
+        std.sys.Fs.make_dir_all(extra)?
+        wp10_ok(wp10_run_in(g, extra, ["project", "attach", primary.clone()])?, "project attach")?
+        let r = wp10_run_in(g, extra, ["project", "attach", primary])?
+        assert r.code != 0
+    }
+}
+
+test "integration::commands::project::when_attaching::it_lists_attached_projects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/list-extra")?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        assert wp10_items(wp10_json(r.stdout)?).len() >= 2
+    }
+}
+
+test "integration::commands::project::when_attaching::it_documents_that_attach_needs_the_full_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "attach", "--help"])?
+        assert r.stdout.contains("full 32-character project ID")
+        assert r.stdout.contains("a prefix is not accepted")
+    }
+}
+
+test "integration::commands::project::when_attaching::it_rejects_a_project_id_prefix" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = wp10_primary_project_id(g)?
+        let other = std.r#test.TempDir.with_prefix("gest-other")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let r = wp10_run_in(g, other.path(), ["project", "attach", id[0..8].clone()])?
+        assert r.code != 0
+        assert r.stderr.contains("32 characters")
+    }
+}
+
+// ---- when_deleting ----------------------------------------------------------------------------
+
+test "integration::commands::project::when_deleting::it_emits_envelope_shape_in_json_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        let r = g.run(["project", "delete", id.clone(), "--yes", "--json"])?
+        assert r.code == 0
+        let v = wp10_json(r.stdout)?
+        assert wp10_str(v, "id") == .Some(id)
+        assert wp10_get(v, "root").is_str()
+        assert wp10_get(v, "created_at").is_str()
+        assert wp10_get(v, "updated_at").is_str()
+        assert wp10_get(v, "tags").is_array()
+        assert wp10_get(v, "relationships").is_array()
+        let tasks: Option<std.json.Value> = try v.get("tasks")
+        assert tasks.is_none()
+        let notes: Option<std.json.Value> = try v.get("notes")
+        assert notes.is_none() || wp10_get(v, "notes").is_array()
+    }
+}
+
+test "integration::commands::project::when_deleting::it_emits_short_id_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        let r = g.run(["project", "delete", id.clone(), "--yes", "--quiet"])?
+        assert r.code == 0
+        assert wp10_quiet_prefix_ok(id, r.stdout)
+    }
+}
+
+test "integration::commands::project::when_deleting::it_emits_human_message_by_default" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        let r = g.run(["project", "delete", id, "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("deleted project")
+    }
+}
+
+// ---- when_detaching ---------------------------------------------------------------------------
+
+test "integration::commands::project::when_detaching::it_cannot_detach_primary" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let unattached = "${g.temp_dir_path()}/unattached"
+        std.sys.Fs.make_dir_all(unattached)?
+        let _ = wp10_run_in(g, unattached, ["project", "detach"])?
+        let list = g.run(["project", "list", "--json"])?
+        assert list.code == 0
+        assert !wp10_items(wp10_json(list.stdout)?).is_empty()
+    }
+}
+
+test "integration::commands::project::when_detaching::it_detaches_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let primary = wp10_primary_project_id(g)?
+        let extra = "${g.temp_dir_path()}/detach-me"
+        std.sys.Fs.make_dir_all(extra)?
+        wp10_ok(wp10_run_in(g, extra, ["project", "attach", primary])?, "project attach")?
+        let r = wp10_run_in(g, extra, ["project", "detach"])?
+        assert r.code == 0
+    }
+}
+
+test "integration::commands::project::when_detaching::it_errors_on_unknown_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let stray = "${g.temp_dir_path()}/never-attached"
+        std.sys.Fs.make_dir_all(stray)?
+        let r = wp10_run_in(g, stray, ["project", "detach"])?
+        assert r.code != 0
+        assert r.code == 66
+    }
+}
+
+// ---- when_limiting ----------------------------------------------------------------------------
+
+test "integration::commands::project::when_limiting::it_caps_json_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/limit-json-extra-1")?
+        g.init_extra_project("${g.temp_dir_path()}/limit-json-extra-2")?
+        let r = g.run(["project", "list", "--limit", "2", "--json"])?
+        assert r.code == 0
+        assert wp10_items(wp10_json(r.stdout)?).len() == 2
+    }
+}
+
+test "integration::commands::project::when_limiting::it_caps_table_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/limit-extra-1")?
+        g.init_extra_project("${g.temp_dir_path()}/limit-extra-2")?
+        let r = g.run(["project", "list", "--limit", "1"])?
+        assert r.code == 0
+        assert r.stdout.contains("1 project")
+    }
+}
+
+// ---- when_listing -----------------------------------------------------------------------------
+
+test "integration::commands::project::when_listing::it_lists_projects_in_grid_format" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "list"])?
+        assert r.code == 0
+        assert r.stdout.contains("projects")
+        assert r.stdout.contains("1 project")
+        assert r.stdout.contains(g.temp_dir_path())
+    }
+}
+
+test "integration::commands::project::when_listing::it_lists_projects_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        let arr = wp10_items(wp10_json(r.stdout)?)
+        assert arr.len() == 1
+        assert wp10_get(arr[0], "id").is_str()
+        assert wp10_get(arr[0], "root").is_str()
+    }
+}
+
+test "integration::commands::project::when_listing::it_lists_multiple_projects_with_plural_summary" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/other-project")?
+        let r = g.run(["project", "list"])?
+        assert r.code == 0
+        assert r.stdout.contains("2 projects")
+    }
+}
+
+test "integration::commands::project::when_listing::it_lists_multiple_projects_shows_all_roots" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let extra = "${g.temp_dir_path()}/second-project"
+        g.init_extra_project(extra)?
+        let r = g.run(["project", "list"])?
+        assert r.code == 0
+        assert r.stdout.contains(g.temp_dir_path())
+        assert r.stdout.contains(extra)
+    }
+}
+
+test "integration::commands::project::when_listing::it_lists_multiple_projects_as_json_with_correct_count" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/third-project")?
+        let r = g.run(["project", "list", "--json"])?
+        assert r.code == 0
+        let arr = wp10_items(wp10_json(r.stdout)?)
+        assert arr.len() == 2
+        for entry in arr {
+            assert wp10_get(entry, "id").is_str()
+            assert wp10_get(entry, "root").is_str()
+        }
+    }
+}
+
+test "integration::commands::project::when_listing::it_list_human_output_is_not_valid_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "list"])?
+        assert r.code == 0
+        assert wp10_not_json(r.stdout)
+    }
+}
+
+// ---- when_showing -----------------------------------------------------------------------------
+
+test "integration::commands::project::when_showing::it_shows_current_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project"])?
+        assert r.code == 0
+        assert r.stdout.contains("id")
+        assert r.stdout.contains("root")
+        assert r.stdout.contains(g.temp_dir_path())
+    }
+}
+
+test "integration::commands::project::when_showing::it_shows_current_project_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "--json"])?
+        assert r.code == 0
+        let v = wp10_json(r.stdout)?
+        assert wp10_get(v, "id").is_str()
+        assert wp10_get(v, "root").is_str()
+    }
+}
+
+test "integration::commands::project::when_showing::it_shows_json_root_value_matches_actual_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project", "--json"])?
+        assert r.code == 0
+        let root = wp10_str(wp10_json(r.stdout)?, "root") ?? ""
+        // Canonicalize both sides (/var -> /private/var on macOS).
+        let want: str = match (try std.sys.Fs.resolve(g.temp_dir_path())) {
+            .Ok(p) => p,
+            .Err(_) => g.temp_dir_path(),
+        }
+        let got: str = match (try std.sys.Fs.resolve(root)) {
+            .Ok(p) => p,
+            .Err(_) => root.clone(),
+        }
+        assert got == want
+    }
+}
+
+test "integration::commands::project::when_showing::it_shows_json_id_is_consistent_with_list_json_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let list = g.run(["project", "list", "--json"])?
+        assert list.code == 0
+        let list_id = wp10_str(wp10_items(wp10_json(list.stdout)?)[0], "id")
+        let show = g.run(["project", "--json"])?
+        assert show.code == 0
+        let show_id = wp10_str(wp10_json(show.stdout)?, "id")
+        assert list_id.is_some()
+        assert list_id == show_id
+    }
+}
+
+test "integration::commands::project::when_showing::it_show_human_output_is_not_valid_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["project"])?
+        assert r.code == 0
+        assert wp10_not_json(r.stdout)
+    }
+}
+
+// ---- when_unarchiving -------------------------------------------------------------------------
+
+test "integration::commands::project::when_unarchiving::it_emits_envelope_shape_in_json_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/env-unarchive")?
+        let id = wp10_project_id_by_root_suffix(g, "env-unarchive")?
+        let _ = g.step(["project", "archive", id.clone(), "--yes"], "project archive")?
+        let r = g.run(["project", "unarchive", id.clone(), "--json"])?
+        assert r.code == 0
+        let v = wp10_json(r.stdout)?
+        assert wp10_str(v, "id") == .Some(id)
+        assert wp10_get(v, "root").is_str()
+        assert wp10_get(v, "archived_at").is_null()
+        assert wp10_get(v, "created_at").is_str()
+        assert wp10_get(v, "updated_at").is_str()
+        assert wp10_get(v, "tags").is_array()
+        assert wp10_get(v, "relationships").is_array()
+    }
+}
+
+test "integration::commands::project::when_unarchiving::it_emits_short_id_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/quiet-unarchive")?
+        let id = wp10_project_id_by_root_suffix(g, "quiet-unarchive")?
+        let _ = g.step(["project", "archive", id.clone(), "--yes"], "project archive")?
+        let r = g.run(["project", "unarchive", id.clone(), "--quiet"])?
+        assert r.code == 0
+        assert wp10_quiet_prefix_ok(id, r.stdout)
+    }
+}
+
+test "integration::commands::project::when_unarchiving::it_emits_workspace_hint_in_human_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        g.init_extra_project("${g.temp_dir_path()}/hint-unarchive")?
+        let id = wp10_project_id_by_root_suffix(g, "hint-unarchive")?
+        let _ = g.step(["project", "archive", id.clone(), "--yes"], "project archive")?
+        let r = g.run(["project", "unarchive", id])?
+        assert r.code == 0
+        let plain = strip_ansi(r.stdout)
+        assert plain.contains("unarchived project")
+        assert plain.contains("Workspace paths are not automatically restored")
+    }
+}

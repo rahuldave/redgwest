@@ -1,0 +1,1317 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/parse.rs: the inline pass and the event iterator, with no
+// broken-link callback. The options live in `p.tree.options`.
+
+@derive(Copy, Eq, Show)
+pub struct InlineEl {
+    pub start: u64
+    pub count: u64
+    pub run_length: u64
+    pub c: u8
+    pub both: bool
+}
+
+pub struct InlineStack {
+    pub stack: Vec<InlineEl> = []
+    pub lower_bounds: Vec<u64> = []
+}
+
+pub const UNDERSCORE_NOT_BOTH: u64 = 0
+pub const ASTERISK_NOT_BOTH: u64 = 1
+pub const ASTERISK_BASE: u64 = 2
+pub const TILDES: u64 = 5
+pub const UNDERSCORE_BASE: u64 = 6
+
+pub fn InlineStack.new() -> InlineStack {
+    InlineStack { stack: [], lower_bounds: [0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+priv fn InlineStack.pop_all(mut s: InlineStack, mut tree: Tree) {
+    for el in s.stack {
+        for i in 0..el.count {
+            tree.nodes[el.start + i].item.body = .Text { backslash_escaped: false }
+        }
+    }
+    s.stack.clear()
+    for k in 0..9 {
+        s.lower_bounds[k] = 0
+    }
+}
+
+priv fn InlineStack.get_lowerbound(s: InlineStack, c: u8, count: u64, both: bool) -> u64 {
+    if c == '_' {
+        let mod3_lower = s.lower_bounds[UNDERSCORE_BASE + count % 3]
+        if both { mod3_lower } else { std.num.min(mod3_lower, s.lower_bounds[UNDERSCORE_NOT_BOTH]) }
+    } else if c == '*' {
+        let mod3_lower = s.lower_bounds[ASTERISK_BASE + count % 3]
+        if both { mod3_lower } else { std.num.min(mod3_lower, s.lower_bounds[ASTERISK_NOT_BOTH]) }
+    } else {
+        s.lower_bounds[TILDES]
+    }
+}
+
+priv fn InlineStack.set_lowerbound(mut s: InlineStack, c: u8, count: u64, both: bool, new_bound: u64) {
+    if c == '_' {
+        s.lower_bounds[UNDERSCORE_BASE + count % 3] = new_bound
+        if !both {
+            s.lower_bounds[UNDERSCORE_NOT_BOTH] = new_bound
+        }
+    } else if c == '*' {
+        s.lower_bounds[ASTERISK_BASE + count % 3] = new_bound
+        if !both {
+            s.lower_bounds[ASTERISK_NOT_BOTH] = new_bound
+        }
+    } else {
+        s.lower_bounds[TILDES] = new_bound
+    }
+}
+
+priv fn InlineStack.truncate(mut s: InlineStack, new_bound: u64) {
+    s.stack.truncate(new_bound)
+    for k in 0..9 {
+        if s.lower_bounds[k] > new_bound {
+            s.lower_bounds[k] = new_bound
+        }
+    }
+}
+
+priv fn InlineStack.find_match(mut s: InlineStack, mut tree: Tree, c: u8, run_length: u64, both: bool) -> Option<InlineEl> {
+    let lowerbound = std.num.min(s.stack.len(), s.get_lowerbound(c, run_length, both))
+    let found: Option<u64> = .None
+    let k = s.stack.len()
+    while k > lowerbound {
+        k -= 1
+        let el = s.stack[k]
+        if c == '~' && run_length != el.run_length {
+            continue
+        }
+        if el.c == c && ((!both && !el.both) || (run_length + el.run_length) % 3 != 0 || run_length % 3 == 0) {
+            found = .Some(k)
+            break
+        }
+    }
+    match found {
+        .Some(matching_ix) => {
+            let matching_el = s.stack[matching_ix]
+            for j in matching_ix + 1..s.stack.len() {
+                let el = s.stack[j]
+                for i in 0..el.count {
+                    tree.nodes[el.start + i].item.body = .Text { backslash_escaped: false }
+                }
+            }
+            s.truncate(matching_ix)
+            .Some(matching_el)
+        },
+        .None => {
+            let n = s.stack.len()
+            s.set_lowerbound(c, run_length, both, n)
+            .None
+        },
+    }
+}
+
+priv fn InlineStack.push(mut s: InlineStack, el: InlineEl) {
+    if el.c == '~' {
+        s.lower_bounds[TILDES] = std.num.min(s.lower_bounds[TILDES], s.stack.len())
+    }
+    s.stack.push(el)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkStackTy {
+    Link
+    Image
+    Disabled
+}
+
+@derive(Copy, Eq, Show)
+pub struct LinkStackEl {
+    pub node: u64
+    pub ty: LinkStackTy
+}
+
+pub struct LinkStack {
+    pub inner: Vec<LinkStackEl> = []
+    pub disabled_ix: u64 = 0
+}
+
+priv fn LinkStack.push(mut s: LinkStack, el: LinkStackEl) {
+    s.inner.push(el)
+}
+
+priv fn LinkStack.pop(mut s: LinkStack) -> Option<LinkStackEl> {
+    let el = s.inner.try_pop()
+    s.disabled_ix = std.num.min(s.disabled_ix, s.inner.len())
+    el
+}
+
+priv fn LinkStack.clear(mut s: LinkStack) {
+    s.inner.clear()
+    s.disabled_ix = 0
+}
+
+priv fn LinkStack.disable_all_links(mut s: LinkStack) {
+    for k in s.disabled_ix..s.inner.len() {
+        if s.inner[k].ty == .Link {
+            s.inner[k].ty = .Disabled
+        }
+    }
+    s.disabled_ix = s.inner.len()
+}
+
+/// `CodeDelims`: closing backtick runs by length, in order. Each queue is a `Vec` with a head
+/// index in `heads` (one per map slot), so a pop takes O(1), as `VecDeque::pop_front` does.
+pub struct CodeDelims {
+    pub inner: Map<u64, Vec<u64>>
+    pub heads: Vec<u64>
+    pub seen_first: bool = false
+}
+
+priv fn CodeDelims.insert(mut d: CodeDelims, count: u64, ix: u64) {
+    if d.seen_first {
+        if d.inner.index_of_opt(count) is .None {
+            d.heads.push(0)
+        }
+        d.inner.push_entry(count, ix)
+    } else {
+        d.seen_first = true
+    }
+}
+
+priv fn CodeDelims.is_populated(d: CodeDelims) -> bool {
+    !d.inner.is_empty()
+}
+
+priv fn CodeDelims.find(mut d: CodeDelims, open_ix: u64, count: u64) -> Option<u64> {
+    let .Some(i) = d.inner.index_of_opt(count) else { return .None }
+    loop {
+        let head = d.heads[i]
+        let found = false
+        let ix: u64 = 0
+        d.inner.with_value_mut(i, { v =>
+            if head < v.len() {
+                found = true
+                ix = v[head]
+            }
+        })
+        if !found {
+            return .None
+        }
+        d.heads[i] = head + 1
+        if ix > open_ix {
+            return .Some(ix)
+        }
+    }
+}
+
+priv fn CodeDelims.clear(mut d: CodeDelims) {
+    d.inner.clear()
+    d.heads.clear()
+    d.seen_first = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct MathDelim {
+    pub ix: u64
+    pub can_close: bool
+    pub is_display: bool
+}
+
+/// `MathDelims`: math delimiters by brace context. Each queue has a head index in `heads`, as
+/// in `CodeDelims`.
+pub struct MathDelims {
+    pub inner: Map<u8, Vec<MathDelim>>
+    pub heads: Vec<u64>
+}
+
+priv fn MathDelims.insert(mut d: MathDelims, delim_is_display: bool, brace_context: u8, ix: u64, can_close: bool) {
+    if d.inner.index_of_opt(brace_context) is .None {
+        d.heads.push(0)
+    }
+    d.inner.push_entry(brace_context, MathDelim { ix, can_close, is_display: delim_is_display })
+}
+
+priv fn MathDelims.is_populated(d: MathDelims) -> bool {
+    !d.inner.is_empty()
+}
+
+priv fn MathDelims.find(mut d: MathDelims, tree: Tree, open_ix: u64, is_display: bool, brace_context: u8) -> Option<u64> {
+    let .Some(slot) = d.inner.index_of_opt(brace_context) else { return .None }
+    loop {
+        let head = d.heads[slot]
+        let found = false
+        let first = MathDelim { ix: 0, can_close: false, is_display: false }
+        d.inner.with_value_mut(slot, { v =>
+            if head < v.len() {
+                found = true
+                first = v[head]
+            }
+        })
+        if !found {
+            return .None
+        }
+        d.heads[slot] = head + 1
+        let ix = first.ix
+        if ix <= open_ix || (is_display && tree.nodes[open_ix].next == ix) {
+            continue
+        }
+        let can_close = first.can_close && tree.nodes[open_ix].item.end != tree.nodes[ix].item.start
+        if (!is_display && can_close) || (is_display && first.is_display) {
+            return .Some(ix)
+        }
+        // Leave it at the head of the queue as a tombstone, as `push_front` does: the slot it was
+        // popped from is free, so write it back there.
+        let back = MathDelim { ix, can_close, is_display: first.is_display }
+        d.inner.with_value_mut(slot, { v => v[head] = back })
+        d.heads[slot] = head
+        break
+    }
+    .None
+}
+
+priv fn MathDelims.clear(mut d: MathDelims) {
+    d.inner.clear()
+    d.heads.clear()
+}
+
+/// `Parser`.
+pub struct Parser {
+    pub text: str
+    pub bytes: Vec<u8>
+    pub tree: Tree
+    pub allocs: Allocs
+    pub html_scan_guard: HtmlScanGuard
+    pub link_ref_expansion_limit: u64
+    pub inline_stack: InlineStack
+    pub link_stack: LinkStack
+    pub wikilink_stack: LinkStack
+    pub code_delims: CodeDelims
+    pub math_delims: MathDelims
+    /// Set once `next` has returned `.None`.
+    pub done: bool = false
+}
+
+/// `Parser::new_ext(text, Options::all())`.
+pub fn Parser.new(text: str) -> Parser {
+    Parser.new_ext(text, OPTIONS_ALL)
+}
+
+/// `Parser::new_ext(text, options)`; `options` is a bitset of the `ENABLE_*` flags.
+pub fn Parser.new_ext(text: str, options: u32) -> Parser {
+    let (tree0, allocs) = run_first_pass(text, options)
+    let tree = tree0
+    tree.reset()
+    Parser {
+        text: text.clone(),
+        bytes: std.bytes.of_str(text),
+        tree,
+        allocs,
+        html_scan_guard: HtmlScanGuard { cdata: 0, processing: 0, declaration: 0, comment: 0 },
+        link_ref_expansion_limit: std.num.max(text.len(), 100000),
+        inline_stack: InlineStack.new(),
+        link_stack: LinkStack { inner: [], disabled_ix: 0 },
+        wikilink_stack: LinkStack { inner: [], disabled_ix: 0 },
+        code_delims: CodeDelims { inner: Map.new(), heads: [], seen_first: false },
+        math_delims: MathDelims { inner: Map.new(), heads: [] },
+        done: false,
+    }
+}
+
+/// All events of `text` under `Options::all()`, in order: the `for event in parser` loop.
+pub fn parse_events(text: str) -> Vec<Event> {
+    parse_events_ext(text, OPTIONS_ALL)
+}
+
+/// All events of `Parser::new_ext(text, options)`, in order.
+pub fn parse_events_ext(text: str, options: u32) -> Vec<Event> {
+    let p = Parser.new_ext(text, options)
+    let out: Vec<Event> = []
+    loop {
+        let .Some(ev) = p.next() else { break }
+        out.push(ev)
+    }
+    out
+}
+
+priv fn Parser.fetch_link_type_url_title(mut p: Parser, link_label: str, link_type: LinkType) -> Option<(LinkType, str, str)> {
+    if p.link_ref_expansion_limit == 0 {
+        return .None
+    }
+    let .Some(def) = p.allocs.refdefs.lookup(fold_label(link_label)) else { return .None }
+    let title = def.title ?? ""
+    let url = def.dest.clone()
+    let used = url.len() + title.len()
+    p.link_ref_expansion_limit = if p.link_ref_expansion_limit > used { p.link_ref_expansion_limit - used } else { 0 }
+    .Some((link_type, url, title))
+}
+
+priv fn Parser.handle_inline(mut p: Parser) {
+    p.handle_inline_pass1()
+    p.handle_emphasis_and_hard_break()
+}
+
+/// `skip_container_prefixes` for the inline pass. The flag updates `scan_containers` makes no
+/// longer matter once the block pass is done, so this reads the tree only.
+pub fn skip_container_prefixes(tree: Tree, bytes: [u8]) -> u64 {
+    let ls = LineStart.new()
+    for node_ix in tree.spine {
+        match tree.nodes[node_ix].item.body {
+            .BlockQuote { .. } => {
+                let save = ls
+                let _ = ls.scan_space(bytes, 3)
+                if !ls.scan_blockquote_marker(bytes) {
+                    ls = save
+                    break
+                }
+            },
+            .ListItem { indent } => {
+                let save = ls
+                if !ls.scan_space(bytes, indent) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    break
+                }
+            },
+            .DefinitionListDefinition { indent } => {
+                let save = ls
+                if !ls.scan_space(bytes, indent) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    break
+                }
+            },
+            .FootnoteDefinition { .. } if has_gfm_footnotes(tree.options) => {
+                let save = ls
+                if !ls.scan_space(bytes, 4) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    ls.bytes_scanned()
+}
+
+/// `scan_nodes_to_ix`: the first node from `node` whose end is past `ix`, or `0`.
+pub fn scan_nodes_to_ix(tree: Tree, node0: u64, ix: u64) -> u64 {
+    let node = node0
+    while node != 0 {
+        if tree.nodes[node].item.end <= ix {
+            node = tree.nodes[node].next
+        } else {
+            break
+        }
+    }
+    node
+}
+
+priv fn is_maybe_math(b: ItemBody) -> bool {
+    b is .MaybeMath { .. }
+}
+
+priv fn Parser.handle_inline_pass1(mut p: Parser) {
+    let cur = p.tree.cur
+    let prev: u64 = 0
+    let block_end = p.tree.nodes[p.tree.peek_up()].item.end
+    // Rust scans `&self.text[..block_end]`, a borrow. The text and its bytes move out of the
+    // parser for the pass, so the views below need no copy while the pass mutates `p`.
+    let whole_text = std.mem.take(mut p.text)
+    let whole_bytes = std.mem.take(mut p.bytes)
+    let block_text = whole_text[0..block_end]
+    let block_bytes = whole_bytes.view_of()[0..block_end]
+    while cur != 0 {
+        let cur_ix = cur
+        let body = p.tree.nodes[cur_ix].item.body
+        match body {
+            .MaybeHtml => {
+                let next = p.tree.nodes[cur_ix].next
+                let autolink: Option<(u64, str, LinkType)> = if next != 0 { scan_autolink(block_text, block_bytes, p.tree.nodes[next].item.start) } else { .None }
+                if autolink is .Some((ix, uri, link_type)) {
+                    let node = scan_nodes_to_ix(p.tree, next, ix)
+                    let text_node = p.tree.create_node(Item { start: p.tree.nodes[cur_ix].item.start + 1, end: ix - 1, body: .Text { backslash_escaped: false } })
+                    let link_ix = p.allocs.allocate_link(link_type, uri, "", "")
+                    p.tree.nodes[cur_ix].item.body = .Link { link: link_ix }
+                    p.tree.nodes[cur_ix].item.end = ix
+                    p.tree.nodes[cur_ix].next = node
+                    p.tree.nodes[cur_ix].child = text_node
+                    prev = cur
+                    cur = node
+                    if cur != 0 {
+                        p.tree.nodes[cur].item.start = std.num.max(p.tree.nodes[cur].item.start, ix)
+                    }
+                    continue
+                } else {
+                    let inline_html: Option<(std.bytes.Bytes, u64)> = if next != 0 { p.scan_inline_html(block_bytes, p.tree.nodes[next].item.start) } else { .None }
+                    if inline_html is .Some((span, ix)) {
+                        let node = scan_nodes_to_ix(p.tree, next, ix)
+                        p.tree.nodes[cur_ix].item.body = if !span.is_empty() {
+                            let s = span.to_str() ?? ""
+                            .OwnedInlineHtml { cow: p.allocs.allocate_cow(s) }
+                        } else {
+                            .InlineHtml
+                        }
+                        p.tree.nodes[cur_ix].item.end = ix
+                        p.tree.nodes[cur_ix].next = node
+                        prev = cur
+                        cur = node
+                        if cur != 0 {
+                            p.tree.nodes[cur].item.start = std.num.max(p.tree.nodes[cur].item.start, ix)
+                        }
+                        continue
+                    }
+                }
+                p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+            },
+            .MaybeMath { can_open, can_close: _cc, brace_context } => {
+                if !can_open {
+                    p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                    prev = cur
+                    cur = p.tree.nodes[cur_ix].next
+                    continue
+                }
+                let nx = p.tree.nodes[cur_ix].next
+                let is_display = nx != 0 && is_maybe_math(p.tree.nodes[nx].item.body)
+                let result: u64 = if p.math_delims.is_populated() {
+                    p.math_delims.find(p.tree, cur_ix, is_display, brace_context) ?? 0
+                } else {
+                    let scan = p.tree.nodes[cur_ix].next
+                    if is_display {
+                        scan = p.tree.nodes[scan].next
+                    }
+                    let invalid = false
+                    while scan != 0 {
+                        let scan_ix = scan
+                        if p.tree.nodes[scan_ix].item.body is .MaybeMath { can_close: delim_can_close, brace_context: delim_brace, .. } {
+                            let sn = p.tree.nodes[scan_ix].next
+                            let delim_is_display = sn != 0 && is_maybe_math(p.tree.nodes[sn].item.body)
+                            if !invalid && delim_brace == brace_context {
+                                if (!is_display && delim_can_close) || (is_display && delim_is_display) {
+                                    p.math_delims.clear()
+                                    break
+                                } else {
+                                    invalid = true
+                                }
+                            }
+                            p.math_delims.insert(delim_is_display, delim_brace, scan_ix, delim_can_close)
+                        }
+                        scan = p.tree.nodes[scan_ix].next
+                    }
+                    scan
+                }
+                if result != 0 {
+                    p.make_math_span(whole_text, whole_bytes.view_of(), cur_ix, result)
+                } else {
+                    p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                }
+            },
+            .MaybeCode { count, preceded_by_backslash } => {
+                let search_count = count
+                if preceded_by_backslash {
+                    search_count -= 1
+                    if search_count == 0 {
+                        p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                        prev = cur
+                        cur = p.tree.nodes[cur_ix].next
+                        continue
+                    }
+                }
+                if p.code_delims.is_populated() {
+                    if p.code_delims.find(cur_ix, search_count) is .Some(scan_ix) {
+                        p.make_code_span(whole_text, whole_bytes.view_of(), cur_ix, scan_ix, preceded_by_backslash)
+                    } else {
+                        p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                    }
+                } else {
+                    let scan = if search_count > 0 { p.tree.nodes[cur_ix].next } else { 0 }
+                    while scan != 0 {
+                        let scan_ix = scan
+                        if p.tree.nodes[scan_ix].item.body is .MaybeCode { count: delim_count, .. } {
+                            if search_count == delim_count {
+                                p.make_code_span(whole_text, whole_bytes.view_of(), cur_ix, scan_ix, preceded_by_backslash)
+                                p.code_delims.clear()
+                                break
+                            } else {
+                                p.code_delims.insert(delim_count, scan_ix)
+                            }
+                        }
+                        scan = p.tree.nodes[scan_ix].next
+                    }
+                    if scan == 0 {
+                        p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                    }
+                }
+            },
+            .MaybeLinkOpen => {
+                p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                let nx = p.tree.nodes[cur_ix].next
+                let doubled = nx != 0 && p.tree.nodes[nx].item.body is .MaybeLinkOpen
+                if p.tree.has(ENABLE_WIKILINKS) && doubled {
+                    p.wikilink_stack.push(LinkStackEl { node: cur_ix, ty: .Link })
+                }
+                p.link_stack.push(LinkStackEl { node: cur_ix, ty: .Link })
+            },
+            .MaybeImage => {
+                p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                let nx = p.tree.nodes[cur_ix].next
+                let doubled = nx != 0 && p.tree.nodes[nx].item.body is .MaybeLinkOpen
+                if p.tree.has(ENABLE_WIKILINKS) && doubled {
+                    p.wikilink_stack.push(LinkStackEl { node: cur_ix, ty: .Image })
+                }
+                p.link_stack.push(LinkStackEl { node: cur_ix, ty: .Image })
+            },
+            .MaybeLinkClose { could_be_ref } => {
+                p.tree.nodes[cur_ix].item.body = .Text { backslash_escaped: false }
+                let tos_link = p.link_stack.pop()
+                let nx = p.tree.nodes[cur_ix].next
+                if p.tree.has(ENABLE_WIKILINKS) && nx != 0 && p.tree.nodes[nx].item.body is .MaybeLinkClose { .. } {
+                    if p.handle_wikilink(block_text, cur_ix, prev) is .Some(node) {
+                        prev = node
+                        cur = p.tree.nodes[node].next
+                        continue
+                    }
+                }
+                if tos_link is .Some(tos) {
+                    if tos.ty != .Image && p.tree.nodes[p.tree.peek_up()].item.body is .Link { .. } {
+                        continue
+                    }
+                    if tos.ty == .Disabled {
+                        continue
+                    }
+                    let next = p.tree.nodes[cur_ix].next
+                    if p.scan_inline_link(block_text, block_bytes, p.tree.nodes[cur_ix].item.end, next) is .Some((next_ix, url, title)) {
+                        let next_node = scan_nodes_to_ix(p.tree, next, next_ix)
+                        if prev != 0 {
+                            p.tree.nodes[prev].next = 0
+                        }
+                        cur = tos.node
+                        let ci = tos.node
+                        let link_ix = p.allocs.allocate_link(.Inline, url, title, "")
+                        p.tree.nodes[ci].item.body = if tos.ty == .Image { .Image { link: link_ix } } else { .Link { link: link_ix } }
+                        p.tree.nodes[ci].child = p.tree.nodes[ci].next
+                        p.tree.nodes[ci].next = next_node
+                        p.tree.nodes[ci].item.end = next_ix
+                        if next_node != 0 {
+                            p.tree.nodes[next_node].item.start = std.num.max(p.tree.nodes[next_node].item.start, next_ix)
+                        }
+                        if tos.ty == .Link {
+                            p.disable_all_links()
+                        }
+                        prev = cur
+                        cur = p.tree.nodes[ci].next
+                        continue
+                    } else {
+                        let scan_result = scan_reference(p.tree, block_bytes, next)
+                        let node_after_link: u64 = 0
+                        let link_type: LinkType = .Shortcut
+                        match scan_result {
+                            .LinkLabel { end_ix, .. } => {
+                                let reference_close_node = scan_nodes_to_ix(p.tree, next, end_ix - 1)
+                                if reference_close_node == 0 {
+                                    continue
+                                }
+                                p.tree.nodes[reference_close_node].item.body = .MaybeLinkClose { could_be_ref: false }
+                                node_after_link = p.tree.nodes[reference_close_node].next
+                                link_type = .Reference
+                            },
+                            .Collapsed { next_node } => {
+                                if !could_be_ref {
+                                    continue
+                                }
+                                node_after_link = next_node
+                                link_type = .Collapsed
+                            },
+                            .Failed | .UnexpectedFootnote => {
+                                if !could_be_ref {
+                                    continue
+                                }
+                                node_after_link = next
+                                link_type = .Shortcut
+                            },
+                        }
+                        let label: Option<(ReferenceLabel, u64)> = match scan_result {
+                            .LinkLabel { label: l, end_ix } => .Some((.Link { label: l }, end_ix)),
+                            _ => {
+                                let label_start = p.tree.nodes[tos.node].item.end - 1
+                                let label_end = p.tree.nodes[cur_ix].item.end
+                                match scan_link_label(p.tree, whole_bytes.view_of()[label_start..label_end]) {
+                                    .Some((ix, lab)) if label_start + ix == label_end => .Some((lab, label_start + ix)),
+                                    _ => .None,
+                                }
+                            },
+                        }
+                        let id: str = match label {
+                            .Some((.Link { label: l }, _e)) => l.clone(),
+                            .Some((.Footnote { label: l }, _e)) => l.clone(),
+                            .None => "",
+                        }
+                        let footnote_ok = if label is .Some((.Footnote { label: l }, _end)) { !has_gfm_footnotes(p.tree.options) || p.allocs.footdefs.contains(fold_label(l)) } else { false }
+                        if label is .Some((.Footnote { label: l }, end)) {
+                            let footref = p.allocs.allocate_cow(l)
+                            if !footnote_ok {
+                                // An undefined GFM footnote reference stays text.
+                                prev = cur
+                                cur = p.tree.nodes[cur_ix].next
+                                continue
+                            }
+                            let footnote_ix = if tos.ty == .Image {
+                                p.tree.nodes[tos.node].next = cur_ix
+                                p.tree.nodes[tos.node].child = 0
+                                p.tree.nodes[tos.node].item.body = .SynthesizeChar { c: '!' }
+                                p.tree.nodes[cur_ix].item.start = p.tree.nodes[tos.node].item.start + 1
+                                p.tree.nodes[tos.node].item.end = p.tree.nodes[tos.node].item.start + 1
+                                cur_ix
+                            } else {
+                                tos.node
+                            }
+                            p.tree.nodes[footnote_ix].next = next
+                            p.tree.nodes[footnote_ix].child = 0
+                            p.tree.nodes[footnote_ix].item.body = .FootnoteReference { cow: footref }
+                            p.tree.nodes[footnote_ix].item.end = end
+                            prev = footnote_ix
+                            cur = next
+                            p.link_stack.clear()
+                            continue
+                        } else if label is .Some((.Link { label: link_label }, end)) {
+                            if p.fetch_link_type_url_title(link_label, link_type) is .Some((def_link_type, url, title)) {
+                                let link_ix = p.allocs.allocate_link(def_link_type, url, title, id)
+                                p.tree.nodes[tos.node].item.body = if tos.ty == .Image { .Image { link: link_ix } } else { .Link { link: link_ix } }
+                                let label_node = p.tree.nodes[tos.node].next
+                                p.tree.nodes[tos.node].next = node_after_link
+                                if label_node != cur {
+                                    p.tree.nodes[tos.node].child = label_node
+                                    if prev != 0 {
+                                        p.tree.nodes[prev].next = 0
+                                    }
+                                }
+                                p.tree.nodes[tos.node].item.end = end
+                                cur = tos.node
+                                if tos.ty == .Link {
+                                    p.disable_all_links()
+                                }
+                                prev = cur
+                                cur = p.tree.nodes[tos.node].next
+                                continue
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        prev = cur
+        cur = p.tree.nodes[cur_ix].next
+    }
+    p.link_stack.clear()
+    p.wikilink_stack.clear()
+    p.code_delims.clear()
+    p.math_delims.clear()
+    p.text = whole_text
+    p.bytes = whole_bytes
+}
+
+priv fn Parser.handle_wikilink(mut p: Parser, block_text: str, cur_ix: u64, prev: u64) -> Option<u64> {
+    let next_ix = p.tree.nodes[cur_ix].next
+    let .Some(tos) = p.wikilink_stack.pop() else { return .None }
+    if tos.ty == .Disabled {
+        return .None
+    }
+    let n1 = p.tree.nodes[tos.node].next
+    if n1 == 0 {
+        return .None
+    }
+    let body_node0 = p.tree.nodes[n1].next
+    if body_node0 == 0 {
+        return .None
+    }
+    let start_ix = p.tree.nodes[body_node0].item.start
+    let end_ix = p.tree.nodes[cur_ix].item.start
+    if end_ix <= start_ix {
+        return .None
+    }
+    let has_pothole = false
+    let body_node: u64 = 0
+    let wikiname = ""
+    match scan_wikilink_pipe(block_text, start_ix, end_ix - start_ix) {
+        .Some((rest, wikitext)) => {
+            if wikitext.is_empty() {
+                return .None
+            }
+            if rest >= end_ix {
+                body_node = p.tree.create_node(Item { start: rest, end: rest, body: .Text { backslash_escaped: false } })
+            } else {
+                let bn = scan_nodes_to_ix(p.tree, body_node0, rest)
+                if bn == 0 {
+                    return .None
+                }
+                p.tree.nodes[bn].item.start = rest
+                body_node = bn
+            }
+            has_pothole = true
+            wikiname = wikitext
+        },
+        .None => {
+            let wikitext = block_text[start_ix..end_ix].clone()
+            if wikitext.is_empty() {
+                return .None
+            }
+            body_node = p.tree.create_node(Item { start: start_ix, end: end_ix, body: .Text { backslash_escaped: false } })
+            wikiname = wikitext
+        },
+    }
+    let link_ix = p.allocs.allocate_link(.WikiLink { has_pothole }, wikiname, "", "")
+    if prev != 0 {
+        p.tree.nodes[prev].next = 0
+    }
+    p.tree.nodes[tos.node].item.body = if tos.ty == .Image { .Image { link: link_ix } } else { .Link { link: link_ix } }
+    p.tree.nodes[tos.node].child = body_node
+    p.tree.nodes[tos.node].next = p.tree.nodes[next_ix].next
+    p.tree.nodes[tos.node].item.end = end_ix + 2
+    p.disable_all_links()
+    p.wikilink_stack.clear()
+    .Some(tos.node)
+}
+
+priv fn Parser.handle_emphasis_and_hard_break(mut p: Parser) {
+    let prev: u64 = 0
+    let cur = p.tree.cur
+    let single_quote_open: u64 = 0
+    let double_quote_open = false
+    while cur != 0 {
+        let cur_ix = cur
+        match p.tree.nodes[cur_ix].item.body {
+            .MaybeEmphasis { count: count0, can_open, can_close } => {
+                let count = count0
+                let run_length = count
+                let c = p.bytes[p.tree.nodes[cur_ix].item.start]
+                let both = can_open && can_close
+                if can_close {
+                    loop {
+                        let .Some(el) = p.inline_stack.find_match(mut p.tree, c, run_length, both) else { break }
+                        if prev != 0 {
+                            p.tree.nodes[prev].next = 0
+                        }
+                        let match_count = std.num.min(count, el.count)
+                        let end = cur_ix - 1
+                        let start = el.start + el.count
+                        while start > el.start + el.count - match_count {
+                            let inc: u64 = if start > el.start + el.count - match_count + 1 { 2 } else { 1 }
+                            let ty: ItemBody = if c == '~' {
+                                if inc == 2 {
+                                    if p.tree.has(ENABLE_STRIKETHROUGH) { .Strikethrough } else { .Text { backslash_escaped: false } }
+                                } else if p.tree.has(ENABLE_SUBSCRIPT) {
+                                    .Subscript
+                                } else if p.tree.has(ENABLE_STRIKETHROUGH) {
+                                    .Strikethrough
+                                } else {
+                                    .Text { backslash_escaped: false }
+                                }
+                            } else if c == '^' {
+                                if p.tree.has(ENABLE_SUPERSCRIPT) { .Superscript } else { .Text { backslash_escaped: false } }
+                            } else if inc == 2 {
+                                .Strong
+                            } else {
+                                .Emphasis
+                            }
+                            let root = start - inc
+                            end = end + inc
+                            p.tree.nodes[root].item.body = ty
+                            p.tree.nodes[root].item.end = p.tree.nodes[end].item.end
+                            p.tree.nodes[root].child = start
+                            p.tree.nodes[root].next = 0
+                            start = root
+                        }
+                        let prev_ix = el.start + el.count - match_count
+                        prev = prev_ix
+                        cur = p.tree.nodes[cur_ix + match_count - 1].next
+                        p.tree.nodes[prev_ix].next = cur
+                        if el.count > match_count {
+                            p.inline_stack.push(InlineEl { start: el.start, count: el.count - match_count, run_length: el.run_length, c: el.c, both: el.both })
+                        }
+                        count -= match_count
+                        if count > 0 {
+                            cur_ix = cur
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if count > 0 {
+                    if can_open {
+                        p.inline_stack.push(InlineEl { start: cur_ix, run_length, count, c, both })
+                    } else {
+                        for i in 0..count {
+                            p.tree.nodes[cur_ix + i].item.body = .Text { backslash_escaped: false }
+                        }
+                    }
+                    let prev_ix = cur_ix + count - 1
+                    prev = prev_ix
+                    cur = p.tree.nodes[prev_ix].next
+                }
+            },
+            .MaybeSmartQuote { c, can_open, can_close } => {
+                let nb: ItemBody = if c == '\'' {
+                    if single_quote_open != 0 && can_close {
+                        p.tree.nodes[single_quote_open].item.body = .SynthesizeChar { c: 0x2018 }
+                        single_quote_open = 0
+                    } else if can_open {
+                        single_quote_open = cur_ix
+                    }
+                    .SynthesizeChar { c: 0x2019 }
+                } else {
+                    if can_close && double_quote_open {
+                        double_quote_open = false
+                        .SynthesizeChar { c: 0x201D }
+                    } else {
+                        if can_open && !double_quote_open {
+                            double_quote_open = true
+                        }
+                        .SynthesizeChar { c: 0x201C }
+                    }
+                }
+                p.tree.nodes[cur_ix].item.body = nb
+                prev = cur
+                cur = p.tree.nodes[cur_ix].next
+            },
+            .HardBreak { backslash: true } => {
+                if p.tree.nodes[cur_ix].next == 0 {
+                    p.tree.nodes[cur_ix].item.body = .SynthesizeChar { c: '\\' }
+                }
+                prev = cur
+                cur = p.tree.nodes[cur_ix].next
+            },
+            _ => {
+                prev = cur
+                cur = p.tree.nodes[cur_ix].next
+            },
+        }
+    }
+    p.inline_stack.pop_all(mut p.tree)
+}
+
+priv fn Parser.disable_all_links(mut p: Parser) {
+    p.link_stack.disable_all_links()
+    p.wikilink_stack.disable_all_links()
+}
+
+/// `scan_separator` of `scan_inline_link`.
+priv fn scan_separator(tree: Tree, bytes: [u8], ix0: u64) -> u64 {
+    let ix = ix0 + scan_whitespace_no_nl(bytes[ix0..])
+    if scan_eol(bytes[ix..]) is .Some(bl) {
+        ix += bl
+        ix += skip_container_prefixes(tree, bytes[ix..])
+    }
+    ix + scan_whitespace_no_nl(bytes[ix..])
+}
+
+priv fn Parser.scan_inline_link(p: Parser, underlying: str, bytes: [u8], ix0: u64, node: u64) -> Option<(u64, str, str)> {
+    if !byte_is(bytes, ix0, '(') {
+        return .None
+    }
+    let ix = ix0 + 1
+    ix = scan_separator(p.tree, bytes, ix)
+    let .Some((dest_length, dest0)) = scan_link_dest(underlying, bytes, ix, LINK_MAX_NESTED_PARENS) else { return .None }
+    let dest = unescape(dest0, p.tree.is_in_table())
+    ix += dest_length
+    ix = scan_separator(p.tree, bytes, ix)
+    let title = ""
+    if p.scan_link_title(underlying, bytes, ix, node) is .Some((bytes_scanned, t)) {
+        ix += bytes_scanned
+        ix = scan_separator(p.tree, bytes, ix)
+        title = t
+    }
+    if !byte_is(bytes, ix, ')') {
+        return .None
+    }
+    ix += 1
+    .Some((ix, dest, title))
+}
+
+priv fn Parser.scan_link_title(p: Parser, text: str, bytes: [u8], start_ix: u64, node: u64) -> Option<(u64, str)> {
+    if start_ix >= bytes.len() {
+        return .None
+    }
+    let open = bytes[start_ix]
+    if !(open == '\'' || open == '"' || open == '(') {
+        return .None
+    }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let title = std.bytes.Bytes.new()
+    let mark = start_ix + 1
+    let i = start_ix + 1
+    let in_table = p.tree.is_in_table()
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == close {
+            if mark == 1 {
+                return .Some((i - start_ix + 1, text[mark..i].clone()))
+            }
+            title.push_bytes(bytes[mark..i])
+            return .Some((i - start_ix + 1, title.to_str() ?? ""))
+        }
+        if c == open {
+            return .None
+        }
+        if c == '\n' || c == '\r' {
+            let node_ix = scan_nodes_to_ix(p.tree, node, i + 1)
+            if node_ix != 0 {
+                if p.tree.nodes[node_ix].item.start > i {
+                    title.push_bytes(bytes[mark..i])
+                    title.push_byte('\n')
+                    i = p.tree.nodes[node_ix].item.start
+                    mark = i
+                    continue
+                }
+            }
+        }
+        if c == '&' {
+            let (n, ent) = scan_entity(bytes[i..])
+            if ent is .Some(value) {
+                title.push_bytes(bytes[mark..i])
+                title.push_str(value)
+                i += n
+                mark = i
+                continue
+            }
+        }
+        if in_table && c == '\\' && i + 2 < bytes.len() && bytes[i + 1] == '\\' && bytes[i + 2] == '|' {
+            title.push_bytes(bytes[mark..i])
+            i += 2
+            mark = i
+        }
+        if c == '\\' && i + 1 < bytes.len() && is_ascii_punctuation(bytes[i + 1]) {
+            title.push_bytes(bytes[mark..i])
+            i += 1
+            mark = i
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn Parser.make_math_span(mut p: Parser, text: str, bytes: [u8], open: u64, close0: u64) {
+    let close = close0
+    let on = p.tree.nodes[open].next
+    let start_is_display = on != 0 && on != close && is_maybe_math(p.tree.nodes[on].item.body)
+    let cn = p.tree.nodes[close].next
+    let end_is_display = cn != 0 && is_maybe_math(p.tree.nodes[cn].item.body)
+    let is_display = start_is_display && end_is_display
+    if is_display {
+        close = p.tree.nodes[close].next
+        p.tree.nodes[open].next = close
+        p.tree.nodes[open].item.end += 1
+        p.tree.nodes[close].item.start -= 1
+    } else {
+        if p.tree.nodes[open].item.end == p.tree.nodes[close].item.start {
+            p.tree.nodes[open].item.body = .Text { backslash_escaped: false }
+            return
+        }
+        p.tree.nodes[open].next = close
+    }
+    let span_start = p.tree.nodes[open].item.end
+    let span_end = p.tree.nodes[close].item.start
+    let spanned = bytes[span_start..span_end]
+    let buf = std.bytes.Bytes.new()
+    let used_buf = false
+    let start_ix: u64 = 0
+    let ix: u64 = 0
+    let in_table = p.tree.is_in_table()
+    while ix < spanned.len() {
+        let c = spanned[ix]
+        if c == '\r' || c == '\n' {
+            ix += 1
+            used_buf = true
+            buf.push_bytes(spanned[start_ix..ix])
+            ix += skip_container_prefixes(p.tree, spanned[ix..])
+            start_ix = ix
+        } else if c == '\\' && byte_is(spanned, ix + 1, '|') && in_table {
+            used_buf = true
+            buf.push_bytes(spanned[start_ix..ix])
+            buf.push_byte('|')
+            ix += 2
+            start_ix = ix
+        } else {
+            ix += 1
+        }
+    }
+    let cow = if used_buf {
+        buf.push_bytes(spanned[start_ix..])
+        buf.to_str() ?? ""
+    } else {
+        text[span_start..span_end].clone()
+    }
+    let cow_ix = p.allocs.allocate_cow(cow)
+    p.tree.nodes[open].item.body = .Math { cow: cow_ix, display: is_display }
+    p.tree.nodes[open].item.end = p.tree.nodes[close].item.end
+    p.tree.nodes[open].next = p.tree.nodes[close].next
+}
+
+priv fn Parser.make_code_span(mut p: Parser, text: str, bytes: [u8], open: u64, close: u64, preceding_backslash: bool) {
+    let span_start = p.tree.nodes[open].item.end
+    let span_end = p.tree.nodes[close].item.start
+    let spanned = bytes[span_start..span_end]
+    let buf = std.bytes.Bytes.new()
+    let used_buf = false
+    let start_ix: u64 = 0
+    let ix: u64 = 0
+    let in_table = p.tree.is_in_table()
+    while ix < spanned.len() {
+        let c = spanned[ix]
+        if c == '\r' || c == '\n' {
+            used_buf = true
+            buf.push_bytes(spanned[start_ix..ix])
+            buf.push_byte(' ')
+            ix += 1
+            ix += skip_container_prefixes(p.tree, spanned[ix..])
+            start_ix = ix
+        } else if c == '\\' && byte_is(spanned, ix + 1, '|') && in_table {
+            used_buf = true
+            buf.push_bytes(spanned[start_ix..ix])
+            buf.push_byte('|')
+            ix += 2
+            start_ix = ix
+        } else {
+            ix += 1
+        }
+    }
+    if used_buf {
+        buf.push_bytes(spanned[start_ix..])
+    }
+    let s: str = if used_buf { buf.to_str() ?? "" } else { text[span_start..span_end].clone() }
+    let opening = s.len() > 0 && s.byte(0) == ' '
+    let closing = s.len() > 0 && s.byte(s.len() - 1) == ' '
+    let all_spaces = true
+    for k in 0..s.len() {
+        if s.byte(k) != ' ' {
+            all_spaces = false
+            break
+        }
+    }
+    let cow: str = if !all_spaces && opening && closing {
+        if used_buf {
+            if s.is_empty() { s } else { s[1..s.len() - 1].clone() }
+        } else {
+            let hi = std.num.max(s.len() - 1, 1)
+            s[1..hi].clone()
+        }
+    } else {
+        s
+    }
+    let cow_ix = p.allocs.allocate_cow(cow)
+    if preceding_backslash {
+        p.tree.nodes[open].item.body = .Text { backslash_escaped: true }
+        p.tree.nodes[open].item.end = p.tree.nodes[open].item.start + 1
+        p.tree.nodes[open].next = close
+        p.tree.nodes[close].item.body = .Code { cow: cow_ix }
+        p.tree.nodes[close].item.start = p.tree.nodes[open].item.start + 1
+    } else {
+        p.tree.nodes[open].item.body = .Code { cow: cow_ix }
+        p.tree.nodes[open].item.end = p.tree.nodes[close].item.end
+        p.tree.nodes[open].next = p.tree.nodes[close].next
+    }
+}
+
+priv fn Parser.scan_inline_html(mut p: Parser, bytes: [u8], ix: u64) -> Option<(std.bytes.Bytes, u64)> {
+    if ix >= bytes.len() {
+        return .None
+    }
+    let c = bytes[ix]
+    if c == '!' {
+        let .Some(n) = scan_inline_html_comment(bytes, ix + 1, mut p.html_scan_guard) else { return .None }
+        .Some((std.bytes.Bytes.new(), n))
+    } else if c == '?' {
+        let .Some(n) = scan_inline_html_processing(bytes, ix + 1, mut p.html_scan_guard) else { return .None }
+        .Some((std.bytes.Bytes.new(), n))
+    } else {
+        let .Some((span, i)) = scan_html_block_inner(bytes[ix - 1..], .SkipContainers, p.tree) else { return .None }
+        .Some((span, i + ix - 1))
+    }
+}
+
+/// `RefScan`.
+@derive(Eq, Show)
+pub enum RefScan {
+    LinkLabel { label: str, end_ix: u64 }
+    Collapsed { next_node: u64 }
+    UnexpectedFootnote
+    Failed
+}
+
+priv fn scan_link_label(tree: Tree, text: [u8]) -> Option<(u64, ReferenceLabel)> {
+    if text.len() < 2 || text[0] != '[' {
+        return .None
+    }
+    let in_table = tree.is_in_table()
+    if tree.has(ENABLE_FOOTNOTES) && text[1] == '^' && !(text.len() > 2 && text[2] == ']') {
+        // A GFM footnote label may not span lines; an old-style one may.
+        let foot: Option<(u64, str)> = if has_gfm_footnotes(tree.options) { scan_link_label_rest(text[2..], { _b => .None }, in_table) } else { scan_link_label_rest(text[2..], { b => .Some(skip_container_prefixes(tree, b)) }, in_table) }
+        if foot is .Some((byte_index, cow)) {
+            return .Some((byte_index + 2, .Footnote { label: cow }))
+        }
+    }
+    let .Some((byte_index, cow)) = scan_link_label_rest(text[1..], { b => .Some(skip_container_prefixes(tree, b)) }, in_table) else { return .None }
+    .Some((byte_index + 1, .Link { label: cow }))
+}
+
+priv fn scan_reference(tree: Tree, text: [u8], cur: u64) -> RefScan {
+    if cur == 0 {
+        return .Failed
+    }
+    let start = tree.nodes[cur].item.start
+    if text.len() >= start + 2 && text[start] == '[' && text[start + 1] == ']' {
+        let closing_node = tree.nodes[cur].next
+        return .Collapsed { next_node: tree.nodes[closing_node].next }
+    }
+    match scan_link_label(tree, text[start..]) {
+        .Some((ix, .Link { label })) => .LinkLabel { label, end_ix: start + ix },
+        .Some((_ix, .Footnote { .. })) => .UnexpectedFootnote,
+        .None => .Failed,
+    }
+}
+
+priv fn body_to_tag_end(body: ItemBody) -> TagEnd {
+    match body {
+        .Paragraph => .Paragraph,
+        .Emphasis => .Emphasis,
+        .Superscript => .Superscript,
+        .Subscript => .Subscript,
+        .Strong => .Strong,
+        .Strikethrough => .Strikethrough,
+        .Link { .. } => .Link,
+        .Image { .. } => .Image,
+        .Heading { level, .. } => .Heading { level },
+        .IndentCodeBlock | .FencedCodeBlock { .. } => .CodeBlock,
+        .BlockQuote { kind } => .BlockQuote { kind },
+        .HtmlBlock => .HtmlBlock,
+        .List { ch, .. } => .List { ordered: ch == '.' || ch == ')' },
+        .ListItem { .. } => .Item,
+        .TableHead => .TableHead,
+        .TableCell => .TableCell,
+        .TableRow => .TableRow,
+        .Table { .. } => .Table,
+        .FootnoteDefinition { .. } => .FootnoteDefinition,
+        .MetadataBlock { kind } => .MetadataBlock { kind },
+        .DefinitionList { .. } => .DefinitionList,
+        .DefinitionListTitle => .DefinitionListTitle,
+        .DefinitionListDefinition { .. } => .DefinitionListDefinition,
+        _ => .Paragraph,
+    }
+}
+
+priv fn Allocs.take_cow(mut a: Allocs, ix: u64) -> str {
+    let s = a.cows[ix].clone()
+    a.cows[ix] = ""
+    s
+}
+
+priv fn Allocs.take_link(mut a: Allocs, ix: u64) -> LinkAlloc {
+    let l = a.links[ix].clone()
+    a.links[ix] = LinkAlloc { link_type: .ShortcutUnknown, url: "", title: "", id: "" }
+    l
+}
+
+priv fn item_to_event(item: Item, text: str, mut allocs: Allocs) -> Event {
+    let tag: Tag = match item.body {
+        .Text { .. } => return .Text { text: text[item.start..item.end].clone() },
+        .Code { cow } => return .Code { text: allocs.take_cow(cow) },
+        .SynthesizeText { cow } => return .Text { text: allocs.take_cow(cow) },
+        .SynthesizeChar { c } => return .Text { text: char_to_str(c) },
+        .HtmlBlock => .HtmlBlock,
+        .Html => return .Html { text: text[item.start..item.end].clone() },
+        .InlineHtml => return .InlineHtml { text: text[item.start..item.end].clone() },
+        .OwnedInlineHtml { cow } => return .InlineHtml { text: allocs.take_cow(cow) },
+        .SoftBreak => return .SoftBreak,
+        .HardBreak { .. } => return .HardBreak,
+        .FootnoteReference { cow } => return .FootnoteReference { label: allocs.take_cow(cow) },
+        .TaskListMarker { checked } => return .TaskListMarker { checked },
+        .Rule => return .Rule,
+        .Paragraph => .Paragraph,
+        .Emphasis => .Emphasis,
+        .Superscript => .Superscript,
+        .Subscript => .Subscript,
+        .Strong => .Strong,
+        .Strikethrough => .Strikethrough,
+        .Link { link } => {
+            let l = allocs.take_link(link)
+            .Link { link_type: l.link_type, dest_url: l.url, title: l.title, id: l.id }
+        },
+        .Image { link } => {
+            let l = allocs.take_link(link)
+            .Image { link_type: l.link_type, dest_url: l.url, title: l.title, id: l.id }
+        },
+        .Heading { level, attrs } => {
+            if attrs != 0 {
+                let h = allocs.headings[attrs - 1].clone()
+                .Heading { level, id: h.id, classes: h.classes, attrs: h.attrs }
+            } else {
+                .Heading { level, id: .None, classes: [], attrs: [] }
+            }
+        },
+        .FencedCodeBlock { cow } => .CodeBlock { kind: .Fenced { info: allocs.take_cow(cow) } },
+        .IndentCodeBlock => .CodeBlock { kind: .Indented },
+        .BlockQuote { kind } => .BlockQuote { kind },
+        .List { ch, start, .. } => if ch == '.' || ch == ')' { .List { start: .Some(start) } } else { .List { start: .None } },
+        .ListItem { .. } => .Item,
+        .TableHead => .TableHead,
+        .TableCell => .TableCell,
+        .TableRow => .TableRow,
+        .Table { align } => {
+            let a = allocs.alignments[align].clone()
+            allocs.alignments[align] = []
+            .Table { alignments: a }
+        },
+        .FootnoteDefinition { cow } => .FootnoteDefinition { label: allocs.take_cow(cow) },
+        .MetadataBlock { kind } => .MetadataBlock { kind },
+        .Math { cow, display } => {
+            return if display { .DisplayMath { text: allocs.take_cow(cow) } } else { .InlineMath { text: allocs.take_cow(cow) } }
+        },
+        .DefinitionList { .. } => .DefinitionList,
+        .DefinitionListTitle => .DefinitionListTitle,
+        .DefinitionListDefinition { .. } => .DefinitionListDefinition,
+        _ => .Paragraph,
+    }
+    .Start { tag }
+}
+
+/// `Iterator::next`. Rust's iterator ends at the first `None`, which the parser also returns
+/// when a tight paragraph has no children; `for event in parser` stops there.
+pub fn Parser.next(mut p: Parser) -> Option<Event> {
+    if p.done {
+        return .None
+    }
+    if p.tree.cur == 0 {
+        let ix = p.tree.pop()
+        if ix == 0 {
+            p.done = true
+            return .None
+        }
+        if p.tree.nodes[ix].item.body is .TightParagraph {
+            let _ = p.tree.next_sibling(ix)
+            return p.next()
+        }
+        let tag_end = body_to_tag_end(p.tree.nodes[ix].item.body)
+        let _ = p.tree.next_sibling(ix)
+        return .Some(.End { tag: tag_end })
+    }
+    let cur_ix0 = p.tree.cur
+    let cur_ix = if p.tree.nodes[cur_ix0].item.body is .TightParagraph {
+        let _ = p.tree.push()
+        p.tree.cur
+    } else {
+        cur_ix0
+    }
+    if cur_ix == 0 {
+        p.done = true
+        return .None
+    }
+    if p.tree.nodes[cur_ix].item.body.is_maybe_inline() {
+        p.handle_inline()
+    }
+    let item = p.tree.nodes[cur_ix].item
+    let event = item_to_event(item, p.text, mut p.allocs)
+    if event is .Start { .. } {
+        let _ = p.tree.push()
+    } else {
+        let _ = p.tree.next_sibling(cur_ix)
+    }
+    .Some(event)
+}

@@ -1,0 +1,104 @@
+namespace gest.store.sync.entities.tag
+
+// Port of the tests in src/store/sync/entities/tag.rs.
+
+priv fn insert_tag(conn: gest.store.sqlite.Conn, label: str) -> gest.store.model.primitives.id.Id needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(conn, "INSERT INTO tags (id, label) VALUES (?1, ?2)", [.Text(id.to_string()), .Text(label.clone())])?
+    id
+}
+
+test "gest::store::sync::entities::tag::tests::read_all::it_hard_deletes_for_a_tombstoned_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_tag(conn, "stale")?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.tag_path(gest_dir, id)
+        let content = gest.store.sync.entities.testing.read(path)?
+        gest.store.sync.entities.testing.write(path, "deleted_at: 2026-04-08T12:00:00Z\n${content}")?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT id FROM tags WHERE id = ?1", [.Text(id.to_string())])?
+        assert rows.is_empty()
+    }
+}
+
+test "gest::store::sync::entities::tag::tests::read_all::it_roundtrips_tags_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_tag(conn, "design")?
+        write_all(conn, pid, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM tags WHERE id = ?1", [.Text(id.to_string())])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT label FROM tags WHERE id = ?1", [.Text(id.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 0)? == "design"
+    }
+}
+
+test "gest::store::sync::entities::tag::tests::write_all::it_writes_one_yaml_file_per_tag" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id_a = insert_tag(conn, "bug")?
+        let id_b = insert_tag(conn, "feature")?
+        write_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.exists(gest.store.sync.paths.tag_path(gest_dir, id_a))
+        assert gest.store.sync.entities.testing.exists(gest.store.sync.paths.tag_path(gest_dir, id_b))
+        let raw = gest.store.sync.entities.testing.read(gest.store.sync.paths.tag_path(gest_dir, id_a))?
+        assert raw.contains("label: bug")
+    }
+}
+
+test "extra::sync::tag::export writes exact bytes, quotes risky labels and prunes orphans" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_tag(conn, "true")?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.tag_path(gest_dir, id)
+        assert gest.store.sync.entities.testing.read(path)? == "id: ${id.to_string()}\nlabel: 'true'\n"
+        // A stray file with no row is removed; a tombstone with no row stays.
+        let stray = "${gest_dir}/tag/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml"
+        let tomb = "${gest_dir}/tag/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.yaml"
+        gest.store.sync.entities.testing.write(stray, "id: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nlabel: x\n")?
+        gest.store.sync.entities.testing.write(tomb, "deleted_at: 2026-01-01T00:00:00Z\nid: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\nlabel: y\n")?
+        write_all(conn, pid, gest_dir)?
+        assert !gest.store.sync.entities.testing.exists(stray)
+        assert gest.store.sync.entities.testing.exists(tomb)
+        assert gest.store.sync.entities.testing.exists(path)
+    }
+}
+
+test "extra::sync::tag::import upserts the label and reports decode errors" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let id = insert_tag(conn, "old")?
+        std.sys.Fs.make_dir_all("${gest_dir}/tag")?
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.tag_path(gest_dir, id), "id: ${id.to_string()}\nlabel: '123'\nextra: [ignored]\n")?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT label FROM tags WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "123"
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.tag_path(gest_dir, id), "id: ${id.to_string()}\n")?
+        let r: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r) == .Some(gest.store.Error.Yaml { msg: "missing field `label`" })
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.tag_path(gest_dir, id), "id: ${id.to_string()}\nlabel: a\nlabel: b\n")?
+        let r2: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r2) == .Some(gest.store.Error.Yaml { msg: "duplicate field `label`" })
+        gest.store.sync.entities.testing.write(gest.store.sync.paths.tag_path(gest_dir, id), "- a\n")?
+        let r3: Result<(), gest.store.Error> = try read_all(conn, pid, gest_dir)
+        assert gest.store.sync.entities.testing.err_of(r3) == .Some(gest.store.Error.Yaml { msg: "invalid type: sequence, expected struct TagFile" })
+    }
+}

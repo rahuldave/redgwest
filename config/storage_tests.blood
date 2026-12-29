@@ -1,0 +1,139 @@
+namespace gest.config.storage
+
+// Port of the tests in src/config/storage.rs. Each test runs under a fixed environment inside a
+// temp dir (gest.testing.env); `temp_env::with_var` becomes an Env.Overlay patch.
+
+test "gest::config::storage::tests::data_dir::it_falls_back_to_xdg_data_home" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            let settings = Settings.new(.None, .None, .None)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__DATA_DIR")) } {
+                let result = settings.data_dir()?
+                let expected = gest.config.dirs.join(gest.config.dirs.data_home() ?? "", "gest")
+                assert result == expected
+                assert result == "${t.path()}/xdg/data/gest"
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::data_dir::it_ignores_relative_config_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            let settings = Settings.new(.None, .Some("relative/path"), .None)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__DATA_DIR")) } {
+                let result = settings.data_dir()?
+                let expected = gest.config.dirs.join(gest.config.dirs.data_home() ?? "", "gest")
+                assert result == expected
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::data_dir::it_ignores_relative_env_var" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            let settings = Settings.new(.None, .Some("/from/config"), .None)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_STORAGE__DATA_DIR", "relative/path")?) } {
+                assert settings.data_dir()? == "/from/config"
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::data_dir::it_prefers_env_var_over_config_and_xdg" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            let settings = Settings.new(.None, .Some("/from/config"), .None)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_STORAGE__DATA_DIR", "/from/env")?) } {
+                assert settings.data_dir()? == "/from/env"
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::data_dir::it_uses_config_value_when_env_var_is_unset" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            let settings = Settings.new(.None, .Some("/from/config"), .None)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__DATA_DIR")) } {
+                assert settings.data_dir()? == "/from/config"
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::sync_enabled::it_defaults_to_true" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.default()
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__SYNC")) } {
+                assert settings.sync_enabled()
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::sync_enabled::it_env_var_can_enable_over_config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.new(.None, .None, .Some(false))
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_STORAGE__SYNC", "true")?) } {
+                assert settings.sync_enabled()
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::sync_enabled::it_env_var_overrides_config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.new(.None, .None, .Some(true))
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_STORAGE__SYNC", "false")?) } {
+                assert !settings.sync_enabled()
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::sync_enabled::it_returns_false_when_config_sync_is_false" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.new(.None, .None, .Some(false))
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__SYNC")) } {
+                assert !settings.sync_enabled()
+            }
+        }
+    }
+}
+
+test "gest::config::storage::tests::sync_enabled::it_returns_true_when_config_sync_is_true" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.new(.None, .None, .Some(true))
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_STORAGE__SYNC")) } {
+                assert settings.sync_enabled()
+            }
+        }
+    }
+}

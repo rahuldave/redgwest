@@ -1,0 +1,473 @@
+namespace gest.store.avatar_cache
+
+// Port of the tests in src/store/avatar_cache.rs. None of them reaches the network.
+
+test "gest::store::avatar_cache::tests::get_or_fetch::it_rejects_invalid_hashes" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+
+        let err = match (try cache.get_or_fetch("../escape")) {
+            .Ok(_) => gest.store.Error.NothingToUndo,
+            .Err(e) => e,
+        }
+
+        assert err is .InvalidValue { .. }
+        assert err.message() == "invalid value: invalid avatar hash: \"../escape\""
+    }
+}
+
+test "gest::store::avatar_cache::tests::get_or_fetch::it_reports_a_miss_when_no_entry_exists" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let hash = "d41d8cd98f00b204e9800998ecf8427e"
+
+        // On a miss, read_fresh returns None without touching the network.
+        let entry = cache.entry_path(hash)
+        assert cache.read_fresh(entry)?.is_none()
+    }
+}
+
+test "gest::store::avatar_cache::tests::get_or_fetch::it_returns_cached_bytes_on_hit" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let hash = "d41d8cd98f00b204e9800998ecf8427e"
+
+        let avatars_dir = "${tmp.path()}/avatars"
+        std.sys.Fs.make_dir_all(avatars_dir)?
+        let entry = "${avatars_dir}/${hash}"
+        std.sys.Fs.write(entry, std.bytes.of_str("cached-bytes"))?
+
+        let (bytes, mime) = cache.get_or_fetch(hash)?
+
+        assert bytes == std.bytes.of_str("cached-bytes")
+        assert mime == IMAGE_JPEG
+    }
+}
+
+test "gest::store::avatar_cache::tests::get_or_fetch::it_treats_expired_entries_as_a_miss" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.with_ttl(tmp.path(), 1)
+        let hash = "d41d8cd98f00b204e9800998ecf8427e"
+
+        let avatars_dir = "${tmp.path()}/avatars"
+        std.sys.Fs.make_dir_all(avatars_dir)?
+        let entry = "${avatars_dir}/${hash}"
+        std.sys.Fs.write(entry, std.bytes.of_str("stale"))?
+        // Rust sleeps 5 ms so the entry exceeds the 1ns TTL. The port moves a test clock to 5 ms
+        // past the file's modification time instead of sleeping.
+        let modified = std.sys.Fs.stat(entry)?.modified.ns
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(modified.to_u64() + 5000000))
+            assert std.time.wall_ns() > modified
+            assert cache.read_fresh(entry)?.is_none()
+        }
+        assert !std.sys.Fs.exists(entry)?
+    }
+}
+
+test "gest::store::avatar_cache::tests::validate_hash::it_accepts_lowercase_hex" {
+    let r: Option<()> = try validate_hash("d41d8cd98f00b204e9800998ecf8427e")
+    assert r.is_some()
+}
+
+test "gest::store::avatar_cache::tests::validate_hash::it_rejects_empty" {
+    let r: Option<()> = try validate_hash("")
+    assert r.is_none()
+}
+
+test "gest::store::avatar_cache::tests::validate_hash::it_rejects_path_separators" {
+    let a: Option<()> = try validate_hash("../foo")
+    let b: Option<()> = try validate_hash("a/b")
+    assert a.is_none()
+    assert b.is_none()
+}
+
+// Beyond the Rust suite: uppercase hex passes, as `is_ascii_hexdigit` allows it, and the cache
+// lives in an `avatars` subdirectory.
+test "validate_hash accepts uppercase hex and the root is cache_dir/avatars" {
+    let r: Option<()> = try validate_hash("ABCDEF0123")
+    assert r.is_some()
+    let g: Option<()> = try validate_hash("abcg")
+    assert g.is_none()
+    let cache = AvatarCache.new("/c")
+    assert cache.root == "/c/avatars"
+    assert cache.entry_path("ab") == "/c/avatars/ab"
+    assert cache.ttl_ns == 7 * 24 * 3600 * 1000000000
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fetch, against a fake `curl` on the sandbox's PATH: no network. Each scenario is a set of
+// files `<dir>/<hash>.{code,headers,body,exit,url,sleep}`. The fake writes the body on stdout,
+// the headers on stderr, and expands the `-w` argument it was given as curl does for the two
+// variables gest asks for. It appends its arguments, one per line, to `<dir>/args.log`.
+
+priv const FAKE_CURL: str = r#"#!/bin/sh
+D="$(dirname "$0")/../fake"
+w=""; url=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "-w" ]; then w="$a"; fi
+  prev="$a"; url="$a"
+done
+printf '%s\n' "$@" >> "$D/args.log"
+h=${url##*/}; h=${h%%\?*}
+s="$D/$h"
+if [ -f "$s.sleep" ]; then sleep "$(cat "$s.sleep")"; fi
+if [ -f "$s.headers" ]; then cat "$s.headers" >&2; fi
+if [ -f "$s.body" ]; then cat "$s.body"; fi
+code=000; if [ -f "$s.code" ]; then code=$(cat "$s.code"); fi
+eff="$url"; if [ -f "$s.url" ]; then eff=$(cat "$s.url"); fi
+eff=$(printf '%s' "$eff" | sed 's/[&|\\]/\\&/g')
+rest=${w#*%\{stderr\}}
+rest=$(printf '%s' "$rest" | sed -e "s|%{http_code}|$code|g" -e "s|%{url_effective}|$eff|g")
+printf "$rest" >&2
+ex=0; if [ -f "$s.exit" ]; then ex=$(cat "$s.exit"); fi
+exit "$ex"
+"#
+
+/// Writes the fake curl under `root/bin` and returns the scenario directory `root/fake`.
+priv fn install_fake_curl(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("${root}/bin")?
+    std.sys.Fs.make_dir_all("${root}/fake")?
+    std.sys.Fs.write("${root}/bin/curl", std.bytes.of_str(FAKE_CURL))?
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["755", "${root}/bin/curl"]
+    let _ = std.sys.Process.run(cmd)?
+    "${root}/fake"
+}
+
+/// One scenario for `hash`: the final status, the raw header blocks, the body, curl's exit code
+/// and `%{url_effective}`.
+priv fn scenario(dir: str, hash: str, code: str, headers: str, body: str, exit: str, url: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${dir}/${hash}.code", std.bytes.of_str(code))?
+    std.sys.Fs.write("${dir}/${hash}.headers", std.bytes.of_str(headers))?
+    if !body.is_empty() {
+        std.sys.Fs.write("${dir}/${hash}.body", std.bytes.of_str(body))?
+    }
+    std.sys.Fs.write("${dir}/${hash}.exit", std.bytes.of_str(exit))?
+    std.sys.Fs.write("${dir}/${hash}.url", std.bytes.of_str(url))?
+}
+
+priv fn fetch_message(cache: AvatarCache, hash: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, gest.logging.Logger } {
+    match (try cache.get_or_fetch(hash)) {
+        .Ok((bytes, mime)) => "OK ${mime} ${std.text.from_utf8_lossy(bytes.view_of())}",
+        .Err(e) => e.message(),
+    }
+}
+
+priv fn avatar_url(hash: str) -> str {
+    "${GRAVATAR_URL}${hash}${GRAVATAR_QUERY}"
+}
+
+test "extra::avatar_cache::curl_args_skip_curlrc_and_keep_reqwest_defaults" {
+    let a = curl_args("https://x.invalid/a")
+    assert a[0] == "-q"
+    assert a.contains("--max-redirs") && a.contains("10") && a.contains("-L") && a.contains("--http1.1")
+    assert a.contains("User-Agent:") && !a.contains("-o") && !a.contains("--max-time") && !a.contains("-m")
+    assert a[a.len() - 1] == "https://x.invalid/a"
+}
+
+test "extra::avatar_cache::curl_args_allow_only_http_and_end_the_options_before_the_url" {
+    let a = curl_args("-K/etc/passwd")
+    assert a[a.len() - 2] == "--"
+    assert a[a.len() - 1] == "-K/etc/passwd"
+    let i: u64 = 0
+    let proto = false
+    while i + 1 < a.len() {
+        if a[i] == "--proto" && a[i + 1] == "=http,https" {
+            proto = true
+        }
+        i += 1
+    }
+    assert proto
+}
+
+test "extra::avatar_cache::status_errors_name_the_reason_and_the_final_url_as_reqwest" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = gest.testing.make_dirs(t.path())?
+        let fake = install_fake_curl(t.path())?
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: https://cdn.invalid/final\r\n\r\n"
+        scenario(fake, "aa", "404", "${redirect}HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n\r\n", "gone", "0", "https://cdn.invalid/final")?
+        scenario(fake, "bb", "404", "HTTP/1.1 404 Nope \"x\"\r\n\r\n", "", "0", avatar_url("bb"))?
+        scenario(fake, "cc", "503", "HTTP/1.1 503 Service Unavailable\r\n\r\n", "", "0", avatar_url("cc"))?
+        scenario(fake, "dd", "499", "HTTP/1.1 499 Client Closed\r\n\r\n", "", "0", avatar_url("dd"))?
+        scenario(fake, "ee", "404", "HTTP/1.1 404\r\n\r\n", "", "0", avatar_url("ee"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?) } {
+                let cache = AvatarCache.new("${t.path()}/cache")
+                assert fetch_message(cache, "aa") == "invalid value: avatar fetch status: HTTP status client error (404 Not Found) for url (https://cdn.invalid/final)"
+                assert fetch_message(cache, "bb") == "invalid value: avatar fetch status: HTTP status client error (404 Nope \\\"x\\\") for url (${avatar_url("bb")})"
+                assert fetch_message(cache, "cc") == "invalid value: avatar fetch status: HTTP status server error (503 Service Unavailable) for url (${avatar_url("cc")})"
+                assert fetch_message(cache, "dd") == "invalid value: avatar fetch status: HTTP status client error (499 Client Closed) for url (${avatar_url("dd")})"
+                assert fetch_message(cache, "ee") == "invalid value: avatar fetch status: HTTP status client error (404 ) for url (${avatar_url("ee")})"
+                // A status error caches nothing.
+                assert !(std.sys.Fs.exists(cache.entry_path("aa")) ?? true)
+                let args = std.sys.Fs.read_text("${fake}/args.log")?
+                assert args.starts_with("-q\n")
+            }
+        }
+    }
+}
+
+test "extra::avatar_cache::transport_failures_are_worded_as_reqwest" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = gest.testing.make_dirs(t.path())?
+        let fake = install_fake_curl(t.path())?
+        // No response at all (curl 6, could not resolve host).
+        scenario(fake, "a1", "000", "", "", "6", avatar_url("a1"))?
+        // Too many redirects (curl 47) at the URL that redirected last.
+        scenario(fake, "a2", "301", "HTTP/1.1 301 Moved Permanently\r\nLocation: https://loop.invalid/x\r\n\r\n", "", "47", "https://loop.invalid/x")?
+        // A redirect whose target cannot be reached (curl 7): `send` fails at the first URL.
+        scenario(fake, "a3", "302", "HTTP/1.1 302 Found\r\nLocation: https://down.invalid/\r\n\r\n", "", "7", "https://down.invalid/")?
+        // The body breaks off after a 200 (curl 18).
+        scenario(fake, "a4", "200", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", "abc", "18", avatar_url("a4"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?) } {
+                let cache = AvatarCache.new("${t.path()}/cache")
+                assert fetch_message(cache, "a1") == "invalid value: avatar fetch failed: error sending request for url (${avatar_url("a1")})"
+                assert fetch_message(cache, "a2") == "invalid value: avatar fetch failed: error following redirect for url (https://loop.invalid/x)"
+                assert fetch_message(cache, "a3") == "invalid value: avatar fetch failed: error sending request for url (${avatar_url("a3")})"
+                assert fetch_message(cache, "a4") == "invalid value: avatar body read failed: error decoding response body for url (${avatar_url("a4")})"
+                assert !(std.sys.Fs.exists(cache.entry_path("a4")) ?? true)
+            }
+        }
+    }
+}
+
+test "extra::avatar_cache::content_type_is_parsed_as_mime_and_an_empty_body_is_cached" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = gest.testing.make_dirs(t.path())?
+        let fake = install_fake_curl(t.path())?
+        scenario(fake, "b1", "200", "HTTP/1.1 200 OK\r\ncontent-type:  Image/PNG; Charset=UTF-8 \r\n\r\n", "png!", "0", avatar_url("b1"))?
+        scenario(fake, "b2", "200", "HTTP/1.1 200 OK\r\nContent-Type: image/png \u{e9}\r\n\r\n", "x", "0", avatar_url("b2"))?
+        scenario(fake, "b3", "200", "HTTP/1.1 200 OK\r\nContent-Type: foo\r\n\r\n", "y", "0", avatar_url("b3"))?
+        scenario(fake, "b4", "200", "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: 0\r\n\r\n", "", "0", avatar_url("b4"))?
+        scenario(fake, "b5", "200", "HTTP/1.1 301 Moved\r\nContent-Type: text/html\r\nLocation: /b5\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", "z", "0", avatar_url("b5"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?) } {
+                let cache = AvatarCache.new("${t.path()}/cache")
+                assert fetch_message(cache, "b1") == "OK image/png; charset=utf-8 png!"
+                assert fetch_message(cache, "b2") == "OK image/jpeg x"
+                assert fetch_message(cache, "b3") == "OK image/jpeg y"
+                // An empty 200 body is cached as an empty file, as Rust's `fs::write` leaves it.
+                assert fetch_message(cache, "b4") == "OK image/gif "
+                assert std.sys.Fs.read(cache.entry_path("b4"))?.is_empty()
+                // Only the last response's headers count.
+                assert fetch_message(cache, "b5") == "OK image/jpeg z"
+                // Nothing but the entries is left in avatars/.
+                let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(cache.root)?]
+                names.sort()
+                let want: Vec<str> = ["b1", "b2", "b3", "b4", "b5"]
+                assert names == want
+            }
+        }
+    }
+}
+
+test "extra::avatar_cache::parse_mime_matches_mime_0_3_18" {
+    // Each case and result came from `s.parse::<mime::Mime>().map(|m| m.to_string())` in Rust.
+    assert parse_mime("image/png") == .Some("image/png")
+    assert parse_mime("foo/") == .Some("foo/")
+    assert parse_mime("foo") == .None
+    assert parse_mime("/png") == .None
+    assert parse_mime("*/*") == .Some("*/*")
+    assert parse_mime("IMAGE/PNG") == .Some("image/png")
+    assert parse_mime("image/png;") == .Some("image/png")
+    assert parse_mime("image/png; ") == .Some("image/png")
+    assert parse_mime("Image/PNG; Charset=UTF-8") == .Some("image/png; charset=utf-8")
+    assert parse_mime("text/plain; charset=UTF-8; Format=Flowed") == .Some("text/plain; charset=utf-8; format=Flowed")
+    assert parse_mime("text/plain;charset=utf-8") == .Some("text/plain;charset=utf-8")
+    assert parse_mime("text/plain; q=\"A B\"") == .Some("text/plain; q=\"A B\"")
+    assert parse_mime("text/plain; q=\"\"") == .None
+    assert parse_mime("text/plain; q=") == .Some("text/plain; q=")
+    assert parse_mime("text/plain; q") == .None
+    assert parse_mime("a/b+c") == .Some("a/b+c")
+    assert parse_mime("a/+b") == .Some("a/+b")
+    assert parse_mime("image/svg+xml; CHARSET=\"UTF-8\"") == .Some("image/svg+xml; charset=\"utf-8\"")
+    assert parse_mime("text/plain; a=1;") == .Some("text/plain; a=1;")
+    assert parse_mime("text/plain;; a=1") == .None
+    assert parse_mime("text/plain; a=1 ; b=2") == .None
+    assert parse_mime("text/plain; a=\"x\" ; b=2") == .Some("text/plain; a=\"x\" ; b=2")
+    assert parse_mime("image/png ") == .None
+    assert parse_mime("text/plain;  a=1") == .Some("text/plain;  a=1")
+    assert parse_mime("image/jpeg\t") == .None
+    assert parse_mime("a/b; a=\"x\ty\"") == .None
+    assert parse_mime("a/;x=1") == .None
+}
+
+test "extra::avatar_cache::status_text_uses_the_http_crate_reasons" {
+    assert status_text(404, .Some(std.bytes.of_str("Not Found"))) == "404 Not Found"
+    assert status_text(404, .None) == "404 Not Found"
+    assert status_text(418, .Some(std.bytes.of_str("I'm a teapot"))) == "418 I'm a teapot"
+    assert status_text(429, .Some(std.bytes.of_str("Too Many Requests"))) == "429 Too Many Requests"
+    assert status_text(500, .Some(std.bytes.of_str("Internal Server Error"))) == "500 Internal Server Error"
+    assert status_text(599, .None) == "599 <unknown status code>"
+    assert status_text(404, .Some(std.bytes.of_str("not found"))) == "404 not found"
+    let odd: Vec<u8> = [0x41, 0x09, 0x5C, 0x7F]
+    assert status_text(400, .Some(odd)) == "400 A\\t\\\\\\x7f"
+}
+
+test "extra::avatar_cache::concurrent_fetches_keep_their_own_bodies" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = gest.testing.make_dirs(t.path())?
+        let fake = install_fake_curl(t.path())?
+        // The slow fetch starts first and ends last; with one shared scratch file the fast one's
+        // body would land in the slow one's entry.
+        scenario(fake, "c1", "200", "HTTP/1.1 200 OK\r\n\r\n", "slow-body", "0", avatar_url("c1"))?
+        std.sys.Fs.write("${fake}/c1.sleep", std.bytes.of_str("1"))?
+        scenario(fake, "c2", "200", "HTTP/1.1 200 OK\r\n\r\n", "fast-body", "0", avatar_url("c2"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?) } {
+                let cache = AvatarCache.new("${t.path()}/cache")
+                let (slow, fast) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    scope {
+                        let a = fork { fetch_message(cache, "c1") }
+                        let b = fork { fetch_message(cache, "c2") }
+                        (std.tasks.Task.join(move a).ok() ?? "", std.tasks.Task.join(move b).ok() ?? "")
+                    }
+                }
+                assert slow == "OK image/jpeg slow-body"
+                assert fast == "OK image/jpeg fast-body"
+                assert std.sys.Fs.read_text(cache.entry_path("c1"))? == "slow-body"
+                assert std.sys.Fs.read_text(cache.entry_path("c2"))? == "fast-body"
+            }
+        }
+    }
+}
+
+test "extra::avatar_cache::validate_hash_takes_hex_digits_only_in_either_case" {
+    // Rust: `c.is_ascii_hexdigit()`.
+    validate_hash("ABCDEF0123456789abcdef")?
+    let r = try validate_hash("ABCG")
+    assert r is .Err(_)
+    let r2 = try validate_hash("abcg")
+    assert r2 is .Err(_)
+}
+
+// Rust's `fs::metadata` follows links: a dangling link is a miss, not an I/O error.
+test "extra::avatar_cache::read_fresh_treats_a_dangling_link_as_a_miss" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let entry = cache.entry_path("d41d8cd98f00b204e9800998ecf8427e")
+        std.sys.Fs.make_dir_all(std.path.parent(entry)?)?
+        std.sys.Fs.symlink("${tmp.path()}/missing", entry)?
+
+        assert cache.read_fresh(entry)?.is_none()
+    }
+}
+
+// A fresh link to a file older than the TTL is expired, as the age is the target's. Rust removes
+// the entry, which is the link; the target stays.
+test "extra::avatar_cache::read_fresh_ages_a_link_by_its_target" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let entry = cache.entry_path("d41d8cd98f00b204e9800998ecf8427e")
+        std.sys.Fs.make_dir_all(std.path.parent(entry)?)?
+        let target = "${tmp.path()}/old.jpg"
+        std.sys.Fs.write(target, std.bytes.of_str("old"))?
+        let touch = std.sys.command("/usr/bin/touch")
+        touch.args = ["-t", "202001010000", target.clone()]
+        let _ = std.sys.Process.run(touch)?
+        std.sys.Fs.symlink(target, entry)?
+        // A plain file of the same age is a hit, so only the link's target makes it stale.
+        let fresh = "${tmp.path()}/avatars/fresh"
+        std.sys.Fs.write(fresh, std.bytes.of_str("new"))?
+        assert cache.read_fresh(fresh)? == .Some(std.bytes.of_str("new"))
+
+        assert cache.read_fresh(entry)?.is_none()
+        let link_left: Option<std.sys.Stat> = try std.sys.Fs.stat(entry)
+        assert link_left.is_none()
+        assert std.sys.Fs.exists(target)?
+    }
+}
+
+// A link to a fresh file is read through: the target's bytes come back.
+test "extra::avatar_cache::read_fresh_reads_a_link_to_a_fresh_file" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let entry = cache.entry_path("d41d8cd98f00b204e9800998ecf8427e")
+        std.sys.Fs.make_dir_all(std.path.parent(entry)?)?
+        let target = "${tmp.path()}/new.jpg"
+        std.sys.Fs.write(target, std.bytes.of_str("bytes"))?
+        std.sys.Fs.symlink(target, entry)?
+
+        assert cache.read_fresh(entry)? == .Some(std.bytes.of_str("bytes"))
+    }
+}
+
+// `AvatarCache::write` is `fs::create_dir_all` then `fs::write`: an entry that is a symlink is
+// written through, and a read-only entry fails with Rust's error.
+test "extra::avatar_cache::write_goes_through_a_link_and_fails_on_a_read_only_entry_as_fs_write" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = AvatarCache.new(tmp.path())
+        let entry = cache.entry_path("d41d8cd98f00b204e9800998ecf8427e")
+        let target = "${tmp.path()}/target.jpg"
+        std.sys.Fs.write(target, std.bytes.of_str("old"))?
+        std.sys.Fs.make_dir_all(std.path.parent(entry)?)?
+        std.sys.Fs.symlink(target, entry)?
+        cache.write(entry, std.bytes.of_str("new"))?
+        assert std.sys.Fs.stat(entry)?.kind == .Symlink
+        assert std.sys.Fs.read_text(target)? == "new"
+
+        let ro = cache.entry_path("0123456789abcdef0123456789abcdef")
+        std.sys.Fs.write(ro, std.bytes.of_str("keep"))?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["444", ro.clone()]
+        let _ = std.sys.Process.run_status(ch)?
+        let r: Result<(), gest.store.Error> = try cache.write(ro, std.bytes.of_str("x"))
+        assert r.err() == .Some(gest.store.Error.Io { kind: .Denied, msg: "Permission denied (os error 13)" })
+        assert std.sys.Fs.read_text(ro)? == "keep"
+    }
+}
+
+// reqwest picks the proxy from the environment as hyper-util's matcher does (upper case first),
+// and fails a `socks*` proxy before it connects; curl must not apply its own rules.
+test "extra::avatar_cache::the_proxy_is_reqwests_choice_and_socks_fails_before_curl_runs" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let t = std.r#test.TempDir.with_prefix("gest-avatar")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = gest.testing.make_dirs(t.path())?
+        std.sys.Fs.make_dir_all("${t.path()}/bin")?
+        let script = "#!/bin/sh\nn=$$(ls \"$$(dirname \"$$0\")\" | grep -c log)\nenv | grep -i proxy | sort > \"$$(dirname \"$$0\")/env$$n.log\"\nexit 7\n"
+        std.sys.Fs.write("${t.path()}/bin/curl", std.bytes.of_str(script))?
+        let cmd = std.sys.command("/bin/chmod")
+        cmd.args = ["755", "${t.path()}/bin/curl"]
+        let _ = std.sys.Process.run(cmd)?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let both = std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?.set("HTTPS_PROXY", "http://127.0.0.1:9")?.set("https_proxy", "http://127.0.0.1:8")?.set("ALL_PROXY", "http://127.0.0.1:7")?
+            provide { std.sys.Env.Overlay(both) } {
+                let _ = fetch_message(AvatarCache.new("${t.path()}/cache"), "ab")
+            }
+            assert std.sys.Fs.read_text("${t.path()}/bin/env0.log")? == "https_proxy=http://127.0.0.1:9\n"
+            let socks = std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin:/usr/bin:/bin")?.set("HTTPS_PROXY", "socks5://127.0.0.1:9")?
+            provide { std.sys.Env.Overlay(socks) } {
+                let msg = fetch_message(AvatarCache.new("${t.path()}/cache"), "ab")
+                assert msg == "invalid value: avatar fetch failed: error sending request for url (${avatar_url("ab")})"
+            }
+            assert !(std.sys.Fs.exists("${t.path()}/bin/env1.log") ?? true)
+        }
+    }
+}

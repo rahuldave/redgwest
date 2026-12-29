@@ -1,0 +1,51 @@
+namespace gest.web.gravatar
+
+priv fn scan(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let n: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "${dir}/${entry.name}"
+        if entry.kind == .Dir {
+            n += scan(path)?
+        } else if path.ends_with(".html") {
+            let content = std.sys.Fs.read_text(path)?
+            assert !content.contains("gravatar.com")
+            n += 1
+        }
+    }
+    n
+}
+
+// Rust scans `$CARGO_MANIFEST_DIR/templates`; the port keeps the same files in its own
+// `templates/`, and also checks the embedded script copies.
+test "gest::web::gravatar::tests::template_audit::it_finds_no_gravatar_com_references_under_the_templates_tree" {
+    provide { std.sys.Host } {
+        let dir = gest.testing.rust_templates_dir()
+        // The tree holds 28 templates; scanning none would pass vacuously.
+        assert scan(dir)? == 28
+        for name in gest.web.assets.names() {
+            assert !(gest.web.assets.asset(name) ?? "").contains("gravatar.com")
+        }
+    }
+}
+
+test "gest::web::gravatar::tests::url::it_hashes_the_email_into_a_local_avatar_path" {
+    // Lowercase MD5 of "test@example.com".
+    assert url(.Some("Test@Example.COM")) == .Some("/avatars/55502f40dc8b7c769880b10874abc9d0")
+}
+
+test "gest::web::gravatar::tests::url::it_never_returns_a_gravatar_com_url" {
+    let href = url(.Some("anyone@example.com")) ?? ""
+    assert !href.contains("gravatar.com")
+    assert href.starts_with("/avatars/")
+}
+
+test "gest::web::gravatar::tests::url::it_returns_none_when_no_email_is_provided" {
+    assert url(.None).is_none()
+}
+
+test "extra::web::gravatar::url_trims_unicode_space_and_lowercases_unicode" {
+    // md5("test@example.com") again, through a no-break space and a tab.
+    assert url(.Some("\u{A0}\tTest@Example.COM \n")) == .Some("/avatars/55502f40dc8b7c769880b10874abc9d0")
+    // md5("") for an empty address: Rust still returns a URL.
+    assert url(.Some("  ")) == .Some("/avatars/d41d8cd98f00b204e9800998ecf8427e")
+}

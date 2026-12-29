@@ -1,0 +1,113 @@
+namespace gest.web.reload_ipc
+
+// Unix-domain socket for CLI-to-server reload signalling (src/web/reload_ipc.rs).
+//
+// `gest serve` binds a listener at `<gest_dir>/web.sock` (or `<data_dir>/web.sock`); every
+// accepted connection is one reload signal. CLI write commands connect and close at once.
+// Rust spawns a tokio task that loops on `accept`; the port's listener is non-blocking and the
+// server's event loop calls `accept_signals` when it is readable.
+
+/// Bind the reload listener at `path` and make it non-blocking. When the path is taken, a
+/// successful `connect` means a live server owns it, and the original error is returned (the
+/// connect itself is a reload signal to that server, as in Rust); otherwise the stale entry is
+/// removed and the bind tried once more.
+pub fn bind_reload_socket(path: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let first = try listen_raw(path)
+    let raw = match first {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            let err = std.sys.IoError { kind: e.kind, path: e.path.clone() }
+            if !is_addr_in_use(err) {
+                fail err
+            }
+            let probe = try connect_raw(path)
+            if probe is .Ok(live) {
+                close_listener(live)
+                fail err
+            }
+            std.sys.Fs.remove(path)?
+            listen_raw(path)?
+        },
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    let kept = std.os.into_raw(move fd)
+    if set is .Err(e) {
+        close_listener(kept)
+        fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+    }
+    kept
+}
+
+priv fn listen_raw(path: str) -> i32 needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Unix.listen(path, 1024)?)
+}
+
+priv fn connect_raw(path: str) -> i32 needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Unix.connect(path)?)
+}
+
+/// `EADDRINUSE` (48 on macOS, 98 on Linux).
+pub fn is_addr_in_use(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.EADDRINUSE,
+        _ => false,
+    }
+}
+
+/// Close a listener `bind_reload_socket` returned.
+pub fn close_listener(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+}
+
+/// Accept every connection waiting on the non-blocking `listener`, closing each, and return how
+/// many reload signals that makes. An accept error other than "none waiting" is logged as
+/// `reload socket accept error: <err>`, except `EINVAL`: Darwin's accept path fails with it when
+/// the client has already closed, which every CLI reload signal does, so it counts as a signal
+/// (Rust's accept succeeds there).
+pub fn accept_signals(listener: i32) -> u64 needs { std.sys.Unix, std.sys.Net, gest.logging.Logger } {
+    let l: std.os.Fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l); }
+    let n: u64 = 0
+    loop {
+        match (try std.sys.Unix.accept(l)) {
+            .Ok(conn) => {
+                // tokio registers the accepted stream and drops it at once.
+                gest.web.server.trace_register(n)
+                gest.web.server.trace_deregister()
+                std.sys.Net.close_quiet(move conn)
+                n += 1
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    break
+                }
+                if err.kind == .Invalid {
+                    gest.web.server.trace_register(n)
+                    gest.web.server.trace_deregister()
+                    n += 1
+                    continue
+                }
+                gest.logging.warn("reload socket accept error: ${gest.io.io_error_message(err)}")
+                break
+            },
+        }
+    }
+    n
+}
+
+/// Removes the socket file when the server stops (Rust: `Drop for ReloadSocketGuard`). A file
+/// already gone is fine.
+@derive(Eq, Show)
+pub struct ReloadSocketGuard {
+    priv path: str
+}
+
+pub fn ReloadSocketGuard.new(path: str) -> ReloadSocketGuard {
+    ReloadSocketGuard { path: path.clone() }
+}
+
+/// Drop the guard: remove the file, ignoring any error.
+pub fn ReloadSocketGuard.drop(g: ReloadSocketGuard) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(g.path)
+}

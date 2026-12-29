@@ -1,0 +1,72 @@
+namespace gest.ui.components.views.artifact_detail
+
+// Port of the tests in src/ui/components/views/artifact_detail.rs, plus extra cases. The Rust
+// tests run piped, where `terminal_width` falls back to 80: `Terminal.None` here.
+
+priv fn render(detail: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { detail.to_string() }
+}
+
+priv fn lines_of(s: str) -> Vec<str> {
+    gest.ui.markdown.render.rust_lines(s)
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_inserts_blank_line_after_id" {
+    let output = render(Component.new("fsahdqlt", "probe-schema-v2").created("2026-03-27").updated("2026-03-29"))
+    let lines = lines_of(output)
+    assert lines.len() >= 2 && lines[1].is_empty()
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_omits_content_section_when_no_body" {
+    let output = render(Component.new("abcdefgh", "bare-artifact"))
+    assert !output.contains("content")
+    assert !output.contains("\u{2500}")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_omits_tag_line_when_no_tags" {
+    let output = render(Component.new("abcdefgh", "bare-artifact"))
+    assert !output.contains("#")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_renders_body_with_separators" {
+    let output = render(Component.new("fsahdqlt", "probe-schema-v2").body("## heading\n\nSome content here."))
+    assert output.contains("content")
+    assert output.contains("heading")
+    assert output.contains("Some content here.")
+    assert output.contains("\u{2500}")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_renders_id_and_metadata" {
+    let output = render(Component.new("fsahdqlt", "probe-schema-v2").tags(["schema"]).created("2026-03-27").updated("2026-03-29"))
+    assert output.contains("fsahdqlt")
+    assert output.contains("title")
+    assert output.contains("probe-schema-v2")
+    assert output.contains("#schema")
+    assert output.contains("2026-03-27")
+    assert output.contains("2026-03-29")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_renders_multiple_tags" {
+    let output = render(Component.new("abcdefgh", "my-artifact").tags(["spec", "backend"]))
+    assert output.contains("#spec")
+    assert output.contains("#backend")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_renders_notes_section" {
+    let output = render(Component.new("fsahdqlt", "probe-schema-v2").note("abcd1234", "This is a note."))
+    assert output.contains("notes")
+    assert output.contains("abcd1234")
+    assert output.contains("This is a note.")
+}
+
+test "gest::ui::components::views::artifact_detail::tests::it_shows_id_on_first_line" {
+    let output = render(Component.new("fsahdqlt", "probe-schema-v2"))
+    assert lines_of(output)[0].contains("fsahdqlt")
+}
+
+test "extra::artifact_detail::exact_plain_layout_at_width_20" {
+    let detail = Component.new("abcdefgh", "t").tags(["x"]).body("one two three four five").note("n1", "b").archived()
+    let output = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.Fixed(20, 10) } { detail.to_string() }
+    let want = "abcdefgh\n\n  title    t\n  tags     #x\n\n  ──── content ─────\n\n  one two three four\n  five\n\n  ──────────────────\n\n  ───── notes ──────\n\n  note     n1\n  body     b\n"
+    assert output == want
+}

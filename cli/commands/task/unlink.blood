@@ -1,0 +1,106 @@
+namespace gest.cmdline.commands.task.unlink
+
+// Port of src/cli/commands/task/unlink.rs: `gest task unlink <id> <target>` removes a
+// relationship from a task. With no `--rel`, the pair must have exactly one relationship. The
+// arguments are declared in cli/app.blood (`cmd_task_unlink`).
+
+/// What the store part of an unlink gives the printer.
+priv struct Unlinked {
+    envelope: gest.ui.envelope.Envelope
+    prefix_len: u64
+    rel_type: gest.store.model.primitives.relationship_type.RelationshipType
+    source_id: gest.store.model.primitives.id.Id
+    target_id: gest.store.model.primitives.id.Id
+}
+
+/// The edges between the two ends, found before anything changes.
+priv struct Ends {
+    matches: Vec<gest.store.model.relationship.Model>
+    source_id: gest.store.model.primitives.id.Id
+    target_id: gest.store.model.primitives.id.Id
+}
+
+/// Find the one matching relationship, record its deletion in a transaction and delete it, then
+/// print the source task's envelope or a success message.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task unlink: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let rel: Option<gest.store.model.primitives.relationship_type.RelationshipType> = match args.one("rel") {
+        .Some(r) => .Some(gest.cmdline.commands.task.link.relationship_arg(r)),
+        .None => .None,
+    }
+    let target_type = if args.flag("artifact") { gest.store.model.primitives.entity_type.EntityType.Artifact } else { gest.cmdline.commands.task.link.entity_type_arg(args.one("target_type") ?? "task") }
+    let ends = gest.cmdline.commands.task.create.lift(try find_ends(conn, args.one("id") ?? "", target_type, args.one("target") ?? "", rel))?
+
+    let n = ends.matches.len()
+    if n == 0 {
+        let rel_clause = match rel {
+            .Some(r) => " with rel-type ${r.to_string()}",
+            .None => "",
+        }
+        fail gest.cmdline.Error.NotFound { msg: "no relationship found between ${ends.source_id.short()} and ${ends.target_id.short()}${rel_clause}" }
+    }
+    if n > 1 {
+        let candidates: Vec<str> = []
+        for r in ends.matches {
+            candidates.push(r.rel_type.to_string())
+        }
+        fail gest.cmdline.Error.Argument {
+            msg: "multiple relationships found between ${ends.source_id.short()} and ${ends.target_id.short()}; specify --rel <type> to disambiguate (candidates: ${std.text.join(candidates, ", ")})",
+        }
+    }
+
+    let done = gest.cmdline.commands.task.create.lift(try store_part(conn, project_id, ends.source_id, ends.target_id, ends.matches[0]))?
+
+    let short_id = done.source_id.short().clone()
+    let target_short = done.target_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("unlinked task")
+        gest.ui.components.molecules.success_message.Component.new("unlinked task")
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("rel", done.rel_type.to_string())
+            .field("target", target_short.clone())
+            .to_string()
+    })?
+}
+
+priv fn find_ends(
+    conn: gest.store.sqlite.Conn,
+    raw_id: str,
+    target_type: gest.store.model.primitives.entity_type.EntityType,
+    raw_target: str,
+    rel: Option<gest.store.model.primitives.relationship_type.RelationshipType>,
+) -> Ends needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let source_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, raw_id)?
+    let target_id = gest.store.repo.resolve.resolve_id(conn, gest.cmdline.commands.task.link.table_of(target_type), raw_target)?
+    let matches = gest.store.repo.relationship.find_by_endpoints(conn, .Task, source_id, target_type, target_id, rel)?
+    Ends { matches, source_id, target_id }
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    source_id: gest.store.model.primitives.id.Id,
+    target_id: gest.store.model.primitives.id.Id,
+    rel: gest.store.model.relationship.Model,
+) -> Unlinked needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let payload = gest.store.repo.relationship.relationship_audit_payload(rel)
+
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "task unlink")?
+    gest.store.repo.transaction.record_event(conn, tx.id, "relationships", rel.id.to_string(), "deleted", .Some(payload))?
+    let _ = gest.store.repo.relationship.delete(conn, rel.id)?
+
+    // Pool follows the source task's status.
+    let source_task = gest.store.repo.task.find_required_by_id(conn, source_id)?
+    let envelope = gest.ui.envelope.load_one(conn, .Task, source_task.id, source_task.to_json(), true)?
+
+    let prefix_map = gest.store.repo.task.per_id_prefix_lengths(conn, project_id)?
+    let prefix_len = prefix_map.lookup(source_id.to_string()) ?? 1
+    Unlinked { envelope, prefix_len, rel_type: rel.rel_type, source_id: source_id.clone(), target_id: target_id.clone() }
+}

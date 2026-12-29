@@ -1,0 +1,52 @@
+namespace gest.web.sync_export
+
+// Keeps `.gest/` and the database in step around each web write (src/web/sync_export.rs).
+//
+// The command line imports `.gest/` before it opens the database and exports after it writes;
+// a web write does the same here. A write is any method but `GET` and `HEAD`, except the
+// Markdown preview at `/api/render-markdown`. Under the web write lock the middleware imports
+// first, runs the handler, then exports. A failed import or export answers 500 with a plain-text
+// message and a `warn` line; a failed export discards the handler's response.
+
+/// `export_after_write`: the layer between `log_request` and the route.
+pub fn export_after_write(app: gest.web.App, request: gest.web.axum.Request, target: gest.web.axum.Target) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    if !is_write(request) {
+        return gest.web.route(app, request, target)
+    }
+    let store = app.state.store()
+    let guard = store.web_write_lock()
+    let imported = try store.import_now()
+    if imported is .Err(.Panic { location, payload }) {
+        // `Id::from` panics inside the import; the request task unwinds (the guard drops).
+        guard.release()
+        return gest.web.axum.Response { status: 500, panic_at: location.clone(), panic_payload: payload.clone() }
+    }
+    if imported is .Err(e) {
+        gest.logging.warn("sync import before web write failed: ${e.message()}")
+        guard.release()
+        return sync_failed("read", e.message())
+    }
+    let response = gest.web.route(app, request, target)
+    let exported = try store.export_now()
+    guard.release()
+    if exported is .Err(e) {
+        gest.logging.warn("sync export after web write failed: ${e.message()}")
+        // The handler's reload signal was already sent in Rust.
+        let failed = sync_failed("write", e.message())
+        failed.reload = response.reload
+        return failed
+    }
+    response
+}
+
+/// Whether `export_after_write` treats `request` as a write (and takes the web write lock).
+pub fn is_write(request: gest.web.axum.Request) -> bool {
+    request.method != "GET" && request.method != "HEAD" && request.path != "/api/render-markdown"
+}
+
+/// The 500 answer when `.gest/` cannot be read or written.
+pub fn sync_failed(verb: str, error: str) -> gest.web.axum.Response {
+    gest.web.axum.Response.text(500, "gest could not ${verb} the .gest/ directory: ${error}. The change may be lost on the next gest command.")
+}

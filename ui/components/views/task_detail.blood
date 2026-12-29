@@ -1,0 +1,154 @@
+namespace gest.ui.components.views.task_detail
+
+// Port of src/ui/components/views/task_detail.rs: a task's fields, links, tags and markdown
+// description.
+
+pub const GAP: str = "  "
+pub const INDENT: str = "  "
+
+pub struct Component {
+    /// Set only in tests in Rust.
+    pub assigned: Option<str>
+    pub body: Option<str>
+    pub id: str
+    pub id_prefix_len: u64
+    /// `(relation, id)` pairs; set only in tests in Rust.
+    pub links: Vec<(str, str)>
+    /// Phase number and optional name; set only in tests in Rust.
+    pub phase: Option<(u32, Option<str>)>
+    pub priority: Option<u8>
+    pub status: str
+    pub tags: Vec<str>
+    pub title: str
+}
+
+pub fn Component.new(id: str, title: str, status: str) -> Component {
+    Component {
+        assigned: .None,
+        body: .None,
+        id: id.clone(),
+        id_prefix_len: 2,
+        links: [],
+        phase: .None,
+        priority: .None,
+        status: status.clone(),
+        tags: [],
+        title: title.clone(),
+    }
+}
+
+pub fn Component.assigned(move c: Component, a: Option<str>) -> Component {
+    Component { assigned: a.clone(), ..c }
+}
+
+pub fn Component.body(move c: Component, b: Option<str>) -> Component {
+    Component { body: b.clone(), ..c }
+}
+
+pub fn Component.id_prefix_len(move c: Component, len: u64) -> Component {
+    Component { id_prefix_len: len, ..c }
+}
+
+pub fn Component.links(move c: Component, l: Vec<(str, str)>) -> Component {
+    Component { links: l.clone(), ..c }
+}
+
+pub fn Component.phase(move c: Component, phase: Option<(u32, Option<str>)>) -> Component {
+    Component { phase: phase.clone(), ..c }
+}
+
+pub fn Component.priority(move c: Component, p: Option<u8>) -> Component {
+    Component { priority: p, ..c }
+}
+
+pub fn Component.tags(move c: Component, t: Vec<str>) -> Component {
+    Component { tags: t.clone(), ..c }
+}
+
+/// The markdown width: the terminal width less the indent.
+priv fn Component.body_width(c: Component) -> u64 needs { gest.ui.Terminal } {
+    gest.ui.components.molecules.row.sat_sub(gest.ui.components.molecules.row.terminal_width().to_u64(), INDENT.len())
+}
+
+priv fn Component.label(c: Component, text: str, width: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    gest.ui.components.atoms.label.Component.new(text, gest.ui.style.global().task_detail_label()).pad_to(width).to_string()
+}
+
+/// The length of the longest label among the rows shown; at least 6, for `status`.
+pub fn Component.label_width(c: Component) -> u64 {
+    let labels: Vec<str> = ["title", "status"]
+    if c.priority is .Some(_) {
+        labels.push("priority")
+    }
+    if c.phase is .Some(_) {
+        labels.push("phase")
+    }
+    if c.assigned is .Some(_) {
+        labels.push("assigned")
+    }
+    if !c.tags.is_empty() {
+        labels.push("tags")
+    }
+    if !c.links.is_empty() {
+        labels.push("links")
+    }
+    let w: u64 = 0
+    for l in labels {
+        w = std.num.max(w, l.len())
+    }
+    w
+}
+
+priv fn Component.phase_value(c: Component, number: u32, name: Option<str>) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    match name {
+        .Some(n) => "${number}  ${gest.ui.yansi.paint("\u{00B7}", gest.ui.style.global().muted())}  ${n}",
+        .None => "${number}",
+    }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    let theme = gest.ui.style.global()
+    let lw = c.label_width()
+    let f = ""
+    f.push("${gest.ui.components.atoms.id.Component.new(c.id).prefix_len(c.id_prefix_len).to_string()}\n")
+    f.push("\n")
+    f.push("${INDENT}${c.label("title", lw)}${GAP}${gest.ui.components.atoms.value.Component.new(c.title, theme.task_detail_title()).to_string()}\n")
+    f.push("${INDENT}${c.label("status", lw)}${GAP}${gest.ui.components.molecules.status_badge.Component.new(c.status).to_string()}\n")
+    if c.priority is .Some(p) {
+        f.push("${INDENT}${c.label("priority", lw)}${GAP}${gest.ui.components.atoms.value.Component.new("P${p}", theme.task_detail_value()).to_string()}\n")
+    }
+    if c.phase is .Some((number, name)) {
+        f.push("${INDENT}${c.label("phase", lw)}${GAP}${c.phase_value(number, name)}\n")
+    }
+    if c.assigned is .Some(assigned) {
+        f.push("${INDENT}${c.label("assigned", lw)}${GAP}${gest.ui.components.atoms.value.Component.new(assigned, theme.task_detail_value()).to_string()}\n")
+    }
+    if !c.tags.is_empty() {
+        f.push("${INDENT}${c.label("tags", lw)}${GAP}${gest.ui.components.atoms.tag.Component.new(c.tags, theme.tag()).to_string()}\n")
+    }
+    for i in 0..c.links.len() {
+        let (relation, id) = c.links[i]
+        let label = if i == 0 {
+            c.label("links", lw)
+        } else {
+            gest.ui.components.atoms.label.Component.new("", theme.task_detail_label()).pad_to(lw).to_string()
+        }
+        let rel = gest.ui.yansi.paint(relation, theme.indicator_blocked_by_label())
+        let idc = gest.ui.components.atoms.id.Component.new(id).prefix_len(c.id_prefix_len).to_string()
+        f.push("${INDENT}${label}${GAP}${rel} ${idc}\n")
+    }
+    if c.body is .Some(body) {
+        f.push("\n")
+        let sep = gest.ui.components.atoms.separator.Component.labeled("description", theme.task_detail_separator()).to_string()
+        f.push("${INDENT}${sep}\n")
+        f.push("\n")
+        let rendered = gest.ui.markdown.render(body, c.body_width())
+        for line in gest.ui.markdown.render.rust_lines(rendered) {
+            f.push("${INDENT}${line}\n")
+        }
+        f.push("\n")
+        let rule = gest.ui.components.atoms.separator.Component.rule(theme.task_detail_separator()).to_string()
+        f.push("${INDENT}${rule}")
+    }
+    f
+}

@@ -1,0 +1,335 @@
+namespace gest
+
+// Port of src/main.rs: `AppContext` and the startup sequence. Parse the command line, load the
+// configuration, open the store, find the current project, and dispatch to `gest.cmdline.call`.
+//
+// The order of side effects is Rust's, and each step creates the same files:
+//
+// 1. `ui::init()`: the colour decision (`gest.ui.init()`), wired as yansi's `Switch`.
+// 2. `App::parse()`: help, `help …`, a missing subcommand and usage errors print and exit here,
+//    before any config or store access (`gest.cmdline.finish`).
+// 3. `-V`/`--version` prints the version line and exits, writing nothing.
+// 4. The logger starts at the `-v` level, or `warn`.
+// 5. `config::load()`. Without `-v`, the logger then takes the config's `[log].level`.
+// 6. `Theme::from_config` runs, and its result is dropped: in gest 0.6.0 the theme never changes
+//    (see `gest.ui.style.Themes`).
+// 7. `prepare_startup_gest_dir`: `init --local` makes `<cwd>/.gest`; else the nearest `.gest`.
+// 8. The store opens: every command, even `generate` and bare `gest`, creates the database and
+//    runs the migrations.
+// 9. The project resolves from the current directory, sync is configured, the import runs.
+// 10. `App::call` runs the command (bare `gest` prints the long help here), then the export.
+//
+// An error prints as `ERROR <message>` on stderr with its sysexits code. A Rust panic (a failed
+// `println!` into a closed pipe, a non-UTF-8 environment variable) prints the panic text and
+// exits 101.
+
+/// Shared application state threaded through every subcommand (`AppContext`).
+@derive(Eq, Show)
+pub struct AppContext {
+    /// The `.gest` directory path, if the project is in local mode.
+    pub gest_dir: Option<str> = .None
+    /// Whether the user passed `--no-pager` to suppress paging of long command output.
+    pub no_pager: bool = false
+    /// The current project's ID, if one has been initialized for the working directory.
+    pub project_id: Option<gest.store.model.primitives.id.Id> = .None
+    /// Resolved configuration settings (file + env overrides).
+    pub settings: gest.config.Settings
+    /// Database connection handle.
+    pub store: gest.store.Db
+}
+
+/// The gest binary. Wires the extern services here, at the root, because an extern service may
+/// not appear in `main`'s `needs`: the libsqlite3 FFI, and the password database behind the home
+/// directory (`gest.config.dirs.PasswdEnv`, PORTING.md Addenda "WP01 review fixes").
+///
+/// Rust's runtime start comes first: a closed fd 0, 1 or 2 is opened on `/dev/null`
+/// (`open_closed_std_fds`). Rust then ignores `SIGPIPE`, so a write into a closed pipe fails with
+/// `EPIPE` (and `println!` panics, exit 101) instead of killing the process; the port does the same.
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { gest.config.dirs.Sys } {
+        open_closed_std_fds()
+    }
+    std.sys.Process.ignore_sigpipe()
+    provide { gest.store.sqlite.Lite, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { gest.config.dirs.Sys } {
+            provide { std.sys.Env = gest.config.dirs.PasswdEnv } {
+                let colored = gest.ui.init()
+                provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Fixed(colored), gest.ui.Terminal.Live } {
+                    run(gest.cmdline.parse_process(), gest.config.loader.current_dir())
+                }
+            }
+        }
+    }
+}
+
+/// Rust's runtime start (`std::sys::pal::unix::init`, `sanitize_standard_fds`): each of the
+/// standard descriptors 0, 1 and 2 that is closed is opened on `/dev/null`, read and write. So
+/// `gest >&-` prints into `/dev/null` and goes on (exit 0, the sync export done), and no file that
+/// gest opens later, such as a `.gest` sidecar, can take the number 1 or 2 and receive output.
+/// The C shim `gs_open_std_fds` does it as Rust does, without close-on-exec, so a child (the
+/// editor of `artifact update --edit`) inherits `/dev/null` on that descriptor too.
+pub fn open_closed_std_fds() needs { gest.config.dirs.Sys } {
+    let _ = gest.config.dirs.Sys.open_std_fds()
+}
+
+/// `src/main.rs` `main` and `run`, given the parse of the command line (`App::parse()`, which reads
+/// argv as bytes: `gest.cmdline.parse_process`), with `cwd` as the current directory (`""` when
+/// it cannot be read). Returns the exit status.
+pub fn run(outcome: gest.cmdline.parser.Outcome, cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, gest.store.sqlite.Lite, gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    let .Run { m } = outcome else {
+        return gest.cmdline.finish(outcome)
+    }
+    let app = gest.cmdline.App.from_matches(m)
+    // Print the version before loading config or opening the store, so a broken config or a
+    // read-only home cannot stop it, and the probe writes nothing.
+    if app.print_version {
+        return match (try gest.cmdline.println(gest.cmdline.commands.version.version_line())) {
+            .Ok(_) => 0,
+            .Err(p) => panicked(p),
+        }
+    }
+    let verbosity: Option<gest.logging.LevelFilter> = match app.verbosity_level {
+        1 => .Some(.Info),
+        2 => .Some(.Debug),
+        3 => .Some(.Trace),
+        _ => .None,
+    }
+    let start = gest.logging.init(verbosity ?? gest.logging.LevelFilter.default())
+    provide { gest.logging.Logger.Stderr(start) } {
+        let loaded: Result<gest.config.Settings, gest.config.Error> = try { .Ok(gest.config.loader.load_in(cwd)?) } catch {
+            gest.io.Panic { text } => return panicked(gest.io.Panic { text }),
+            gest.config.Error.Parse { msg } => .Err(gest.config.Error.Parse { msg }),
+            gest.config.Error.Read { msg } => .Err(gest.config.Error.Read { msg }),
+            gest.config.Error.RemoteDatabaseUnsupported => .Err(gest.config.Error.RemoteDatabaseUnsupported),
+            gest.config.Error.XDGDirNotFound { what } => .Err(gest.config.Error.XDGDirNotFound { what }),
+        }
+        let settings = match loaded {
+            .Ok(s) => s,
+            .Err(e) => return gest.cmdline.report(gest.cmdline.Error.Config { err: e }),
+        }
+        // `log::set_max_level(settings.log().level().into())` when no `-v` was given.
+        let level = match verbosity {
+            .Some(v) => gest.logging.LogLevelFilter.from(v),
+            .None => gest.logging.LogLevelFilter.from(settings.log.level()),
+        }
+        provide { gest.logging.Logger.Stderr(level) } {
+            gest.logging.info("config loaded")
+            trace_sql(level)
+            started(app, settings, cwd, level)
+        }
+    }
+}
+
+/// The steps after the config loads: theme, store, project, sync import, the command, and the
+/// sync export. Returns the exit status.
+priv fn started(app: gest.cmdline.App, settings: gest.config.Settings, cwd: str, level: gest.logging.LogLevelFilter) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, gest.store.sqlite.Lite, gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal, gest.logging.Logger } {
+    // `style::set_global(Theme::from_config(&settings))`: computed for its warnings, never stored.
+    let _ = gest.ui.style.Theme.from_config(settings)
+    let context = match (try startup(app, settings, cwd)) {
+        .Ok(c) => c,
+        .Err(e) => return report_or_panic(e),
+    }
+    gest.logging.info("command dispatched")
+    if app.no_color {
+        // `yansi::disable()`: everything after this point, the logger and the final error
+        // message included, is plain.
+        provide { gest.ui.yansi.Switch.Off } {
+            provide { gest.logging.Logger.Stderr(level) } {
+                trace_sql(level)
+                return finish_command(app, context)
+            }
+        }
+    }
+    finish_command(app, context)
+}
+
+/// `app.call(&context).await?` then `store.export_if_needed().await?`, with the error or panic
+/// printed. Returns the exit status.
+priv fn finish_command(app: gest.cmdline.App, context: AppContext) -> u8 needs { gest.cmdline.Services } {
+    let failed: Option<gest.cmdline.Error> = try {
+        gest.cmdline.call(app, context)?
+        .None
+    } catch {
+        gest.io.Panic { text } => return panicked(gest.io.Panic { text }),
+        gest.cmdline.Error.Argument { msg } => .Some(gest.cmdline.Error.Argument { msg }),
+        gest.cmdline.Error.Config { err } => .Some(gest.cmdline.Error.Config { err }),
+        gest.cmdline.Error.Editor { msg } => .Some(gest.cmdline.Error.Editor { msg }),
+        gest.cmdline.Error.InvalidState { msg } => .Some(gest.cmdline.Error.InvalidState { msg }),
+        gest.cmdline.Error.Io { msg } => .Some(gest.cmdline.Error.Io { msg }),
+        gest.cmdline.Error.MetaKeyNotFound { key } => .Some(gest.cmdline.Error.MetaKeyNotFound { key }),
+        gest.cmdline.Error.NoTasksAvailable => .Some(gest.cmdline.Error.NoTasksAvailable),
+        gest.cmdline.Error.NotFound { msg } => .Some(gest.cmdline.Error.NotFound { msg }),
+        gest.cmdline.Error.Serialize { msg } => .Some(gest.cmdline.Error.Serialize { msg }),
+        gest.cmdline.Error.Store { err } => .Some(gest.cmdline.Error.Store { err }),
+        gest.cmdline.Error.TomlSerialize { msg } => .Some(gest.cmdline.Error.TomlSerialize { msg }),
+        gest.cmdline.Error.UninitializedProject => .Some(gest.cmdline.Error.UninitializedProject),
+    }
+    if failed is .Some(e) {
+        return report_or_panic(e)
+    }
+    match (try context.store.export_if_needed()) {
+        .Ok(_) => 0,
+        .Err(e) => report_or_panic(gest.cmdline.Error.from_store(e)),
+    }
+}
+
+/// `gest.cmdline.report(e)`, except for a store panic (`gest.store.Error.Panic`, such as
+/// `Id::from` on a malformed sidecar id): Rust's panic text on stderr and exit 101.
+pub fn report_or_panic(e: gest.cmdline.Error) -> u8 needs { std.sys.Stdio, std.sys.Env, gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    if e is .Store { err: .Panic { location, payload } } {
+        return panicked(gest.io.Panic { text: gest.io.panic_text(location, payload) })
+    }
+    gest.cmdline.report(e)
+}
+
+/// Turns libsql's trace lines on when `level` lets `TRACE` records through, with the logger's
+/// tag as it is painted now, and off otherwise (`gest.store.sqlite.set_trace`).
+priv fn trace_sql(level: gest.logging.LogLevelFilter) needs { gest.store.sqlite.Lite, gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let on = gest.logging.Level.Trace.rank() <= level.rank()
+    gest.store.sqlite.set_trace(if on { gest.logging.prefix(.Trace) } else { "" })
+}
+
+/// Writes a Rust panic's text on stderr, as the default panic hook does, and gives exit 101.
+pub fn panicked(p: gest.io.Panic) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(p.text).view_of()) ?? ()
+    101
+}
+
+/// From the `.gest` lookup to the sync import: `prepare_startup_gest_dir`, `store::open_with_gest_dir`,
+/// `resolve_project`, `configure_sync` and `import_if_needed`. Returns the command's context.
+pub fn startup(app: gest.cmdline.App, settings: gest.config.Settings, cwd: str) -> AppContext needs { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.cmdline.Error } {
+    let startup_gest_dir = prepare_startup_gest_dir(app, cwd)?
+    let store = match (try gest.store.open_with_gest_dir(settings, startup_gest_dir)) {
+        .Ok(s) => s,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    gest.logging.info("store opened")
+    let (project_id, gest_dir) = resolve_project(store, cwd)?
+    // Configure transparent sync in the store layer.
+    if settings.storage.sync_enabled() {
+        if project_id is .Some(pid) {
+            if gest_dir is .Some(dir) {
+                store.configure_sync(pid, dir)
+            }
+        }
+    }
+    match (try store.import_if_needed()) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    AppContext { gest_dir, no_pager: app.no_pager, project_id, settings: settings.clone(), store }
+}
+
+/// `resolve_project`: the current project's ID and `.gest` directory from the working directory
+/// `cwd`.
+///
+/// `(None, None)` when `cwd` cannot be read (`""`), or when `cwd` is not registered as a project
+/// and no `.gest` directory at or above it holds a synced `project.yaml`; when one does, that
+/// project is found or created.
+pub fn resolve_project(store: gest.store.Db, cwd: str) -> (Option<gest.store.model.primitives.id.Id>, Option<str>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.cmdline.Error } {
+    if cwd.is_empty() {
+        return (.None, .None)
+    }
+    let conn = gest.cmdline.connect(AppContext { settings: gest.config.Settings.default(), store: store.clone() })?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let found = match (try gest.store.repo.project.find_by_path(conn, cwd)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    if found is .Some(project) {
+        let gest_dir = gest.store.sync.find_gest_dir(project.root)
+        return (.Some(project.id.clone()), gest_dir)
+    }
+    let .Some(gest_dir) = find_ancestor_gest_dir(cwd) else {
+        return (.None, .None)
+    }
+    let .Some(root) = path_parent(gest_dir) else {
+        return (.None, .None)
+    }
+    let synced = match (try gest.store.repo.project.find_or_create_from_synced_project(conn, root, gest_dir)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    match synced {
+        .Some(project) => (.Some(project.id.clone()), .Some(gest_dir)),
+        .None => (.None, .None),
+    }
+}
+
+/// `prepare_startup_gest_dir`: the `.gest` directory to open the store from, or `None` for the
+/// global store.
+///
+/// `init --local` must create `.gest` early so the first store open uses `.gest/gest.db` instead
+/// of briefly touching the global data directory; its failure is `Error::Io` (exit 74).
+pub fn prepare_startup_gest_dir(app: gest.cmdline.App, cwd: str) -> Option<str> needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    if cwd.is_empty() {
+        return .None
+    }
+    if app.initializes_local_project() {
+        let dir = path_join(cwd, ".gest")
+        match (try std.sys.Fs.make_dir_all(dir)) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+        return .Some(dir)
+    }
+    find_ancestor_gest_dir(cwd)
+}
+
+/// `find_ancestor_gest_dir`: walk from `start` upward to the first directory that holds a
+/// `.gest` directory (following links, `Path::is_dir`), nearest first.
+pub fn find_ancestor_gest_dir(start: str) -> Option<str> needs { std.sys.Fs } {
+    let current = start.clone()
+    loop {
+        let candidate = path_join(current, ".gest")
+        if is_dir(candidate) {
+            return .Some(candidate)
+        }
+        let .Some(up) = path_parent(current) else {
+            return .None
+        }
+        current = up
+    }
+}
+
+/// `Path::is_dir`: whether `path` names a directory, following links.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match st {
+        .Some(s) => s.kind == .Dir,
+        .None => false,
+    }
+}
+
+/// `Path::join` for a relative `child`: `base/child`, with no doubled `/` after a trailing one.
+pub fn path_join(base: str, child: str) -> str {
+    if base.ends_with("/") {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+/// `Path::parent` for the canonical paths gest passes (a current directory and paths below it):
+/// the path without its last component, trailing and repeated `/` ignored; `None` for `/` and
+/// `""`.
+pub fn path_parent(p: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for c in p.split("/") {
+        if !c.is_empty() && c != "." {
+            parts.push(c.clone())
+        }
+    }
+    let absolute = p.starts_with("/")
+    if parts.is_empty() {
+        return .None
+    }
+    let keep = parts.slice(0, parts.len() - 1)
+    if absolute {
+        return .Some("/${std.text.join(keep, "/")}")
+    }
+    if keep.is_empty() {
+        // `Path::new("a").parent()` is `Some("")`.
+        return .Some("")
+    }
+    .Some(std.text.join(keep, "/"))
+}

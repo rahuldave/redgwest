@@ -1,0 +1,322 @@
+namespace gest.store.repo.tag
+
+// Port of the tests in src/store/repo/tag.rs. Rust's `setup()` opens a temp store without a
+// project; `create_project` and `create_task` add rows as the Rust helpers do.
+
+priv fn create_project(conn: gest.store.sqlite.Conn) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let project = gest.store.model.project.Model.new("/tmp/test")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [project.id.to_value(), .Text(project.root.clone()), .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339())],
+    )?
+    project.id.clone()
+}
+
+priv fn create_task(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)",
+        [task_id.to_value(), project_id.to_value(), .Text("Test task")],
+    )?
+    task_id
+}
+
+test "gest::store::repo::tag::tests::all::it_returns_tags_sorted_by_label" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let z = gest.store.model.tag.Model.new("zebra")
+        let a = gest.store.model.tag.Model.new("alpha")
+        let _ = create(conn, z)?
+        let _ = create(conn, a)?
+
+        let tags = all(conn)?
+        assert tags.len() == 2
+        assert tags[0].label == "alpha"
+        assert tags[1].label == "zebra"
+    }
+}
+
+test "gest::store::repo::tag::tests::attach_fn::it_creates_tag_and_attaches" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let task_id = create_task(conn, project_id)?
+
+        let tag = attach(conn, .Task, task_id, "urgent")?
+        assert tag.label == "urgent"
+
+        let labels = for_entity(conn, .Task, task_id)?
+        let want: Vec<str> = ["urgent"]
+        assert labels == want
+    }
+}
+
+test "gest::store::repo::tag::tests::attach_fn::it_does_not_duplicate_attachment" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let task_id = create_task(conn, project_id)?
+
+        let _ = attach(conn, .Task, task_id, "urgent")?
+        let _ = attach(conn, .Task, task_id, "urgent")?
+
+        let labels = for_entity(conn, .Task, task_id)?
+        let want: Vec<str> = ["urgent"]
+        assert labels == want
+    }
+}
+
+test "gest::store::repo::tag::tests::detach_fn::it_removes_tag_from_entity" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let task_id = create_task(conn, project_id)?
+
+        let _ = attach(conn, .Task, task_id, "remove-me")?
+        let removed = detach(conn, .Task, task_id, "remove-me")?
+
+        assert removed
+
+        let labels = for_entity(conn, .Task, task_id)?
+        assert labels.len() == 0
+    }
+}
+
+test "gest::store::repo::tag::tests::detach_fn::it_returns_false_when_tag_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let task_id = create_task(conn, project_id)?
+
+        let removed = detach(conn, .Task, task_id, "nonexistent")?
+        assert !removed
+    }
+}
+
+test "gest::store::repo::tag::tests::for_entities_fn::it_groups_tags_by_entity_in_one_query" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let t1 = create_task(conn, project_id)?
+        let t2 = create_task(conn, project_id)?
+        let t3 = create_task(conn, project_id)?
+
+        let _ = attach(conn, .Task, t1, "alpha")?
+        let _ = attach(conn, .Task, t1, "zebra")?
+        let _ = attach(conn, .Task, t2, "alpha")?
+        // t3 has no tags
+
+        let map = for_entities(conn, .Task, [t1.clone(), t2.clone(), t3.clone()])?
+
+        assert map.len() == 2
+        let t1_tags = map.get(t1)?
+        assert t1_tags.len() == 2
+        assert t1_tags[0].label == "alpha"
+        assert t1_tags[1].label == "zebra"
+        let t2_tags = map.get(t2)?
+        assert t2_tags.len() == 1
+        assert t2_tags[0].label == "alpha"
+        assert !map.contains(t3)
+    }
+}
+
+test "gest::store::repo::tag::tests::for_entities_fn::it_returns_empty_map_for_empty_input" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let map = for_entities(conn, .Task, [])?
+
+        assert map.is_empty()
+    }
+}
+
+test "gest::store::repo::tag::tests::for_entities_fn::it_scopes_by_entity_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project_id = create_project(conn)?
+        let task_id = create_task(conn, project_id)?
+
+        let _ = attach(conn, .Task, task_id, "task-tag")?
+        // Attach the same id under a different type: the task lookup must ignore it.
+        let _ = attach(conn, .Artifact, task_id, "artifact-tag")?
+
+        let map = for_entities(conn, .Task, [task_id.clone()])?
+
+        let tags = map.get(task_id)?
+        assert tags.len() == 1
+        assert tags[0].label == "task-tag"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+test "extra::labels sort by byte order, so capitals come first" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = create_project(conn)?
+        let t1 = create_task(conn, pid)?
+        let t2 = create_task(conn, pid)?
+        let _ = attach(conn, .Task, t1, "beta")?
+        let _ = attach(conn, .Task, t1, "Zed")?
+        let _ = attach(conn, .Task, t1, "alpha")?
+        let _ = attach(conn, .Task, t2, "beta")?
+        let _ = attach(conn, .Artifact, t2, "other")?
+
+        let want: Vec<str> = ["Zed", "alpha", "beta"]
+        assert for_entity(conn, .Task, t1)? == want
+        let all_labels: Vec<str> = [t.label.clone() for t in all(conn)?]
+        let want_all: Vec<str> = ["Zed", "alpha", "beta", "other"]
+        assert all_labels == want_all
+
+        let map = for_entities(conn, .Task, [t1.clone(), t2.clone(), gest.store.model.primitives.id.Id.new()])?
+        assert map.len() == 2
+        let firsts: Vec<str> = [t.label.clone() for t in map.get(t1) ?? []]
+        assert firsts == want
+        let seconds: Vec<str> = [t.label.clone() for t in map.get(t2) ?? []]
+        let want2: Vec<str> = ["beta"]
+        assert seconds == want2
+        let by_type: Vec<str> = [t.label.clone() for t in by_entity_type(conn, .Artifact)?]
+        let want3: Vec<str> = ["other"]
+        assert by_type == want3
+    }
+}
+
+test "extra::attach_recorded records a new link once and undo removes only that link" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = create_project(conn)?
+        let task = create_task(conn, pid)?
+        let _ = attach(conn, .Task, task, "old")?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task tag")?
+        let _ = attach_recorded(conn, tx.id, .Task, task, "old")?
+        let _ = attach_recorded(conn, tx.id, .Task, task, "new")?
+        let _ = attach_recorded(conn, tx.id, .Task, task, "new")?
+
+        let events = gest.store.repo.query(conn, "SELECT event_type, row_id, before_data FROM transaction_events WHERE transaction_id = ?1", [tx.id.to_value()])?
+        assert events.len() == 1
+        let new_tag = find_by_label(conn, "new")?
+        let .Some(nt) = new_tag else {
+            assert false
+            return
+        }
+        assert gest.store.text_at(events[0], 1)? == nt.id.to_string()
+        assert gest.store.text_at(events[0], 2)? == "{\"entity_id\":\"${task.to_string()}\",\"entity_type\":\"task\",\"tag_id\":\"${nt.id.to_string()}\"}"
+
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+        let want: Vec<str> = ["old"]
+        assert for_entity(conn, .Task, task)? == want
+        // Undo leaves the tag row itself.
+        assert find_by_label(conn, "new")?.is_some()
+    }
+}
+
+test "extra::detach_recorded and detach_all_recorded are undone with the link's created_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = create_project(conn)?
+        let task = create_task(conn, pid)?
+        let _ = attach(conn, .Task, task, "a")?
+        let _ = attach(conn, .Task, task, "b")?
+        let _ = gest.store.repo.execute(conn, "UPDATE entity_tags SET created_at = '2020-01-01T00:00:00+00:00'", [])?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task untag")?
+        assert detach_recorded(conn, tx.id, .Task, task, "a")?
+        assert !detach_recorded(conn, tx.id, .Task, task, "a")?
+        assert !detach_recorded(conn, tx.id, .Task, task, "missing")?
+        assert !detach_recorded(conn, tx.id, .Artifact, task, "b")?
+        let tx2 = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        assert detach_all_recorded(conn, tx2.id, .Task, task)? == 1
+        assert for_entity(conn, .Task, task)?.is_empty()
+
+        let _ = gest.store.repo.transaction.undo(conn, tx2.id)?
+        let want_b: Vec<str> = ["b"]
+        assert for_entity(conn, .Task, task)? == want_b
+        let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+        let want: Vec<str> = ["a", "b"]
+        assert for_entity(conn, .Task, task)? == want
+        let times = gest.store.repo.query(conn, "SELECT DISTINCT created_at FROM entity_tags", [])?
+        assert times.len() == 1 && gest.store.text_at(times[0], 0)? == "2020-01-01T00:00:00+00:00"
+    }
+}
+
+// Rust's `detach_recorded` deletes while its `SELECT created_at` is still on its row. Under
+// another connection's write lock that DELETE fails at once; a plain write waits the busy timeout.
+test "extra::detach_recorded fails at once under another writer's lock, as in Rust" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid = create_project(conn)?
+        let task = create_task(conn, pid)?
+        let _ = attach(conn, .Task, task, "a")?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task untag")?
+        let holder = store.connect()?
+        defer gest.store.sqlite.Conn.close(move holder)
+        holder.begin_write()?
+        conn.set_busy_timeout(1000)
+        let t0 = std.sys.Clock.now()
+        let r = try detach_recorded(conn, tx.id, .Task, task, "a")
+        let ms = (std.sys.Clock.now() - t0) / 1000000
+        holder.rollback()?
+        assert r is .Err(e) && e.message() == "SQLite failure: `database is locked`"
+        assert ms < 500
+        assert for_entity(conn, .Task, task)? == ["a"]
+    }
+}

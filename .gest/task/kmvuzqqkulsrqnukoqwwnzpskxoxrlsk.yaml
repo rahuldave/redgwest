@@ -1,0 +1,12 @@
+id: kmvuzqqkulsrqnukoqwwnzpskxoxrlsk
+title: Final adversarial review of the whole port
+status: done
+description: Per-layer reviews first; this is the last gate.
+tags:
+- port
+metadata:
+  github:
+    issue: 16
+created_at: 2026-12-28T04:23:25.344127Z
+updated_at: 2026-12-29T01:15:27.284582Z
+resolved_at: 2026-12-29T01:15:27.284582Z

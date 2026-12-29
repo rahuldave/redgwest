@@ -1,0 +1,325 @@
+namespace gest.store.repo.search
+
+// Port of src/store/repo/search.rs: cross-entity search, which turns a parsed query into SQL over
+// tasks, artifacts and iterations.
+//
+// `query` runs at most one parameterized `SELECT` per entity type that the query's `is:` filters
+// allow, and returns the three result lists together.
+
+/// Results from a cross-entity search.
+@derive(Eq, Show)
+pub struct Results {
+    /// Artifacts matching the query.
+    pub artifacts: Vec<gest.store.model.artifact.Model>
+    /// Iterations matching the query.
+    pub iterations: Vec<gest.store.model.iteration.Model>
+    /// Tasks matching the query.
+    pub tasks: Vec<gest.store.model.task.Model>
+}
+
+/// Search across tasks, artifacts, and iterations using parsed query filters.
+///
+/// `is:` filters scope which entity types are queried, `tag:` filters use `EXISTS` subqueries on
+/// `entity_tags`, `status:` filters use `IN` / `NOT IN`, free text uses `LIKE` on title and
+/// description or body, and `show_all = false` excludes resolved tasks, archived artifacts, and
+/// completed or cancelled iterations.
+///
+/// Returns the matching tasks, artifacts and iterations, each list newest first and empty when its
+/// type is filtered out, or an error when a query or row decoding fails.
+pub fn query(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, parsed: gest.store.search_query.ParsedQuery, show_all: bool) -> Results
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::search::query")
+    let want_tasks = wants_entity_type(parsed, "task")
+    let want_artifacts = wants_entity_type(parsed, "artifact")
+    let want_iterations = wants_entity_type(parsed, "iteration")
+
+    let tasks: Vec<gest.store.model.task.Model> = if want_tasks {
+        query_tasks(conn, project_id, parsed, show_all)?
+    } else {
+        []
+    }
+
+    let artifacts: Vec<gest.store.model.artifact.Model> = if want_artifacts {
+        query_artifacts(conn, project_id, parsed, show_all)?
+    } else {
+        []
+    }
+
+    let iterations: Vec<gest.store.model.iteration.Model> = if want_iterations {
+        query_iterations(conn, project_id, parsed, show_all)?
+    } else {
+        []
+    }
+
+    Results { artifacts, iterations, tasks }
+}
+
+/// Whether `filters` holds an `is:` filter, or one with the value `entity` when `entity` is set.
+priv fn has_is(filters: Vec<gest.store.search_query.Filter>, entity: Option<str>) -> bool {
+    for f in filters {
+        if f is .Is { value } {
+            match entity {
+                .Some(e) => {
+                    if value == e {
+                        return true
+                    }
+                },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Determine whether a given entity type (`task`, `artifact` or `iteration`) should be included
+/// based on `is:` filters: `false` when the query has `is:` includes that do not name `entity`, or
+/// an `is:` exclude that does; `true` otherwise.
+priv fn wants_entity_type(parsed: gest.store.search_query.ParsedQuery, entity: str) -> bool {
+    let has_is_include = has_is(parsed.include, .None)
+
+    if has_is_include && !has_is(parsed.include, .Some(entity.clone())) {
+        return false
+    }
+
+    !has_is(parsed.exclude, .Some(entity.clone()))
+}
+
+/// Shared state for building a parameterized query.
+@derive(Eq, Show)
+priv struct QueryBuilder {
+    /// `WHERE` conditions, joined with `AND`; the first restricts to the project.
+    conditions: Vec<str>
+    /// Positional parameter values, in the order of their `?N` placeholders.
+    params: Vec<gest.store.sqlite.Val>
+    /// The number of the next `?N` placeholder; starts at 2 because `?1` is the project id.
+    idx: u64
+}
+
+/// Start a builder whose only condition restricts rows to one project, bound as `?1`.
+priv fn QueryBuilder.new(project_id: gest.store.model.primitives.id.Id) -> QueryBuilder {
+    QueryBuilder { conditions: ["project_id = ?1"], params: [project_id.to_value()], idx: 2 }
+}
+
+/// Take the next positional placeholder number and advance the counter.
+priv fn next_param(mut qb: QueryBuilder) -> u64 {
+    let i = qb.idx
+    qb.idx += 1
+    i
+}
+
+/// The values of the `tag:` filters in `filters`, in order.
+priv fn tag_values(filters: Vec<gest.store.search_query.Filter>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in filters {
+        if f is .Tag { value } {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// The values of the `status:` filters in `filters`, in order.
+priv fn status_values(filters: Vec<gest.store.search_query.Filter>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in filters {
+        if f is .Status { value } {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// Add tag include filters (OR-combined). `table` is the SQL table of the searched entity, used to
+/// correlate the subquery; `entity_type` is the `entity_tags.entity_type` value of that entity.
+priv fn add_tag_includes(mut qb: QueryBuilder, parsed: gest.store.search_query.ParsedQuery, table: str, entity_type: str) {
+    let tags = tag_values(parsed.include)
+
+    if tags.is_empty() {
+        return
+    }
+
+    // OR-combine: EXISTS for tag1 OR EXISTS for tag2 ...
+    let exists_clauses: Vec<str> = []
+    for tag in tags {
+        let i = next_param(mut qb)
+        exists_clauses.push(
+            "EXISTS (SELECT 1 FROM entity_tags JOIN tags ON tags.id = entity_tags.tag_id WHERE tags.label = ?${i} AND entity_tags.entity_id = ${table}.id AND entity_tags.entity_type = '${entity_type}')",
+        )
+        qb.params.push(gest.store.repo.text(tag))
+    }
+
+    qb.conditions.push("(${std.text.join(exists_clauses, " OR ")})")
+}
+
+/// Add tag exclude filters (AND-combined).
+priv fn add_tag_excludes(mut qb: QueryBuilder, parsed: gest.store.search_query.ParsedQuery, table: str, entity_type: str) {
+    let tags = tag_values(parsed.exclude)
+
+    for tag in tags {
+        let i = next_param(mut qb)
+        qb.conditions.push(
+            "NOT EXISTS (SELECT 1 FROM entity_tags JOIN tags ON tags.id = entity_tags.tag_id WHERE tags.label = ?${i} AND entity_tags.entity_id = ${table}.id AND entity_tags.entity_type = '${entity_type}')",
+        )
+        qb.params.push(gest.store.repo.text(tag))
+    }
+}
+
+/// Add status include filters (OR-combined via `IN`).
+priv fn add_status_includes(mut qb: QueryBuilder, parsed: gest.store.search_query.ParsedQuery) {
+    let statuses = status_values(parsed.include)
+
+    if statuses.is_empty() {
+        return
+    }
+
+    let placeholders: Vec<str> = []
+    for s in statuses {
+        let i = next_param(mut qb)
+        qb.params.push(gest.store.repo.text(s))
+        placeholders.push("?${i}")
+    }
+
+    qb.conditions.push("LOWER(status) IN (${std.text.join(placeholders, ", ")})")
+}
+
+/// Add status exclude filters (AND-combined via `NOT IN`).
+priv fn add_status_excludes(mut qb: QueryBuilder, parsed: gest.store.search_query.ParsedQuery) {
+    let statuses = status_values(parsed.exclude)
+
+    if statuses.is_empty() {
+        return
+    }
+
+    let placeholders: Vec<str> = []
+    for s in statuses {
+        let i = next_param(mut qb)
+        qb.params.push(gest.store.repo.text(s))
+        placeholders.push("?${i}")
+    }
+
+    qb.conditions.push("LOWER(status) NOT IN (${std.text.join(placeholders, ", ")})")
+}
+
+/// Add the free text filter (any of `text_columns` LIKE the text). The query's text words are
+/// joined with spaces and matched as one substring.
+priv fn add_text_filter(mut qb: QueryBuilder, parsed: gest.store.search_query.ParsedQuery, text_columns: Vec<str>) {
+    let text = std.text.join(parsed.text, " ")
+    if text.is_empty() {
+        return
+    }
+
+    let i = next_param(mut qb)
+    let like_clauses: Vec<str> = []
+    for col in text_columns {
+        like_clauses.push("${col} LIKE ?${i}")
+    }
+    qb.conditions.push("(${std.text.join(like_clauses, " OR ")})")
+    qb.params.push(gest.store.repo.text("%${text}%"))
+}
+
+/// Whether `filters` holds a `status:` filter.
+priv fn has_status(filters: Vec<gest.store.search_query.Filter>) -> bool {
+    for f in filters {
+        if f is .Status { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the project's artifacts that match the query's tag and text filters, newest first.
+///
+/// Artifacts have no status, so any `status:` include yields no artifacts and `status:` excludes
+/// are ignored.
+priv fn query_artifacts(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, parsed: gest.store.search_query.ParsedQuery, show_all: bool)
+    -> Vec<gest.store.model.artifact.Model>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    // Artifacts have no status column: skip if status include filters are present.
+    if has_status(parsed.include) {
+        return []
+    }
+
+    let qb = QueryBuilder.new(project_id)
+
+    if !show_all {
+        qb.conditions.push("archived_at IS NULL")
+    }
+
+    add_tag_includes(mut qb, parsed, "artifacts", "artifact")
+    add_tag_excludes(mut qb, parsed, "artifacts", "artifact")
+    // No status columns for artifacts: status excludes are no-ops.
+    add_text_filter(mut qb, parsed, ["title", "body"])
+
+    let where_clause = std.text.join(qb.conditions, " AND ")
+    let sql = "SELECT id, project_id, title, body, metadata, archived_at, created_at, updated_at FROM artifacts WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, qb.params.view_of())?
+    let items: Vec<gest.store.model.artifact.Model> = []
+    for row in rows {
+        items.push(gest.store.model.artifact.Model.try_from(row)?)
+    }
+    items
+}
+
+/// Find the project's iterations that match the query's tag, status and text filters, newest
+/// first.
+priv fn query_iterations(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, parsed: gest.store.search_query.ParsedQuery, show_all: bool)
+    -> Vec<gest.store.model.iteration.Model>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let qb = QueryBuilder.new(project_id)
+
+    if !show_all {
+        qb.conditions.push("status NOT IN ('completed', 'cancelled')")
+    }
+
+    add_tag_includes(mut qb, parsed, "iterations", "iteration")
+    add_tag_excludes(mut qb, parsed, "iterations", "iteration")
+    add_status_includes(mut qb, parsed)
+    add_status_excludes(mut qb, parsed)
+    add_text_filter(mut qb, parsed, ["title", "description"])
+
+    let where_clause = std.text.join(qb.conditions, " AND ")
+    let sql = "SELECT id, project_id, title, status, description, metadata, completed_at, created_at, updated_at FROM iterations WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, qb.params.view_of())?
+    let items: Vec<gest.store.model.iteration.Model> = []
+    for row in rows {
+        items.push(gest.store.model.iteration.Model.try_from(row)?)
+    }
+    items
+}
+
+/// Find the project's tasks that match the query's tag, status and text filters, newest first.
+priv fn query_tasks(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, parsed: gest.store.search_query.ParsedQuery, show_all: bool)
+    -> Vec<gest.store.model.task.Model>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let qb = QueryBuilder.new(project_id)
+
+    if !show_all {
+        qb.conditions.push("resolved_at IS NULL")
+    }
+
+    add_tag_includes(mut qb, parsed, "tasks", "task")
+    add_tag_excludes(mut qb, parsed, "tasks", "task")
+    add_status_includes(mut qb, parsed)
+    add_status_excludes(mut qb, parsed)
+    add_text_filter(mut qb, parsed, ["title", "description"])
+
+    let where_clause = std.text.join(qb.conditions, " AND ")
+    let sql = "SELECT id, project_id, title, priority, status, description, assigned_to, metadata, resolved_at, created_at, updated_at FROM tasks WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, qb.params.view_of())?
+    let items: Vec<gest.store.model.task.Model> = []
+    for row in rows {
+        items.push(gest.store.model.task.Model.try_from(row)?)
+    }
+    items
+}

@@ -1,0 +1,548 @@
+namespace gest.web.handlers.artifact
+
+// Artifact list, detail, create, edit, archive and note handlers
+// (src/web/handlers/artifact.rs). See gest.web.handlers.task for the handler shape.
+
+/// The context of artifacts/create.html (`ArtifactCreateTemplate`).
+@derive(Eq, Show)
+pub struct ArtifactCreateCtx {
+    pub body: str
+    pub error: Option<str>
+    pub tags: str
+    pub title: str
+}
+
+/// Shared data of the detail page and its fragment (`ArtifactDetailData`).
+@derive(Eq, Show)
+pub struct ArtifactDetailData {
+    pub artifact: gest.store.model.artifact.Model
+    pub body_html: str
+    pub tags: Vec<str>
+    pub timeline_items: Vec<gest.web.timeline.TimelineItem>
+}
+
+/// The context of artifacts/edit.html (`ArtifactEditTemplate`).
+@derive(Eq, Show)
+pub struct ArtifactEditCtx {
+    pub artifact: gest.store.model.artifact.Model
+    pub body: str
+    pub error: Option<str>
+    pub existing_links: Vec<gest.web.forms.ExistingLink>
+    pub tags: str
+    pub title: str
+}
+
+/// Shared data of the list page and its fragment (`ArtifactListData`).
+@derive(Eq, Show)
+pub struct ArtifactListData {
+    pub archived_count: u64
+    pub artifacts: Vec<ArtifactRow>
+    pub current_status: str
+    pub open_count: u64
+}
+
+/// A list row: the artifact, its link count and its tags.
+@derive(Eq, Show)
+pub struct ArtifactRow {
+    pub artifact: gest.store.model.artifact.Model
+    pub link_count: u64
+    pub tags: Vec<str>
+}
+
+/// chrono's `format("%Y-%m-%d %H:%M")`.
+pub fn format_minute(t: gest.chrono.DateTime) -> str {
+    let s = gest.web.timeline.format_display(t)
+    s[0..s.len() - 4].clone()
+}
+
+priv fn web_err(e: gest.store.Error) -> gest.web.Error {
+    gest.web.Error.from_store(e)
+}
+
+/// `POST /artifacts/{id}/archive`: archive the artifact, recording the row from before, then
+/// redirect to the list.
+pub fn artifact_archive(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    gest.logging.debug("artifact_archive: artifact=${id}")
+    gest.web.handlers.task.respond(try archive_inner(state, id))
+}
+
+priv fn archive_inner(state: gest.web.state.AppState, id: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try archive_store(state, conn, id)) {
+        .Ok(_) => gest.web.handlers.task.redirect_reload("/artifacts"),
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn archive_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, id: str)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let artifact_id = gest.store.repo.resolve.resolve_id(conn, .Artifacts, id)?
+    let before = gest.store.repo.artifact.find_required_by_id(conn, artifact_id)?
+    let before_json = before.to_json()
+    let tx = gest.web.forms.begin(state, conn, "artifact archive")?
+    let _ = gest.store.repo.artifact.archive(conn, artifact_id)?
+    gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact_id.to_string(), "modified", .Some(before_json), .Some("archived"), .None, .None)?
+}
+
+/// `GET /artifacts/new`: the empty create form.
+pub fn artifact_create_form() -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    let h = gest.web.templates.Html {}
+    gest.web.templates.artifacts.create.render_create(mut h, ArtifactCreateCtx { title: "", body: "", tags: "", error: .None })
+    gest.web.axum.Response.html(200, h.out)
+}
+
+/// `POST /artifacts`: create an artifact from the `Form<ArtifactForm>` (`title` required, `body`
+/// and `tags` optional), tag it, then redirect to it.
+pub fn artifact_create_submit(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let form = match (try artifact_form(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let title = form[2].clone() ?? ""
+    gest.logging.debug("artifact_create_submit: title=${title}")
+    gest.web.handlers.task.respond(try create_inner(state, title, form[0].clone() ?? "", form[1].clone()))
+}
+
+/// `Form<ArtifactForm>`: `[body, tags, title]`; a missing `title` or any repeated field is a
+/// rejection (422 for a body, 400 for a `GET` query).
+pub fn artifact_form(request: gest.web.axum.Request) -> Vec<Option<str>> fails { gest.web.axum.Rejection } {
+    let pairs = gest.web.axum.form_pairs(request)?
+    let got = match (try gest.web.axum.decode_optional_fields(pairs, ["body", "tags", "title"])) {
+        .Ok(v) => v,
+        .Err(e) => fail form_rejection(request, e.msg),
+    }
+    if got[2].is_none() {
+        fail form_rejection(request, "missing field `title`")
+    }
+    got
+}
+
+priv fn form_rejection(request: gest.web.axum.Request, msg: str) -> gest.web.axum.Rejection {
+    if request.method == "GET" || request.method == "HEAD" {
+        gest.web.axum.Rejection { status: 400, body: "Failed to deserialize form: ${msg}" }
+    } else {
+        gest.web.axum.Rejection { status: 422, body: "Failed to deserialize form body: ${msg}" }
+    }
+}
+
+priv fn create_inner(state: gest.web.state.AppState, title: str, body: str, tags: Option<str>) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try create_store(state, conn, title, body, tags)) {
+        .Ok(id) => gest.web.handlers.task.redirect_reload("/artifacts/${id.to_string()}"),
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn create_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, title: str, body: str, tags: Option<str>) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let new = gest.store.model.artifact.New { title: title.clone(), body: body.clone() }
+    let tx = gest.web.forms.begin(state, conn, "artifact create")?
+    let artifact = gest.store.repo.artifact.create(conn, state.project_id(), new)?
+    gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+    if tags is .Some(tags_str) {
+        for label in gest.web.forms.parse_tags(tags_str) {
+            let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Artifact, artifact.id, label)?
+        }
+    }
+    artifact.id.clone()
+}
+
+/// `GET /artifacts/{id}`: the detail page.
+pub fn artifact_detail(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_artifact_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_artifact_detail(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /artifacts/{id}/_detail`: the detail fragment.
+pub fn artifact_detail_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_artifact_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.artifacts.detail_content.render_detail_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /artifacts/{id}/edit`: the edit form.
+pub fn artifact_edit_form(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_artifact_edit(state, id)) {
+        .Ok(ctx) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.artifacts.edit.render_edit(mut h, ctx)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+priv fn load_artifact_edit(state: gest.web.state.AppState, id: str) -> ArtifactEditCtx
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_artifact_edit_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some(ctx) = got else {
+        fail gest.web.Error.NotFound
+    }
+    ctx
+}
+
+priv fn load_artifact_edit_store(conn: gest.store.sqlite.Conn, id: str) -> Option<ArtifactEditCtx>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let artifact_id = gest.store.repo.resolve.resolve_id(conn, .Artifacts, id)?
+    let found = gest.store.repo.artifact.find_by_id(conn, artifact_id)?
+    let .Some(artifact) = found else {
+        return .None
+    }
+    let tags = gest.store.repo.tag.for_entity(conn, .Artifact, artifact_id)?
+    let rels = gest.store.repo.relationship.for_entity(conn, .Artifact, artifact_id)?
+    let existing_links = gest.web.forms.build_existing_links_for_entity(artifact_id, .Artifact, rels)
+    .Some(ArtifactEditCtx {
+        title: artifact.title.clone(),
+        body: artifact.body.clone(),
+        tags: std.text.join(tags, ", "),
+        artifact: artifact.clone(),
+        error: .None,
+        existing_links,
+    })
+}
+
+/// `GET /artifacts`: the list page.
+pub fn artifact_list(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_artifact_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_artifact_list(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /artifacts/_list`: the list fragment.
+pub fn artifact_list_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_artifact_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.artifacts.list_content.render_list_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /artifacts/{id}/notes`: add a note to an artifact, then redirect to it.
+pub fn artifact_note_add(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let form = match (try gest.web.axum.form_required_fields(request, ["body"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    gest.logging.debug("artifact_note_add: artifact=${id}")
+    gest.web.handlers.task.respond(try note_inner(state, id, form[0]))
+}
+
+priv fn note_inner(state: gest.web.state.AppState, id: str, body: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try note_store(state, conn, id, body)) {
+        .Ok(artifact_id) => gest.web.handlers.task.redirect_reload("/artifacts/${artifact_id.to_string()}"),
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn note_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, id: str, body: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let artifact_id = gest.store.repo.resolve.resolve_id(conn, .Artifacts, id)?
+    let new = gest.store.model.note.New { body: body.clone(), author_id: state.author_id() }
+    let tx = gest.web.forms.begin(state, conn, "artifact note add")?
+    let note = gest.store.repo.note.create(conn, .Artifact, artifact_id, new)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "notes", note.id.to_string(), "created", .None)?
+    artifact_id
+}
+
+/// `POST /artifacts/{id}`: save the edit form: title and body (saved only when one changed, with
+/// the row and its body from before), then the tags and links.
+pub fn artifact_update(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let body = match (try gest.web.axum.bytes_body(request)) {
+        .Ok(b) => b,
+        .Err(r) => return r.into_response(),
+    }
+    gest.logging.debug("artifact_update: artifact=${id}")
+    gest.web.handlers.task.respond(try update_inner(state, id, body))
+}
+
+priv fn update_inner(state: gest.web.state.AppState, id: str, body: Vec<u8>) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let artifact_id = match (try gest.store.repo.resolve.resolve_id(conn, .Artifacts, id)) {
+        .Ok(t) => t,
+        .Err(e) => fail web_err(e),
+    }
+    let title = ""
+    let body_field = ""
+    let tags_str = ""
+    let (link_rels, link_refs) = gest.web.forms.extract_link_fields(body.view_of())
+    for p in gest.web.form_urlencoded.parse(body.view_of()) {
+        if p.name == "title" {
+            title = p.value.clone()
+        } else if p.name == "body" {
+            body_field = p.value.clone()
+        } else if p.name == "tags" {
+            tags_str = p.value.clone()
+        }
+    }
+    let tx_id = match (try update_fields_store(state, conn, artifact_id, title, body_field)) {
+        .Ok(t) => t,
+        .Err(e) => fail web_err(e),
+    }
+    match (try gest.web.forms.sync_form_tags(conn, tx_id, .Artifact, artifact_id, gest.web.forms.parse_tags(tags_str))) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    match (try gest.web.forms.sync_form_links(conn, tx_id, .Artifact, artifact_id, link_rels, link_refs)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    gest.web.handlers.task.redirect_reload("/artifacts/${artifact_id.to_string()}")
+}
+
+priv fn update_fields_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, artifact_id: gest.store.model.primitives.id.Id, title: str, body: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let before_artifact = gest.store.repo.artifact.find_required_by_id(conn, artifact_id)?
+    // The model skips `body` when it serializes, so add it here: undo restores the body from
+    // before_data.
+    let before = with_body(before_artifact.to_json(), before_artifact.body)
+    let tx = gest.web.forms.begin(state, conn, "artifact update")?
+    if title != before_artifact.title || body != before_artifact.body {
+        let patch = gest.store.model.artifact.Patch { title: .Some(title.clone()), body: .Some(body.clone()) }
+        let _ = gest.store.repo.artifact.update(conn, artifact_id, patch)?
+        gest.store.repo.transaction.record_event(conn, tx.id, "artifacts", artifact_id.to_string(), "modified", .Some(before))?
+    }
+    tx.id.clone()
+}
+
+/// `before["body"] = Value::from(body)` on the serialized artifact (an object).
+pub fn with_body(move v: gest.serde_json.Value, body: str) -> gest.serde_json.Value {
+    match v {
+        .Object { entries } => {
+            let e = entries.clone()
+            let _ = gest.serde_json.map_insert(mut e, "body", gest.serde_json.Value.from_str(body))
+            gest.serde_json.Value.Object { entries: e }
+        },
+        _ => v,
+    }
+}
+
+/// The list rows of `artifacts`, with tags and link counts fetched in one query each.
+priv fn build_artifact_rows(conn: gest.store.sqlite.Conn, artifacts: Vec<gest.store.model.artifact.Model>) -> Vec<ArtifactRow>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let rows: Vec<ArtifactRow> = []
+    if artifacts.is_empty() {
+        return rows
+    }
+    let ids: Vec<gest.store.model.primitives.id.Id> = []
+    for a in artifacts {
+        ids.push(a.id.clone())
+    }
+    let tags_by_id = gest.store.repo.tag.for_entities(conn, .Artifact, ids)?
+    let rels_by_id = gest.store.repo.relationship.for_entities(conn, .Artifact, ids)?
+    for a in artifacts {
+        let tags: Vec<str> = []
+        if tags_by_id.lookup(a.id) is .Some(ts) {
+            for t in ts {
+                tags.push(t.label.clone())
+            }
+        }
+        let link_count: u64 = match rels_by_id.lookup(a.id) {
+            .Some(v) => v.len(),
+            .None => 0,
+        }
+        rows.push(ArtifactRow { artifact: a.clone(), link_count, tags })
+    }
+    rows
+}
+
+/// The detail payload of the artifact `id` names: body HTML, tags and timeline.
+pub fn load_artifact_detail(state: gest.web.state.AppState, id: str) -> ArtifactDetailData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_detail_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some((artifact, tags)) = got else {
+        fail gest.web.Error.NotFound
+    }
+    let body_html = gest.web.markdown.render_markdown_to_html(artifact.body)
+    let timeline_items = match (try gest.web.timeline.build_timeline(conn, .Artifact, artifact.id)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    ArtifactDetailData { artifact, body_html, tags, timeline_items }
+}
+
+priv fn load_detail_store(conn: gest.store.sqlite.Conn, id: str) -> Option<(gest.store.model.artifact.Model, Vec<str>)>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let artifact_id = gest.store.repo.resolve.resolve_id(conn, .Artifacts, id)?
+    let found = gest.store.repo.artifact.find_by_id(conn, artifact_id)?
+    let .Some(artifact) = found else {
+        return .None
+    }
+    let tags = gest.store.repo.tag.for_entity(conn, .Artifact, artifact_id)?
+    .Some((artifact, tags))
+}
+
+/// The list payload: the rows of the `status` tab (`open` when none: `all`, `archived`, and any
+/// other value shows the open ones) and the open and archived counts.
+pub fn load_artifact_list(state: gest.web.state.AppState, status: Option<str>) -> ArtifactListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try load_list_store(state, conn, status)) {
+        .Ok(d) => d,
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn load_list_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, status: Option<str>) -> ArtifactListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let all_artifacts = gest.store.repo.artifact.all(conn, state.project_id(), gest.store.model.artifact.Filter { all: true })?
+    let open_count: u64 = 0
+    let archived_count: u64 = 0
+    for a in all_artifacts {
+        if a.is_archived() {
+            archived_count += 1
+        } else {
+            open_count += 1
+        }
+    }
+    let current_status = status.clone() ?? "open"
+    let filter = if current_status == "all" {
+        gest.store.model.artifact.Filter { all: true }
+    } else if current_status == "archived" {
+        gest.store.model.artifact.Filter { only_archived: true }
+    } else {
+        gest.store.model.artifact.Filter {}
+    }
+    let artifacts = gest.store.repo.artifact.all(conn, state.project_id(), filter)?
+    let rows = build_artifact_rows(conn, artifacts)?
+    ArtifactListData { archived_count, artifacts: rows, current_status, open_count }
+}

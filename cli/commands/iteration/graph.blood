@@ -1,0 +1,77 @@
+namespace gest.cmdline.commands.iteration.graph
+
+// Port of src/cli/commands/iteration/graph.rs: `gest iteration graph <id>` draws an iteration's
+// tasks by phase.
+
+/// Print the graph view; under `--json` the iteration and its tasks as pretty JSON, under
+/// `--quiet` the iteration's short id. `--raw` prints the graph view.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration graph: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let _project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let iteration = st(try gest.store.repo.iteration.find_required_by_id(conn, id))?
+    let tasks = st(try gest.store.repo.iteration.tasks_with_phase(conn, id))?
+
+    if output.json {
+        let json_tasks: Vec<gest.serde_json.Value> = []
+        for t in tasks {
+            json_tasks.push(gest.store.json_object([
+                gest.store.json_entry("blocked_by", gest.serde_json.Value.Array { items: [gest.store.json_str(b) for b in t.blocked_by] }),
+                gest.store.json_entry("id", gest.store.json_str(t.id_short)),
+                gest.store.json_entry("is_blocking", gest.serde_json.Value.Bool { v: t.is_blocking }),
+                gest.store.json_entry("phase", gest.serde_json.Value.from_u64(t.phase.to_u64())),
+                gest.store.json_entry("priority", match t.priority {
+                    .Some(p) => gest.serde_json.Value.from_u64(p.to_u64()),
+                    .None => gest.serde_json.Value.Null,
+                }),
+                gest.store.json_entry("status", gest.store.json_str(t.status)),
+                gest.store.json_entry("title", gest.store.json_str(t.title)),
+            ]))
+        }
+        let json = gest.store.json_object([
+            gest.store.json_entry("id", gest.store.json_str(id.to_string())),
+            gest.store.json_entry("title", gest.store.json_str(iteration.title)),
+            gest.store.json_entry("tasks", gest.serde_json.Value.Array { items: json_tasks }),
+        ])
+        gest.cmdline.println(gest.serde_json.to_string_pretty(json))?
+        return
+    }
+
+    if output.quiet {
+        gest.cmdline.println(id.short().clone())?
+        return
+    }
+
+    let id_shorts: Vec<str> = [t.id_short.clone() for t in tasks]
+    let prefix_lengths = gest.ui.components.atoms.id.unique_prefix_lengths(id_shorts)
+    let graph_tasks: Vec<gest.ui.components.views.iteration_graph.GraphTask> = []
+    let i: u64 = 0
+    for t in tasks {
+        graph_tasks.push(gest.ui.components.views.iteration_graph.GraphTask {
+            blocked_by: t.blocked_by.clone(),
+            id_short: t.id_short.clone(),
+            is_blocking: t.is_blocking,
+            phase: t.phase,
+            prefix_len: prefix_lengths[i],
+            priority: t.priority,
+            status: t.status.clone(),
+            title: t.title.clone(),
+        })
+        i += 1
+    }
+    gest.cmdline.print(gest.ui.components.views.iteration_graph.Component.new(iteration.title, graph_tasks).to_string())?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

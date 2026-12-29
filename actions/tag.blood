@@ -1,0 +1,90 @@
+namespace gest.actions.tag
+
+// Port of src/actions/tag.rs: the `tag` and `untag` actions of every taggable kind (artifact,
+// iteration, task).
+
+/// What the store part of a tag action gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    id: gest.store.model.primitives.id.Id
+    prefix_len: u64
+    removed: bool
+}
+
+/// Attach the tag `label` to the entity of kind `kind` that `raw_id` (an ID or a unique prefix)
+/// names, in a transaction `<kind> tag`, then print the entity.
+pub fn tag(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, label: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let entity_name = kind.entity_type().to_string()
+    gest.logging.debug("${entity_name} tag: entry")
+
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let done = match (try store_part(conn, project_id, kind, raw_id, label, false)) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        let msg = "tagged ${entity_name}"
+        gest.logging.info(msg)
+        gest.ui.components.molecules.success_message.Component.new(msg)
+            .id(short_id.clone())
+            .prefix_len(done.prefix_len)
+            .field("tag", label)
+            .to_string()
+    })?
+}
+
+/// Detach the tag `label` from the entity of kind `kind` that `raw_id` names, in a transaction
+/// `<kind> untag`, then print the entity. The message says `<kind> was not tagged` when the
+/// label was not attached.
+pub fn untag(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, label: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let entity_name = kind.entity_type().to_string()
+    gest.logging.debug("${entity_name} untag: entry")
+
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let done = match (try store_part(conn, project_id, kind, raw_id, label, true)) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        let msg = if done.removed { "untagged ${entity_name}" } else { "${entity_name} was not tagged" }
+        gest.logging.info(msg)
+        gest.ui.components.molecules.success_message.Component.new(msg)
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("tag", label)
+            .to_string()
+    })?
+}
+
+/// The store steps of `tag` (`detach` false) and `untag` (`detach` true).
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    kind: gest.actions.Entity,
+    raw_id: str,
+    label: str,
+    detach: bool,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let entity_name = kind.entity_type().to_string()
+    let id = gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)?
+    let removed = if detach {
+        let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_name} untag")?
+        gest.store.repo.tag.detach_recorded(conn, tx.id, kind.entity_type(), id, label)?
+    } else {
+        let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_name} tag")?
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, kind.entity_type(), id, label)?
+        false
+    }
+    let model = kind.find_by_id(conn, id)?
+    let envelope = gest.ui.envelope.load_one(conn, kind.entity_type(), id, model.to_json(), true)?
+    let prefix_len = kind.prefix_length(conn, project_id, id.to_string())?
+    Done { envelope, id: id.clone(), prefix_len, removed }
+}

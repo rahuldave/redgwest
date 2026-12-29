@@ -1,0 +1,6 @@
+cmd: gest config get log.level
+cwd: <ROOT>/other
+exit: 0
+--- stdout ---
+warn
+--- stderr ---

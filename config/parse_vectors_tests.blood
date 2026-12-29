@@ -1,0 +1,85 @@
+namespace gest.config.loader
+
+// Not in the Rust suite: the text parses behind `GEST_*` values against Rust. Each line of
+// fixtures/config/parse_vectors.tsv holds a hex-encoded string and what rustc 1.95.0 gives for it:
+// `str::parse::<i64>`, `str::parse::<f64>` (the bits), `str::trim`, typed-env's bool parse and
+// gest's log level parse ("-" for an error). port/scripts/config_parse_vectors.py writes the file
+// with a small Rust program; pass it a larger count to fuzz more.
+
+priv fn unhex(h: str) -> str fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < h.len() {
+        out.push(hex_digit(h.byte(i)) * 16 + hex_digit(h.byte(i + 1)))
+        i += 2
+    }
+    std.text.from_utf8(out)?
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= 'a' { b - 'a' + 10 } else { b - '0' }
+}
+
+priv fn hex_of(s: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+priv fn bits_hex(x: f64) -> str {
+    let digits = "0123456789abcdef"
+    let v = std.f64.to_bits(x)
+    let out = ""
+    let shift: u64 = 60
+    loop {
+        let d = (v >> shift) & 15
+        out.push(digits[d..d + 1])
+        if shift == 0 {
+            break
+        }
+        shift -= 4
+    }
+    out
+}
+
+@timeout(secs: 300)
+test "extra::loader::typed_env_value::text_parses_match_rust_on_the_vectors" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/config/parse_vectors.tsv")?
+        let checked: u64 = 0
+        let bad: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let cols = line.split("\t")
+            assert cols.len() == 6
+            let s = unhex(cols[0])?
+            let i = match parse_i64(s) { .Some(v) => "${v}", .None => "-" }
+            let f = match parse_f64(s) { .Some(v) => bits_hex(v), .None => "-" }
+            let t = hex_of(gest.config.env.rust_trim(s))
+            let b: Option<bool> = try gest.config.env.parse_bool("GEST_X", s)
+            let bs = match b { .Some(true) => "t", .Some(false) => "f", .None => "-" }
+            let l: Option<gest.logging.LevelFilter> = try gest.logging.LevelFilter.parse_env("GEST_X", s)
+            let ls = match l {
+                .Some(level) => match level { .Off => "0", .Error => "1", .Warn => "2", .Info => "3", .Debug => "4", .Trace => "5" },
+                .None => "-",
+            }
+            let row = "${cols[0]}\t${i}\t${f}\t${t}\t${bs}\t${ls}"
+            if row != line {
+                bad += 1
+                if bad <= 10 {
+                    dbg("${gest.io.debug_str(s)}: port ${row} rust ${line}")
+                }
+            }
+            checked += 1
+        }
+        assert checked >= 1000
+        assert bad == 0
+    }
+}

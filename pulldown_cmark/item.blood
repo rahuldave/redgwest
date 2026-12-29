@@ -1,0 +1,194 @@
+namespace gest.pulldown_cmark
+
+// Port of the tree item types and allocations of pulldown-cmark 0.13.6 src/parse.rs.
+
+pub const LINK_MAX_NESTED_PARENS: u64 = 32
+
+/// `ListFlags::IS_TIGHT`.
+pub const IS_TIGHT: u8 = 1
+/// `ListFlags::LAST_LINE_EMPTY`.
+pub const LAST_LINE_EMPTY: u8 = 2
+
+/// `ItemBody`. Index fields point into `Allocs`; a heading's `attrs` of `0` is Rust's `None`
+/// and `n` is `allocs.headings[n - 1]`.
+@derive(Copy, Eq, Show)
+pub enum ItemBody {
+    MaybeEmphasis { count: u64, can_open: bool, can_close: bool }
+    MaybeMath { can_open: bool, can_close: bool, brace_context: u8 }
+    MaybeSmartQuote { c: u8, can_open: bool, can_close: bool }
+    MaybeCode { count: u64, preceded_by_backslash: bool }
+    MaybeHtml
+    MaybeLinkOpen
+    MaybeLinkClose { could_be_ref: bool }
+    MaybeImage
+    Emphasis
+    Strong
+    Strikethrough
+    Superscript
+    Subscript
+    Math { cow: u64, display: bool }
+    Code { cow: u64 }
+    Link { link: u64 }
+    Image { link: u64 }
+    FootnoteReference { cow: u64 }
+    TaskListMarker { checked: bool }
+    InlineHtml
+    OwnedInlineHtml { cow: u64 }
+    SynthesizeText { cow: u64 }
+    SynthesizeChar { c: u32 }
+    Html
+    Text { backslash_escaped: bool }
+    SoftBreak
+    HardBreak { backslash: bool }
+    Root
+    Paragraph
+    TightParagraph
+    Rule
+    Heading { level: u8, attrs: u64 }
+    FencedCodeBlock { cow: u64 }
+    IndentCodeBlock
+    HtmlBlock
+    BlockQuote { kind: Option<BlockQuoteKind> }
+    List { flags: u8, ch: u8, start: u64 }
+    ListItem { indent: u64 }
+    FootnoteDefinition { cow: u64 }
+    MetadataBlock { kind: MetadataBlockKind }
+    DefinitionList { flags: u8 }
+    MaybeDefinitionListTitle
+    DefinitionListTitle
+    DefinitionListDefinition { indent: u64 }
+    Table { align: u64 }
+    TableHead
+    TableRow
+    TableCell
+}
+
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub body: ItemBody = .Root
+}
+
+pub fn Item.default() -> Item {
+    Item { start: 0, end: 0, body: .Root }
+}
+
+pub fn ItemBody.is_maybe_inline(b: ItemBody) -> bool {
+    match b {
+        .MaybeEmphasis { .. } | .MaybeMath { .. } | .MaybeSmartQuote { .. } | .MaybeCode { .. } | .MaybeHtml | .MaybeLinkOpen | .MaybeLinkClose { .. } | .MaybeImage => true,
+        _ => false,
+    }
+}
+
+pub fn ItemBody.is_inline(b: ItemBody) -> bool {
+    match b {
+        .MaybeEmphasis { .. } | .MaybeMath { .. } | .MaybeSmartQuote { .. } | .MaybeCode { .. } | .MaybeHtml | .MaybeLinkOpen | .MaybeLinkClose { .. } | .MaybeImage => true,
+        .Emphasis | .Strong | .Strikethrough | .Math { .. } | .Code { .. } | .Link { .. } | .Image { .. } | .FootnoteReference { .. } | .TaskListMarker { .. } => true,
+        .InlineHtml | .OwnedInlineHtml { .. } | .SynthesizeText { .. } | .SynthesizeChar { .. } | .Html | .Text { .. } | .SoftBreak | .HardBreak { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn ItemBody.is_text(b: ItemBody) -> bool {
+    b is .Text { .. }
+}
+
+/// A link reference definition.
+@derive(Eq, Show)
+pub struct LinkDef {
+    pub dest: str
+    pub title: Option<str>
+}
+
+/// One allocated link: type, destination, title and reference id.
+@derive(Eq, Show)
+pub struct LinkAlloc {
+    pub link_type: LinkType
+    pub url: str
+    pub title: str
+    pub id: str
+}
+
+@derive(Eq, Show)
+pub struct HeadingAttributes {
+    pub id: Option<str>
+    pub classes: Vec<str>
+    pub attrs: Vec<HeadingAttr>
+}
+
+/// `Allocations`. Of the footnote definitions only the labels are kept (`footdefs`): their use
+/// counts never reach an event.
+@derive(Eq, Show)
+pub struct Allocs {
+    /// Reference definitions keyed by the case-folded label (unicase's `UniCase`).
+    pub refdefs: Map<str, LinkDef>
+    pub links: Vec<LinkAlloc>
+    pub cows: Vec<str>
+    pub alignments: Vec<Vec<Alignment>>
+    pub headings: Vec<HeadingAttributes>
+    /// Footnote definition labels, case-folded as `refdefs` keys.
+    pub footdefs: Set<str>
+}
+
+pub fn Allocs.new() -> Allocs {
+    Allocs { refdefs: Map.new(), links: [], cows: [], alignments: [], headings: [], footdefs: Set.new() }
+}
+
+pub fn Allocs.allocate_cow(mut a: Allocs, s: str) -> u64 {
+    let ix = a.cows.len()
+    a.cows.push(s.clone())
+    ix
+}
+
+pub fn Allocs.allocate_link(mut a: Allocs, link_type: LinkType, url: str, title: str, id: str) -> u64 {
+    let ix = a.links.len()
+    a.links.push(LinkAlloc { link_type, url: url.clone(), title: title.clone(), id: id.clone() })
+    ix
+}
+
+pub fn Allocs.allocate_alignment(mut a: Allocs, move alignment: Vec<Alignment>) -> u64 {
+    let ix = a.alignments.len()
+    a.alignments.push(alignment)
+    ix
+}
+
+/// The heading index plus one, so that `0` stays free for "no attributes".
+pub fn Allocs.allocate_heading(mut a: Allocs, move attrs: HeadingAttributes) -> u64 {
+    a.headings.push(attrs)
+    a.headings.len()
+}
+
+/// unicase's key for a label: the label itself when it is ASCII (compared ignoring ASCII
+/// case), else its full Unicode case folding.
+pub fn fold_label(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x80 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let cp: u32 = d.c
+            let lo: u64 = 0
+            let hi: u64 = FOLD_FROM.len()
+            let found = false
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if FOLD_FROM[mid] == cp {
+                    out.push_str(FOLD_TO[mid])
+                    found = true
+                    break
+                }
+                if FOLD_FROM[mid] < cp { lo = mid + 1 } else { hi = mid }
+            }
+            if !found {
+                out.push_str(s[i..i + d.len])
+            }
+            i += d.len
+        }
+    }
+    out.to_str() ?? ""
+}

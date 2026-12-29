@@ -1,0 +1,31 @@
+namespace gest.cmdline.commands.iteration.next
+
+// Ordering of `iteration next` candidates: phase, then priority (a priority before none), then
+// the order `tasks_with_phase` gave (Rust's `sort_by` is stable).
+
+priv fn cand(id: str, phase: u32, priority: Option<u8>, order: u64) -> Candidate {
+    Candidate { full_id: id.clone(), id_short: id.clone(), phase, priority, order }
+}
+
+test "extra::iteration::next::candidates sort by phase, then priority, then input order" {
+    let cs: Vec<Candidate> = [
+        cand("e", 2, .Some(0), 1),
+        cand("d", 1, .None, 2),
+        cand("c", 1, .Some(3), 3),
+        cand("b", 1, .Some(1), 4),
+        cand("f", 1, .None, 5),
+        cand("a", 1, .Some(1), 6),
+    ]
+    cs.sort_by { a, b => compare(a, b) }
+    let ids: Vec<str> = [c.id_short.clone() for c in cs]
+    assert ids == ["b", "a", "c", "d", "f", "e"]
+}
+
+test "extra::iteration::next::a blocker outside the iteration or with an unknown status blocks" {
+    assert blocks(.None)
+    assert blocks(.Some("weird"))
+    assert blocks(.Some("open"))
+    assert blocks(.Some("in-progress"))
+    assert !blocks(.Some("done"))
+    assert !blocks(.Some("cancelled"))
+}

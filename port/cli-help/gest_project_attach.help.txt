@@ -1,0 +1,12 @@
+Attach the current directory to an existing project as a workspace
+
+Usage: gest project attach [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The full 32-character project ID to attach to (see `gest project list --json`); a prefix is not accepted
+
+Options:
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

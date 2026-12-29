@@ -1,0 +1,7 @@
+cmd: gest task create --batch
+cwd: <ROOT>/proj
+stdin: $'{"title":"Batch bad"\n'
+exit: 64
+--- stdout ---
+--- stderr ---
+ERROR invalid NDJSON: EOF while parsing an object at line 1 column 20

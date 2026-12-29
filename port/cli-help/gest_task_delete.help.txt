@@ -1,0 +1,17 @@
+Delete a task and its dependent rows
+
+Usage: gest task delete [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The task ID or prefix
+
+Options:
+      --force       Remove the task from every iteration it belongs to before deleting. Without this flag the command refuses to delete a task that is still a member of one or more iterations so members of an active sprint are not removed by accident
+  -j, --json        Emit output as JSON
+  -q, --quiet       Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw         Emit script-friendly plain output (no themed styling)
+      --yes         Skip the interactive confirmation prompt
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

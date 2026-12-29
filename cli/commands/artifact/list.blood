@@ -1,0 +1,75 @@
+namespace gest.cmdline.commands.artifact.list
+
+// Port of src/cli/commands/artifact/list.rs: `gest artifact list [--all] [--archived] [--tag T]
+// [--limit N]`.
+
+/// List artifacts with optional filtering: the envelopes under `--json`, the short ids under
+/// `--quiet`, else the list view through the pager.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact list: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let limit = gest.cmdline.limit.LimitArgs.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let filter = gest.store.model.artifact.Filter {
+        all: args.flag("all"),
+        only_archived: args.flag("archived"),
+        tag: args.one("tag"),
+    }
+
+    let artifacts = st(try gest.store.repo.artifact.all(conn, project_id, filter))?
+    limit.apply(mut artifacts)
+
+    let id_shorts: Vec<str> = [a.id.short().clone() for a in artifacts]
+
+    if output.json {
+        let pairs: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)> = [(a.id.clone(), a.to_json()) for a in artifacts]
+        let envelopes = st(try gest.ui.envelope.load_many(conn, .Artifact, pairs, false))?
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.ui.json_output.envelopes_json(envelopes)))?
+        return
+    }
+
+    if output.quiet {
+        output.print_short_ids(id_shorts)?
+        return
+    }
+
+    let id_full_strs: Vec<str> = [a.id.to_string() for a in artifacts]
+    let prefix_lens = st(try gest.store.repo.artifact.prefix_lengths(conn, project_id, id_full_strs))?
+
+    let artifact_ids: Vec<gest.store.model.primitives.id.Id> = [a.id.clone() for a in artifacts]
+    let tag_map = st(try gest.store.repo.tag.for_entities(conn, .Artifact, artifact_ids))?
+
+    let entries: Vec<gest.ui.components.views.artifact_list.ArtifactEntry> = []
+    let i: u64 = 0
+    for artifact in artifacts {
+        let tags: Vec<str> = []
+        if tag_map.lookup(artifact.id) is .Some(list) {
+            for t in list {
+                tags.push(t.label.clone())
+            }
+        }
+        entries.push(gest.ui.components.views.artifact_list.ArtifactEntry {
+            archived: artifact.is_archived(),
+            id: id_shorts[i].clone(),
+            prefix_len: prefix_lens[i],
+            tags,
+            title: artifact.title.clone(),
+        })
+        i += 1
+    }
+
+    let view = gest.ui.components.views.artifact_list.Component.new(entries)
+    gest.io.pager.page("${view.to_string()}\n", context)?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

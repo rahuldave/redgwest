@@ -1,0 +1,11 @@
+namespace gest.cmdline.commands.artifact.note.list
+
+// Port of src/cli/commands/artifact/note/list.rs: `gest artifact note list <id> [--limit N]`.
+
+/// List the notes of the artifact `id` names, through the shared note action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact note list: entry")
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    gest.actions.note.list(context, .Artifact, id, gest.cmdline.limit.LimitArgs.from_level(args), gest.ui.json_output.Flags.from_level(args))?
+}

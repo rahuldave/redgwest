@@ -1,0 +1,9 @@
+namespace gest.ui.markdown
+
+// Port of src/ui/markdown.rs: markdown to styled terminal text, in two passes (parse to the
+// block IR, then render).
+
+/// `markdown::render(input, width)`: `width` 0 turns wrapping off.
+pub fn render(input: str, width: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    gest.ui.markdown.render.render(gest.ui.markdown.parse.parse(input), width)
+}

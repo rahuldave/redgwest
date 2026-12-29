@@ -1,0 +1,873 @@
+namespace gest.cmdline.commands.migrate.v0_4
+
+// Port of src/cli/commands/migrate/v0_4.rs: import a v0.4 flat-file data directory (TOML tasks
+// and iterations, Markdown artifacts with YAML-ish frontmatter) into the store.
+//
+// The TOML files are read as serde reads them with `toml::from_str::<LegacyTask>` (and
+// `LegacyIteration`): fields in key order (the toml crate's tables are `BTreeMap`s), unknown
+// fields ignored, the first bad value or else the first missing field in declaration order reported with the toml crate's error text
+// and span (`gest.config.toml_syntax.parse_spanned` and `render_error`).
+
+/// Running totals of what was imported or skipped.
+@derive(Copy, Eq, Show)
+pub struct MigrationCounts {
+    pub tasks: u64 = 0
+    pub artifacts: u64 = 0
+    pub iterations: u64 = 0
+    pub notes: u64 = 0
+    pub relationships: u64 = 0
+    pub skipped: u64 = 0
+}
+
+/// `run`: import everything under `source` into the current project (one is created for the
+/// current directory when there is none), then print the totals.
+pub fn run(context: gest.AppContext, source: str) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    if !gest.is_dir(source) {
+        fail gest.cmdline.Error.NotFound { msg: "source directory does not exist: ${source}" }
+    }
+    let cwd = gest.cmdline.commands.init.current_dir()?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let project_id = match context.project_id {
+        .Some(id) => id.clone(),
+        .None => match (try gest.store.repo.project.create(conn, cwd)) {
+            .Ok(p) => p.id.clone(),
+            .Err(e) => fail gest.cmdline.Error.from_store(e),
+        },
+    }
+
+    let counts = MigrationCounts {}
+    migrate_all(conn, project_id, source, mut counts)?
+
+    let line = "migrated ${counts.tasks} tasks, ${counts.artifacts} artifacts, ${counts.iterations} iterations, ${counts.notes} notes, ${counts.relationships} relationships"
+    gest.logging.info(line)
+    gest.cmdline.println(line)?
+    if counts.skipped > 0 {
+        gest.cmdline.println("skipped ${counts.skipped} files (the warnings above say why)")?
+    }
+}
+
+/// A link that waits until every entity exists.
+@derive(Eq, Show)
+pub struct PendingLink {
+    pub source_type: gest.store.model.primitives.entity_type.EntityType
+    pub source_id: gest.store.model.primitives.id.Id
+    pub link: LegacyLink
+}
+
+/// Legacy ID to new ID, per entity kind.
+pub struct IdMaps {
+    pub tasks: Map<str, gest.store.model.primitives.id.Id>
+    pub artifacts: Map<str, gest.store.model.primitives.id.Id>
+    pub iterations: Map<str, gest.store.model.primitives.id.Id>
+}
+
+/// Tasks, then artifacts, then iterations, then every pending link.
+pub fn migrate_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, source: str, mut counts: MigrationCounts) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    let links: Vec<PendingLink> = []
+    let tasks = migrate_tasks(conn, project_id, source, mut counts, mut links)?
+    let artifacts = migrate_artifacts(conn, project_id, source, mut counts)?
+    let iterations = migrate_iterations(conn, project_id, source, mut counts, tasks, mut links)?
+    let maps = IdMaps { tasks, artifacts, iterations }
+
+    let imported: Set<str> = Set.new()
+    for pending in links {
+        if import_link(conn, pending, maps, mut imported) {
+            counts.relationships += 1
+        }
+    }
+}
+
+priv fn store<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}
+
+/// `std::fs::read_to_string(&path)?`.
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    match (try gest.rust_fs.read_to_string(path)) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => fail gest.cmdline.Error.Io { msg: gest.io.INVALID_UTF8_MESSAGE },
+        .Err(e) => fail gest.cmdline.Error.from_io(e),
+    }
+}
+
+/// The author for a legacy note, created on first use: `agent` when `author_type` says so,
+/// else human.
+priv fn note_author(conn: gest.store.sqlite.Conn, note: LegacyNote) -> Option<gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.cmdline.Error } {
+    let .Some(name) = note.author else {
+        return .None
+    }
+    let author_type: gest.store.model.primitives.author_type.AuthorType = match note.author_type {
+        .Some(t) => if t == "agent" { .Agent } else { .Human },
+        .None => .Human,
+    }
+    let author = store(try gest.store.repo.author.find_or_create(conn, name, note.author_email, author_type))?
+    .Some(author.id.clone())
+}
+
+/// Import `tasks/*.toml` and `tasks/resolved/*.toml`; returns the legacy-to-new ID map.
+pub fn migrate_tasks(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, source: str, mut counts: MigrationCounts, mut links: Vec<PendingLink>) -> Map<str, gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    let id_map: Map<str, gest.store.model.primitives.id.Id> = Map.new()
+    for dir in [gest.path_join(source, "tasks"), gest.path_join(source, "tasks/resolved")] {
+        if !gest.is_dir(dir) {
+            continue
+        }
+        for path in read_files_with_ext(dir, "toml")? {
+            let content = read_text(path)?
+            match (try parse_legacy_task(content)) {
+                .Ok(task) => {
+                    let assigned_to: Option<gest.store.model.primitives.id.Id> = match task.assigned_to {
+                        .Some(name) => .Some(store(try gest.store.repo.author.find_or_create(conn, name, .None, .Human))?.id.clone()),
+                        .None => .None,
+                    }
+                    let status: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(task.status)
+                    let new = gest.store.model.task.New {
+                        assigned_to,
+                        description: task.description ?? "",
+                        metadata: toml_table_to_json(task.metadata),
+                        priority: task.priority,
+                        status,
+                        title: task.title.clone(),
+                    }
+                    let created = store(try gest.store.repo.task.create(conn, project_id, new))?
+                    let new_id = created.id.clone()
+
+                    for tag in task.tags ?? [] {
+                        let _ = store(try gest.store.repo.tag.attach(conn, .Task, new_id, tag))?
+                    }
+                    for note in task.notes ?? [] {
+                        let author_id = note_author(conn, note)?
+                        let _ = store(try gest.store.repo.note.create(conn, .Task, new_id, gest.store.model.note.New { author_id, body: note.body.clone() }))?
+                        counts.notes += 1
+                    }
+                    for link in task.links ?? [] {
+                        links.push(PendingLink { source_type: .Task, source_id: new_id.clone(), link: link.clone() })
+                    }
+                    id_map.insert(task.id.clone(), new_id)
+                    counts.tasks += 1
+                },
+                .Err(e) => {
+                    gest.logging.warn("skipping ${path}: ${e.msg}")
+                    counts.skipped += 1
+                },
+            }
+        }
+    }
+    id_map
+}
+
+/// Import `artifacts/*.md` and `artifacts/archive/*.md` (archived); returns the ID map, keyed by
+/// the frontmatter `id` or else the file stem.
+pub fn migrate_artifacts(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, source: str, mut counts: MigrationCounts) -> Map<str, gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    let id_map: Map<str, gest.store.model.primitives.id.Id> = Map.new()
+    for (dir, archived) in [(gest.path_join(source, "artifacts"), false), (gest.path_join(source, "artifacts/archive"), true)] {
+        if !gest.is_dir(dir) {
+            continue
+        }
+        for path in read_files_with_ext(dir, "md")? {
+            let content = read_text(path)?
+            match (try parse_legacy_artifact(content, archived)) {
+                .Ok(artifact) => {
+                    let created = store(try gest.store.repo.artifact.create(conn, project_id, gest.store.model.artifact.New { body: artifact.body.clone(), metadata: .None, title: artifact.title.clone() }))?
+                    let new_id = created.id.clone()
+                    let old_id: Option<str> = match artifact.id {
+                        .Some(i) => .Some(i),
+                        .None => file_stem(path),
+                    }
+                    if old_id is .Some(o) {
+                        id_map.insert(o, new_id.clone())
+                    }
+                    if artifact.archived_at.is_some() {
+                        let _ = store(try gest.store.repo.artifact.archive(conn, new_id))?
+                    }
+                    let tags = artifact.tags.clone()
+                    if artifact.kind is .Some(kind) {
+                        if !tags.contains(kind) {
+                            tags.push(kind)
+                        }
+                    }
+                    for tag in tags {
+                        let _ = store(try gest.store.repo.tag.attach(conn, .Artifact, new_id, tag))?
+                    }
+                    counts.artifacts += 1
+                },
+                .Err(e) => {
+                    gest.logging.warn("skipping ${path}: ${e.msg}")
+                    counts.skipped += 1
+                },
+            }
+        }
+    }
+    id_map
+}
+
+/// Import `iterations/*.toml` and `iterations/resolved/*.toml`, with their task assignments
+/// (phase 1); an `artifacts/...` entry in `tasks` becomes a `relates-to` link.
+pub fn migrate_iterations(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, source: str, mut counts: MigrationCounts, task_id_map: Map<str, gest.store.model.primitives.id.Id>, mut links: Vec<PendingLink>) -> Map<str, gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    let id_map: Map<str, gest.store.model.primitives.id.Id> = Map.new()
+    for dir in [gest.path_join(source, "iterations"), gest.path_join(source, "iterations/resolved")] {
+        if !gest.is_dir(dir) {
+            continue
+        }
+        for path in read_files_with_ext(dir, "toml")? {
+            let content = read_text(path)?
+            match (try parse_legacy_iteration(content)) {
+                .Ok(iteration) => {
+                    let new = gest.store.model.iteration.New {
+                        description: iteration.description ?? "",
+                        metadata: toml_table_to_json(iteration.metadata),
+                        title: iteration.title.clone(),
+                    }
+                    let created = store(try gest.store.repo.iteration.create(conn, project_id, new))?
+                    let new_id = created.id.clone()
+                    let old_id: Option<str> = match iteration.id {
+                        .Some(i) => .Some(i),
+                        .None => file_stem(path),
+                    }
+                    if old_id is .Some(o) {
+                        id_map.insert(o, new_id.clone())
+                    }
+                    for tag in iteration.tags ?? [] {
+                        let _ = store(try gest.store.repo.tag.attach(conn, .Iteration, new_id, tag))?
+                    }
+                    for task_ref in iteration.tasks ?? [] {
+                        if task_ref.starts_with("artifacts/") {
+                            links.push(PendingLink { source_type: .Iteration, source_id: new_id.clone(), link: LegacyLink { ref_: task_ref.clone(), rel: "relates-to" } })
+                            continue
+                        }
+                        let task_id_str = if task_ref.starts_with("tasks/") { task_ref[6..task_ref.len()].clone() } else { task_ref.clone() }
+                        match task_id_map.lookup(task_id_str) {
+                            .Some(new_task_id) => store(try gest.store.repo.iteration.add_task(conn, new_id, new_task_id, 1))?,
+                            .None => gest.logging.warn("iteration task ref ${task_ref} not found in migrated tasks"),
+                        }
+                    }
+                    for note in iteration.notes ?? [] {
+                        let author_id = note_author(conn, note)?
+                        let _ = store(try gest.store.repo.note.create(conn, .Iteration, new_id, gest.store.model.note.New { author_id, body: note.body.clone() }))?
+                        counts.notes += 1
+                    }
+                    for link in iteration.links ?? [] {
+                        links.push(PendingLink { source_type: .Iteration, source_id: new_id.clone(), link: link.clone() })
+                    }
+                    counts.iterations += 1
+                },
+                .Err(e) => {
+                    gest.logging.warn("skipping ${path}: ${e.msg}")
+                    counts.skipped += 1
+                },
+            }
+        }
+    }
+    id_map
+}
+
+/// `Path::file_stem`: the file name without its last extension (a leading dot does not start
+/// one).
+pub fn file_stem(path: str) -> Option<str> {
+    let slash = path.len()
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            break
+        }
+        i -= 1
+    }
+    let _ = slash
+    let name = path[i..path.len()].clone()
+    if name.is_empty() || name == ".." {
+        return .None
+    }
+    let j = name.len()
+    while j > 0 {
+        j -= 1
+        if name.byte(j) == '.' {
+            if j == 0 {
+                return .Some(name)
+            }
+            return .Some(name[0..j].clone())
+        }
+    }
+    .Some(name)
+}
+
+/// Import one pending link; `false` (with a warning or debug line) when its type is unknown, its
+/// target was not migrated, it is the inverse of a link already imported (iteration pairs
+/// excepted), or the insert fails.
+pub fn import_link(conn: gest.store.sqlite.Conn, pending: PendingLink, maps: IdMaps, mut imported: Set<str>) -> bool needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } {
+    let link = pending.link
+    let rel_type = match (try gest.store.model.primitives.relationship_type.RelationshipType.parse(link.rel)) {
+        .Ok(r) => r,
+        .Err(_) => {
+            gest.logging.warn("unknown relationship type: ${link.rel}")
+            return false
+        },
+    }
+    let .Some((target_type, target_id)) = resolve_link_ref(link.ref_, maps) else {
+        gest.logging.warn("could not resolve link ref: ${link.ref_}")
+        return false
+    }
+    let both_iterations = pending.source_type == .Iteration && target_type == .Iteration
+    if !both_iterations && imported.contains(row_key(target_type, target_id, rel_type.inverse(), pending.source_type, pending.source_id)) {
+        gest.logging.debug("link ${link.rel} ${link.ref_} is the inverse of a link already imported")
+        return false
+    }
+    match (try gest.store.repo.relationship.create(conn, rel_type, pending.source_type, pending.source_id, target_type, target_id)) {
+        .Ok(_) => {
+            let _ = imported.insert(row_key(pending.source_type, pending.source_id, rel_type, target_type, target_id))
+            true
+        },
+        .Err(e) => {
+            gest.logging.warn("could not import link ${link.rel} ${link.ref_}: ${e.message()}")
+            false
+        },
+    }
+}
+
+/// `<source_type>/<source_id> <rel> <target_type>/<target_id>`.
+pub fn row_key(source_type: gest.store.model.primitives.entity_type.EntityType, source_id: gest.store.model.primitives.id.Id, rel: gest.store.model.primitives.relationship_type.RelationshipType, target_type: gest.store.model.primitives.entity_type.EntityType, target_id: gest.store.model.primitives.id.Id) -> str {
+    "${source_type.to_string()}/${source_id.to_string()} ${rel.to_string()} ${target_type.to_string()}/${target_id.to_string()}"
+}
+
+/// `tasks/<id>`, `artifacts/<id>` or `iterations/<id>` to the new entity, when it was migrated.
+pub fn resolve_link_ref(ref_: str, maps: IdMaps) -> Option<(gest.store.model.primitives.entity_type.EntityType, gest.store.model.primitives.id.Id)> {
+    if ref_.starts_with("tasks/") {
+        let legacy = ref_[6..ref_.len()].clone()
+        return match maps.tasks.lookup(legacy) {
+            .Some(id) => .Some((.Task, id)),
+            .None => .None,
+        }
+    }
+    if ref_.starts_with("artifacts/") {
+        let legacy = ref_[10..ref_.len()].clone()
+        return match maps.artifacts.lookup(legacy) {
+            .Some(id) => .Some((.Artifact, id)),
+            .None => .None,
+        }
+    }
+    if !ref_.starts_with("iterations/") {
+        return .None
+    }
+    let legacy = ref_[11..ref_.len()].clone()
+    match maps.iterations.lookup(legacy) {
+        .Some(id) => .Some((.Iteration, id)),
+        .None => .None,
+    }
+}
+
+/// `serde_json::to_value(toml::Value::Table(table))`, `None` for an empty table.
+pub fn toml_table_to_json(table: toml.Value) -> Option<gest.serde_json.Value> {
+    let .Table { entries } = table else {
+        return .None
+    }
+    if entries.is_empty() {
+        return .None
+    }
+    .Some(toml_json(table))
+}
+
+/// One TOML value as serde_json's `to_value` writes it: objects sorted, a non-finite float as
+/// `null`, a date-time as toml's private wrapper object.
+priv fn toml_json(v: toml.Value) -> gest.serde_json.Value {
+    match v {
+        .Float { v: x } => if std.f64.is_finite(x) { gest.serde_json.Value.from_f64(x) } else { gest.serde_json.Value.Null },
+        .Array { items } => gest.serde_json.Value.Array { items: [toml_json(i) for i in items] },
+        .Table { entries } => {
+            let out: Vec<gest.serde_json.Entry> = []
+            for e in entries {
+                let _ = gest.serde_json.map_insert(mut out, e.key, toml_json(e.value))
+            }
+            gest.serde_json.Value.Object { entries: out }
+        },
+        other => gest.cmdline.commands.config.get.toml_to_json(other),
+    }
+}
+
+/// The regular files (following links) in `dir` whose extension is `ext`, sorted by path.
+pub fn read_files_with_ext(dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    let paths: Vec<str> = []
+    if !exists(dir) {
+        return paths
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_io(e),
+    }
+    for entry in entries {
+        let path = gest.path_join(dir, entry.name)
+        if gest.config.loader.is_file(path) && (extension(entry.name) ?? "\u{0}") == ext {
+            paths.push(path)
+        }
+    }
+    paths.sort_by { a, b => gest.config.serde.cmp_keys(a, b) }
+    paths
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st.is_some()
+}
+
+/// `Path::extension` of a file name: the text after its last `.`, unless that dot starts the
+/// name.
+pub fn extension(name: str) -> Option<str> {
+    let j = name.len()
+    while j > 0 {
+        j -= 1
+        if name.byte(j) == '.' {
+            if j == 0 {
+                return .None
+            }
+            return .Some(name[j + 1..name.len()].clone())
+        }
+    }
+    .None
+}
+
+// ---- Artifacts (Markdown with frontmatter) --------------------------------------------------
+
+/// A legacy artifact parse failure: its text.
+@derive(Eq, Show)
+pub struct ParseFailed {
+    pub msg: str
+}
+
+/// A v0.4 artifact.
+@derive(Eq, Show)
+pub struct LegacyArtifact {
+    pub archived_at: Option<str>
+    pub body: str
+    pub created_at: str
+    pub id: Option<str>
+    pub kind: Option<str>
+    pub tags: Vec<str>
+    pub title: str
+    pub updated_at: str
+}
+
+/// `parse_legacy_artifact`: the frontmatter between `---\n` and `\n---\n`, then the body (one
+/// leading newline dropped). An archived artifact's `archived_at` falls back to `updated_at`.
+pub fn parse_legacy_artifact(content: str, archived: bool) -> LegacyArtifact fails { ParseFailed } {
+    if !content.starts_with("---\n") {
+        fail ParseFailed { msg: "missing opening frontmatter delimiter" }
+    }
+    let stripped = content[4..content.len()].clone()
+    let end = match (try stripped.find("\n---\n")) {
+        .Ok(i) => i,
+        .Err(_) => fail ParseFailed { msg: "missing closing frontmatter delimiter" },
+    }
+    let yaml = stripped[0..end].clone()
+    let rest = stripped[end + 5..stripped.len()].clone()
+    let body = if rest.starts_with("\n") { rest[1..rest.len()].clone() } else { rest }
+
+    let fields = parse_yaml_frontmatter(yaml)
+
+    let .Some(title) = fields.lookup("title") else { fail ParseFailed { msg: "missing title" } }
+    let .Some(created_at) = fields.lookup("created_at") else { fail ParseFailed { msg: "missing created_at" } }
+    let .Some(updated_at) = fields.lookup("updated_at") else { fail ParseFailed { msg: "missing updated_at" } }
+    let kind = fields.lookup("type")
+    let tags = parse_yaml_list_field(fields, "tags")
+
+    let archived_at: Option<str> = if archived {
+        match fields.lookup("archived_at") {
+            .Some(s) => if s.is_empty() { .Some(updated_at.clone()) } else { .Some(s) },
+            .None => .Some(updated_at.clone()),
+        }
+    } else {
+        .None
+    }
+    let id: Option<str> = match fields.lookup("id") {
+        .Some(i) => if i.is_empty() { .None } else { .Some(i) },
+        .None => .None,
+    }
+    LegacyArtifact { archived_at, body, created_at, id, kind, tags, title, updated_at }
+}
+
+/// `parse_yaml_frontmatter`: `key: value` lines (quotes stripped), and `key:` followed by `- item`
+/// lines, kept joined with `,`. A later key replaces an earlier one.
+pub fn parse_yaml_frontmatter(yaml: str) -> Map<str, str> {
+    let fields: Map<str, str> = Map.new()
+    let current_key: Option<str> = .None
+    let list_values: Vec<str> = []
+    for line in gest.ui.markdown.render.rust_lines(yaml) {
+        let trimmed = gest.cmdline.style.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("- ") {
+            if current_key is .Some(key) {
+                list_values.push(gest.cmdline.style.trim(trimmed[2..trimmed.len()].clone()))
+                fields.insert(key.clone(), std.text.join(list_values, ","))
+            }
+            continue
+        }
+        current_key = .None
+        list_values.clear()
+        let colon: Option<u64> = try trimmed.find(":")
+        if colon is .Some(c) {
+            let key = gest.cmdline.style.trim(trimmed[0..c].clone())
+            let value = gest.cmdline.style.trim(trimmed[c + 1..trimmed.len()].clone())
+            if value.is_empty() {
+                current_key = .Some(key)
+                list_values.clear()
+                continue
+            }
+            fields.insert(key, strip_quotes(value))
+        }
+    }
+    fields
+}
+
+/// `"x"` or `'x'` without its quotes (a lone quote stays).
+priv fn strip_quotes(value: str) -> str {
+    let n = value.len()
+    if n >= 2 && value.byte(0) == '"' && value.byte(n - 1) == '"' {
+        return value[1..n - 1].clone()
+    }
+    if n >= 2 && value.byte(0) == '\'' && value.byte(n - 1) == '\'' {
+        return value[1..n - 1].clone()
+    }
+    value.clone()
+}
+
+/// The comma-separated items of `fields[key]`, trimmed, empty ones dropped.
+pub fn parse_yaml_list_field(fields: Map<str, str>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(s) = fields.lookup(key) else {
+        return out
+    }
+    for t in s.split(",") {
+        let item = gest.cmdline.style.trim(t)
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+// ---- TOML records (`#[derive(Deserialize)]`) ------------------------------------------------
+
+/// A legacy note.
+@derive(Eq, Show)
+pub struct LegacyNote {
+    pub author: Option<str> = .None
+    pub author_email: Option<str> = .None
+    pub author_type: Option<str> = .None
+    pub body: str = ""
+}
+
+/// A legacy link: `ref` (the target) and `rel` (its type).
+@derive(Eq, Show)
+pub struct LegacyLink {
+    pub ref_: str = ""
+    pub rel: str = ""
+}
+
+/// A legacy task.
+pub struct LegacyTask {
+    pub assigned_to: Option<str> = .None
+    pub description: Option<str> = .None
+    pub id: str = ""
+    pub links: Option<Vec<LegacyLink>> = .None
+    pub metadata: toml.Value = toml.Value.Table { entries: [] }
+    pub notes: Option<Vec<LegacyNote>> = .None
+    pub priority: Option<u8> = .None
+    pub resolved_at: Option<str> = .None
+    pub status: str = ""
+    pub tags: Option<Vec<str>> = .None
+    pub title: str = ""
+}
+
+/// A legacy iteration.
+pub struct LegacyIteration {
+    pub description: Option<str> = .None
+    pub id: Option<str> = .None
+    pub links: Option<Vec<LegacyLink>> = .None
+    pub metadata: toml.Value = toml.Value.Table { entries: [] }
+    pub notes: Option<Vec<LegacyNote>> = .None
+    pub tags: Option<Vec<str>> = .None
+    pub tasks: Option<Vec<str>> = .None
+    pub title: str = ""
+}
+
+/// A deserialization error at bytes `start..end` of the document.
+@derive(Eq, Show)
+pub struct DeErr {
+    pub msg: str
+    pub start: u64
+    pub end: u64
+}
+
+/// `toml::from_str::<LegacyTask>(content)`, its error as the toml crate displays it.
+pub fn parse_legacy_task(content: str) -> LegacyTask fails { ParseFailed } {
+    let doc = parse_doc(content)?
+    match (try de_task(doc)) {
+        .Ok(t) => t,
+        .Err(e) => fail ParseFailed { msg: gest.config.toml_syntax.render_error(content, e.msg, e.start, e.end) },
+    }
+}
+
+/// `toml::from_str::<LegacyIteration>(content)`.
+pub fn parse_legacy_iteration(content: str) -> LegacyIteration fails { ParseFailed } {
+    let doc = parse_doc(content)?
+    match (try de_iteration(doc)) {
+        .Ok(t) => t,
+        .Err(e) => fail ParseFailed { msg: gest.config.toml_syntax.render_error(content, e.msg, e.start, e.end) },
+    }
+}
+
+priv fn parse_doc(content: str) -> gest.config.toml_syntax.Spanned fails { ParseFailed } {
+    match (try gest.config.toml_syntax.parse_spanned(content)) {
+        .Ok(d) => d,
+        .Err(e) => fail ParseFailed { msg: e.message },
+    }
+}
+
+priv fn span_of(s: gest.config.toml_syntax.Spanned) -> (u64, u64) {
+    match s {
+        .Leaf { start, end, .. } => (start, end),
+        .Seq { start, end, .. } => (start, end),
+        .Map { start, end, .. } => (start, end),
+    }
+}
+
+/// serde's name for a value it did not expect. toml hands a date-time to a visitor as a map.
+priv fn unexpected(s: gest.config.toml_syntax.Spanned) -> str {
+    match s {
+        .Leaf { value, .. } => match value {
+            .DateTime { .. } => "map",
+            other => gest.config.serde.unexpected(other),
+        },
+        .Seq { .. } => "sequence",
+        .Map { .. } => "map",
+    }
+}
+
+priv fn invalid_type(s: gest.config.toml_syntax.Spanned, expected: str) -> DeErr {
+    let (start, end) = span_of(s)
+    DeErr { msg: "invalid type: ${unexpected(s)}, expected ${expected}", start, end }
+}
+
+priv fn missing(s: gest.config.toml_syntax.Spanned, field: str) -> DeErr {
+    let (start, end) = span_of(s)
+    DeErr { msg: "missing field `${field}`", start, end }
+}
+
+priv fn de_string(s: gest.config.toml_syntax.Spanned) -> str fails { DeErr } {
+    if s is .Leaf { value: .Str { v }, .. } {
+        return v.clone()
+    }
+    fail invalid_type(s, "a string")
+}
+
+priv fn de_u8(s: gest.config.toml_syntax.Spanned) -> u8 fails { DeErr } {
+    if s is .Leaf { value: .Int { v }, start, end } {
+        if v < 0 || v > 255 {
+            fail DeErr { msg: "invalid value: integer `${v}`, expected u8", start, end }
+        }
+        return v.to_u8()
+    }
+    fail invalid_type(s, "u8")
+}
+
+priv fn de_strings(s: gest.config.toml_syntax.Spanned) -> Vec<str> fails { DeErr } {
+    let .Seq { items, .. } = s else {
+        fail invalid_type(s, "a sequence")
+    }
+    [de_string(i)? for i in items]
+}
+
+priv fn de_table(s: gest.config.toml_syntax.Spanned) -> toml.Value fails { DeErr } {
+    if s is .Map { .. } {
+        return plain(s)
+    }
+    fail invalid_type(s, "a map")
+}
+
+/// The plain value of a spanned one, tables keeping source order then sorted as `toml::Table`.
+priv fn plain(s: gest.config.toml_syntax.Spanned) -> toml.Value {
+    match s {
+        .Leaf { value, .. } => value.clone(),
+        .Seq { items, .. } => toml.Value.Array { items: [plain(i) for i in items] },
+        .Map { keys, vals, .. } => {
+            let entries: Vec<toml.Entry> = []
+            for i in 0..keys.len() {
+                entries.push(toml.Entry { key: keys[i].clone(), value: plain(vals[i]) })
+            }
+            gest.config.serde.from_entries(move entries)
+        },
+    }
+}
+
+/// The keys and values of a struct written as a table, or, as serde's derived visitor reads a
+/// sequence, its items under the names of the fields in declaration order. Items past the last
+/// field are ignored, as toml's document deserializer ignores them.
+priv fn members(item: gest.config.toml_syntax.Spanned, expected: str, fields: Vec<str>) -> (Vec<str>, Vec<gest.config.toml_syntax.Spanned>) fails { DeErr } {
+    match item {
+        .Map { keys, vals, .. } => in_key_order(keys, vals),
+        .Seq { items, .. } => {
+            let n = std.num.min(items.len(), fields.len())
+            (fields.slice(0, n), items.slice(0, n))
+        },
+        _ => fail invalid_type(item, expected),
+    }
+}
+
+/// The keys and values of a table in the order the toml crate hands them to serde: its tables are
+/// `BTreeMap`s, so the keys come sorted by their bytes, not in source order.
+pub fn in_key_order(keys: Vec<str>, vals: Vec<gest.config.toml_syntax.Spanned>) -> (Vec<str>, Vec<gest.config.toml_syntax.Spanned>) {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => gest.config.serde.cmp_keys(keys[a], keys[b]) }
+    let ks: Vec<str> = []
+    let vs: Vec<gest.config.toml_syntax.Spanned> = []
+    for i in order {
+        ks.push(keys[i].clone())
+        vs.push(vals[i].clone())
+    }
+    (ks, vs)
+}
+
+/// A required field that `item` lacks: `missing field` for a table, and for a sequence serde's
+/// `invalid length <index>, expected <expected>`.
+priv fn missing_member(item: gest.config.toml_syntax.Spanned, expected: str, field: str, index: u64) -> DeErr {
+    if item is .Seq { .. } {
+        let (start, end) = span_of(item)
+        return DeErr { msg: "invalid length ${index}, expected ${expected}", start, end }
+    }
+    missing(item, field)
+}
+
+priv fn de_links(s: gest.config.toml_syntax.Spanned) -> Vec<LegacyLink> fails { DeErr } {
+    let .Seq { items, .. } = s else {
+        fail invalid_type(s, "a sequence")
+    }
+    let out: Vec<LegacyLink> = []
+    for item in items {
+        let (keys, vals) = members(item, "struct LegacyLink", ["ref", "rel"])?
+        let link = LegacyLink {}
+        let has_ref = false
+        let has_rel = false
+        for i in 0..keys.len() {
+            match keys[i] {
+                "ref" => {
+                    link.ref_ = de_string(vals[i])?
+                    has_ref = true
+                },
+                "rel" => {
+                    link.rel = de_string(vals[i])?
+                    has_rel = true
+                },
+                _ => {},
+            }
+        }
+        if !has_ref {
+            fail missing_member(item, "struct LegacyLink with 2 elements", "ref", 0)
+        }
+        if !has_rel {
+            fail missing_member(item, "struct LegacyLink with 2 elements", "rel", 1)
+        }
+        out.push(link)
+    }
+    out
+}
+
+priv fn de_notes(s: gest.config.toml_syntax.Spanned) -> Vec<LegacyNote> fails { DeErr } {
+    let .Seq { items, .. } = s else {
+        fail invalid_type(s, "a sequence")
+    }
+    let out: Vec<LegacyNote> = []
+    for item in items {
+        let (keys, vals) = members(item, "struct LegacyNote", ["author", "author_email", "author_type", "body"])?
+        let note = LegacyNote {}
+        let has_body = false
+        for i in 0..keys.len() {
+            match keys[i] {
+                "author" => note.author = .Some(de_string(vals[i])?),
+                "author_email" => note.author_email = .Some(de_string(vals[i])?),
+                "author_type" => note.author_type = .Some(de_string(vals[i])?),
+                "body" => {
+                    note.body = de_string(vals[i])?
+                    has_body = true
+                },
+                _ => {},
+            }
+        }
+        if !has_body {
+            fail missing_member(item, "struct LegacyNote with 4 elements", "body", 3)
+        }
+        out.push(note)
+    }
+    out
+}
+
+/// `LegacyTask` from the document: fields in key order; then the first missing required field
+/// in declaration order (`id`, `status`, `title`).
+pub fn de_task(doc: gest.config.toml_syntax.Spanned) -> LegacyTask fails { DeErr } {
+    let .Map { keys: source_keys, vals: source_vals, .. } = doc else {
+        fail invalid_type(doc, "struct LegacyTask")
+    }
+    let (keys, vals) = in_key_order(source_keys, source_vals)
+    let t = LegacyTask {}
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let v = vals[i]
+        match keys[i] {
+            "assigned_to" => t.assigned_to = .Some(de_string(v)?),
+            "description" => t.description = .Some(de_string(v)?),
+            "id" => t.id = de_string(v)?,
+            "links" => t.links = .Some(de_links(v)?),
+            "metadata" => t.metadata = de_table(v)?,
+            "notes" => t.notes = .Some(de_notes(v)?),
+            "priority" => t.priority = .Some(de_u8(v)?),
+            "resolved_at" => t.resolved_at = .Some(de_string(v)?),
+            "status" => t.status = de_string(v)?,
+            "tags" => t.tags = .Some(de_strings(v)?),
+            "title" => t.title = de_string(v)?,
+            _ => {},
+        }
+        let _ = seen.insert(keys[i].clone())
+    }
+    for f in ["id", "status", "title"] {
+        if !seen.contains(f) {
+            fail missing(doc, f)
+        }
+    }
+    t
+}
+
+/// `LegacyIteration` from the document, fields in key order; only `title` is required.
+pub fn de_iteration(doc: gest.config.toml_syntax.Spanned) -> LegacyIteration fails { DeErr } {
+    let .Map { keys: source_keys, vals: source_vals, .. } = doc else {
+        fail invalid_type(doc, "struct LegacyIteration")
+    }
+    let (keys, vals) = in_key_order(source_keys, source_vals)
+    let t = LegacyIteration {}
+    let has_title = false
+    for i in 0..keys.len() {
+        let v = vals[i]
+        match keys[i] {
+            "description" => t.description = .Some(de_string(v)?),
+            "id" => t.id = .Some(de_string(v)?),
+            "links" => t.links = .Some(de_links(v)?),
+            "metadata" => t.metadata = de_table(v)?,
+            "notes" => t.notes = .Some(de_notes(v)?),
+            "tags" => t.tags = .Some(de_strings(v)?),
+            "tasks" => t.tasks = .Some(de_strings(v)?),
+            "title" => {
+                t.title = de_string(v)?
+                has_title = true
+            },
+            _ => {},
+        }
+    }
+    if !has_title {
+        fail missing(doc, "title")
+    }
+    t
+}

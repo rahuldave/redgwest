@@ -1,0 +1,1127 @@
+namespace gest.web.hyper
+
+// The HTTP/1.1 wire as hyper 1.x (with httparse 1.10 and http 1.x URI rules) speaks it for
+// `axum::serve`: request-head parsing and its error answers, the body framing, and the response
+// head hyper writes (lower-case names in header-map order, hyper's own `content-length`,
+// `transfer-encoding`, `connection` and `date` placement). Blood's `http` package writes another
+// head (`Date` first, capitalised names), so gest cannot use it and keep the oracle's bytes.
+
+/// hyper's default limit on a buffered request head before it answers 431.
+pub const MAX_HEAD_BYTES: u64 = 417_792
+
+/// httparse's header array: more headers than this answer 431.
+pub const MAX_HEADERS: u64 = 100
+
+/// `http::Uri`'s length limit: a longer target answers 414.
+pub const MAX_URI_LEN: u64 = 65_534
+
+/// How the request body is framed.
+@derive(Eq, Show)
+pub enum Framing {
+    /// No body, or `Content-Length: 0`.
+    Empty
+    /// `Content-Length: n`.
+    Length { n: u64 }
+    /// `Transfer-Encoding: ..., chunked`.
+    Chunked
+}
+
+/// A parsed request head.
+@derive(Eq, Show)
+pub struct Head {
+    /// Bytes the head took, blank line included.
+    pub len: u64
+    pub request: gest.web.axum.Request
+    pub framing: Framing
+    pub keep_alive: bool
+    pub expect_continue: bool
+}
+
+/// The outcome of parsing what has arrived.
+@derive(Eq, Show)
+pub enum Parsed {
+    /// More bytes are needed.
+    Partial
+    /// The head is complete.
+    Done { head: Head }
+    /// hyper answers this status (`400`, `414` or `431`) and closes the connection; `what` is the
+    /// `Display` text of hyper's parse error, which axum logs at trace level.
+    Error { status: u16, what: str }
+}
+
+/// The `Display` texts of hyper's parse errors (`Kind::Parse`).
+pub const TOKEN: str = "invalid HTTP header parsed"
+pub const VERSION: str = "invalid HTTP version parsed"
+pub const VERSION_H2: str = "invalid HTTP version parsed (found HTTP2 preface)"
+pub const URI: str = "invalid URI"
+pub const URI_TOO_LONG: str = "URI too long"
+pub const TOO_LARGE: str = "message head is too large"
+pub const CL_INVALID: str = "invalid content-length parsed"
+pub const TE_INVALID: str = "invalid transfer-encoding parsed"
+pub const TE_UNEXPECTED: str = "unexpected transfer-encoding parsed"
+
+priv fn is_token(b: u8) -> bool {
+    if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == 39 || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_uri_byte(b: u8) -> bool {
+    (b >= 0x21 && b <= 0x7e) || b >= 0x80
+}
+
+priv fn is_value_byte(b: u8) -> bool {
+    b == 9 || (b >= 0x20 && b <= 0x7e) || b >= 0x80
+}
+
+/// Parse the request head at the start of `buf` (httparse, then hyper's `Server::parse`).
+pub fn parse_head(buf: [u8]) -> Parsed {
+    let n = buf.len()
+    let i: u64 = 0
+    // httparse skips empty lines before the request line.
+    loop {
+        if i >= n {
+            return too_big_or_partial(n)
+        }
+        if buf[i] == 13 {
+            if i + 1 >= n {
+                return too_big_or_partial(n)
+            }
+            if buf[i + 1] != 10 {
+                return .Error { status: 400, what: TOKEN }
+            }
+            i += 2
+        } else if buf[i] == 10 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    // Method.
+    let m0 = i
+    while i < n && is_token(buf[i]) {
+        i += 1
+    }
+    if i >= n {
+        return too_big_or_partial(n)
+    }
+    if buf[i] != ' ' || i == m0 {
+        return .Error { status: 400, what: TOKEN }
+    }
+    let method = slice_str(buf, m0, i)
+    i += 1
+    // Target.
+    let t0 = i
+    while i < n && is_uri_byte(buf[i]) {
+        i += 1
+    }
+    if i >= n {
+        return .Partial
+    }
+    if buf[i] != ' ' || i == t0 {
+        return .Error { status: 400, what: TOKEN }
+    }
+    let t1 = i
+    // httparse's `parse_uri`: the target must be UTF-8 once its space is seen.
+    let utf8: Option<str> = try std.text.from_utf8(slice_bytes(buf, t0, t1))
+    if utf8.is_none() {
+        return .Error { status: 400, what: TOKEN }
+    }
+    i += 1
+    // Version.
+    if n - i < 8 {
+        if !prefix_ok(buf, i, "HTTP/1.") {
+            return .Error { status: 400, what: VERSION }
+        }
+        return too_big_or_partial(n)
+    }
+    if !prefix_ok(buf, i, "HTTP/1.") || (buf[i + 7] != '0' && buf[i + 7] != '1') {
+        return .Error { status: 400, what: VERSION }
+    }
+    let version: u8 = if buf[i + 7] == '1' { 11 } else { 10 }
+    i += 8
+    let .Some(after) = newline(buf, i) else {
+        return if i + 1 >= n && (i >= n || buf[i] == 13) { too_big_or_partial(n) } else { .Error { status: 400, what: TOKEN } }
+    }
+    i = after
+    // Headers.
+    let raw_names: Vec<str> = []
+    let raw_values: Vec<Vec<u8>> = []
+    loop {
+        if i >= n {
+            return too_big_or_partial(n)
+        }
+        if buf[i] == 13 || buf[i] == 10 {
+            let .Some(end) = newline(buf, i) else {
+                return if i + 1 >= n { too_big_or_partial(n) } else { .Error { status: 400, what: TOKEN } }
+            }
+            i = end
+            break
+        }
+        let h0 = i
+        while i < n && is_token(buf[i]) {
+            i += 1
+        }
+        if i >= n {
+            return too_big_or_partial(n)
+        }
+        if buf[i] != ':' || i == h0 {
+            return .Error { status: 400, what: TOKEN }
+        }
+        let name = std.text.ascii_lower_str(slice_str(buf, h0, i))
+        i += 1
+        while i < n && (buf[i] == ' ' || buf[i] == 9) {
+            i += 1
+        }
+        let v0 = i
+        while i < n && is_value_byte(buf[i]) {
+            i += 1
+        }
+        if i >= n {
+            return too_big_or_partial(n)
+        }
+        if buf[i] != 13 && buf[i] != 10 {
+            return .Error { status: 400, what: TOKEN }
+        }
+        let v1 = i
+        while v1 > v0 && (buf[v1 - 1] == ' ' || buf[v1 - 1] == 9) {
+            v1 -= 1
+        }
+        let .Some(end) = newline(buf, i) else {
+            return if i + 1 >= n { too_big_or_partial(n) } else { .Error { status: 400, what: TOKEN } }
+        }
+        i = end
+        if raw_names.len() >= MAX_HEADERS {
+            return .Error { status: 431, what: TOO_LARGE }
+        }
+        let value: Vec<u8> = []
+        for k in v0..v1 {
+            value.push(buf[k])
+        }
+        raw_names.push(name.clone())
+        raw_values.push(move value)
+    }
+    // The target as http::Uri reads it.
+    let target = slice_bytes(buf, t0, t1)
+    if target.len() > MAX_URI_LEN {
+        return .Error { status: 414, what: URI_TOO_LONG }
+    }
+    let .Some(uri) = parse_uri(target) else {
+        return .Error { status: 400, what: URI }
+    }
+    // hyper's Server::parse over the headers, in order (hyper 1.12.0, proto/h1/role.rs), which
+    // appends each header it keeps: a `content-length` after `transfer-encoding`, or after an
+    // equal one, is dropped, and a `transfer-encoding` after a `content-length` removes it.
+    let headers = gest.web.axum.HeaderMap {}
+    let keep_alive = version == 11
+    let saw_connection_close = false
+    let is_te = false
+    let is_te_chunked = false
+    let is_cl = false
+    let con_len: Option<u64> = .None
+    let expect_continue = false
+    for k in 0..raw_names.len() {
+        let name = raw_names[k].clone()
+        let value = raw_values[k].clone()
+        if name == "transfer-encoding" {
+            if version == 10 {
+                return .Error { status: 400, what: TE_UNEXPECTED }
+            }
+            is_te = true
+            if is_cl && con_len.is_some() {
+                con_len = .None
+                let _ = headers.remove("content-length")
+            }
+            is_te_chunked = is_chunked(value)
+        } else if name == "content-length" {
+            is_cl = true
+            if is_te {
+                continue
+            }
+            let .Some(len) = parse_content_length(value) else {
+                return .Error { status: 400, what: CL_INVALID }
+            }
+            if con_len is .Some(prev) {
+                if prev != len {
+                    return .Error { status: 400, what: CL_INVALID }
+                }
+                continue
+            }
+            if len > MAX_BODY_LEN {
+                return .Error { status: 431, what: TOO_LARGE }
+            }
+            con_len = .Some(len)
+            headers.append_bytes(name, value.clone())
+            continue
+        } else if name == "connection" {
+            // Once any Connection line asks to close, a later keep-alive does not undo it.
+            if saw_connection_close || has_token(value, "close") {
+                saw_connection_close = true
+                keep_alive = false
+            } else if !keep_alive {
+                keep_alive = has_token(value, "keep-alive")
+            }
+        } else if name == "expect" {
+            // The last Expect line counts; the token compares without case.
+            expect_continue = std.text.ascii_lower_str(std.text.from_utf8_lossy(value.view_of())) == "100-continue"
+        }
+        headers.append_bytes(name, value.clone())
+    }
+    if is_te && !is_te_chunked {
+        return .Error { status: 400, what: TE_INVALID }
+    }
+    if is_te && is_cl {
+        keep_alive = false
+    }
+    let framing: Framing = if is_te {
+        .Chunked
+    } else {
+        match con_len {
+            .Some(0) => .Empty,
+            .Some(len) => .Length { n: len },
+            .None => .Empty,
+        }
+    }
+    let request = gest.web.axum.Request {
+        method,
+        uri: uri.display,
+        path: uri.path,
+        query: uri.query,
+        version,
+        headers,
+    }
+    .Done { head: Head { len: i, request, framing, keep_alive, expect_continue } }
+}
+
+priv fn too_big_or_partial(n: u64) -> Parsed {
+    // hyper's size limit (`max_buf_size`) applies to the buffered input, not to one parse: the
+    // connection checks it (`gest.web.server`), so a parse of partial input is only `Partial`.
+    let _ = n
+    .Partial
+}
+
+priv fn prefix_ok(buf: [u8], at: u64, lit: str) -> bool {
+    for k in 0..lit.len() {
+        if at + k >= buf.len() {
+            return true
+        }
+        if buf[at + k] != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// The index after a `\r\n` or `\n` at `at`, or `None` (also when it has not all arrived).
+priv fn newline(buf: [u8], at: u64) -> Option<u64> {
+    if at < buf.len() && buf[at] == 10 {
+        return .Some(at + 1)
+    }
+    if at + 1 < buf.len() && buf[at] == 13 && buf[at + 1] == 10 {
+        return .Some(at + 2)
+    }
+    .None
+}
+
+priv fn slice_bytes(buf: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in a..b {
+        out.push(buf[k])
+    }
+    out
+}
+
+priv fn slice_str(buf: [u8], a: u64, b: u64) -> str {
+    std.text.from_utf8_lossy(slice_bytes(buf, a, b).view_of())
+}
+
+/// hyper's `is_chunked`: the last comma-separated coding is `chunked` (any case).
+pub fn is_chunked(value: Vec<u8>) -> bool {
+    let s = std.text.from_utf8_lossy(value.view_of())
+    let parts = s.split(",")
+    let .Some(last) = parts.get_cloned(parts.len() - 1) else {
+        return false
+    }
+    std.text.ascii_lower_str(gest.web.csrf.rust_trim(last)) == "chunked"
+}
+
+/// hyper's `content_length_parse` on the server path (`headers::from_digits`): one or more
+/// ASCII digits and nothing else (no sign, no space, no comma list), no overflow.
+pub fn parse_content_length(value: Vec<u8>) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    let v: u64 = 0
+    for c in value {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if v > (18_446_744_073_709_551_615 - d) / 10 {
+            return .None
+        }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// `DecodedLength::MAX_LEN`: a longer `content-length` fails `checked_new` with `TooLarge` (431).
+pub const MAX_BODY_LEN: u64 = 18_446_744_073_709_551_613
+
+/// Whether a comma-separated header value holds `token` (ASCII case-insensitive).
+pub fn has_token(value: Vec<u8>, token: str) -> bool {
+    // `HeaderValue::to_str` fails on any byte but tab and visible ASCII: then no token.
+    for b in value {
+        if b != 9 && (b < 32 || b > 126) {
+            return false
+        }
+    }
+    let s = std.text.from_utf8_lossy(value.view_of())
+    for part in s.split(",") {
+        if std.text.ascii_lower_str(gest.web.csrf.rust_trim(part)) == token {
+            return true
+        }
+    }
+    false
+}
+
+/// The parts of a request target that axum reads.
+@derive(Eq, Show)
+pub struct Uri {
+    /// `Uri` as `Display` writes it (fragment dropped).
+    pub display: str
+    /// `uri.path()`.
+    pub path: str
+    /// `uri.query()`.
+    pub query: Option<str>
+}
+
+/// `http::Uri::from_shared` (http 1.5.0, uri/mod.rs): origin-form (`/p?q#f`), `*`,
+/// authority-form (`host:port`, path `""`) and absolute-form (`scheme://authority[/p?q]`);
+/// `None` where http rejects the target.
+pub fn parse_uri(target: Vec<u8>) -> Option<Uri> {
+    let n = target.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 && target[0] == '/' {
+        return .Some(Uri { display: "/", path: "/", query: .None })
+    }
+    if n == 1 && target[0] == '*' {
+        return .Some(Uri { display: "*", path: "*", query: .None })
+    }
+    if target[0] == '/' {
+        return parse_path_and_query(target, "")
+    }
+    // `parse_full`: `Scheme2::parse`, then `Authority::parse`.
+    let scheme: Option<str> = .None
+    let rest: u64 = 0
+    if n >= 7 && std.text.ascii_lower_str(slice_str(target.view_of(), 0, 7)) == "http://" {
+        scheme = .Some("http")
+        rest = 7
+    } else if n >= 8 && std.text.ascii_lower_str(slice_str(target.view_of(), 0, 8)) == "https://" {
+        scheme = .Some("https")
+        rest = 8
+    } else if n > 3 {
+        let i: u64 = 0
+        let scanning = true
+        while scanning && i < n {
+            let c = scheme_char(target[i])
+            if c == ':' {
+                scanning = false
+                if n >= i + 3 && target[i + 1] == '/' && target[i + 2] == '/' {
+                    if i > MAX_SCHEME_LEN {
+                        return .None
+                    }
+                    scheme = .Some(slice_str(target.view_of(), 0, i))
+                    rest = i + 3
+                }
+            } else if c == 0 {
+                scanning = false
+            }
+            i += 1
+        }
+    }
+    let s = slice_bytes(target.view_of(), rest, n)
+    let .Some(a_end) = authority_end(s) else {
+        return .None
+    }
+    let .Some(name) = scheme else {
+        if a_end != s.len() {
+            return .None
+        }
+        // Authority-form: no scheme, no path (`Uri::path` is `""`).
+        return .Some(Uri { display: slice_str(s.view_of(), 0, a_end), path: "", query: .None })
+    }
+    if a_end == 0 {
+        return .None
+    }
+    let prefix = "${name}://${slice_str(s.view_of(), 0, a_end)}"
+    if a_end == s.len() {
+        return .Some(Uri { display: "${prefix}/", path: "/", query: .None })
+    }
+    parse_path_and_query(slice_bytes(s.view_of(), a_end, s.len()), prefix)
+}
+
+/// http's `MAX_SCHEME_LEN`.
+pub const MAX_SCHEME_LEN: u64 = 64
+
+/// http's `SCHEME_CHARS`: letters, digits, `+ - . : ~`; 0 for any other byte.
+priv fn scheme_char(b: u8) -> u8 {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == ':' || b == '~' {
+        return b
+    }
+    0
+}
+
+/// http's `URI_CHARS`: whether `b` may stand in an authority (`%` is handled apart).
+priv fn uri_char(b: u8) -> bool {
+    b == '!' || (b >= '#' && b <= '$') || (b >= '&' && b <= ';') || b == '=' || (b >= '?' && b <= '[') || b == ']' || b == '_' || (b >= 'a' && b <= 'z') || b == '~'
+}
+
+/// http's `validate_authority_bytes`: the end of the authority (the first `/`, `?` or `#`), or
+/// `None` for an empty or invalid one.
+priv fn authority_end(s: Vec<u8>) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let colons: u64 = 0
+    let start_bracket = false
+    let end_bracket = false
+    let has_percent = false
+    let end = s.len()
+    let at_sign = s.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            i = s.len()
+        } else {
+            if !uri_char(b) {
+                if b != '%' {
+                    return .None
+                }
+                has_percent = true
+            } else if b == ':' {
+                if colons >= 8 {
+                    return .None
+                }
+                colons += 1
+            } else if b == '[' {
+                if has_percent || start_bracket {
+                    return .None
+                }
+                start_bracket = true
+            } else if b == ']' {
+                if !start_bracket || end_bracket {
+                    return .None
+                }
+                end_bracket = true
+                colons = 0
+                has_percent = false
+            } else if b == '@' {
+                at_sign = i
+                colons = 0
+                has_percent = false
+            }
+            i += 1
+        }
+    }
+    if start_bracket != end_bracket || colons > 1 || (end > 0 && at_sign == end - 1) || has_percent {
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn path_byte(b: u8) -> u8 {
+    // 0 invalid, 1 valid, 2 query, 3 fragment, 4 high
+    if b == '?' {
+        return 2
+    }
+    if b == '#' {
+        return 3
+    }
+    if b >= 0x80 {
+        return 4
+    }
+    if b == 0x21 || (b >= 0x24 && b <= 0x3b) || b == 0x3d || (b >= 0x40 && b <= 0x5f) || (b >= 0x61 && b <= 0x7a) || b == 0x7c || b == 0x7e || b == '"' || b == '{' || b == '}' {
+        return 1
+    }
+    0
+}
+
+priv fn query_byte(b: u8) -> u8 {
+    if b == '#' {
+        return 3
+    }
+    if b >= 0x80 {
+        return 4
+    }
+    if b == 0x21 || (b >= 0x24 && b <= 0x3b) || b == 0x3d || (b >= 0x3f && b <= 0x7e) {
+        return 1
+    }
+    0
+}
+
+priv fn parse_path_and_query(bytes: Vec<u8>, prefix: str) -> Option<Uri> {
+    let n = bytes.len()
+    let i: u64 = 0
+    let q: Option<u64> = .None
+    let end = n
+    while i < n {
+        let c = path_byte(bytes[i])
+        if c == 1 || c == 4 {
+            i += 1
+        } else if c == 2 {
+            q = .Some(i)
+            i += 1
+            break
+        } else if c == 3 {
+            end = i
+            break
+        } else {
+            return .None
+        }
+    }
+    if q.is_some() {
+        while i < n {
+            let c = query_byte(bytes[i])
+            if c == 1 || c == 4 {
+                i += 1
+            } else if c == 3 {
+                end = i
+                break
+            } else {
+                return .None
+            }
+        }
+    }
+    let kept = slice_bytes(bytes.view_of(), 0, end)
+    let text: Option<str> = try std.text.from_utf8(kept)
+    let .Some(data) = text else {
+        return .None
+    }
+    let path = data.clone()
+    let query: Option<str> = .None
+    if q is .Some(qi) {
+        path = data[0..qi].clone()
+        query = .Some(data[qi + 1..].clone())
+    }
+    if path.is_empty() {
+        path = "/"
+    }
+    let display = if query is .Some(q) { "${prefix}${path}?${q}" } else { "${prefix}${path}" }
+    .Some(Uri { display, path, query })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request bodies: hyper 1.12.0's `Decoder` (proto/h1/decode.rs), byte for byte.
+
+/// hyper's limit on the bytes of all chunk extensions of one body.
+pub const CHUNKED_EXTENSIONS_LIMIT: u64 = 16_384
+
+/// hyper's limit on the trailer bytes of a chunked body (`TRAILER_LIMIT`).
+pub const TRAILER_LIMIT: u64 = 16_384
+
+/// `ChunkedState`.
+@derive(Eq, Show, Copy)
+pub enum ChunkedState {
+    Start
+    Size
+    SizeLws
+    Extension
+    SizeLf
+    Body
+    BodyCr
+    BodyLf
+    Trailer
+    TrailerLf
+    EndCr
+    EndLf
+    End
+}
+
+/// hyper's body `Decoder`: `Length(remaining)` or `Chunked { .. }`. Requests never use `Eof`.
+pub struct Decoder {
+    pub chunked: bool
+    /// `Length`: the bytes still to come.
+    pub remaining: u64 = 0
+    pub state: ChunkedState = .Start
+    /// The size being read, then what is left of the current chunk.
+    pub chunk_len: u64 = 0
+    pub extensions_cnt: u64 = 0
+    /// `trailers_buf`: `has_trailers` says whether it is `Some`.
+    pub has_trailers: bool = false
+    pub trailers_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub trailers_cnt: u64 = 0
+}
+
+/// The decoder for a request framed as `framing` (never `Empty`).
+pub fn Decoder.new(framing: Framing) -> Decoder {
+    match framing {
+        .Length { n } => Decoder { chunked: false, remaining: n },
+        _ => Decoder { chunked: true },
+    }
+}
+
+/// `Decoder::is_eof`: `Length(0)` or `Chunked` in `End`.
+pub fn Decoder.is_eof(d: Decoder) -> bool {
+    if d.chunked { d.state == .End } else { d.remaining == 0 }
+}
+
+/// What one `Decoder::decode` call over the buffered input gives.
+@derive(Eq, Show)
+pub enum Decoded {
+    /// The input ran out before a frame: read more (EOF there is `UnexpectedEof`, an error).
+    /// `used` bytes were consumed and the state moved on.
+    NeedMore { used: u64 }
+    /// A data frame: `len` bytes at `from` in the input; `used` bytes were consumed in all.
+    Data { used: u64, from: u64, len: u64 }
+    /// The end of the body without trailers: an empty data frame.
+    End { used: u64 }
+    /// The end of a chunked body with trailers; `ok` is false when they do not parse
+    /// (`decode_trailers`), an error.
+    Trailers { used: u64, ok: bool }
+    /// A framing error (`io::Error` from a step).
+    Error { used: u64 }
+}
+
+/// `Decoder::decode` over `buf[start..]`: steps the state machine until it yields a frame, an
+/// error, or needs a byte that has not arrived.
+pub fn Decoder.decode(mut d: Decoder, buf: [u8], start: u64) -> Decoded {
+    let n = buf.len()
+    let i = start
+    if !d.chunked {
+        if d.remaining == 0 {
+            return .End { used: 0 }
+        }
+        if i >= n {
+            return .NeedMore { used: 0 }
+        }
+        let take = if d.remaining < n - i { d.remaining } else { n - i }
+        d.remaining -= take
+        return .Data { used: take, from: i, len: take }
+    }
+    loop {
+        if d.state == .End {
+            return .End { used: i - start }
+        }
+        if d.state == .Body {
+            if i >= n {
+                return .NeedMore { used: i - start }
+            }
+            let take = if d.chunk_len < n - i { d.chunk_len } else { n - i }
+            d.chunk_len -= take
+            if d.chunk_len == 0 {
+                d.state = .BodyCr
+            }
+            return .Data { used: i + take - start, from: i, len: take }
+        }
+        if i >= n {
+            return .NeedMore { used: i - start }
+        }
+        let b = buf[i]
+        i += 1
+        let ok = step(mut d, b)
+        if !ok {
+            return .Error { used: i - start }
+        }
+        if d.state == .End {
+            if d.has_trailers {
+                return .Trailers { used: i - start, ok: trailers_parse(d.trailers_buf.view_of(), d.trailers_cnt) }
+            }
+            return .End { used: i - start }
+        }
+    }
+}
+
+/// One byte of a state other than `Body` and `End`; false on an error.
+priv fn step(mut d: Decoder, b: u8) -> bool {
+    match d.state {
+        .Start => {
+            let .Some(v) = hexval(b) else {
+                return false
+            }
+            if !size_push(mut d, v) {
+                return false
+            }
+            d.state = .Size
+        },
+        .Size => {
+            if hexval(b) is .Some(v) {
+                return size_push(mut d, v)
+            }
+            if b == 9 || b == ' ' {
+                d.state = .SizeLws
+            } else if b == ';' {
+                d.state = .Extension
+            } else if b == 13 {
+                d.state = .SizeLf
+            } else {
+                return false
+            }
+        },
+        .SizeLws => {
+            if b == 9 || b == ' ' {
+                d.state = .SizeLws
+            } else if b == ';' {
+                d.state = .Extension
+            } else if b == 13 {
+                d.state = .SizeLf
+            } else {
+                return false
+            }
+        },
+        .Extension => {
+            if b == 13 {
+                d.state = .SizeLf
+            } else if b == 10 {
+                return false
+            } else {
+                d.extensions_cnt += 1
+                if d.extensions_cnt >= CHUNKED_EXTENSIONS_LIMIT {
+                    return false
+                }
+            }
+        },
+        .SizeLf => {
+            if b != 10 {
+                return false
+            }
+            d.state = if d.chunk_len == 0 { .EndCr } else { .Body }
+        },
+        .BodyCr => {
+            if b != 13 {
+                return false
+            }
+            d.state = .BodyLf
+        },
+        .BodyLf => {
+            if b != 10 {
+                return false
+            }
+            d.state = .Start
+        },
+        .Trailer => {
+            if !trailer_put(mut d, b) {
+                return false
+            }
+            d.state = if b == 13 { .TrailerLf } else { .Trailer }
+        },
+        .TrailerLf => {
+            if b != 10 {
+                return false
+            }
+            if d.trailers_cnt >= MAX_HEADERS {
+                return false
+            }
+            d.trailers_cnt += 1
+            if !trailer_put(mut d, b) {
+                return false
+            }
+            d.state = .EndCr
+        },
+        .EndCr => {
+            if b == 13 {
+                if d.has_trailers && !trailer_put(mut d, b) {
+                    return false
+                }
+                d.state = .EndLf
+            } else {
+                if !d.has_trailers {
+                    d.has_trailers = true
+                    d.trailers_buf.clear()
+                    d.trailers_buf.push_byte(b)
+                } else if !trailer_put(mut d, b) {
+                    return false
+                }
+                d.state = .Trailer
+            }
+        },
+        .EndLf => {
+            if b != 10 {
+                return false
+            }
+            if d.has_trailers && !trailer_put(mut d, b) {
+                return false
+            }
+            d.state = .End
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// `size.checked_mul(16)?.checked_add(v)?`.
+priv fn size_push(mut d: Decoder, v: u8) -> bool {
+    let x = v.to_u64()
+    if d.chunk_len > (18_446_744_073_709_551_615 - x) / 16 {
+        return false
+    }
+    d.chunk_len = d.chunk_len * 16 + x
+    true
+}
+
+/// `put_u8!`: append, then fail once the trailers reach the limit.
+priv fn trailer_put(mut d: Decoder, b: u8) -> bool {
+    if !d.has_trailers {
+        return false
+    }
+    d.trailers_buf.push_byte(b)
+    d.trailers_buf.len() < TRAILER_LIMIT
+}
+
+/// `decode_trailers`: `httparse::parse_headers` over the trailer bytes with `count` slots must
+/// complete.
+pub fn trailers_parse(buf: [u8], count: u64) -> bool {
+    header_block(buf, 0, count) is .Done { .. }
+}
+
+/// The outcome of `httparse::parse_headers` from `at`.
+@derive(Eq, Show)
+pub enum HeaderBlock {
+    Partial
+    /// The blank line ends at `end`.
+    Done { end: u64 }
+    /// A bad byte, or more than the slots (`too_many`).
+    Error { too_many: bool }
+}
+
+/// httparse's header loop from `at` with `slots` header slots.
+pub fn header_block(buf: [u8], at: u64, slots: u64) -> HeaderBlock {
+    let n = buf.len()
+    let i = at
+    let count: u64 = 0
+    loop {
+        if i >= n {
+            return .Partial
+        }
+        if buf[i] == 13 || buf[i] == 10 {
+            let .Some(end) = newline(buf, i) else {
+                return if i + 1 >= n { .Partial } else { .Error { too_many: false } }
+            }
+            return .Done { end }
+        }
+        if count >= slots {
+            return .Error { too_many: true }
+        }
+        let h0 = i
+        while i < n && is_token(buf[i]) {
+            i += 1
+        }
+        if i >= n {
+            return .Partial
+        }
+        if buf[i] != ':' || i == h0 {
+            return .Error { too_many: false }
+        }
+        i += 1
+        while i < n && (buf[i] == ' ' || buf[i] == 9) {
+            i += 1
+        }
+        while i < n && is_value_byte(buf[i]) {
+            i += 1
+        }
+        if i >= n {
+            return .Partial
+        }
+        if buf[i] != 13 && buf[i] != 10 {
+            return .Error { too_many: false }
+        }
+        let .Some(end) = newline(buf, i) else {
+            return if i + 1 >= n { .Partial } else { .Error { too_many: false } }
+        }
+        i = end
+        count += 1
+    }
+}
+
+/// The state of a whole chunked body read at once (tests).
+@derive(Eq, Show)
+pub enum Chunks {
+    /// More bytes are needed.
+    Partial
+    /// The body is complete; `used` bytes of the input were consumed.
+    Done { body: Vec<u8>, used: u64 }
+    /// The framing is invalid.
+    Invalid
+}
+
+/// Decode a whole chunked body from the start of `buf` with `Decoder` (tests).
+pub fn decode_chunked(buf: [u8]) -> Chunks {
+    let d = Decoder.new(.Chunked)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    loop {
+        match d.decode(buf, pos) {
+            .NeedMore { .. } => return .Partial,
+            .Data { used, from, len } => {
+                for k in from..from + len {
+                    out.push(buf[k])
+                }
+                pos += used
+            },
+            .End { used } => return .Done { body: out, used: pos + used },
+            .Trailers { used, ok } => return if ok { .Done { body: out, used: pos + used } } else { .Invalid },
+            .Error { .. } => return .Invalid,
+        }
+    }
+}
+
+/// `is_complete_fast` (role.rs): whether the bytes from `prev_len - 3` on hold a blank line
+/// (`\r\n\r\n`, `\n\n` or `\n\r\n`), so a new parse of a partial head is worth trying.
+pub fn is_complete_fast(bytes: [u8], prev_len: u64) -> bool {
+    let start = if prev_len >= 3 { prev_len - 3 } else { 0 }
+    let n = bytes.len()
+    let i = start
+    while i < n {
+        let b = bytes[i]
+        if b == 13 {
+            if i + 3 < n && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                return true
+            }
+        } else if b == 10 {
+            if i + 1 < n && bytes[i + 1] == 10 {
+                return true
+            }
+            if i + 2 < n && bytes[i + 1] == 13 && bytes[i + 2] == 10 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn hexval(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response heads
+
+/// `StatusCode::canonical_reason`, or empty for a code without one.
+pub fn reason(code: u16) -> str {
+    gest.store.avatar_cache.canonical_reason(code.to_u64()) ?? ""
+}
+
+/// The head hyper writes for `response` to a request with `method` and `version`, as
+/// `keep_alive` decides. `date` is the `date` value (IMF-fixdate).
+///
+/// hyper writes every header of the map in order with its lower-case name, except that it
+/// drops a `content-length` the map holds when the body is empty and the method is not
+/// `HEAD`; then, after the map, `connection: close` (HTTP/1.1, not keep-alive) or
+/// `connection: keep-alive` (HTTP/1.0 keep-alive) unless the map has `connection`;
+/// `content-length: 0` for an empty body (not for `HEAD`, 1xx, 204 or 304);
+/// `transfer-encoding: chunked` for a stream to an HTTP/1.1 non-`HEAD` request; and `date`.
+pub fn encode_head(response: gest.web.axum.Response, method: str, version: u8, keep_alive: bool, date: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let code = response.status
+    let v = if version == 10 { "HTTP/1.0" } else { "HTTP/1.1" }
+    push(mut out, "${v} ${code} ${reason(code)}\r\n")
+    let is_head = method == "HEAD"
+    let empty = match response.body {
+        .Full { bytes } => bytes.len() == 0,
+        .Stream => false,
+    }
+    let is_stream = response.body is .Stream
+    let no_body_status = (code >= 100 && code < 200) || code == 204 || code == 304
+    let drop_map_length = empty && !is_head
+    for e in response.headers.entries {
+        if e.name == "content-length" && drop_map_length {
+            continue
+        }
+        for value in e.values {
+            push(mut out, "${e.name}: ")
+            out.push_bytes(value.view_of())
+            push(mut out, "\r\n")
+        }
+    }
+    if !response.headers.contains("connection") {
+        if version == 11 && !keep_alive {
+            push(mut out, "connection: close\r\n")
+        } else if version == 10 && keep_alive {
+            push(mut out, "connection: keep-alive\r\n")
+        }
+    }
+    if empty && !is_head && !no_body_status {
+        push(mut out, "content-length: 0\r\n")
+    }
+    if is_stream && !is_head && version == 11 && !response.headers.contains("content-length") {
+        push(mut out, "transfer-encoding: chunked\r\n")
+    }
+    push(mut out, "date: ${date}\r\n\r\n")
+    out
+}
+
+/// The answer to a head hyper could not parse: `HTTP/1.1 <status>` with `connection: close`,
+/// `content-length: 0` and `date`.
+pub fn error_head(status: u16, date: str) -> std.bytes.Bytes {
+    error_head_for(status, 11, date)
+}
+
+/// `error_head` after a request of `version` (10 or 11): hyper answers in the version of the
+/// last request it read.
+pub fn error_head_for(status: u16, version: u8, date: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    // `enforce_version`: after an HTTP/1.0 message, `fix_keep_alive` only turns keep-alive off
+    // and the head is HTTP/1.0 with no `connection`; after HTTP/1.1 it gets `connection: close`.
+    if version == 10 {
+        push(mut out, "HTTP/1.0 ${status} ${reason(status)}\r\ncontent-length: 0\r\ndate: ${date}\r\n\r\n")
+    } else {
+        push(mut out, "HTTP/1.1 ${status} ${reason(status)}\r\nconnection: close\r\ncontent-length: 0\r\ndate: ${date}\r\n\r\n")
+    }
+    out
+}
+
+/// One chunk of a chunked body: upper-case hex size, CRLF, data, CRLF.
+pub fn chunk(data: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+    push(mut out, "${upper_hex(data.len())}\r\n${data}\r\n")
+    out
+}
+
+priv fn upper_hex(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits = "0123456789ABCDEF"
+    let s = ""
+    let v = n
+    while v > 0 {
+        let d = v % 16
+        s = "${digits[d..d + 1].clone()}${s}"
+        v = v / 16
+    }
+    s
+}
+
+priv fn push(mut out: std.bytes.Bytes, s: str) {
+    out.push_bytes(std.bytes.of_str(s).view_of())
+}
+
+/// The IMF-fixdate of `secs` since the Unix epoch: `Mon, 28 Dec 2026 08:45:03 GMT`.
+pub fn imf_date(secs: i64) -> str {
+    let days = if secs >= 0 { secs / 86_400 } else { (secs - 86_399) / 86_400 }
+    let rem = secs - days * 86_400
+    let (y, m, d) = gest.chrono.civil_from_days(days)
+    // 1970-01-01 was a Thursday.
+    let wd = ((days % 7) + 7 + 4) % 7
+    let wnames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mnames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${wnames[wd.to_u64()]}, ${pad2(d)} ${mnames[(m - 1).to_u64()]} ${y} ${pad2(rem / 3600)}:${pad2(rem % 3600 / 60)}:${pad2(rem % 60)} GMT"
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}

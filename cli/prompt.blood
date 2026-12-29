@@ -1,0 +1,21 @@
+namespace gest.cmdline.prompt
+
+// Port of src/cli/prompt.rs: the shared confirmation prompt of destructive commands, so the
+// wording and the scriptable `--yes` bypass stay the same across subcommands.
+
+/// Prompt the user to confirm a destructive `action` (such as `delete`) against `target` (such
+/// as `task abc123`).
+///
+/// With `yes` (`--yes`, `--force`) the prompt is skipped and the answer is `true`. Otherwise an
+/// interactive Yes/No selector runs, defaulting to No (a line-based `[y/N]` prompt when stdin is
+/// not a terminal). A terminal that cannot be read fails with `Error::Io`.
+pub fn confirm_destructive(action: str, target: str, yes: bool) -> bool needs { gest.ui.style.Themes, gest.ui.yansi.Switch, std.sys.Stdio, std.sys.Tty } fails { gest.cmdline.Error } {
+    if yes {
+        return true
+    }
+    let description = "About to ${action} ${target}. Continue?"
+    match (try gest.ui.components.molecules.confirm_prompt.Component.new(description).confirm()) {
+        .Ok(confirmed) => confirmed,
+        .Err(e) => fail gest.cmdline.Error.Io { msg: e.message },
+    }
+}

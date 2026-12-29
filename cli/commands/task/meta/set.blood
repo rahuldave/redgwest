@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.meta.set
+
+// Port of src/cli/commands/task/meta/set.rs: `gest task meta set <id> <path> <value> [--as-json]`.
+
+/// Write the parsed value into the task's metadata at the given dot-path within a recorded
+/// transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    gest.actions.meta.set(context, .Task, args.one("id") ?? "", args.one("path") ?? "", args.one("value") ?? "", args.flag("as_json"), gest.ui.json_output.Flags.from_level(args))?
+}

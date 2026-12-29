@@ -1,0 +1,209 @@
+namespace gest.store.repo.note
+
+// Port of src/store/repo/note.rs: reads and writes rows of the `notes` table, the comments
+// attached to tasks, artifacts and iterations. Rust's `HashMap<Id, Vec<Model>>` is a `Map`, which
+// keeps the order in which the query first met each entity; Rust callers look entries up by key.
+
+/// The columns of `notes`, in the order that the note model's `try_from` reads them.
+const SELECT_COLUMNS: str = "id, entity_id, entity_type, author_id, body, created_at, updated_at"
+
+priv fn notes_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.note.Model> fails { gest.store.Error } {
+    let notes: Vec<gest.store.model.note.Model> = []
+    for row in rows {
+        notes.push(gest.store.model.note.Model.try_from(row)?)
+    }
+    notes
+}
+
+/// Create a new note on an entity. The note gets a fresh id, and both timestamps are set to now.
+///
+/// Returns the note as read back from the database after the insert, or an error when the insert
+/// fails or the row cannot be read back.
+pub fn create(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    new: gest.store.model.note.New,
+) -> gest.store.model.note.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::create")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now()
+    let author_id: gest.store.sqlite.Val = match new.author_id {
+        .Some(a) => a.to_value(),
+        .None => gest.store.sqlite.Val.Null,
+    }
+
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO notes (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [
+            id.to_value(),
+            entity_id.to_value(),
+            gest.store.repo.text(entity_type.to_string()),
+            author_id,
+            gest.store.repo.text(new.body),
+            gest.store.repo.text(now.to_rfc3339()),
+            gest.store.repo.text(now.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(note) = found else {
+        fail gest.store.Error.InvalidValue { msg: "note not found after insert" }
+    }
+    note
+}
+
+/// Delete a note by its id. Returns `false` when no note had that id.
+pub fn delete(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> bool
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::delete")
+    let affected = gest.store.repo.execute(conn, "DELETE FROM notes WHERE id = ?1", [id.to_value()])?
+    affected > 0
+}
+
+/// Find a note by its id: `None` when no note has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.note.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM notes WHERE id = ?1", [id.to_value()])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.note.Model.try_from(rows[0])?)
+}
+
+/// Find a note by its id, failing `NotFound` (naming the note's short id) when no row matches.
+pub fn find_required_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> gest.store.model.note.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let found = find_by_id(conn, id)?
+    let .Some(note) = found else {
+        fail gest.store.Error.NotFound { what: "note ${id.short()}" }
+    }
+    note
+}
+
+/// Return all notes for each of the given entities in a single query.
+///
+/// Entities with no notes are absent from the returned map. Within each entry the notes are
+/// ordered by `created_at` descending. An empty `entity_ids` returns an empty map without issuing
+/// a query.
+pub fn for_entities(
+    conn: gest.store.sqlite.Conn,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_ids: Vec<gest.store.model.primitives.id.Id>,
+) -> Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.note.Model>>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::for_entities")
+    let map: Map<gest.store.model.primitives.id.Id, Vec<gest.store.model.note.Model>> = Map.new()
+    if entity_ids.is_empty() {
+        return map
+    }
+
+    let marks: Vec<str> = []
+    for i in 2..entity_ids.len() + 2 {
+        marks.push("?${i}")
+    }
+    let placeholders = std.text.join(marks, ", ")
+    let sql = "SELECT ${SELECT_COLUMNS} FROM notes WHERE entity_type = ?1 AND entity_id IN (${placeholders}) ORDER BY entity_id, created_at DESC"
+
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(entity_type.to_string())]
+    for id in entity_ids {
+        params.push(id.to_value())
+    }
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    for row in rows {
+        let entity_id_str = gest.store.text_at(row, 1)?
+        let note = gest.store.model.note.Model.try_from(row)?
+        let entity_id = gest.store.parse_id(entity_id_str)?
+        map.push_entry(entity_id, note)
+    }
+    map
+}
+
+/// Return all notes for a specific entity, newest first; empty when the entity has none.
+pub fn for_entity(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_id: gest.store.model.primitives.id.Id) -> Vec<gest.store.model.note.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::for_entity")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT ${SELECT_COLUMNS} FROM notes WHERE entity_type = ?1 AND entity_id = ?2 ORDER BY created_at DESC",
+        [gest.store.repo.text(entity_type.to_string()), entity_id.to_value()],
+    )?
+    notes_of(rows)?
+}
+
+/// Return the minimum unique prefix length over all notes attached to the given parent artifact.
+/// Rust compiles this only for tests (`#[cfg(test)]`).
+pub fn shortest_prefix(conn: gest.store.sqlite.Conn, artifact_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::shortest_prefix")
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id FROM notes WHERE entity_type = 'artifact' AND entity_id = ?1",
+        [artifact_id.to_value()],
+    )?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(gest.store.text_at(row, 0)?)
+    }
+    min_unique_prefix(ids)
+}
+
+/// `min_unique_prefix` of src/ui/components/atoms/id.rs (WP04).
+priv fn min_unique_prefix(ids: Vec<str>) -> u64 {
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Update an existing note with the given patch. `updated_at` is always set to now, and `body`
+/// changes only when the patch sets it.
+///
+/// Returns the updated note, or `NotFound` when no note has that id.
+pub fn update(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, patch: gest.store.model.note.Patch) -> gest.store.model.note.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::note::update")
+    let now = gest.chrono.DateTime.now()
+    let sets: Vec<str> = ["updated_at = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(now.to_rfc3339())]
+    let idx: u64 = 2
+
+    if patch.body is .Some(body) {
+        sets.push("body = ?${idx}")
+        params.push(gest.store.repo.text(body))
+        idx += 1
+    }
+
+    let set_clause = std.text.join(sets, ", ")
+    params.push(id.to_value())
+    let sql = "UPDATE notes SET ${set_clause} WHERE id = ?${idx}"
+
+    let affected = gest.store.repo.execute(conn, sql, params.view_of())?
+
+    if affected == 0 {
+        fail gest.store.Error.NotFound { what: "note ${id.short()}" }
+    }
+
+    let found = find_by_id(conn, id)?
+    let .Some(note) = found else {
+        fail gest.store.Error.NotFound { what: "note ${id.short()}" }
+    }
+    note
+}

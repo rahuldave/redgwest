@@ -1,0 +1,247 @@
+namespace gest.yaml_serde
+
+// Helpers for the generated golden cases in yaml_serde_cases_tests.blood, plus hand-written cases.
+// Inputs and expected outputs arrive as JSON text so that any byte can be written in ASCII.
+
+priv fn json_text(j: str) -> str fails { gest.serde_json.Error } {
+    let v = gest.serde_json.from_str(j)?
+    v.as_str() ?? ""
+}
+
+priv fn report(got: str, want: str) -> bool {
+    if got != want {
+        dbg("got:  ${gest.io.debug_str(got)}")
+        dbg("want: ${gest.io.debug_str(want)}")
+        return false
+    }
+    true
+}
+
+/// `yaml_serde::to_string(&{"k": v})` for the JSON value `input`.
+pub fn emit_case(input: str, expected: str) -> bool {
+    let r: Option<bool> = try emit_case_inner(input, expected)
+    r ?? false
+}
+
+priv fn emit_case_inner(input: str, expected: str) -> bool fails { gest.serde_json.Error } {
+    let v = gest.serde_json.from_str(input)?
+    let want = json_text(expected)?
+    report(emit(struct_node([field("k", json_node(v))])), want)
+}
+
+/// `yaml_serde::to_string(&s)` for a bare string.
+pub fn emitstr_case(input: str, expected: str) -> bool {
+    let r: Option<bool> = try emitstr_case_inner(input, expected)
+    r ?? false
+}
+
+priv fn emitstr_case_inner(input: str, expected: str) -> bool fails { gest.serde_json.Error } {
+    let s = json_text(input)?
+    let want = json_text(expected)?
+    report(emit(str_node(s)), want)
+}
+
+/// `from_str::<Value>` then `to_string`, or `ERR <the error text>`.
+pub fn value_case(input: str, expected: str) -> bool {
+    let r: Option<bool> = try value_case_inner(input, expected)
+    r ?? false
+}
+
+/// What the reference harness prints for `from_str::<Value>(doc)` written back with `to_string`.
+pub fn value_text(doc: str) -> str {
+    match (try from_str(doc)) {
+        .Ok(v) => match (try v.to_yaml()) {
+            .Ok(y) => y,
+            .Err(e) => "ERR ${e.msg}",
+        },
+        .Err(e) => "ERR ${e.msg}",
+    }
+}
+
+priv fn value_case_inner(input: str, expected: str) -> bool fails { gest.serde_json.Error } {
+    let doc = json_text(input)?
+    let want = json_text(expected)?
+    report(value_text(doc), want)
+}
+
+/// `from_str::<serde_json::Value>` then `serde_json::to_string`, or `ERR <the error text>`.
+pub fn json_case(input: str, expected: str) -> bool {
+    let r: Option<bool> = try json_case_inner(input, expected)
+    r ?? false
+}
+
+/// What the reference harness prints for `from_str::<serde_json::Value>(doc)`.
+pub fn json_text_of(doc: str) -> str {
+    match (try json_from_str(doc)) {
+        .Ok(v) => gest.serde_json.to_string(v),
+        .Err(e) => "ERR ${e.msg}",
+    }
+}
+
+priv fn json_case_inner(input: str, expected: str) -> bool fails { gest.serde_json.Error } {
+    let doc = json_text(input)?
+    let want = json_text(expected)?
+    report(json_text_of(doc), want)
+}
+
+test "extra::yaml_serde::ryu_format matches ryu" {
+    assert ryu_format(1.0) == "1.0"
+    assert ryu_format(0.1) == "0.1"
+    assert ryu_format(1e16) == "1e16"
+    assert ryu_format(1e15) == "1000000000000000.0"
+    assert ryu_format(1.5e-7) == "1.5e-7"
+    assert ryu_format(0.0001) == "0.0001"
+    assert ryu_format(-0.0) == "-0.0"
+    assert ryu_format(123.456) == "123.456"
+}
+
+test "extra::yaml_serde::rust_display_f64 never uses an exponent" {
+    assert rust_display_f64(1e16) == "10000000000000000"
+    assert rust_display_f64(1e-7) == "0.0000001"
+    assert rust_display_f64(1.5) == "1.5"
+}
+
+test "extra::yaml_serde::resolve_untagged follows visit_untagged_scalar" {
+    assert resolve_untagged("") == .Unit
+    assert resolve_untagged("~") == .Unit
+    assert resolve_untagged("True") == .Bool { v: true }
+    assert resolve_untagged("yes") == .Str
+    assert resolve_untagged("0x1F") == .U64 { v: 31 }
+    assert resolve_untagged("-0x1F") == .I64 { v: -31 }
+    assert resolve_untagged("007") == .Str
+    assert resolve_untagged("+5") == .U64 { v: 5 }
+    assert resolve_untagged("1e3") == .F64 { v: 1000.0 }
+    assert resolve_untagged("1e400") == .Str
+    assert resolve_untagged("inf") == .Str
+    // u128 / i128, which `visit_int` tries after u64 / i64, print in decimal.
+    assert resolve_untagged("0xFFFFFFFFFFFFFFFFFF") == .U128 { text: "4722366482869645213695" }
+    assert resolve_untagged("0o3777777777777777777777777777777777777777777") == .U128 { text: "340282366920938463463374607431768211455" }
+    assert resolve_untagged("0o4000000000000000000000000000000000000000000") == .Str
+    assert resolve_untagged("-0x80000000000000000000000000000000") == .I128 { text: "-170141183460469231731687303715884105728" }
+    assert resolve_untagged("-0x80000000000000000000000000000001") == .Str
+}
+
+priv fn read_struct_field(doc: str, field: str, kind: str) -> str {
+    let de = De.from_str(doc)
+    let r: Result<str, Error> = try read_struct_field_inner(mut de, field, kind)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => "ERR ${e.msg}",
+    }
+}
+
+priv fn read_struct_field_inner(mut de: De, field: str, kind: str) -> str fails { Error } {
+    let c = de.map_begin("struct S")?
+    let out: str = "MISSING"
+    loop {
+        let r: Result<Option<Key>, Error> = try de.next_key(mut c)
+        let k = match r {
+            .Ok(.Some(x)) => x,
+            .Ok(.None) => break,
+            .Err(e) => fail c.fail(e),
+        }
+        let s = de.enter_key(k.key)
+        if k.name == field {
+            let v: Result<str, Error> = try read_kind(mut de, kind)
+            match v {
+                .Ok(x) => out = x,
+                .Err(e) => fail c.fail(e),
+            }
+        } else {
+            de.skip_value()?
+        }
+        de.leave(s)
+    }
+    de.map_end(c)?
+    de.finish()?
+    out
+}
+
+priv fn read_kind(mut de: De, kind: str) -> str fails { Error } {
+    if kind == "u8" {
+        return "${de.de_unsigned("u8", 255)?}"
+    }
+    if kind == "opt" {
+        return match de.de_opt_string()? {
+            .Some(s) => "Some(${s})",
+            .None => "None",
+        }
+    }
+    de.de_string()?
+}
+
+test "extra::yaml_serde::typed helpers give serde's error texts" {
+    assert read_struct_field("p: 300\n", "p", "u8") == "ERR p: invalid value: integer `300`, expected u8 at line 1 column 4"
+    assert read_struct_field("p: 255\n", "p", "u8") == "255"
+    assert read_struct_field("q: '1'\n", "q", "u8") == "ERR q: invalid type: string \"1\", expected u8 at line 1 column 4"
+    assert read_struct_field("r: -1\n", "r", "u8") == "ERR r: invalid type: integer `-1`, expected u8 at line 1 column 4"
+    assert read_struct_field("s: [a]\n", "s", "str") == "ERR s: invalid type: sequence, expected a string at line 1 column 4"
+    // `deserialize_option`'s error carries no mark, so the struct fixes it with its own start
+    // mark, which prints no suffix at line 1 column 1 (checked against yaml_serde 0.10.7).
+    assert read_struct_field("a: !!null x\n", "a", "opt") == "ERR invalid value: string \"x\", expected null"
+    assert read_struct_field("\n\na: !!null x\n", "a", "opt") == "ERR invalid value: string \"x\", expected null at line 3 column 1"
+}
+
+test "extra::yaml_serde::option treats only plain nulls as none" {
+    assert read_struct_field("a: ~\n", "a", "opt") == "None"
+    assert read_struct_field("a: 'null'\n", "a", "opt") == "Some(null)"
+    assert read_struct_field("a:\n", "a", "opt") == "None"
+    assert read_struct_field("a: null\n", "a", "opt") == "None"
+    assert read_struct_field("a: x\n", "a", "opt") == "Some(x)"
+}
+
+test "extra::yaml_serde::relaxed datetime parsing" {
+    let a = parse_datetime_relaxed("2026-04-08T12:00:00Z")?
+    assert a.to_rfc3339() == "2026-04-08T12:00:00+00:00"
+    let b = parse_datetime_relaxed("2026-04-08 12:00:00 UTC")?
+    assert b == a
+    let c = parse_datetime_relaxed("2026-04-08T14:00:00+0200")?
+    assert c == a
+    let d: Option<gest.chrono.DateTime> = try parse_datetime_relaxed("2026-04-08")
+    assert d.is_none()
+}
+
+/// The `UTC` check reads three bytes, which may split a character, and whitespace is Unicode
+/// `White_Space` (expected texts from chrono 0.4 via port/scripts/yaml_serde_ref `dt`).
+test "extra::yaml_serde::relaxed datetime with non-ASCII text after the seconds" {
+    let cases: Vec<(str, str)> = [
+        ("2026-04-08T12:00:00\u{e9}\u{e9}", "ERR input contains invalid characters"),
+        ("2026-04-08T12:00:00 \u{e9}tc", "ERR input contains invalid characters"),
+        ("2026-04-08T12:00:00U\u{e9}", "ERR input contains invalid characters"),
+        ("2026-04-08T12:00:00\u{3000}UTC", "OK 2026-04-08T12:00:00+00:00"),
+        ("2026-04-08T12:00:00\u{2028}Z", "OK 2026-04-08T12:00:00+00:00"),
+        ("2026-04-08\u{a0}T12:00:00Z", "ERR input contains invalid characters"),
+        ("2026-04-08T12:\u{200a}00:00Z", "OK 2026-04-08T12:00:00+00:00"),
+        ("2026-04-08T12:00:00\u{85}+01:00", "OK 2026-04-08T11:00:00+00:00"),
+        ("2026-04-08T12:00:00\u{200b}Z", "ERR input contains invalid characters"),
+        ("2026-04-08T12:00:00UtC\u{2029}", "OK 2026-04-08T12:00:00+00:00"),
+        // `eq_ignore_ascii_case(b"utc")` on the next three bytes (chrono 0.4 via yaml_serde_ref `dt`).
+        ("2026-04-08T12:00:00uTc", "OK 2026-04-08T12:00:00+00:00"),
+        ("2026-04-08T12:00:00 utc ", "OK 2026-04-08T12:00:00+00:00"),
+        ("2026-04-08T12:00:00UTd", "ERR input contains invalid characters"),
+        ("2026-04-08T12:00:00Ut", "ERR input contains invalid characters"),
+    ]
+    for (input, want) in cases {
+        let got: str = match (try parse_datetime_relaxed(input)) {
+            .Ok(t) => "OK ${t.to_rfc3339()}",
+            .Err(e) => "ERR ${e.message()}",
+        }
+        assert got == want
+    }
+}
+
+/// chrono's relaxed parse of `input`: `OK <rfc3339 in UTC>` or `ERR <message>`.
+pub fn datetime_case(input: str, expected: str) -> bool {
+    let r: Option<bool> = try datetime_case_inner(input, expected)
+    r ?? false
+}
+
+priv fn datetime_case_inner(input: str, expected: str) -> bool fails { gest.serde_json.Error } {
+    let s = json_text(input)?
+    let want = json_text(expected)?
+    let got: str = match (try parse_datetime_relaxed(s)) {
+        .Ok(t) => "OK ${t.to_rfc3339()}",
+        .Err(e) => "ERR ${e.message()}",
+    }
+    report(got, want)
+}

@@ -1,0 +1,147 @@
+namespace gest.ui.json_output
+
+// Port of src/ui/json.rs: the output-mode flags `--json`, `--quiet` and `--raw` that most leaf
+// commands flatten in, and the printers that pick an output by them. The namespace is
+// `json_output` because `json` names a Blood package (PORTING.md "Package layout").
+//
+// Rust passes the human-readable output as a closure that only runs in its mode; some of those
+// closures log. The port takes the same closures, so a log line appears in the same modes.
+// Every printer writes through `gest.cmdline.println`, which fails with Rust's panic (exit 101)
+// when stdout is a closed pipe.
+
+/// Common output-mode flags that can be flattened into any command struct.
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    /// `-j`/`--json`: emit output as JSON.
+    pub json: bool = false
+    /// `-q`/`--quiet`: print at most a bare ID, label or value, for scripts.
+    pub quiet: bool = false
+    /// `-r`/`--raw`: emit script-friendly plain output (no themed styling).
+    pub raw: bool = false
+}
+
+/// `Flags::default()`: every mode off.
+pub fn Flags.default() -> Flags {
+    Flags {}
+}
+
+/// The flags as the command at `l` parsed them (an absent flag is `false`, so commands with
+/// only `--json`, such as `search`, read the same way).
+pub fn Flags.from_level(l: gest.cmdline.matches.Level) -> Flags {
+    Flags { json: l.flag("json"), quiet: l.flag("quiet"), raw: l.flag("raw") }
+}
+
+/// Print `{}` (JSON mode), nothing (quiet mode), or the normal message (also under `--raw`).
+pub fn Flags.print_delete(f: Flags, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        // JSON mode on delete: print empty object
+        gest.cmdline.println("{}")?
+    } else if f.quiet {
+        // nothing
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print a single entity wrapped in an envelope: the pretty JSON in JSON mode, only `short_id` in
+/// quiet mode, else `normal()` (also under `--raw`).
+pub fn Flags.print_envelope(f: Flags, envelope: gest.ui.envelope.Envelope, short_id: str, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(envelope.to_json()))?
+    } else if f.quiet {
+        gest.cmdline.println(short_id)?
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print a list of envelopes: one pretty JSON array in JSON mode, `raw()` in raw mode, nothing in
+/// quiet mode, else `normal()`.
+pub fn Flags.print_envelopes(f: Flags, envelopes: Vec<gest.ui.envelope.Envelope>, raw: () -> str, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(envelopes_json(envelopes)))?
+    } else if f.raw {
+        gest.cmdline.println(raw())?
+    } else if f.quiet {
+        // nothing
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print a list of envelopes: one pretty JSON array in JSON mode, each of `short_ids()` on its
+/// own line in quiet mode, else `normal()` (also under `--raw`).
+pub fn Flags.print_envelopes_with_short_ids(f: Flags, envelopes: Vec<gest.ui.envelope.Envelope>, short_ids: () -> Vec<str>, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(envelopes_json(envelopes)))?
+    } else if f.quiet {
+        for id in short_ids() {
+            gest.cmdline.println(id)?
+        }
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print a collection of entities (each as `serde_json::to_value` gives it): one pretty JSON
+/// array in JSON mode, each of `short_ids()` on its own line in quiet mode, else `normal()`
+/// (also under `--raw`).
+pub fn Flags.print_entities(f: Flags, entities: Vec<gest.serde_json.Value>, short_ids: () -> Vec<str>, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.serde_json.Value.Array { items: entities.clone() }))?
+    } else if f.quiet {
+        for id in short_ids() {
+            gest.cmdline.println(id)?
+        }
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print each short ID on its own line: the `--quiet` form of list-style commands.
+pub fn Flags.print_short_ids(f: Flags, ids: Vec<str>) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    let _ = f
+    for id in ids {
+        gest.cmdline.println(id)?
+    }
+}
+
+/// Print a single entity (as `serde_json::to_value` gives it): the pretty JSON in JSON mode,
+/// only `short_id` in quiet mode, else `normal()` (also under `--raw`).
+pub fn Flags.print_entity(f: Flags, entity: gest.serde_json.Value, short_id: str, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(entity))?
+    } else if f.quiet {
+        gest.cmdline.println(short_id)?
+    } else {
+        gest.cmdline.println(normal())?
+    }
+}
+
+/// Print a value with explicit support for `--raw`. Mode precedence: `--json` (pretty JSON) >
+/// `--raw` (`raw()`) > `--quiet` (nothing) > `normal()`.
+pub fn Flags.print_raw_or(f: Flags, value: gest.serde_json.Value, raw: () -> str, normal: () -> str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if f.render_raw_or(value, raw, normal) is .Some(out) {
+        gest.cmdline.println(out)?
+    }
+}
+
+/// The output `print_raw_or` picks, without printing: `None` for the silent (`--quiet`) branch.
+/// Exposed for unit testing the precedence rules.
+pub fn Flags.render_raw_or(f: Flags, value: gest.serde_json.Value, raw: () -> str, normal: () -> str) -> Option<str> {
+    if f.json {
+        return .Some(gest.serde_json.to_string_pretty(value))
+    }
+    if f.raw {
+        return .Some(raw())
+    }
+    if f.quiet {
+        return .None
+    }
+    .Some(normal())
+}
+
+/// A slice of envelopes as `serde_json` serializes it: an array of envelope objects.
+pub fn envelopes_json(envelopes: Vec<gest.ui.envelope.Envelope>) -> gest.serde_json.Value {
+    gest.serde_json.Value.Array { items: [e.to_json() for e in envelopes] }
+}

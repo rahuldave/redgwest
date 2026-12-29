@@ -1,0 +1,291 @@
+namespace gest.store.repo.artifact
+
+// Port of src/store/repo/artifact.rs: reads and writes the `artifacts` table: listing, creation,
+// updates, archiving and id prefix lengths. The SQL text, the parameter order and the ORDER BY
+// clauses are Rust's.
+
+/// The columns of `artifacts`, in the order that the artifact model's `try_from` reads them.
+pub const SELECT_COLUMNS: str = "id, project_id, title, body, metadata, archived_at, created_at, updated_at"
+
+priv fn artifacts_of(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<gest.store.model.artifact.Model> fails { gest.store.Error } {
+    let out: Vec<gest.store.model.artifact.Model> = []
+    for row in rows {
+        out.push(gest.store.model.artifact.Model.try_from(row)?)
+    }
+    out
+}
+
+/// Return artifacts for a project, applying the given filter.
+///
+/// Archived artifacts are left out unless the filter asks for all or only archived ones. The
+/// newest come first.
+pub fn all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, filter: gest.store.model.artifact.Filter) -> Vec<gest.store.model.artifact.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::all")
+    let conditions: Vec<str> = ["project_id = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(project_id.to_string())]
+    let idx: u64 = 2
+
+    if filter.only_archived {
+        conditions.push("archived_at IS NOT NULL")
+    } else if !filter.all {
+        conditions.push("archived_at IS NULL")
+    }
+
+    if filter.tag is .Some(tag) {
+        conditions.push("id IN (SELECT et.entity_id FROM entity_tags et INNER JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'artifact' AND t.label = ?${idx})")
+        params.push(gest.store.repo.text(tag))
+    }
+
+    let where_clause = std.text.join(conditions, " AND ")
+    let sql = "SELECT ${SELECT_COLUMNS} FROM artifacts WHERE ${where_clause} ORDER BY created_at DESC"
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    artifacts_of(rows)?
+}
+
+/// Archive an artifact by setting its `archived_at` (and `updated_at`) to now.
+///
+/// Returns the archived artifact, or fails `Error.NotFound` (`artifact <short id>`) when no
+/// artifact has that id.
+pub fn archive(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::archive")
+    let now = gest.chrono.DateTime.now()
+    let affected = gest.store.repo.execute(
+        conn,
+        "UPDATE artifacts SET archived_at = ?1, updated_at = ?2 WHERE id = ?3",
+        [gest.store.repo.text(now.to_rfc3339()), gest.store.repo.text(now.to_rfc3339()), gest.store.repo.text(id.to_string())],
+    )?
+
+    if affected == 0 {
+        fail gest.store.Error.NotFound { what: "artifact ${id.short()}" }
+    }
+
+    let found = find_by_id(conn, id)?
+    let .Some(a) = found else {
+        fail gest.store.Error.NotFound { what: "artifact ${id.short()}" }
+    }
+    a
+}
+
+/// Create a new artifact in the given project.
+///
+/// The artifact gets a fresh id, timestamps set to now, and `{}` as metadata when none is given.
+/// Returns the artifact as stored.
+pub fn create(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, new: gest.store.model.artifact.New) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::create")
+    let id = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now()
+    let metadata: str = match new.metadata {
+        .Some(m) => gest.serde_json.to_string(m),
+        .None => "{}",
+    }
+
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO artifacts (${SELECT_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+        [
+            gest.store.repo.text(id.to_string()),
+            gest.store.repo.text(project_id.to_string()),
+            gest.store.repo.text(new.title),
+            gest.store.repo.text(new.body),
+            gest.store.repo.text(metadata),
+            gest.store.repo.text(now.to_rfc3339()),
+            gest.store.repo.text(now.to_rfc3339()),
+        ],
+    )?
+
+    let found = find_by_id(conn, id)?
+    let .Some(a) = found else {
+        fail gest.store.Error.InvalidValue { msg: "artifact not found after insert" }
+    }
+    a
+}
+
+/// Find an artifact by its id: `None` when no row has that id.
+pub fn find_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Option<gest.store.model.artifact.Model>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::find_by_id")
+    let rows = gest.store.repo.query(conn, "SELECT ${SELECT_COLUMNS} FROM artifacts WHERE id = ?1", [gest.store.repo.text(id.to_string())])?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(gest.store.model.artifact.Model.try_from(rows[0])?)
+}
+
+/// Find an artifact by its id, failing `Error.NotFound` (`artifact <short id>`) when no row
+/// matches.
+pub fn find_required_by_id(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let found = find_by_id(conn, id)?
+    let .Some(a) = found else {
+        fail gest.store.Error.NotFound { what: "artifact ${id.short()}" }
+    }
+    a
+}
+
+/// Return the minimum unique prefix length for a single artifact in the project.
+///
+/// Narrows the pool to artifacts whose id starts with the first character of `id` (SQLite's
+/// `LIKE`, which ignores ASCII case). An active target is resolved against the active pool only,
+/// an archived one against the full pool. Returns 1 when `id` is empty.
+pub fn prefix_length_for_id(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, id: str) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::prefix_length_for_id")
+    let .Some(first) = gest.store.repo.task.first_char(id) else {
+        return 1
+    }
+    let like_pattern = "${first}%"
+
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id, archived_at IS NULL FROM artifacts WHERE project_id = ?1 AND id LIKE ?2",
+        [gest.store.repo.text(project_id.to_string()), gest.store.repo.text(like_pattern)],
+    )?
+
+    let active_ids: Vec<str> = []
+    let all_ids: Vec<str> = []
+    let target_active = false
+    for row in rows {
+        let row_id = gest.store.text_at(row, 0)?
+        let is_active = gest.store.i64_at(row, 1)?
+        if is_active != 0 {
+            if row_id == id {
+                target_active = true
+            }
+            active_ids.push(row_id.clone())
+        }
+        all_ids.push(row_id)
+    }
+
+    if target_active {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, active_ids)
+    } else {
+        gest.ui.components.atoms.id.unique_prefix_length_for_id(id, all_ids)
+    }
+}
+
+/// Return per-id prefix lengths for a set of artifacts using a two-tier pool: active ids are
+/// resolved against the active pool only, archived ids against the full pool.
+///
+/// The result is aligned to `ids`. An id that is not in the project gets 1.
+pub fn prefix_lengths(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, ids: Vec<str>) -> Vec<u64>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::prefix_lengths")
+    let active_ids = collect_ids(conn, "SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NULL", project_id)?
+    let all_ids = collect_ids(conn, "SELECT id FROM artifacts WHERE project_id = ?1", project_id)?
+
+    let pool_lengths = gest.ui.components.atoms.id.prefix_lengths_two_tier(active_ids, all_ids)
+
+    let pool_map: Map<str, u64> = Map.new()
+    for i in 0..all_ids.len() {
+        pool_map.insert(all_ids[i].clone(), pool_lengths[i])
+    }
+
+    let out: Vec<u64> = []
+    for id in ids {
+        out.push(pool_map.lookup(id) ?? 1)
+    }
+    out
+}
+
+/// Return the minimum unique prefix length over all active (non-archived) artifacts in the
+/// project. Rust compiles it only for tests.
+pub fn shortest_active_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::shortest_active_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM artifacts WHERE project_id = ?1 AND archived_at IS NULL", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Return the minimum unique prefix length over every artifact in the project, including
+/// archived rows. Rust compiles it only for tests.
+pub fn shortest_all_prefix(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> u64
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::shortest_all_prefix")
+    let ids = collect_ids(conn, "SELECT id FROM artifacts WHERE project_id = ?1", project_id)?
+    gest.ui.components.atoms.id.min_unique_prefix(ids)
+}
+
+/// Run a query that selects one id column, bound to a project id, and collect the ids in the
+/// order the query returns them.
+priv fn collect_ids(conn: gest.store.sqlite.Conn, sql: str, project_id: gest.store.model.primitives.id.Id) -> Vec<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(project_id.to_string())])?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(gest.store.text_at(row, 0)?)
+    }
+    ids
+}
+
+/// Update an existing artifact with the given patch.
+///
+/// Only the fields that the patch sets change; `updated_at` is always set to now. Fails
+/// `Error.NotFound` (`artifact <short id>`) when no artifact has that id.
+pub fn update(conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, patch: gest.store.model.artifact.Patch) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::artifact::update")
+    let now = gest.chrono.DateTime.now()
+    let sets: Vec<str> = ["updated_at = ?1"]
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(now.to_rfc3339())]
+    let idx: u64 = 2
+
+    if patch.title is .Some(title) {
+        sets.push("title = ?${idx}")
+        params.push(gest.store.repo.text(title))
+        idx += 1
+    }
+
+    if patch.body is .Some(body) {
+        sets.push("body = ?${idx}")
+        params.push(gest.store.repo.text(body))
+        idx += 1
+    }
+
+    if patch.metadata is .Some(metadata) {
+        sets.push("metadata = ?${idx}")
+        params.push(gest.store.repo.text(gest.serde_json.to_string(metadata)))
+        idx += 1
+    }
+
+    let set_clause = std.text.join(sets, ", ")
+    params.push(gest.store.repo.text(id.to_string()))
+    let sql = "UPDATE artifacts SET ${set_clause} WHERE id = ?${idx}"
+
+    let affected = gest.store.repo.execute(conn, sql, params.view_of())?
+
+    if affected == 0 {
+        fail gest.store.Error.NotFound { what: "artifact ${id.short()}" }
+    }
+
+    let found = find_by_id(conn, id)?
+    let .Some(a) = found else {
+        fail gest.store.Error.NotFound { what: "artifact ${id.short()}" }
+    }
+    a
+}

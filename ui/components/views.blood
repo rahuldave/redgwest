@@ -1,0 +1,5 @@
+namespace gest.ui.components.views
+
+// Port of src/ui/components/views.rs. View components: full entity displays built from atoms and
+// molecules. Rust re-exports each `Component` under its name (`TaskDetail`, `ArtifactListView`,
+// ...); Blood has no re-exports, so callers name the defining namespace.

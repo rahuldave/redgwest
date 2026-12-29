@@ -1,0 +1,82 @@
+namespace gest.io.git
+
+// Port of the tests in src/io/git.rs. git runs in a temp dir under a fixed sandbox environment, so
+// it reads no real global or repository config (HOME and XDG_CONFIG_HOME point into the temp dir).
+
+test "gest::io::git::tests::git_config_fn::it_returns_none_for_nonexistent_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = gest.testing.make_dirs(t.path())?
+        // git must start, or `None` below would prove nothing.
+        std.sys.Fs.write("${t.path()}/home/.gitconfig", std.bytes.of_str("[gest]\n\tprobe = yes\n"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            assert git_config_in("gest.probe", dir) == .Some("yes")
+            assert git_config_in("gest.nonexistent.test.key", dir) == .None
+        }
+    }
+}
+
+// Not in the Rust suite: git really runs and reads the sandbox's global config, a nonzero exit
+// gives `None` even when git printed something, and the child sees the Env service's variables.
+
+/// Writes an executable `git` into `<root>/bin` that prints `out` and exits with `code`.
+priv fn fake_git(root: str, out: str, code: u8) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/bin")?
+    std.sys.Fs.write("${root}/bin/git", std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' '${out}'\nexit ${code}\n"))?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["+x", "${root}/bin/git"]
+    let o = std.sys.Process.run_status(chmod)?
+    assert o.status == std.sys.Exit.Code { code: 0 }
+}
+
+test "extra::git::git_config_in::it_reads_the_sandbox_global_config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = gest.testing.make_dirs(t.path())?
+        std.sys.Fs.write("${t.path()}/home/.gitconfig", std.bytes.of_str("[user]\n\tname = Sandbox Person\n\temail = sandbox@example.invalid\n[gest]\n\tblank = \n"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+            assert git_config_in("user.name", dir) == .Some("Sandbox Person")
+            assert git_config_in("gest.blank", dir) == .None
+            assert resolve_author_or_env() == .Some(GitAuthor { name: "Sandbox Person", email: .Some("sandbox@example.invalid") })
+        }
+    }
+}
+
+test "extra::git::git_config_in::it_ignores_output_of_a_failing_git" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = gest.testing.make_dirs(t.path())?
+        fake_git(t.path(), "  printed  ", 1)?
+        let env = std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(move env), gest.logging.Logger.Off } {
+                assert git_config_in("user.name", dir) == .None
+            }
+        }
+        fake_git(t.path(), "  printed  ", 0)?
+        let env2 = std.sys.EnvPatch.new().set("PATH", "${t.path()}/bin")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(move env2), gest.logging.Logger.Off } {
+                assert git_config_in("user.name", dir) == .Some("printed")
+            }
+        }
+    }
+}
+
+test "extra::git::resolve_author_or_env::it_falls_back_to_user_without_git" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let env = std.sys.EnvPatch.new().set("PATH", "${t.path()}/no-bin")?.set("USER", "envuser")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(move env), gest.logging.Logger.Off } {
+                assert resolve_author() == .None
+                assert resolve_author_or_env() == .Some(GitAuthor { name: "envuser", email: .None })
+            }
+        }
+    }
+}

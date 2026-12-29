@@ -1,0 +1,11 @@
+cmd: gest iteration show <id33>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id33>
+
+  title   Sprint one
+  phases  4
+  tasks   4 · 0 done · 1 in progress · 3 open · 0 blocked
+<no newline at end>
+--- stderr ---

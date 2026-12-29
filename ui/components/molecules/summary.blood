@@ -1,0 +1,130 @@
+namespace gest.ui.components.molecules.summary
+
+// Port of src/ui/components/molecules/summary.rs: a multi-line summary for commands that report
+// tallies of work. It renders a titled block of count rows, or an empty-state message when no
+// row is pushed, then an optional completion message and an optional muted hint.
+
+/// A single row in a summary.
+@derive(Eq, Show)
+pub struct Row {
+    /// Number shown after the label.
+    pub count: u64
+    /// Text shown in parentheses after the count.
+    pub detail: Option<str>
+    /// Row name, shown before a colon.
+    pub label: str
+}
+
+/// A titled summary block with per-row counts, plus optional completion and hint lines.
+@derive(Eq, Show)
+pub struct Component {
+    /// Muted line shown instead of the title and rows when no row is pushed.
+    pub empty_message: Option<str> = .None
+    /// Muted line shown last, after a blank line when anything precedes it.
+    pub hint: Option<str> = .None
+    /// Count rows in push order.
+    pub rows: Vec<Row> = []
+    /// Completion message shown after the rows, after a blank line when anything precedes it.
+    pub success: Option<gest.ui.components.molecules.success_message.Component> = .None
+    /// Heading shown above the rows; not shown when there are no rows.
+    pub title: Option<str> = .None
+}
+
+/// Create an empty summary that displays as nothing until something is set.
+pub fn Component.new() -> Component {
+    Component { empty_message: .None, hint: .None, rows: [], success: .None, title: .None }
+}
+
+/// `Default::default()`, the same as `new()`.
+pub fn Component.default() -> Component {
+    Component.new()
+}
+
+/// Set the message rendered in place of the row block when no rows are pushed.
+pub fn Component.empty_message(move c: Component, message: str) -> Component {
+    Component { empty_message: .Some(message.clone()), ..c }
+}
+
+/// Set the trailing hint line; a second call replaces the first.
+pub fn Component.hint(move c: Component, hint: str) -> Component {
+    Component { hint: .Some(hint.clone()), ..c }
+}
+
+/// Whether no row has been pushed.
+pub fn Component.is_empty(c: Component) -> bool {
+    c.rows.is_empty()
+}
+
+/// Append a row with a label, count, and no detail text.
+pub fn Component.row(move c: Component, label: str, count: u64) -> Component {
+    c.row_with_detail(label, count, .None)
+}
+
+/// Append a row with a label, count, and optional parenthesized detail text.
+pub fn Component.row_with_detail(move c: Component, label: str, count: u64, detail: Option<str>) -> Component {
+    let rows = c.rows
+    rows.push(Row { count, detail: detail.clone(), label: label.clone() })
+    Component { empty_message: c.empty_message, hint: c.hint, rows, success: c.success, title: c.title }
+}
+
+/// Attach a completion message rendered beneath the summary block.
+pub fn Component.success(move c: Component, move message: gest.ui.components.molecules.success_message.Component) -> Component {
+    Component { success: .Some(message), ..c }
+}
+
+/// Set the title rendered above the row block (e.g. `Purge summary:`).
+pub fn Component.title(move c: Component, title: str) -> Component {
+    Component { title: .Some(title.clone()), ..c }
+}
+
+/// `Display`.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let out = ""
+    let wrote = false
+
+    if c.rows.is_empty() {
+        if c.empty_message is .Some(message) {
+            out.push("  ${gest.ui.yansi.paint(message, theme.muted())}")
+            wrote = true
+        }
+    } else {
+        if c.title is .Some(title) {
+            out.push(gest.ui.yansi.paint(title, theme.list_heading()))
+            wrote = true
+        }
+        for row in c.rows {
+            if wrote {
+                out.push("\n")
+            }
+            out.push(write_row(row))
+            wrote = true
+        }
+    }
+
+    if c.success is .Some(message) {
+        if wrote {
+            out.push("\n\n")
+        }
+        out.push(message.to_string())
+        wrote = true
+    }
+
+    if c.hint is .Some(hint) {
+        if wrote {
+            out.push("\n\n")
+        }
+        out.push("  ${gest.ui.yansi.paint(hint, theme.muted())}")
+    }
+    out
+}
+
+/// Format a single row as `  <label>: <count>` with an optional ` (<detail>)` suffix.
+priv fn write_row(row: Row) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let out = "  ${gest.ui.yansi.paint(row.label, theme.muted())}${gest.ui.yansi.paint(":", theme.muted())} ${row.count}"
+    if row.detail is .Some(detail) {
+        out.push(" ${gest.ui.yansi.paint("(${detail})", theme.muted())}")
+    }
+    out
+}

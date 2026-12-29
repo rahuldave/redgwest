@@ -1,0 +1,11 @@
+Import v0.4.x flat-file data into the current project store
+
+Usage: gest migrate [OPTIONS] --from <FROM>
+
+Options:
+      --from <FROM>  The source format version to migrate from [possible values: v0.4]
+      --path <PATH>  Path to the legacy data directory (defaults to auto-discovery)
+      --no-color     Disable ANSI color output
+      --no-pager     Disable paging of long command output
+  -v, --verbose...   Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help         Print help (see more with '--help')

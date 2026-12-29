@@ -1,0 +1,160 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/tree.rs: a first-child/next-sibling tree in a vector. Index
+// 0 is the unused root slot, so `0` stands for Rust's `None` in `child`, `next` and `cur`.
+
+@derive(Eq, Show)
+pub struct Node {
+    pub child: u64 = 0
+    pub next: u64 = 0
+    pub item: Item
+}
+
+@derive(Eq, Show)
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// Indices of nodes on the path to the current node.
+    pub spine: Vec<u64>
+    pub cur: u64 = 0
+    /// The parser's `Options` bits. Rust passes them beside the tree; every function that
+    /// needs them already takes the tree.
+    pub options: u32 = 65534
+}
+
+/// `self.options.contains(flag)`.
+pub fn Tree.has(t: Tree, flag: u32) -> bool {
+    options_contain(t.options, flag)
+}
+
+pub fn Tree.with_capacity(cap: u64) -> Tree {
+    let _ = cap
+    let nodes: Vec<Node> = [Node { child: 0, next: 0, item: Item.default() }]
+    Tree { nodes, spine: [], cur: 0, options: OPTIONS_ALL }
+}
+
+pub fn Tree.append(mut t: Tree, move item: Item) -> u64 {
+    let ix = t.create_node(item)
+    if t.cur != 0 {
+        t.nodes[t.cur].next = ix
+    } else if !t.spine.is_empty() {
+        let parent = t.spine[t.spine.len() - 1]
+        t.nodes[parent].child = ix
+    }
+    t.cur = ix
+    ix
+}
+
+pub fn Tree.create_node(mut t: Tree, move item: Item) -> u64 {
+    let this = t.nodes.len()
+    t.nodes.push(Node { child: 0, next: 0, item })
+    this
+}
+
+pub fn Tree.push(mut t: Tree) -> u64 {
+    let cur_ix = t.cur
+    t.spine.push(cur_ix)
+    t.cur = t.nodes[cur_ix].child
+    cur_ix
+}
+
+/// `pop`: `0` when the spine is empty.
+pub fn Tree.pop(mut t: Tree) -> u64 {
+    if t.spine.is_empty() {
+        return 0
+    }
+    let ix = t.spine[t.spine.len() - 1]
+    t.spine.truncate(t.spine.len() - 1)
+    t.cur = ix
+    ix
+}
+
+pub fn Tree.remove_node(mut t: Tree) -> u64 {
+    if t.spine.is_empty() {
+        return 0
+    }
+    let ix = t.spine[t.spine.len() - 1]
+    t.spine.truncate(t.spine.len() - 1)
+    t.cur = ix
+    t.nodes.truncate(t.nodes.len() - 1)
+    t.nodes[ix].child = 0
+    ix
+}
+
+pub fn Tree.peek_up(t: Tree) -> u64 {
+    if t.spine.is_empty() { 0 } else { t.spine[t.spine.len() - 1] }
+}
+
+pub fn Tree.peek_grandparent(t: Tree) -> u64 {
+    if t.spine.len() >= 2 { t.spine[t.spine.len() - 2] } else { 0 }
+}
+
+pub fn Tree.is_empty(t: Tree) -> bool {
+    t.nodes.len() <= 1
+}
+
+pub fn Tree.spine_len(t: Tree) -> u64 {
+    t.spine.len()
+}
+
+pub fn Tree.reset(mut t: Tree) {
+    t.cur = if t.is_empty() { 0 } else { 1 }
+    t.spine.clear()
+}
+
+pub fn Tree.next_sibling(mut t: Tree, cur_ix: u64) -> u64 {
+    t.cur = t.nodes[cur_ix].next
+    t.cur
+}
+
+pub fn Tree.truncate_to_parent(mut t: Tree, child_ix: u64) {
+    let next = t.nodes[child_ix].next
+    t.nodes[child_ix].next = 0
+    if t.cur != 0 {
+        t.nodes[t.cur].next = next
+    } else if !t.spine.is_empty() {
+        let parent = t.spine[t.spine.len() - 1]
+        t.nodes[parent].child = next
+    }
+    if next != 0 {
+        t.cur = next
+    }
+}
+
+pub fn Tree.truncate_siblings(mut t: Tree, end_byte_ix: u64) {
+    let parent_ix = t.peek_up()
+    let next_child_ix = t.nodes[parent_ix].child
+    let prev_child_ix: u64 = 0
+    while next_child_ix != 0 {
+        let child_ix = next_child_ix
+        let child_end = t.nodes[child_ix].item.end
+        if child_end < end_byte_ix {
+            prev_child_ix = child_ix
+            next_child_ix = t.nodes[child_ix].next
+            continue
+        } else if child_end == end_byte_ix {
+            t.nodes[child_ix].next = 0
+            t.cur = child_ix
+        } else if t.nodes[child_ix].item.start == end_byte_ix {
+            let escaped = match t.nodes[child_ix].item.body {
+                .Text { backslash_escaped } => backslash_escaped,
+                _ => false,
+            }
+            if escaped {
+                t.nodes[child_ix].item.start = end_byte_ix - 1
+                t.nodes[child_ix].item.end = end_byte_ix
+                t.cur = child_ix
+            } else if prev_child_ix != 0 {
+                t.nodes[prev_child_ix].next = 0
+                t.cur = prev_child_ix
+            } else {
+                t.nodes[parent_ix].child = 0
+                t.cur = 0
+            }
+        } else {
+            t.nodes[child_ix].item.end = end_byte_ix
+            t.nodes[child_ix].next = 0
+            t.cur = child_ix
+        }
+        break
+    }
+}

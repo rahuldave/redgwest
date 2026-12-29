@@ -1,0 +1,8 @@
+cmd: gest task list --assigned-to Golden\ Tester
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+tasks  1 task
+
+○  <id8>    Meta JSON  ○ open
+--- stderr ---

@@ -1,0 +1,104 @@
+namespace gest.io.git
+
+// Port of src/io/git.rs: git configuration utilities.
+
+/// Author identity resolved from git config.
+@derive(Eq, Show)
+pub struct GitAuthor {
+    /// Email address from `user.email`, or `None` when unset.
+    pub email: Option<str>
+    /// Display name from `user.name` or the `$USER` fallback.
+    pub name: str
+}
+
+/// Resolve the current git user identity from `git config`: `user.name` and `user.email`.
+/// Returns `None` if `user.name` is not configured or `git` cannot run. `email` is optional and may
+/// be `None` even when `name` is present.
+pub fn resolve_author() -> Option<GitAuthor> needs { std.sys.Env, std.sys.Fs, std.sys.Process, gest.logging.Logger } {
+    gest.logging.debug("git: resolving author from git config")
+    let .Some(name) = git_config("user.name") else { return .None }
+    let email = git_config("user.email")
+    gest.logging.trace("git: resolved name=${name} email=${email ?? "<none>"}")
+    .Some(GitAuthor { name, email })
+}
+
+/// Resolve the current user identity, trying git config first, then `$USER` (with no email).
+/// Returns `None` only if both git config and `$USER` are unavailable.
+pub fn resolve_author_or_env() -> Option<GitAuthor> needs { std.sys.Env, std.sys.Fs, std.sys.Process, gest.logging.Logger } {
+    gest.logging.debug("git: resolving author (git config or $$USER fallback)")
+    if resolve_author() is .Some(a) {
+        return .Some(a)
+    }
+    let .Some(name) = std.sys.Env.var("USER") else { return .None }
+    gest.logging.trace("git: falling back to $$USER=${name}")
+    .Some(GitAuthor { name, email: .None })
+}
+
+/// Read one value with `git config <key>` in the current directory: the trimmed value, or `None`
+/// when the key is unset, empty, or `git` cannot run.
+pub fn git_config(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, gest.logging.Logger } {
+    git_config_in(key, "")
+}
+
+/// `git_config` run in directory `cwd` (the current directory when empty). The child gets the
+/// environment the Env service shows, byte for byte, as Rust's child inherits the process
+/// environment.
+pub fn git_config_in(key: str, cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, gest.logging.Logger } {
+    gest.logging.trace("git: reading config key ${key}")
+    let argv: Vec<std.bytes.Bytes> = [gest.io.bytes(gest.io.find_program("git")), gest.io.bytes("config"), gest.io.bytes(key)]
+    let env: Option<std.sys.EnvMap> = try gest.io.child_env()
+    let .Some(env_map) = env else { return .None }
+    let cmd = std.sys.RawCommand.new(argv.clone())
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_map.clone())
+    let status = std.sys.Exit.Unknown
+    let stdout = std.bytes.Bytes.new()
+    match (try output(cmd)) {
+        .Ok((x, o)) => {
+            status = x
+            stdout = o
+        },
+        .Err(e) => {
+            if !gest.io.shell_fallback(e) {
+                return .None
+            }
+            // macOS libc runs a file the kernel refuses with ENOEXEC through /bin/sh.
+            let sh = std.sys.RawCommand.new(gest.io.shell_argv(argv))
+            sh.cwd = cwd.clone()
+            sh.env = .Some(env_map)
+            let again: Option<(std.sys.Exit, std.bytes.Bytes)> = try output(sh)
+            let .Some((x2, o2)) = again else { return .None }
+            status = x2
+            stdout = o2
+        },
+    }
+    let ok = status == std.sys.Exit.Code { code: 0 }
+    if !ok {
+        gest.logging.trace("git: config key ${key} not set")
+        return .None
+    }
+    // `String::from_utf8_lossy(&output.stdout).trim()`.
+    let text = std.text.Builder.new()
+    text.push_utf8_lossy(stdout.view_of())
+    let value = text.to_str().trim()
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+/// `Command::output` for `cmd`: stdin empty, stdout read to the end, and the child's `SIGPIPE` at
+/// its default action, as Rust's `Command` resets it (the port ignores `SIGPIPE` in gest itself,
+/// and a child would inherit that). stderr is captured and dropped by Rust; the port drops it.
+/// (`spawn_stdout_raw` owns the stdout pipe itself and refuses any `stdout` option but `Inherit`.)
+priv fn output(cmd: std.sys.RawCommand) -> (std.sys.Exit, std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let r: Result<u64, std.sys.IoError> = try std.sys.ReadPipeChild.read_some(mut child, mut out)
+        match r {
+            .Ok(n) => if n == 0 { break },
+            .Err(_) => break,
+        }
+    }
+    let exit = std.sys.ReadPipeChild.close(move child)?
+    (exit, out)
+}

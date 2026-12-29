@@ -1,0 +1,97 @@
+namespace gest.ui.components.molecules.summary
+
+// Port of the tests in src/ui/components/molecules/summary.rs. Rust renders with `to_string()`
+// under the global switch (left on) and strips the escapes.
+
+priv fn render(c: Component) -> str {
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { c.to_string() }
+    gest.ui.components.molecules.row.strip_ansi(out)
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_empty_message_with_zero_rows" {
+    let component = Component.new().title("Purge summary:").empty_message("Nothing to purge.")
+    let output = render(component)
+    assert output == "  Nothing to purge."
+    assert !output.contains("Purge summary:")
+    assert output.lines().len() == 1
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_nothing_when_nothing_is_configured" {
+    assert render(Component.new()) == ""
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_title_and_rows_with_details" {
+    let component = Component.new()
+        .title("Purge summary:")
+        .row_with_detail("tasks", 5, .Some("3 done, 2 cancelled"))
+        .row("artifacts", 2)
+        .hint("Run `gest undo` to restore.")
+    let output = render(component)
+    let lines = output.lines()
+    assert lines.len() == 5
+    assert lines[0] == "Purge summary:"
+    assert lines[1] == "  tasks: 5 (3 done, 2 cancelled)"
+    assert lines[2] == "  artifacts: 2"
+    assert lines[3] == ""
+    assert lines[4] == "  Run `gest undo` to restore."
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_rows_without_title" {
+    let output = render(Component.new().row("tasks", 3))
+    let lines = output.lines()
+    let want: Vec<str> = ["  tasks: 3"]
+    assert lines == want
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_success_message_after_rows" {
+    let component = Component.new()
+        .title("Purge summary:")
+        .row("tasks", 2)
+        .success(gest.ui.components.molecules.success_message.Component.new("Purged").field("total", "2"))
+    let output = render(component)
+    let lines = output.lines()
+    assert lines[0] == "Purge summary:"
+    assert lines[1] == "  tasks: 2"
+    assert lines[2] == ""
+    assert lines[3].contains("Purged")
+    assert output.contains("total")
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_renders_success_message_after_empty_message" {
+    let component = Component.new()
+        .empty_message("Nothing to purge.")
+        .success(gest.ui.components.molecules.success_message.Component.new("Purged").field("total", "0"))
+    let output = render(component)
+    let lines = output.lines()
+    assert lines[0] == "  Nothing to purge."
+    assert lines[1] == ""
+    assert lines[2].contains("Purged")
+}
+
+test "gest::ui::components::molecules::summary::tests::fmt::it_separates_hint_from_preceding_content_with_blank_line" {
+    let component = Component.new().empty_message("Nothing to purge.").hint("Run `gest undo` to restore.")
+    let output = render(component)
+    let lines = output.lines()
+    assert lines.len() == 3
+    assert lines[1] == ""
+}
+
+test "gest::ui::components::molecules::summary::tests::is_empty::it_returns_false_when_rows_are_present" {
+    assert !Component.new().row("tasks", 1).is_empty()
+}
+
+test "gest::ui::components::molecules::summary::tests::is_empty::it_returns_true_when_no_rows_are_present" {
+    assert Component.new().title("Purge summary:").is_empty()
+}
+
+// Not in the Rust suite: a hint alone has no leading blank line, rows without a title start at
+// the first line, the second hint replaces the first, and the colon is its own span.
+test "extra::summary::edges" {
+    assert render(Component.new().hint("a").hint("b")) == "  b"
+    assert render(Component.new().row("x", 1).row("y", 0)) == "  x: 1\n  y: 0"
+    assert render(Component.new().title("T")) == ""
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let m = gest.ui.style.global().muted().prefix()
+        assert Component.new().row("x", 1).to_string() == "  ${m}x\x1b[0m${m}:\x1b[0m 1"
+    }
+}

@@ -1,0 +1,440 @@
+namespace gest.cmdline.commands.version
+
+// src/cli/commands/version.rs has no tests. These pin the parts the port had to write itself:
+// semver 1.0.28's parse and order, self_update 1.3.3's listing parse and `Link` handling, and the
+// output of `gest --version` and `gest version`.
+
+priv fn ok(s: str) -> bool {
+    let r: Option<Version> = try Version.parse(s)
+    r.is_some()
+}
+
+priv fn cmp(a: str, b: str) -> Ordering {
+    let x = Version.parse(a) ?? Version { major: 0, minor: 0, patch: 0, pre: "?", build: "?" }
+    let y = Version.parse(b) ?? Version { major: 0, minor: 0, patch: 0, pre: "?", build: "?" }
+    x.cmp(y)
+}
+
+test "extra::version::version_line_is_the_oracles" {
+    assert version_line() == "gest 0.6.0 (rahuldave)"
+}
+
+test "extra::version::semver_parse_accepts_and_rejects_like_semver_1_0_28" {
+    for s in ["0.6.0", "1.2.3", "10.20.30", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-0.3.7", "1.0.0-x.7.z.92", "1.0.0+20130313144700", "1.0.0-beta+exp.sha.5114f85", "1.0.0+001", "1.0.0-a-b", "18446744073709551615.0.0"] {
+        assert ok(s)
+    }
+    for s in ["", "1", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.03", "1.2.3-", "1.2.3+", "1.2.3-01", "1.2.3-a..b", "1.2.3-a.", "v1.2.3", " 1.2.3", "1.2.3 ", "1.2.3-α", "18446744073709551616.0.0", "1.2.3_4", "1.2.3+a+b"] {
+        assert !ok(s)
+    }
+    // A leading-zero numeric build identifier is allowed; in a pre-release it is not.
+    assert ok("1.2.3+01") && !ok("1.2.3-01")
+}
+
+test "extra::version::semver_order_follows_the_spec_and_build_metadata" {
+    assert cmp("1.0.0", "0.6.0") == .Greater
+    assert cmp("0.6.1", "0.6.0") == .Greater
+    assert cmp("0.6.0", "0.6.0") == .Equal
+    assert cmp("0.6.0-rc.1", "0.6.0") == .Less
+    assert cmp("1.0.0-alpha", "1.0.0-alpha.1") == .Less
+    assert cmp("1.0.0-alpha.1", "1.0.0-alpha.beta") == .Less
+    assert cmp("1.0.0-beta.2", "1.0.0-beta.11") == .Less
+    assert cmp("1.0.0-rc.1", "1.0.0-beta.11") == .Greater
+    assert cmp("1.0.0-9", "1.0.0-a") == .Less
+    // Build metadata takes part in `Ord` (not in precedence): none sorts first.
+    assert cmp("0.6.0+1", "0.6.0") == .Greater
+    assert cmp("0.6.0+2", "0.6.0+10") == .Less
+    assert cmp("0.6.0+01", "0.6.0+1") == .Greater
+    assert cmp("0.6.0+a", "0.6.0+1") == .Greater
+}
+
+test "extra::version::newer_than_current_compares_with_0_6_0" {
+    assert newer_than_current("0.6.1") == .Some("0.6.1")
+    assert newer_than_current("1.0.0-rc.1") == .Some("1.0.0-rc.1")
+    assert newer_than_current("0.6.0") == .None
+    assert newer_than_current("0.6.0-rc.9") == .None
+    assert newer_than_current("0.6.0+build") == .Some("0.6.0+build")
+    assert newer_than_current("0.5.99") == .None
+    assert newer_than_current("junk") == .None
+}
+
+test "extra::version::find_rel_next_link_like_self_update" {
+    let h = "<https://api.github.com/x?page=2>; rel=\"next\", <https://api.github.com/x?page=5>; rel=\"last\""
+    assert find_rel_next_link(h) == .Some("https://api.github.com/x?page=2")
+    assert find_rel_next_link("<https://a/1>; rel=\"prev\", <https://a/3>; rel=\"last\"") == .None
+    // `rel` before the URI, unquoted, and padded.
+    assert find_rel_next_link(" rel=next ; <u> ") == .Some("u")
+    // A URI from an earlier link does not leak into the next one.
+    assert find_rel_next_link("<a>; rel=\"prev\", rel=\"next\"") == .None
+    // `rel=rel=next` strips every `rel=`; `rel=""next""` trims every quote.
+    assert find_rel_next_link("<c>; rel=rel=\"next\"") == .Some("c")
+    assert find_rel_next_link("<b>; rel=\"\"next\"\"") == .Some("b")
+}
+
+test "extra::version::next_link_skips_a_link_that_is_not_visible_ascii" {
+    assert next_link(["content-type: application/json", "link: <https://n>; rel=\"next\""]) == .Some("https://n")
+    assert next_link(["Link: <https://\u{FFFD}>; rel=\"next\"", "link: <https://m>; rel=\"next\""]) == .Some("https://m")
+    assert next_link([]) == .None
+    assert status_of_line("HTTP/1.1 302 Found") == 302
+    assert status_of_line("garbage") == 0
+}
+
+test "extra::version::parse_page_keeps_semver_tags_in_order" {
+    let body = "[{\"tag_name\":\"v0.7.0\",\"created_at\":\"t\",\"assets\":[{\"name\":\"a\",\"url\":\"u\"}]},{\"tag_name\":\"nightly\",\"created_at\":\"t\",\"assets\":[]},{\"tag_name\":\"vv0.5.0\",\"created_at\":\"t\",\"assets\":[],\"name\":null}]"
+    assert parse_page(body)? == ["0.7.0", "0.5.0"]
+    assert parse_page("[]")?.is_empty()
+}
+
+test "extra::version::parse_page_fails_the_listing_on_a_bad_release" {
+    let bad: Vec<str> = [
+        "{}",
+        "[1]",
+        "[{\"created_at\":\"t\",\"assets\":[]}]",
+        "[{\"tag_name\":\"v1.0.0\",\"assets\":[]}]",
+        "[{\"tag_name\":\"v1.0.0\",\"created_at\":\"t\"}]",
+        "[{\"tag_name\":\"v1.0.0\",\"created_at\":\"t\",\"assets\":[{\"name\":\"a\"}]}]",
+        "[{\"tag_name\":7,\"created_at\":\"t\",\"assets\":[]}]",
+        "[{\"tag_name\":\"v1.0.0\",\"created_at\":\"t\",\"assets\":{}}]",
+        "not json",
+    ]
+    for b in bad {
+        let r: Option<Vec<str>> = try parse_page(b)
+        assert r.is_none()
+    }
+}
+
+priv fn shown(v: str) -> str {
+    match parse_env_uri(v) {
+        .Some(i) => i.uri(),
+        .None => "-",
+    }
+}
+
+priv fn curl_of(v: str) -> str {
+    match parse_env_uri(v) {
+        .Some(i) => i.curl_url() ?? "none",
+        .None => "-",
+    }
+}
+
+test "extra::version::proxy_lines_match_reqwest" {
+    assert parse_env_uri("http://127.0.0.1:9") == .Some(Intercept { scheme: "http", authority: "127.0.0.1:9", user: .None, pass: .None })
+    assert shown("127.0.0.1:9") == "http://127.0.0.1:9/"
+    assert shown("http://p:1/x") == "http://p:1/"
+    assert shown("HTTP://127.0.0.1:9") == "http://127.0.0.1:9/"
+    assert shown("http://u:p@127.0.0.1:9") == "http://127.0.0.1:9/"
+    assert curl_of("http://u:p@127.0.0.1:9") == "http://u:p@127.0.0.1:9"
+    assert curl_of("socks5://u:p@h:1") == "none"
+    assert curl_of("http://127.0.0.1") == "http://127.0.0.1:80"
+    assert curl_of("https://h") == "https://h:443"
+    assert curl_of("http://127.0.0.1:99999") == "http://127.0.0.1:80"
+    assert curl_of("http://[::1]:9") == "http://[::1]:9"
+    assert parse_env_uri("") == .None
+    assert parse_env_uri("ftp://h:1") == .None
+    assert parse_env_uri("http://h:1:2") == .None
+    let lines = connection_log("api.github.com", parse_env_uri("http://127.0.0.1:9"))
+    assert lines == [
+        "starting new connection 'Some(\"api.github.com\")'",
+        "proxy(http://127.0.0.1:9/) intercepts 'Some(\"api.github.com\")'",
+    ]
+    assert connection_log("api.github.com", .None) == ["starting new connection 'Some(\"api.github.com\")'"]
+}
+
+test "extra::version::curl_sends_self_updates_user_agent_without_curlrc" {
+    let args = curl_args(RELEASES_URL)
+    assert args[0] == "-q"
+    assert args.contains("User-Agent: self-update/1.3.3")
+    assert args[args.len() - 2] == "--"
+    assert args[args.len() - 1] == "https://api.github.com/repos/rahuldave/gest/releases?per_page=100"
+}
+
+test "extra::version::the_banner_art_is_the_rust_banner" {
+    // The fifth row once had a stray `╚` before the E (WP04's banner.blood); this pins all six.
+    let rows: Vec<str> = [
+        " ██████╗ ███████╗███████╗████████╗",
+        "██╔════╝ ██╔════╝██╔════╝╚══██╔══╝",
+        "██║  ███╗█████╗  ███████╗   ██║",
+        "██║   ██║██╔══╝  ╚════██║   ██║",
+        "╚██████╔╝███████╗███████║   ██║",
+        " ╚═════╝ ╚══════╝╚══════╝   ╚═╝",
+    ]
+    for i in 0..6 {
+        assert gest.ui.components.molecules.banner.ASCII_ART[i] == rows[i]
+    }
+}
+
+test "extra::version::an_offline_check_prints_no_notice" {
+    // The proxies point at a closed port: the listing fails, so there is no newer release.
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-version")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let env = gest.testing.env(tmp.path())?.set("HTTPS_PROXY", "http://127.0.0.1:9")?.set("HTTP_PROXY", "http://127.0.0.1:9")?
+        provide { std.sys.Env.Fixed(env) } {
+            assert newer_release().is_none()
+            let r: Option<Vec<str>> = try fetch_releases()
+            assert r.is_none()
+        }
+    }
+}
+
+// ---- A local release server (python3) for the transport: pagination, statuses, redirects, the
+// body cap, schemes and the timeout, each as self_update and reqwest treat them.
+
+priv fn server_source() -> str {
+    let lines: Vec<str> = [
+        "import http.server, os, sys, threading, time, urllib.parse",
+        "threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()",
+        "threading.Timer(600, os._exit, (0,)).start()",
+        "REL = b'[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[]}]'",
+        "class H(http.server.BaseHTTPRequestHandler):",
+        "    protocol_version = \"HTTP/1.1\"",
+        "    def log_message(self, *a): pass",
+        "    def send(self, code, body, hdrs=()):",
+        "        self.send_response(code)",
+        "        for k, v in hdrs: self.send_header(k, v)",
+        "        self.send_header(\"Content-Length\", str(len(body)))",
+        "        self.end_headers()",
+        "        self.wfile.write(body)",
+        "    def do_GET(self):",
+        "        u = urllib.parse.urlparse(self.path)",
+        "        q = urllib.parse.parse_qs(u.query)",
+        "        base = \"http://127.0.0.1:%d\" % self.server.server_port",
+        "        if u.path == \"/chain\":",
+        "            k = int(q[\"page\"][0])",
+        "            if k > 100: return self.send(200, b'[{\"tag_name\":\"v9.0.0\",\"created_at\":\"x\",\"assets\":[]}]')",
+        "            return self.send(200, b\"[]\", [(\"Link\", \"<%s/chain?page=%d>; rel=\\\"next\\\"\" % (base, k + 1))])",
+        "        if u.path == \"/s300\": return self.send(300, REL, [(\"Location\", \"/ok\")])",
+        "        if u.path == \"/r302\": return self.send(302, b\"\", [(\"Location\", \"/ok\")])",
+        "        if u.path == \"/ok\": return self.send(200, REL)",
+        "        if u.path == \"/cap\": n = int(q[\"n\"][0]); return self.send(200, b\"[\" + b\" \" * (n - 2) + b\"]\")",
+        "        if u.path == \"/gopher\": return self.send(200, REL, [(\"Link\", \"<gopher://127.0.0.1:9/_x>; rel=\\\"next\\\"\")])",
+        "        if u.path == \"/hang\": time.sleep(45); return self.send(200, REL)",
+        "        if u.path == \"/loc\":",
+        "            raw = bytes.fromhex(q[\"v\"][0])",
+        "            self.wfile.write(b\"HTTP/1.1 302 Found\\r\\nLocation: \" + raw + b\"\\r\\nContent-Length: 0\\r\\n\\r\\n\"); return",
+        "        if self.path in (\"/ok/x\", \"/ok%20with%20space\", \"/ok/%C3%A9\", \"/a/[b]/d\"): return self.send(200, REL)",
+        "        self.send(404, b\"\")",
+        "s = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)",
+        "s.daemon_threads = True",
+        "print(s.server_port, flush=True)",
+        "s.serve_forever()",
+    ]
+    let out = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    out
+}
+
+/// Starts the server in `dir`: the child and its base URL. The caller aborts the child; the
+/// server also exits when its stdin closes or after 10 minutes.
+priv fn release_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.write("${dir}/srv.py", std.bytes.of_str(server_source()))?
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["python3", "-I", "${dir}/srv.py"]
+    cmd.env = .Some(["PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..100 {
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 100000000)
+        let _ = r
+        if (out.to_str() ?? "").contains("\n") {
+            break
+        }
+    }
+    let port = (out.to_str() ?? "").trim()
+    (child, "http://127.0.0.1:${port}")
+}
+
+priv fn listed(url: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } {
+    let r: Option<Vec<str>> = try fetch_releases_from(url)
+    r
+}
+
+@timeout(secs: 300)
+test "extra::version::the_listing_follows_reqwest_and_self_update_against_a_local_server" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-version-srv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (child, base) = release_server(tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        let env = gest.testing.env(tmp.path())?
+        provide { std.sys.Env.Fixed(env) } {
+            assert listed("${base}/ok") == .Some(["0.7.0"])
+            // At most 100 pages: the release on page 101 is never read.
+            assert listed("${base}/chain?page=1") == .Some([])
+            assert listed("${base}/chain?page=2") == .Some(["9.0.0"])
+            // A 300 is final and no success; a 302 is followed.
+            assert listed("${base}/s300") == .None
+            assert listed("${base}/r302") == .Some(["0.7.0"])
+            // A body of exactly 4 MiB passes; one byte more fails the listing.
+            assert listed("${base}/cap?n=4194304") == .Some([])
+            assert listed("${base}/cap?n=4194305") == .None
+            // A next link of another scheme fails the listing; curl is never asked.
+            assert listed("${base}/gopher") == .None
+            let g: Option<Page> = try get("gopher://127.0.0.1:9/_x")
+            assert g.is_none()
+            // reqwest's 30 s timeout: a server that answers after 45 s fails the request in 30 s.
+            let t0 = std.sys.Clock.now()
+            assert listed("${base}/hang") == .None
+            let took = std.sys.Clock.now() - t0
+            assert took >= 29000000000 && took < 44000000000
+        }
+    }
+}
+
+priv fn page_of(b: Vec<u8>) -> Option<Vec<str>> {
+    let r: Option<Vec<str>> = try parse_page_bytes(b)
+    r
+}
+
+priv fn with_ff(before: str, after: str) -> Vec<u8> {
+    let out = std.bytes.of_str(before)
+    out.push(0xFF)
+    for c in std.bytes.of_str(after) {
+        out.push(c)
+    }
+    out
+}
+
+/// Each body as self_update 1.3.3 (serde_json 1.0.154 `from_slice` into its DTOs) handled it in
+/// a harness against a local server: the versions listed, or `None` when the listing failed.
+test "extra::version::release_json_parses_like_serde" {
+    let r = "{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[]"
+    let cases: Vec<(str, Option<Vec<str>>)> = [
+        ("[{\"tag_name\":\"v0.7.0\",\"tag_name\":\"v0.8.0\",\"created_at\":\"x\",\"assets\":[]}]", .None),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"created_at\":\"y\",\"assets\":[]}]", .None),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[{\"name\":\"a\",\"url\":\"u\",\"name\":\"b\"}]}]", .None),
+        ("[[\"v0.7.0\",\"x\",null,null,null,[]]]", .Some(["0.7.0"])),
+        ("[[\"v0.7.0\",\"x\"]]", .None),
+        ("[[\"v0.7.0\",\"x\",null,null,null,[],1]]", .None),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[[\"n\",\"u\",null]]}]", .Some(["0.7.0"])),
+        ("[${r},\"zzz\":{\"a\":[1,2,{}]}}]", .Some(["0.7.0"])),
+        ("[${r},\"zzz\":${"[".repeat(130)}${"]".repeat(130)}}]", .Some(["0.7.0"])),
+        ("[${r},\"q\":1e400}]", .Some(["0.7.0"])),
+        ("[${r},\"q\":-0}]", .Some(["0.7.0"])),
+        ("[${r},\"q\":\"\\udc00\"}]", .Some(["0.7.0"])),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"\\ud800\",\"assets\":[]}]", .None),
+        ("[{\"tag_name\":\"\\u0076\\u0030.7.0\",\"created_at\":\"x\",\"assets\":[]}]", .Some(["0.7.0"])),
+        ("[${r},\"name\":5}]", .None),
+        ("[{\"tag_name\":null,\"created_at\":\"x\",\"assets\":[]}]", .None),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[{\"name\":\"a\",\"url\":\"u\",\"digest\":null}]}]", .Some(["0.7.0"])),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[{\"name\":\"a\",\"url\":\"u\",\"digest\":1}]}]", .None),
+        ("[{\"tag_name\":\"v0.7.0\",\"created_at\":\"x\",\"assets\":[{\"url\":\"u\"}]}]", .None),
+        ("[${r}}] x", .None),
+        ("[${r}}] \n\t ", .Some(["0.7.0"])),
+        ("\u{FEFF}[${r}}]", .None),
+        ("{}", .None),
+        ("[]", .Some([])),
+    ]
+    for (body, want) in cases {
+        std.r#test.expect("${page_of(std.bytes.of_str(body))}", "${want}")
+    }
+    // A byte that is not UTF-8: skipped in an unknown string, refused in a field, a key, or
+    // between values.
+    assert page_of(with_ff("[${r},\"q\":\"", "\"}]")) == .Some(["0.7.0"])
+    assert page_of(with_ff("[${r},\"q", "\":1}]")) == .None
+    assert page_of(with_ff("[{\"tag_name\":\"v0.7.0", "\",\"created_at\":\"x\",\"assets\":[]}]")) == .None
+    assert page_of(with_ff("[${r},\"name\":\"", "\"}]")) == .None
+    assert page_of(with_ff("[${r}}", "]")) == .None
+}
+
+/// Round 2, finding 9: `NO_PROXY=*` turns the proxy off for every domain host, alone and in a
+/// list, as hyper-util's `NoProxy::contains` does.
+test "extra::version::no_proxy_star_turns_every_proxy_off" {
+    for list in ["*", "x.example,*", " * "] {
+        let env = std.sys.EnvMap.from([("HTTPS_PROXY", "http://127.0.0.1:9"), ("HTTP_PROXY", "http://127.0.0.1:9"), ("NO_PROXY", list.clone())])?
+        let m = provide { std.sys.Env.Fixed(env) } { Matcher.from_env() }
+        assert m.intercept(RELEASES_URL).is_none()
+        assert m.intercept("http://h.example/x").is_none()
+        // An IP host is checked against the IP entries only.
+        assert m.intercept("http://127.0.0.1:8080/x").is_some()
+    }
+    let env = std.sys.EnvMap.from([("HTTPS_PROXY", "http://127.0.0.1:9"), ("NO_PROXY", "*.github.com")])?
+    let m = provide { std.sys.Env.Fixed(env) } { Matcher.from_env() }
+    assert m.intercept(RELEASES_URL).is_some()
+}
+
+/// Round 2, finding 9: reqwest follows 301, 302, 303, 307 and 308, and no other status.
+test "extra::version::the_followed_redirect_statuses_are_reqwests" {
+    for s in [301u64, 302, 303, 307, 308] {
+        assert is_followed_redirect(s)
+    }
+    for s in [300u64, 304, 305, 306, 309, 200, 399] {
+        assert !is_followed_redirect(s)
+    }
+}
+
+/// Round 2, findings 5 and 6: curl gets the URL as the url crate made it (no globbing, no dot
+/// segments of its own), and gives up on its own after a stall twice reqwest's timeout, so a
+/// curl left by a gest killed with a signal it cannot watch ends too.
+test "extra::version::curl_takes_the_url_as_it_is_and_has_a_stall_backstop" {
+    let args = curl_args("http://h/a[1]/{x}/../b")
+    assert args.contains("--globoff") && args.contains("--path-as-is")
+    let k = args.len()
+    for i in 0..args.len() {
+        if args[i] == "--speed-time" {
+            k = i
+        }
+    }
+    assert k + 1 < args.len() && args[k + 1] == "60"
+    assert args.contains("--speed-limit") && args.contains("--connect-timeout")
+    assert CURL_STALL_SECS * 1000000000 == 2 * TIMEOUT_NS
+}
+
+priv fn hex_of(b: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        out.push_byte(digits.byte((c >> 4).to_u64()))
+        out.push_byte(digits.byte((c & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Round 2, finding 6: redirect `Location` values resolved as the url crate resolves them, sent
+/// through curl to a local server that answers only the exact request target reqwest sends.
+@timeout(secs: 300)
+test "extra::version::redirect_locations_reach_the_server_as_reqwest_sends_them" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-version-loc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (child, base) = release_server(tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        let env = gest.testing.env(tmp.path())?
+        provide { std.sys.Env.Fixed(env) } {
+            let followed: Vec<Vec<u8>> = [
+                std.bytes.of_str("/ok with space"), std.bytes.of_str("http:/ok"), std.bytes.of_str("\\ok"),
+                std.bytes.of_str("/ok\\x"), std.bytes.of_str("ok"), std.bytes.of_str("/ok/\u{e9}"),
+                std.bytes.of_str("/a/[b]/{c}/../d"), std.bytes.of_str("\t/ok#f"),
+            ]
+            for loc in followed {
+                let hex = hex_of(loc)
+                std.r#test.expect("${listed("${base}/loc?v=${hex}")}", "Option.Some { value: [0.7.0] }")
+            }
+            // Not UTF-8: tower-http keeps the 302, which is no success.
+            assert listed("${base}/loc?v=2f6f6bff") == .None
+            // Another scheme: reqwest's policy refuses it.
+            assert listed("${base}/loc?v=${hex_of(std.bytes.of_str("ftp://h/x"))}") == .None
+        }
+    }
+}
+
+/// Round 2, findings 1, 3 and 7: proxy values hyper-util takes apart byte by byte; a character
+/// after `:` that is not ASCII, a second `@`, a port that is not a number or too big, and https
+/// proxies rustls refuses as a server name.
+test "extra::version::proxy_values_are_taken_apart_as_hyper_util_does" {
+    assert parse_env_uri("x:/é").is_none()
+    assert parse_env_uri(":é").is_none()
+    assert curl_of("http://u:p@q@127.1:65536") == "http://u:p@127.1:80"
+    assert shown("http://u:p@q@127.1:65536") == "http://q@127.1:65536/"
+    assert curl_of("HtTpS://LocalHost:-1/") == "https://LocalHost:443"
+    assert curl_of("https://localhost:abc") == "https://localhost:443"
+    assert curl_of("http://@127.0.0.1:+81") == "http://:@127.0.0.1:81"
+    assert curl_of("http://u%40x:p%3a@127.0.0.1:9") == "http://u%40x:p%3A@127.0.0.1:9"
+    assert curl_of("https://127.1") == "none"
+    assert curl_of("https://[::1%25lo0]:9") == "none"
+    assert curl_of("http://[::1%25lo0]:9") == "http://[::1%25lo0]:9"
+    assert curl_of("https://[::1]:9") == "https://[::1]:9"
+}

@@ -1,0 +1,56 @@
+namespace gest.ui.components.atoms.column
+
+// Port of src/ui/components/atoms/column.rs: a layout atom declaring horizontal space intent
+// within a Row. Column does not measure or resolve widths; the Row molecule does.
+
+/// How a column requests horizontal space.
+@derive(Copy, Eq, Show)
+pub enum Flex {
+    /// Requests an exact character width. Narrower content is padded; wider content is not cut.
+    Fixed { width: u64 }
+    /// Requests a proportional share of remaining space after fixed and natural columns are
+    /// allocated.
+    Flex { weight: u32 }
+    /// Requests exactly enough space to fit its content.
+    Natural
+}
+
+/// A single cell within a Row that declares how much horizontal space it wants.
+@derive(Eq, Show)
+pub struct Component {
+    /// Rendered cell text, which may hold ANSI styling.
+    pub content: str
+    /// How much horizontal space the cell asks the row for.
+    pub flex: Flex
+}
+
+/// Create a column that requests an exact character width. The content is already rendered
+/// text (Rust renders `impl Display` here).
+pub fn Component.fixed(width: u64, content: str) -> Component {
+    Component { content: content.clone(), flex: .Fixed { width } }
+}
+
+/// Create a column that requests a proportional share of remaining space.
+pub fn Component.flex(weight: u32, content: str) -> Component {
+    Component { content: content.clone(), flex: .Flex { weight } }
+}
+
+/// Create a column that requests exactly enough space for its content.
+pub fn Component.natural(content: str) -> Component {
+    Component { content: content.clone(), flex: .Natural }
+}
+
+/// Returns the content string.
+pub fn Component.content(c: Component) -> str {
+    c.content.clone()
+}
+
+/// Returns the flex intent for this column.
+pub fn Component.flex_intent(c: Component) -> Flex {
+    c.flex
+}
+
+/// `Display`: the content as is.
+pub fn Component.to_string(c: Component) -> str {
+    c.content.clone()
+}

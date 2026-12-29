@@ -1,0 +1,83 @@
+namespace gest.cmdline.commands.task.priority
+
+priv fn ok(v: str) -> u8 {
+    let r: Option<u8> = try parse_priority(v)
+    r ?? 255
+}
+
+priv fn err(v: str) -> str {
+    match (try parse_priority(v)) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_accepts_each_integer_in_range" {
+    assert ok("0") == 0
+    assert ok("1") == 1
+    assert ok("2") == 2
+    assert ok("3") == 3
+    assert ok("4") == 4
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_accepts_each_label" {
+    assert ok("critical") == 0
+    assert ok("high") == 1
+    assert ok("medium") == 2
+    assert ok("low") == 3
+    assert ok("lowest") == 4
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_accepts_labels_case_insensitively" {
+    assert ok("CRITICAL") == 0
+    assert ok("High") == 1
+    assert ok("mEdIuM") == 2
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_rejects_an_empty_string" {
+    assert err("").contains("accepted")
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_rejects_integers_out_of_range" {
+    let err_five = err("5")
+    let err_max = err("255")
+    assert err_five.contains("5")
+    assert err_five.contains("accepted")
+    assert err_max.contains("255")
+}
+
+test "gest::cli::commands::task::priority::tests::parse_priority::it_rejects_unknown_labels" {
+    let e = err("urgent")
+    assert e.contains("urgent")
+    assert e.contains("accepted")
+}
+
+/// The command-line parser's priority rule (cli/values.blood) and this one agree on every
+/// input: same number for an accepted value, same message for a refused one. Rust's
+/// `to_lowercase` folds non-ASCII capitals too: `HİGH` lowers to `hi̇gh`, so it is refused,
+/// while the Kelvin sign in `\u{212A}` is not a `k` in any label.
+test "extra::task_priority::the_parser_and_the_command_line_agree" {
+    let inputs: Vec<str> = [
+        "0", "4", "5", "+3", "03", "-0", " 1", "1 ", "255", "256", "99999999999999999999", "",
+        "critical", "CRITICAL", "Lowest", "LOWEST", "low", "urgent", "HİGH", "ＨＩＧＨ", "hıgh", "MEDIUM",
+    ]
+    assert parse_priority("critical")? == 0
+    for v in inputs {
+        let ours: Option<u8> = try parse_priority(v)
+        let theirs: Option<str> = try gest.cmdline.values.priority(v)
+        match ours {
+            .Some(n) => assert theirs == .Some("${n}"),
+            .None => assert theirs is .None,
+        }
+        if ours is .None {
+            assert err(v) == "invalid priority `${v}` (accepted: 0-4, critical, high, medium, low, lowest)"
+        }
+    }
+}
+
+/// `+3` parses as 3 (Rust `u8::from_str` takes a leading `+`); `-0` does not.
+test "extra::task_priority::a_plus_sign_is_accepted_and_a_minus_is_not" {
+    assert ok("+3") == 3
+    assert ok("-0") == 255
+    assert ok("004") == 4
+}

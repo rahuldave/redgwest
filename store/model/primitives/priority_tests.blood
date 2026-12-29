@@ -1,0 +1,93 @@
+namespace gest.store.model.primitives.priority
+
+// Port of the tests in src/store/model/primitives/priority.rs.
+
+test "gest::store::model::primitives::priority::tests::all::it_contains_every_variant_in_rank_order" {
+    let want: Vec<Priority> = [.Critical, .High, .Medium, .Low, .Lowest]
+    assert Priority.all() == want
+}
+
+test "gest::store::model::primitives::priority::tests::display::it_formats_critical" {
+    assert Priority.Critical.to_string() == "critical"
+}
+
+test "gest::store::model::primitives::priority::tests::display::it_formats_high" {
+    assert Priority.High.to_string() == "high"
+}
+
+test "gest::store::model::primitives::priority::tests::display::it_formats_low" {
+    assert Priority.Low.to_string() == "low"
+}
+
+test "gest::store::model::primitives::priority::tests::display::it_formats_lowest" {
+    assert Priority.Lowest.to_string() == "lowest"
+}
+
+test "gest::store::model::primitives::priority::tests::display::it_formats_medium" {
+    assert Priority.Medium.to_string() == "medium"
+}
+
+test "gest::store::model::primitives::priority::tests::from_str::it_parses_each_label" {
+    assert Priority.parse("critical")? == Priority.Critical
+    assert Priority.parse("high")? == Priority.High
+    assert Priority.parse("medium")? == Priority.Medium
+    assert Priority.parse("low")? == Priority.Low
+    assert Priority.parse("lowest")? == Priority.Lowest
+}
+
+test "gest::store::model::primitives::priority::tests::from_str::it_parses_case_insensitively" {
+    assert Priority.parse("CRITICAL")? == Priority.Critical
+    assert Priority.parse("Critical")? == Priority.Critical
+    assert Priority.parse("critical")? == Priority.Critical
+}
+
+test "gest::store::model::primitives::priority::tests::from_str::it_rejects_an_empty_string" {
+    let r: Option<Priority> = try Priority.parse("")
+    assert r.is_none()
+}
+
+test "gest::store::model::primitives::priority::tests::from_str::it_rejects_unknown_labels" {
+    let r: Result<Priority, gest.store.model.primitives.Invalid> = try Priority.parse("urgent")
+    assert r is .Err(e) && e.msg.contains("urgent")
+}
+
+test "gest::store::model::primitives::priority::tests::from_str::it_round_trips_through_string" {
+    assert Priority.all().len() == 5
+    for priority in Priority.all() {
+        let rendered = priority.to_string()
+        assert Priority.parse(rendered)? == priority
+    }
+}
+
+test "gest::store::model::primitives::priority::tests::try_from_u8::it_accepts_values_in_range" {
+    assert Priority.try_from_u8(0)? == Priority.Critical
+    assert Priority.try_from_u8(1)? == Priority.High
+    assert Priority.try_from_u8(2)? == Priority.Medium
+    assert Priority.try_from_u8(3)? == Priority.Low
+    assert Priority.try_from_u8(4)? == Priority.Lowest
+}
+
+test "gest::store::model::primitives::priority::tests::try_from_u8::it_rejects_the_max_u8" {
+    let r: Option<Priority> = try Priority.try_from_u8(255)
+    assert r.is_none()
+}
+
+test "gest::store::model::primitives::priority::tests::try_from_u8::it_rejects_values_just_out_of_range" {
+    let r: Option<Priority> = try Priority.try_from_u8(5)
+    assert r.is_none()
+}
+
+test "gest::store::model::primitives::priority::tests::try_from_u8::it_round_trips_through_u8" {
+    assert Priority.all().len() == 5
+    for priority in Priority.all() {
+        let byte = priority.to_u8()
+        assert Priority.try_from_u8(byte)? == priority
+    }
+}
+
+// Beyond the Rust suite: the derived order follows the discriminant, as Rust's does.
+test "priorities order by rank" {
+    assert Priority.Critical < Priority.High
+    assert Priority.Medium < Priority.Low
+    assert Priority.Low < Priority.Lowest
+}

@@ -1,0 +1,103 @@
+namespace gest.ui.components.views.search_results
+
+// Port of src/ui/components/views/search_results.rs: search hits grouped into task, artifact and
+// iteration sections. Each section pairs models with prefix lengths like Rust's `zip`, so it
+// stops at the shorter of the two lists.
+
+pub struct Component {
+    pub artifact_prefix_lens: Vec<u64>
+    pub artifacts: Vec<gest.store.model.artifact.Model>
+    pub expanded: bool
+    pub iteration_prefix_lens: Vec<u64>
+    pub iterations: Vec<gest.store.model.iteration.Model>
+    pub query: str
+    pub task_prefix_lens: Vec<u64>
+    pub tasks: Vec<gest.store.model.task.Model>
+}
+
+pub fn Component.new(
+    query: str,
+    tasks: Vec<gest.store.model.task.Model>,
+    artifacts: Vec<gest.store.model.artifact.Model>,
+    iterations: Vec<gest.store.model.iteration.Model>,
+    task_prefix_lens: Vec<u64>,
+    artifact_prefix_lens: Vec<u64>,
+    iteration_prefix_lens: Vec<u64>,
+) -> Component {
+    Component {
+        artifact_prefix_lens: artifact_prefix_lens.clone(),
+        artifacts: artifacts.clone(),
+        expanded: false,
+        iteration_prefix_lens: iteration_prefix_lens.clone(),
+        iterations: iterations.clone(),
+        query: query.clone(),
+        task_prefix_lens: task_prefix_lens.clone(),
+        tasks: tasks.clone(),
+    }
+}
+
+pub fn Component.expanded(move c: Component, expanded: bool) -> Component {
+    Component { expanded, ..c }
+}
+
+priv fn Component.total(c: Component) -> u64 {
+    c.tasks.len() + c.artifacts.len() + c.iterations.len()
+}
+
+priv fn body_of(expanded: bool, text: str) -> Option<str> {
+    if expanded && !text.is_empty() { .Some(text.clone()) } else { .None }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    let theme = gest.ui.style.global()
+    let f = ""
+    if c.total() == 0 {
+        f.push("\n")
+        f.push(gest.ui.components.molecules.empty_list.Component.new("results").to_string())
+        return f
+    }
+    let total = c.total()
+    f.push("\n")
+    let noun = if total == 1 { "result" } else { "results" }
+    f.push("  found ${gest.ui.yansi.paint("${total}", theme.search_summary())} ${noun} for '${gest.ui.yansi.paint(c.query, theme.search_query())}'\n")
+    if !c.tasks.is_empty() {
+        f.push("\n")
+        f.push("  ${gest.ui.components.atoms.separator.Component.labeled("tasks (${c.tasks.len()})", theme.border()).to_string()}\n")
+        let n = std.num.min(c.tasks.len(), c.task_prefix_lens.len())
+        for k in 0..n {
+            let task = c.tasks[k]
+            f.push("\n")
+            let r = gest.ui.components.views.search_result.Component.task(task.id.short().clone(), task.title.clone(), task.status.to_string(), c.task_prefix_lens[k])
+                .body(body_of(c.expanded, task.description))
+                .expanded(c.expanded)
+            f.push(r.to_string())
+        }
+    }
+    if !c.artifacts.is_empty() {
+        f.push("\n")
+        f.push("  ${gest.ui.components.atoms.separator.Component.labeled("artifacts (${c.artifacts.len()})", theme.border()).to_string()}\n")
+        let n = std.num.min(c.artifacts.len(), c.artifact_prefix_lens.len())
+        for k in 0..n {
+            let artifact = c.artifacts[k]
+            f.push("\n")
+            let r = gest.ui.components.views.search_result.Component.artifact(artifact.id.short().clone(), artifact.title.clone(), c.artifact_prefix_lens[k])
+                .body(body_of(c.expanded, artifact.body))
+                .expanded(c.expanded)
+            f.push(r.to_string())
+        }
+    }
+    if !c.iterations.is_empty() {
+        f.push("\n")
+        f.push("  ${gest.ui.components.atoms.separator.Component.labeled("iterations (${c.iterations.len()})", theme.border()).to_string()}\n")
+        let n = std.num.min(c.iterations.len(), c.iteration_prefix_lens.len())
+        for k in 0..n {
+            let iteration = c.iterations[k]
+            f.push("\n")
+            let r = gest.ui.components.views.search_result.Component.iteration(iteration.id.short().clone(), iteration.title.clone(), iteration.status.to_string(), c.iteration_prefix_lens[k])
+                .body(body_of(c.expanded, iteration.description))
+                .expanded(c.expanded)
+            f.push(r.to_string())
+        }
+    }
+    f
+}

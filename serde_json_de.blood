@@ -1,0 +1,938 @@
+namespace gest.serde_json_de
+
+// Port of the parts of serde_json 1.0.154's `Deserializer<StrRead>` (de.rs, read.rs) that a
+// `#[derive(Deserialize)]` struct drives through `serde_json::from_str::<T>`: the struct entry
+// (a map or a sequence), map keys, `Option<T>` (`null` is `None`), strings, `u32`, sequences of
+// strings, `serde_json::Value` (`deserialize_any`), ignored values (unknown keys), and the end
+// check. Each error has serde_json's text and position; `fix_position` gives a custom error (such
+// as `missing field`) the position where serde_json gives it.
+//
+// The NDJSON batch records of `artifact create --batch` and `iteration add --batch` are built on
+// these primitives (cli/commands/artifact/create.blood, cli/commands/iteration/add.blood), in the
+// order serde_derive's generated `visit_map` and `visit_seq` call them.
+//
+// The value grammar (numbers, strings, escapes) is the one `gest.serde_json.from_str` ports.
+
+/// A deserializer over one JSON text (`Deserializer::from_str`).
+pub struct De {
+    pub src: str
+    /// The next unread byte.
+    pub i: u64
+    /// serde_json's recursion budget: 128, less one for each open container.
+    pub remaining_depth: u64
+}
+
+/// A number as serde_json's parser returns it (`ParserNumber`).
+@derive(Copy, Eq, Show)
+pub enum Num {
+    U64 { v: u64 }
+    I64 { v: i64 }
+    F64 { v: f64 }
+}
+
+const EOF_VALUE: str = "EOF while parsing a value"
+const EOF_LIST: str = "EOF while parsing a list"
+const EOF_OBJECT: str = "EOF while parsing an object"
+const EOF_STRING: str = "EOF while parsing a string"
+const INVALID_NUMBER: str = "invalid number"
+const INVALID_ESCAPE: str = "invalid escape"
+
+pub fn De.new(s: str) -> De {
+    De { src: s.clone(), i: 0, remaining_depth: 128 }
+}
+
+/// Line and column of byte offset `i` (`position_of_index`): the column counts the bytes since
+/// the last newline.
+pub fn De.position_of(d: De, i: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let start: u64 = 0
+    for k in 0..i {
+        if d.src.byte(k) == '\n' {
+            line += 1
+            start = k + 1
+        }
+    }
+    (line, i - start)
+}
+
+/// An error at the next unread byte (serde_json's `error`).
+pub fn De.error(d: De, code: str) -> gest.serde_json.Error {
+    let (line, column) = d.position_of(d.i)
+    gest.serde_json.Error { code: code.clone(), line, column }
+}
+
+/// An error at the byte after the next unread one, capped at the end (`peek_error`).
+pub fn De.peek_error(d: De, code: str) -> gest.serde_json.Error {
+    let at = std.num.min(d.src.len(), d.i + 1)
+    let (line, column) = d.position_of(at)
+    gest.serde_json.Error { code: code.clone(), line, column }
+}
+
+/// A custom error (`de::Error::custom`), with no position yet.
+pub fn custom(msg: str) -> gest.serde_json.Error {
+    gest.serde_json.Error { code: msg.clone(), line: 0, column: 0 }
+}
+
+/// `Error::fix_position`: a positionless error gets the position of the next unread byte.
+pub fn De.fix(d: De, e: gest.serde_json.Error) -> gest.serde_json.Error {
+    if e.line == 0 {
+        return d.error(e.code)
+    }
+    e.clone()
+}
+
+pub fn De.peek(d: De) -> Option<u8> {
+    if d.i < d.src.len() {
+        .Some(d.src.byte(d.i))
+    } else {
+        .None
+    }
+}
+
+/// `parse_whitespace`: skips JSON white space and returns the next byte without eating it.
+pub fn De.ws(mut d: De) -> Option<u8> {
+    loop {
+        let b = d.peek()
+        match b {
+            .Some(c) if c == ' ' || c == '\n' || c == '\t' || c == '\r' => d.i += 1,
+            _ => return b,
+        }
+    }
+}
+
+priv fn De.ident(mut d: De, rest: str) fails { gest.serde_json.Error } {
+    for k in 0..rest.len() {
+        let .Some(b) = d.peek() else {
+            fail d.error(EOF_VALUE)
+        }
+        d.i += 1
+        if b != rest.byte(k) {
+            fail d.error("expected ident")
+        }
+    }
+}
+
+/// `de::Error::invalid_type(unexp, exp)`, positionless.
+pub fn invalid_type(unexpected: str, expected: str) -> gest.serde_json.Error {
+    custom("invalid type: ${unexpected}, expected ${expected}")
+}
+
+/// `de::Error::invalid_value(unexp, exp)`, positionless.
+pub fn invalid_value(unexpected: str, expected: str) -> gest.serde_json.Error {
+    custom("invalid value: ${unexpected}, expected ${expected}")
+}
+
+/// `JsonUnexpected` of a number: `integer `5``, `integer `-5``, or `floating point `1.5``.
+pub fn unexpected_num(n: Num) -> str {
+    match n {
+        .U64 { v } => "integer `${v}`",
+        .I64 { v } => "integer `${v}`",
+        .F64 { v } => "floating point `${gest.serde_json.format_f64(v)}`",
+    }
+}
+
+/// `peek_invalid_type`: reads the scalar that is there (a container is not read) to name it in
+/// `invalid type: <it>, expected <expected>`; a malformed scalar gives its own syntax error.
+pub fn De.peek_invalid_type(mut d: De, expected: str) -> gest.serde_json.Error {
+    let c = d.peek() ?? 0
+    let err: gest.serde_json.Error = if c == 'n' {
+        d.i += 1
+        if (try d.ident("ull")) is .Err(e) {
+            return e
+        }
+        invalid_type("null", expected)
+    } else if c == 't' {
+        d.i += 1
+        if (try d.ident("rue")) is .Err(e) {
+            return e
+        }
+        invalid_type("boolean `true`", expected)
+    } else if c == 'f' {
+        d.i += 1
+        if (try d.ident("alse")) is .Err(e) {
+            return e
+        }
+        invalid_type("boolean `false`", expected)
+    } else if c == '-' {
+        d.i += 1
+        match (try d.number(false)) {
+            .Ok(n) => invalid_type(unexpected_num(n), expected),
+            .Err(e) => return e,
+        }
+    } else if c >= '0' && c <= '9' {
+        match (try d.number(true)) {
+            .Ok(n) => invalid_type(unexpected_num(n), expected),
+            .Err(e) => return e,
+        }
+    } else if c == '"' {
+        d.i += 1
+        match (try d.string_body()) {
+            .Ok(s) => invalid_type("string ${gest.rust_debug.debug_str(s)}", expected),
+            .Err(e) => return e,
+        }
+    } else if c == '[' {
+        invalid_type("sequence", expected)
+    } else if c == '{' {
+        invalid_type("map", expected)
+    } else {
+        d.peek_error("expected value")
+    }
+    d.fix(err)
+}
+
+/// `check_recursion!`: takes one level of the budget, failing at the opening byte when it runs
+/// out, and eats that byte.
+priv fn De.enter(mut d: De) fails { gest.serde_json.Error } {
+    d.remaining_depth -= 1
+    if d.remaining_depth == 0 {
+        fail d.peek_error("recursion limit exceeded")
+    }
+    d.i += 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// A struct (`deserialize_struct`) and its map and sequence access.
+
+/// The start of `deserialize_struct`: `{` or `[` (eaten, after the recursion check), which it
+/// returns; anything else is `invalid type: .., expected <expected>` (such as
+/// `struct BatchRecord`).
+pub fn De.struct_begin(mut d: De, expected: str) -> u8 fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_VALUE)
+    }
+    if c == '{' || c == '[' {
+        d.enter()?
+        return c
+    }
+    fail d.peek_invalid_type(expected)
+}
+
+/// The end of `deserialize_struct` for the container `kind` that `struct_begin` returned:
+/// serde_json runs `end_map` (or `end_seq`) even after the visitor failed, and only then picks
+/// the visitor's error over its own; the error then gets its position (`fix_position`).
+pub fn De.struct_end(mut d: De, kind: u8, visited: Option<gest.serde_json.Error>) fails { gest.serde_json.Error } {
+    d.remaining_depth += 1
+    let ended = if kind == '{' { d.end_map() } else { d.end_seq() }
+    let picked: Option<gest.serde_json.Error> = match visited {
+        .Some(e) => .Some(e.clone()),
+        .None => ended,
+    }
+    if picked is .Some(e) {
+        fail d.fix(e)
+    }
+}
+
+/// `end_map`: the closing `}`, else the error serde_json gives.
+pub fn De.end_map(mut d: De) -> Option<gest.serde_json.Error> {
+    match d.ws() {
+        .Some(c) if c == '}' => {
+            d.i += 1
+            .None
+        },
+        .Some(c) if c == ',' => .Some(d.peek_error("trailing comma")),
+        .Some(_) => .Some(d.peek_error("trailing characters")),
+        .None => .Some(d.peek_error(EOF_OBJECT)),
+    }
+}
+
+/// `end_seq`: the closing `]`, else the error serde_json gives.
+pub fn De.end_seq(mut d: De) -> Option<gest.serde_json.Error> {
+    match d.ws() {
+        .Some(c) if c == ']' => {
+            d.i += 1
+            .None
+        },
+        .Some(c) if c == ',' => {
+            d.i += 1
+            match d.ws() {
+                .Some(e) if e == ']' => .Some(d.peek_error("trailing comma")),
+                _ => .Some(d.peek_error("trailing characters")),
+            }
+        },
+        .Some(_) => .Some(d.peek_error("trailing characters")),
+        .None => .Some(d.peek_error(EOF_LIST)),
+    }
+}
+
+/// `MapAccess::next_key_seed`: whether another key follows (eating the comma before it), and if
+/// so the key (`MapKey` reads it as a string). `first` is the access's own flag.
+pub fn De.next_key(mut d: De, mut first: bool) -> Option<str> fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_OBJECT)
+    }
+    if c == '}' {
+        return .None
+    }
+    if first {
+        first = false
+        if c != '"' {
+            fail d.peek_error("key must be a string")
+        }
+    } else if c == ',' {
+        d.i += 1
+        match d.ws() {
+            .Some(e) if e == '"' => {},
+            .Some(e) if e == '}' => fail d.peek_error("trailing comma"),
+            .Some(_) => fail d.peek_error("key must be a string"),
+            .None => fail d.peek_error(EOF_VALUE),
+        }
+    } else {
+        fail d.peek_error("expected `,` or `}`")
+    }
+    d.i += 1
+    .Some(d.string_body()?)
+}
+
+/// `parse_object_colon`, run by `next_value_seed` before the value.
+pub fn De.colon(mut d: De) fails { gest.serde_json.Error } {
+    match d.ws() {
+        .Some(c) if c == ':' => d.i += 1,
+        .Some(_) => fail d.peek_error("expected `:`"),
+        .None => fail d.peek_error(EOF_OBJECT),
+    }
+}
+
+/// `SeqAccess::next_element_seed`'s check: whether another element follows (eating the comma
+/// before it). `first` is the access's own flag.
+pub fn De.next_element(mut d: De, mut first: bool) -> bool fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_LIST)
+    }
+    if c == ']' {
+        return false
+    }
+    if first {
+        first = false
+        return true
+    }
+    if c == ',' {
+        d.i += 1
+        match d.ws() {
+            .Some(e) if e == ']' => fail d.peek_error("trailing comma"),
+            .Some(_) => return true,
+            .None => fail d.peek_error(EOF_VALUE),
+        }
+    }
+    fail d.peek_error("expected `,` or `]`")
+}
+
+/// `Deserializer::end`: only white space may follow the value.
+pub fn De.end(mut d: De) fails { gest.serde_json.Error } {
+    if d.ws() is .Some(_) {
+        fail d.peek_error("trailing characters")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values.
+
+/// `deserialize_option`'s test: `null` (eaten) is `None`, so this returns `true`; anything else
+/// is left for the inner type.
+pub fn De.null(mut d: De) -> bool fails { gest.serde_json.Error } {
+    if d.ws() is .Some(c) {
+        if c == 'n' {
+            d.i += 1
+            d.ident("ull")?
+            return true
+        }
+    }
+    false
+}
+
+/// `String::deserialize` (`deserialize_str`, expecting `a string`).
+pub fn De.string(mut d: De) -> str fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_VALUE)
+    }
+    if c != '"' {
+        fail d.peek_invalid_type("a string")
+    }
+    d.i += 1
+    d.string_body()?
+}
+
+/// `u32::deserialize` (`deserialize_number` with the `u32` visitor).
+pub fn De.u32(mut d: De) -> u32 fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_VALUE)
+    }
+    let n = if c == '-' {
+        d.i += 1
+        d.number(false)?
+    } else if c >= '0' && c <= '9' {
+        d.number(true)?
+    } else {
+        fail d.peek_invalid_type("u32")
+    }
+    match n {
+        .U64 { v } => {
+            if v <= 4294967295 {
+                return v.to_u32()
+            }
+            fail d.fix(invalid_value(unexpected_num(n), "u32"))
+        },
+        .I64 { v } => {
+            if v >= 0 && v <= 4294967295 {
+                return v.to_u32()
+            }
+            fail d.fix(invalid_value(unexpected_num(n), "u32"))
+        },
+        .F64 { .. } => fail d.fix(invalid_type(unexpected_num(n), "u32")),
+    }
+}
+
+/// `Vec<String>::deserialize` (`deserialize_seq`, expecting `a sequence`).
+pub fn De.strings(mut d: De) -> Vec<str> fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_VALUE)
+    }
+    if c != '[' {
+        fail d.peek_invalid_type("a sequence")
+    }
+    d.enter()?
+    let r: Result<Vec<str>, gest.serde_json.Error> = try d.string_elements()
+    d.remaining_depth += 1
+    let ended = d.end_seq()
+    let picked: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => ended,
+        .Err(e) => .Some(e.clone()),
+    }
+    if picked is .Some(e) {
+        fail d.fix(e)
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn De.string_elements(mut d: De) -> Vec<str> fails { gest.serde_json.Error } {
+    let out: Vec<str> = []
+    let first = true
+    while d.next_element(mut first)? {
+        out.push(d.string()?)
+    }
+    out
+}
+
+/// `serde_json::Value::deserialize` (`deserialize_any`).
+pub fn De.value(mut d: De) -> gest.serde_json.Value fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error(EOF_VALUE)
+    }
+    if c == 'n' {
+        d.i += 1
+        d.ident("ull")?
+        return gest.serde_json.Value.Null
+    }
+    if c == 't' {
+        d.i += 1
+        d.ident("rue")?
+        return gest.serde_json.Value.Bool { v: true }
+    }
+    if c == 'f' {
+        d.i += 1
+        d.ident("alse")?
+        return gest.serde_json.Value.Bool { v: false }
+    }
+    if c == '-' {
+        d.i += 1
+        return num_value(d.number(false)?)
+    }
+    if c >= '0' && c <= '9' {
+        return num_value(d.number(true)?)
+    }
+    if c == '"' {
+        d.i += 1
+        return gest.serde_json.Value.String { s: d.string_body()? }
+    }
+    if c == '[' {
+        d.enter()?
+        let r: Result<Vec<gest.serde_json.Value>, gest.serde_json.Error> = try d.value_elements()
+        d.remaining_depth += 1
+        let ended = d.end_seq()
+        let items = match r {
+            .Ok(v) => v,
+            .Err(e) => fail d.fix(e),
+        }
+        if ended is .Some(e) {
+            fail d.fix(e)
+        }
+        return gest.serde_json.Value.Array { items }
+    }
+    if c == '{' {
+        d.enter()?
+        let r: Result<Vec<gest.serde_json.Entry>, gest.serde_json.Error> = try d.value_entries()
+        d.remaining_depth += 1
+        let ended = d.end_map()
+        let entries = match r {
+            .Ok(v) => v,
+            .Err(e) => fail d.fix(e),
+        }
+        if ended is .Some(e) {
+            fail d.fix(e)
+        }
+        return gest.serde_json.Value.Object { entries }
+    }
+    fail d.peek_error("expected value")
+}
+
+priv fn num_value(n: Num) -> gest.serde_json.Value {
+    match n {
+        .U64 { v } => gest.serde_json.Value.Number { n: .PosInt { v } },
+        .I64 { v } => gest.serde_json.Value.Number { n: .NegInt { v } },
+        .F64 { v } => gest.serde_json.Value.Number { n: .Float { v } },
+    }
+}
+
+priv fn De.value_elements(mut d: De) -> Vec<gest.serde_json.Value> fails { gest.serde_json.Error } {
+    let out: Vec<gest.serde_json.Value> = []
+    let first = true
+    while d.next_element(mut first)? {
+        out.push(d.value()?)
+    }
+    out
+}
+
+/// `ValueVisitor::visit_map`: a later duplicate key replaces the earlier value.
+priv fn De.value_entries(mut d: De) -> Vec<gest.serde_json.Entry> fails { gest.serde_json.Error } {
+    let entries: Vec<gest.serde_json.Entry> = []
+    let first = true
+    loop {
+        let .Some(key) = d.next_key(mut first)? else {
+            break
+        }
+        d.colon()?
+        let v = d.value()?
+        let _ = gest.serde_json.map_insert(mut entries, key, v)
+    }
+    entries
+}
+
+/// `deserialize_ignored_any` (`ignore_value`): checks the syntax of one value and drops it. It
+/// walks containers with its own stack, so it has no recursion limit, and it reads a number
+/// without converting it.
+pub fn De.ignore(mut d: De) fails { gest.serde_json.Error } {
+    let stack: Vec<u8> = []
+    let enclosing: Option<u8> = .None
+    loop {
+        let .Some(peek) = d.ws() else {
+            fail d.peek_error(EOF_VALUE)
+        }
+        let frame: Option<u8> = .None
+        if peek == 'n' {
+            d.i += 1
+            d.ident("ull")?
+        } else if peek == 't' {
+            d.i += 1
+            d.ident("rue")?
+        } else if peek == 'f' {
+            d.i += 1
+            d.ident("alse")?
+        } else if peek == '-' {
+            d.i += 1
+            d.ignore_integer()?
+        } else if peek >= '0' && peek <= '9' {
+            d.ignore_integer()?
+        } else if peek == '"' {
+            d.i += 1
+            d.ignore_str()?
+        } else if peek == '[' || peek == '{' {
+            if enclosing is .Some(e) {
+                stack.push(e)
+            }
+            enclosing = .None
+            d.i += 1
+            frame = .Some(peek)
+        } else {
+            fail d.peek_error("expected value")
+        }
+
+        let accept_comma = false
+        let fr: u8 = 0
+        if frame is .Some(f) {
+            fr = f
+        } else if enclosing is .Some(e) {
+            enclosing = .None
+            accept_comma = true
+            fr = e
+        } else {
+            let popped: Option<u8> = try stack.pop()
+            let .Some(p) = popped else {
+                return
+            }
+            accept_comma = true
+            fr = p
+        }
+
+        loop {
+            match d.ws() {
+                .Some(c) if c == ',' && accept_comma => {
+                    d.i += 1
+                    break
+                },
+                .Some(c) if (c == ']' && fr == '[') || (c == '}' && fr == '{') => {},
+                .Some(_) => {
+                    if accept_comma {
+                        fail d.peek_error(if fr == '[' { "expected `,` or `]`" } else { "expected `,` or `}`" })
+                    }
+                    break
+                },
+                .None => fail d.peek_error(if fr == '[' { EOF_LIST } else { EOF_OBJECT }),
+            }
+            d.i += 1
+            let popped: Option<u8> = try stack.pop()
+            let .Some(p) = popped else {
+                return
+            }
+            fr = p
+            accept_comma = true
+        }
+
+        if fr == '{' {
+            match d.ws() {
+                .Some(c) if c == '"' => d.i += 1,
+                .Some(_) => fail d.peek_error("key must be a string"),
+                .None => fail d.peek_error(EOF_OBJECT),
+            }
+            d.ignore_str()?
+            match d.ws() {
+                .Some(c) if c == ':' => d.i += 1,
+                .Some(_) => fail d.peek_error("expected `:`"),
+                .None => fail d.peek_error(EOF_OBJECT),
+            }
+        }
+        enclosing = .Some(fr)
+    }
+}
+
+priv fn De.digit_at(d: De) -> bool {
+    let c = d.peek() ?? 0
+    c >= '0' && c <= '9'
+}
+
+priv fn De.ignore_integer(mut d: De) fails { gest.serde_json.Error } {
+    let c = d.peek() ?? 0
+    if d.i < d.src.len() {
+        d.i += 1
+    }
+    if c == '0' {
+        if d.digit_at() {
+            fail d.peek_error(INVALID_NUMBER)
+        }
+    } else if c >= '1' && c <= '9' {
+        while d.digit_at() {
+            d.i += 1
+        }
+    } else {
+        fail d.error(INVALID_NUMBER)
+    }
+    let n = d.peek() ?? 0
+    if n == '.' {
+        d.i += 1
+        let any = false
+        while d.digit_at() {
+            d.i += 1
+            any = true
+        }
+        if !any {
+            fail d.peek_error(INVALID_NUMBER)
+        }
+        let e = d.peek() ?? 0
+        if e == 'e' || e == 'E' {
+            d.ignore_exponent()?
+        }
+    } else if n == 'e' || n == 'E' {
+        d.ignore_exponent()?
+    }
+}
+
+priv fn De.ignore_exponent(mut d: De) fails { gest.serde_json.Error } {
+    d.i += 1
+    let s = d.peek() ?? 0
+    if s == '+' || s == '-' {
+        d.i += 1
+    }
+    let c = d.peek() ?? 0
+    if d.i < d.src.len() {
+        d.i += 1
+    }
+    if !(c >= '0' && c <= '9') {
+        fail d.error(INVALID_NUMBER)
+    }
+    while d.digit_at() {
+        d.i += 1
+    }
+}
+
+/// `SliceRead::ignore_str`: a string whose opening quote is eaten; escapes are checked for form
+/// only (a `\u` needs four hex digits, a surrogate need not pair).
+priv fn De.ignore_str(mut d: De) fails { gest.serde_json.Error } {
+    let n = d.src.len()
+    loop {
+        while d.i < n {
+            let b = d.src.byte(d.i)
+            if b == '"' || b == '\\' || b < 0x20 {
+                break
+            }
+            d.i += 1
+        }
+        if d.i == n {
+            fail d.error(EOF_STRING)
+        }
+        let b = d.src.byte(d.i)
+        if b == '"' {
+            d.i += 1
+            return
+        }
+        if b == '\\' {
+            d.i += 1
+            let .Some(e) = d.peek() else {
+                fail d.error(EOF_STRING)
+            }
+            d.i += 1
+            if e == 'u' {
+                let _ = d.hex4()?
+            } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                fail d.error(INVALID_ESCAPE)
+            }
+            continue
+        }
+        fail d.error("control character (\\u0000-\\u001F) found while parsing a string")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strings and numbers, as gest.serde_json reads them.
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u32() + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u32() + 10)
+    }
+    .None
+}
+
+/// `decode_hex_escape`: four hex digits (all four are eaten before the check).
+priv fn De.hex4(mut d: De) -> u32 fails { gest.serde_json.Error } {
+    if d.src.len() - d.i < 4 {
+        d.i = d.src.len()
+        fail d.error(EOF_STRING)
+    }
+    let a = hex_val(d.src.byte(d.i))
+    let b = hex_val(d.src.byte(d.i + 1))
+    let c = hex_val(d.src.byte(d.i + 2))
+    let e = hex_val(d.src.byte(d.i + 3))
+    d.i += 4
+    let .Some(x1) = a else { fail d.error(INVALID_ESCAPE) }
+    let .Some(x2) = b else { fail d.error(INVALID_ESCAPE) }
+    let .Some(x3) = c else { fail d.error(INVALID_ESCAPE) }
+    let .Some(x4) = e else { fail d.error(INVALID_ESCAPE) }
+    (x1 << 12) | (x2 << 8) | (x3 << 4) | x4
+}
+
+priv fn push_codepoint(mut out: std.bytes.Bytes, n: u32) {
+    if n < 0x80 {
+        out.push_byte(n.to_u8())
+    } else if n < 0x800 {
+        out.push_byte((0xC0 | (n >> 6)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else if n < 0x10000 {
+        out.push_byte((0xE0 | (n >> 12)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (n >> 18)).to_u8())
+        out.push_byte((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    }
+}
+
+priv fn De.unicode_escape(mut d: De, mut out: std.bytes.Bytes) fails { gest.serde_json.Error } {
+    let n = d.hex4()?
+    if n >= 0xDC00 && n <= 0xDFFF {
+        fail d.error("lone leading surrogate in hex escape")
+    }
+    if n < 0xD800 || n > 0xDBFF {
+        push_codepoint(mut out, n)
+        return
+    }
+    let .Some(b1) = d.peek() else { fail d.error(EOF_STRING) }
+    d.i += 1
+    if b1 != '\\' {
+        fail d.error("unexpected end of hex escape")
+    }
+    let .Some(b2) = d.peek() else { fail d.error(EOF_STRING) }
+    d.i += 1
+    if b2 != 'u' {
+        fail d.error("unexpected end of hex escape")
+    }
+    let n2 = d.hex4()?
+    if n2 < 0xDC00 || n2 > 0xDFFF {
+        fail d.error("lone leading surrogate in hex escape")
+    }
+    push_codepoint(mut out, (((n - 0xD800) << 10) | (n2 - 0xDC00)) + 0x10000)
+}
+
+/// `parse_str`: a string whose opening quote is eaten, through the closing quote.
+pub fn De.string_body(mut d: De) -> str fails { gest.serde_json.Error } {
+    let out = std.bytes.Bytes.new()
+    let start = d.i
+    let n = d.src.len()
+    loop {
+        while d.i < n {
+            let b = d.src.byte(d.i)
+            if b == '"' || b == '\\' || b < 0x20 {
+                break
+            }
+            d.i += 1
+        }
+        if d.i == n {
+            fail d.error(EOF_STRING)
+        }
+        let b = d.src.byte(d.i)
+        if b == '"' {
+            out.push_str(d.src[start..d.i])
+            d.i += 1
+            break
+        }
+        if b == '\\' {
+            out.push_str(d.src[start..d.i])
+            d.i += 1
+            let .Some(e) = d.peek() else { fail d.error(EOF_STRING) }
+            d.i += 1
+            if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == '/' {
+                out.push_byte('/')
+            } else if e == 'b' {
+                out.push_byte(8)
+            } else if e == 'f' {
+                out.push_byte(12)
+            } else if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == 'u' {
+                d.unicode_escape(mut out)?
+            } else {
+                fail d.error(INVALID_ESCAPE)
+            }
+            start = d.i
+            continue
+        }
+        d.i += 1
+        fail d.error("control character (\\u0000-\\u001F) found while parsing a string")
+    }
+    // The input is a str and every escape above writes a whole scalar, so this cannot fail.
+    out.to_str() ?? ""
+}
+
+/// A number whose sign, if any, is eaten (`parse_integer` / `parse_any_number`): a whole number
+/// that fits is `U64` or `I64`, `-0` and anything else a correctly rounded `F64`.
+pub fn De.number(mut d: De, positive: bool) -> Num fails { gest.serde_json.Error } {
+    let start = d.i
+    let .Some(first) = d.peek() else { fail d.error(EOF_VALUE) }
+    d.i += 1
+    let nonzero = false
+    if first == '0' {
+        if d.digit_at() {
+            fail d.peek_error(INVALID_NUMBER)
+        }
+    } else if first >= '1' && first <= '9' {
+        nonzero = true
+        while d.digit_at() {
+            d.i += 1
+        }
+    } else {
+        fail d.error(INVALID_NUMBER)
+    }
+    let int_end = d.i
+    let is_float = false
+    if (d.peek() ?? 0) == '.' {
+        is_float = true
+        d.i += 1
+        let digits: u64 = 0
+        while d.digit_at() {
+            if d.src.byte(d.i) != '0' {
+                nonzero = true
+            }
+            d.i += 1
+            digits += 1
+        }
+        if digits == 0 {
+            if d.peek() is .Some(_) {
+                fail d.peek_error(INVALID_NUMBER)
+            }
+            fail d.peek_error(EOF_VALUE)
+        }
+    }
+    let e = d.peek() ?? 0
+    if e == 'e' || e == 'E' {
+        is_float = true
+        d.i += 1
+        let positive_exp = true
+        let sign = d.peek() ?? 0
+        if sign == '+' {
+            d.i += 1
+        } else if sign == '-' {
+            d.i += 1
+            positive_exp = false
+        }
+        let .Some(d0) = d.peek() else { fail d.error(EOF_VALUE) }
+        d.i += 1
+        if !(d0 >= '0' && d0 <= '9') {
+            fail d.error(INVALID_NUMBER)
+        }
+        let exp: i64 = (d0 - '0').to_i64()
+        while d.digit_at() {
+            let dg = (d.src.byte(d.i) - '0').to_i64()
+            d.i += 1
+            if exp * 10 + dg > 2147483647 {
+                // parse_exponent_overflow
+                if nonzero && positive_exp {
+                    fail d.error("number out of range")
+                }
+                while d.digit_at() {
+                    d.i += 1
+                }
+                return .F64 { v: if positive { 0.0 } else { -0.0 } }
+            }
+            exp = exp * 10 + dg
+        }
+    }
+    let digits_text = d.src[start..int_end]
+    if !is_float {
+        let big: Option<u64> = try std.num.parse_u64(digits_text)
+        if big is .Some(sig) {
+            if positive {
+                return .U64 { v: sig }
+            }
+            if sig == 0 {
+                return .F64 { v: -0.0 }
+            }
+            if sig <= 9223372036854775808 {
+                let neg: i64 = if sig == 9223372036854775808 { std.i64.MIN } else { -(sig.to_i64()) }
+                return .I64 { v: neg }
+            }
+            return .F64 { v: -(sig.to_f64()) }
+        }
+    }
+    let text = d.src[start..d.i]
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    let f = parsed ?? 0.0
+    if f == std.f64.INFINITY {
+        fail d.error("number out of range")
+    }
+    .F64 { v: if positive { f } else { -f } }
+}

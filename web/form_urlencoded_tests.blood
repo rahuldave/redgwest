@@ -1,0 +1,35 @@
+namespace gest.web.form_urlencoded
+
+priv fn pairs_text(ps: Vec<Pair>) -> str {
+    let out = ""
+    for p in ps {
+        out.push("[${p.name}=${p.value}]")
+    }
+    out
+}
+
+test "extra::web::form_urlencoded::it_splits_on_ampersand_and_first_equals_and_skips_empty_sequences" {
+    assert pairs_text(parse_str("a=1&&b=2=3&c&=d&")) == "[a=1][b=2=3][c=][=d]"
+    assert parse_str("").len() == 0
+    assert parse_str("&&&").len() == 0
+}
+
+test "extra::web::form_urlencoded::it_decodes_plus_and_valid_percent_escapes_only" {
+    assert pairs_text(parse_str("k+1=a+b%2Bc%2a%41")) == "[k 1=a b+c*A]"
+    assert pairs_text(parse_str("x=%ZZ%4%")) == "[x=%ZZ%4%]"
+    assert pairs_text(parse_str("x=%2")) == "[x=%2]"
+}
+
+test "extra::web::form_urlencoded::it_replaces_invalid_utf8_like_from_utf8_lossy" {
+    // Rust: String::from_utf8_lossy, one U+FFFD per maximal invalid subpart.
+    assert pairs_text(parse_str("b=%ZZ%e2%82")) == "[b=%ZZ\u{FFFD}]"
+    assert pairs_text(parse_str("b=%ff%fe")) == "[b=\u{FFFD}\u{FFFD}]"
+    assert pairs_text(parse_str("b=%ed%a0%80")) == "[b=\u{FFFD}\u{FFFD}\u{FFFD}]"
+    assert pairs_text(parse_str("b=%f0%9f%98x")) == "[b=\u{FFFD}x]"
+    assert pairs_text(parse_str("b=%c3%a9")) == "[b=\u{E9}]"
+}
+
+test "extra::web::form_urlencoded::first_takes_the_first_of_duplicates" {
+    assert first(parse_str("_csrf=a&_csrf=b"), "_csrf") == .Some("a")
+    assert first(parse_str("x=1"), "_csrf") == .None
+}

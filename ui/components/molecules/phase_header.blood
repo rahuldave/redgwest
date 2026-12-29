@@ -1,0 +1,27 @@
+namespace gest.ui.components.molecules.phase_header
+
+// Port of src/ui/components/molecules/phase_header.rs: the phase header line of the iteration
+// graph view.
+
+/// Two box-drawing dashes (`──`) that close the header line.
+pub const SEPARATOR: str = "\u{2500}\u{2500}"
+
+/// Renders a phase header line: `◆  Phase N  ──`.
+@derive(Copy, Eq, Show)
+pub struct Component {
+    /// Phase number shown as `Phase N`.
+    pub number: u32
+}
+
+/// Create a phase header for the given phase number.
+pub fn Component.new(number: u32) -> Component {
+    Component { number }
+}
+
+/// `Display`: the phase icon, two spaces, `Phase N`, two spaces, `──`.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let icon = gest.ui.components.atoms.icon.Component.phase()
+    let label = "Phase ${c.number}"
+    "${icon.to_string()}  ${gest.ui.yansi.paint(label, theme.iteration_graph_phase_label())}  ${gest.ui.yansi.paint(SEPARATOR, theme.iteration_graph_separator())}"
+}

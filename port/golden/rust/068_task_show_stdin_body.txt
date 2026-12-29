@@ -1,0 +1,21 @@
+cmd: gest task show <id10>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id10>
+
+  title   Piped heading title
+  status  ○ open
+
+  ───────────────────────────────── description ──────────────────────────────────
+
+  # Piped heading title
+  
+  
+  Body from stdin.
+  
+  • item one
+  • item two
+
+  ────────────────────────────────────────────────────────────────────────────────
+--- stderr ---

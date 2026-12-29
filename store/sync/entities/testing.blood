@@ -1,0 +1,73 @@
+namespace gest.store.sync.entities.testing
+
+// The `setup` fixture that each entity adapter's Rust test module repeats: a temporary database,
+// a project root with an empty `.gest/` directory, and a project row. Rust makes its own temp
+// dirs; the port takes one directory from the caller, who owns the `std.r#test.TempDir`.
+
+/// The fixture: the store, an open connection, the project id and the `.gest/` path. The caller
+/// closes the connection.
+pub fn setup(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id, str)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Fs }
+    fails { gest.store.Error }
+{
+    let db_dir = "${dir}/db"
+    let project_root = "${dir}/root"
+    let gest_dir = gest.store.sync.paths.join(project_root, ".gest")
+    match (try std.sys.Fs.make_dir_all(db_dir)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+    match (try std.sys.Fs.make_dir_all(gest_dir)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+    let db = gest.store.open_temp(db_dir)?
+    let conn = db.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let pid = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [
+            gest.store.sync.entities.text(pid.to_string()),
+            gest.store.sync.entities.text(project_root),
+            gest.store.sync.entities.text("2026-04-08T00:00:00Z"),
+            gest.store.sync.entities.text("2026-04-08T00:00:00Z"),
+        ],
+    )?
+    (db, conn, pid, gest_dir)
+}
+
+/// Whether `path` exists (`Path::exists`).
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Option<bool> = try std.sys.Fs.exists(path)
+    r ?? false
+}
+
+/// The text of `path`.
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { gest.store.Error } {
+    gest.store.sync.yaml_file.read_to_string(path)?
+}
+
+/// Write `content` to `path`.
+pub fn write(path: str, content: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    gest.store.sync.yaml_file.write_file(path, content)?
+}
+
+/// The rows of `sql`.
+pub fn rows(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> Vec<Vec<gest.store.sqlite.Val>> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    gest.store.sync.entities.query(conn, sql, params)?
+}
+
+/// `Utc.with_ymd_and_hms(..)`.
+pub fn utc(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> gest.chrono.DateTime {
+    gest.chrono.DateTime { secs: gest.chrono.days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s, nanos: 0 }
+}
+
+/// The error of a result as `Some(error)`, `None` for `Ok`.
+pub fn err_of(r: Result<(), gest.store.Error>) -> Option<gest.store.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}

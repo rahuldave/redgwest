@@ -1,0 +1,69 @@
+namespace gest.cmdline.meta_args
+
+// Port of the tests in src/cli/meta_args.rs.
+
+priv fn obj(s: str) -> gest.serde_json.Value {
+    gest.serde_json.from_str(s) ?? gest.serde_json.Value.Null
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_errors_on_non_object_metadata_json" {
+    let r = try build_metadata(.None, [], ["[1,2,3]"])
+    assert r.is_err()
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_errors_on_pair_without_equals" {
+    let r = try build_metadata(.None, ["bad"], [])
+    assert r.is_err()
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_merges_dot_path_pairs" {
+    let out = build_metadata(.None, ["a.b=deep", "c=42"], [])?
+    assert out == .Some(obj("{\"a\": {\"b\": \"deep\"}, \"c\": 42}"))
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_overlays_metadata_json_after_pairs" {
+    let out = build_metadata(.None, ["k=1"], ["{\"k\": 2, \"extra\": true}"])?
+    assert out == .Some(obj("{\"k\": 2, \"extra\": true}"))
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_preserves_unrelated_base_keys" {
+    let out = build_metadata(.Some(obj("{\"keep\": \"yes\", \"k\": 1}")), ["k=2"], [])?
+    assert out == .Some(obj("{\"keep\": \"yes\", \"k\": 2}"))
+}
+
+test "gest::cli::meta_args::tests::build_metadata::it_returns_base_when_no_inputs" {
+    let base: Option<gest.serde_json.Value> = .Some(obj("{\"k\": 1}"))
+    let out = build_metadata(base, [], [])?
+    assert out == base
+    let none = build_metadata(.None, [], [])?
+    assert none.is_none()
+}
+
+// Beyond the Rust suite: the exact error texts, value inference, and precedence.
+
+priv fn err_text(base: Option<gest.serde_json.Value>, pairs: Vec<str>, blobs: Vec<str>) -> str {
+    match (try build_metadata(base, pairs, blobs)) {
+        .Ok(_) => "(ok)",
+        .Err(e) => "${e.exit_code_u8()} ${e.message()}",
+    }
+}
+
+test "extra::meta_args::error_texts_and_exit_codes" {
+    assert err_text(.None, ["bad"], []) == "64 invalid --metadata pair (expected key=value): bad"
+    assert err_text(.None, [], ["[1,2,3]"]) == "64 --metadata-json must be a JSON object"
+    assert err_text(.None, [], ["{nope"]).starts_with("64 invalid --metadata-json: key must be a string at line 1 column 2")
+    // A pair error stops before any blob is looked at.
+    assert err_text(.None, ["bad"], ["[]"]) == "64 invalid --metadata pair (expected key=value): bad"
+}
+
+test "extra::meta_args::splits_at_the_first_equals_and_infers_scalars" {
+    let out = build_metadata(.None, ["a=b=c", "n=-3", "f=1.5", "t=true", "s=True", "e="], [])?
+    assert out == .Some(obj("{\"a\": \"b=c\", \"n\": -3, \"f\": 1.5, \"t\": true, \"s\": \"True\", \"e\": \"\"}"))
+}
+
+test "extra::meta_args::non_object_base_is_replaced_and_blobs_merge_shallowly" {
+    let out = build_metadata(.Some(obj("[1]")), ["x.y=1"], ["{\"x\": {\"z\": 2}}", "{\"w\": null}"])?
+    assert out == .Some(obj("{\"x\": {\"z\": 2}, \"w\": null}"))
+    // A non-object base with no inputs comes back as it is.
+    assert build_metadata(.Some(obj("[1]")), [], [])? == .Some(obj("[1]"))
+}

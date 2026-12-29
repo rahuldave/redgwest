@@ -1,0 +1,178 @@
+namespace gest.config.storage
+
+// Port of src/config/storage.rs.
+
+/// Storage-related configuration settings: where gest persists data on disk. The `[storage]`
+/// TOML table maps to this struct.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Explicit cache directory override from the config file.
+    priv cache_dir: Option<str> = .None
+    /// Explicit data directory override from the config file.
+    priv data_dir: Option<str> = .None
+    /// Whether automatic file sync with `.gest/` directories is enabled. Defaults to `true` when absent.
+    priv sync: Option<bool> = .None
+}
+
+/// The default settings: nothing set.
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// Settings with every field given.
+pub fn Settings.new(cache_dir: Option<str>, data_dir: Option<str>, sync: Option<bool>) -> Settings {
+    Settings { cache_dir: cache_dir.clone(), data_dir: data_dir.clone(), sync }
+}
+
+/// Resolves the cache directory using the following precedence:
+///
+/// 1. `GEST_STORAGE__CACHE_DIR` environment variable (must be absolute)
+/// 2. `storage.cache_dir` from the config file (must be absolute)
+/// 3. XDG cache home (`$XDG_CACHE_HOME/gest`), falling back to the platform cache directory
+///
+/// Fails with `XDGDirNotFound` when no override applies and the XDG cache directory cannot be
+/// resolved.
+pub fn Settings.cache_dir(s: Settings) -> str needs { std.sys.Env, gest.logging.Logger } fails { gest.config.Error } {
+    let env: Option<str> = try gest.config.env.GEST_STORAGE__CACHE_DIR.path()
+    if env is .Some(path) {
+        if gest.config.dirs.is_absolute(path) {
+            gest.logging.debug("$$GEST_STORAGE__CACHE_DIR is set to ${gest.io.debug_str(path)}")
+            gest.logging.trace("using $$GEST_STORAGE__CACHE_DIR")
+            return path.clone()
+        }
+        gest.logging.debug("$$GEST_STORAGE__CACHE_DIR: ${gest.io.debug_str(path)} is not absolute")
+        gest.logging.trace("ignoring $$GEST_STORAGE__CACHE_DIR")
+        gest.logging.warn("ignoring $$GEST_STORAGE__CACHE_DIR: path is not absolute")
+    } else {
+        gest.logging.debug("$$GEST_STORAGE__CACHE_DIR is not set")
+    }
+
+    if s.cache_dir is .Some(path) {
+        if gest.config.dirs.is_absolute(path) {
+            gest.logging.debug("storage.cache_dir is set to ${gest.io.debug_str(path)}")
+            gest.logging.trace("using storage.cache_dir")
+            return path.clone()
+        }
+        gest.logging.debug("storage.cache_dir: ${gest.io.debug_str(path)} is not absolute")
+        gest.logging.trace("ignoring storage.cache_dir")
+        gest.logging.warn("ignoring storage.cache_dir: path is not absolute")
+    } else {
+        gest.logging.debug("storage.cache_dir is not set")
+    }
+
+    gest.logging.trace("falling back to XDG cache home")
+    let .Some(home) = gest.config.dirs.cache_home() else { fail gest.config.Error.XDGDirNotFound { what: "cache" } }
+    gest.config.dirs.join(home, "gest")
+}
+
+/// Resolves the data directory using the following precedence:
+///
+/// 1. `GEST_STORAGE__DATA_DIR` environment variable (must be absolute)
+/// 2. `storage.data_dir` from the config file (must be absolute)
+/// 3. XDG data home (`$XDG_DATA_HOME/gest`)
+///
+/// Fails with `XDGDirNotFound` when no override applies and the XDG data directory cannot be
+/// resolved.
+pub fn Settings.data_dir(s: Settings) -> str needs { std.sys.Env, gest.logging.Logger } fails { gest.config.Error } {
+    if s.data_dir_override() is .Some(path) {
+        return path
+    }
+    gest.logging.trace("falling back to XDG data home")
+    let .Some(home) = gest.config.dirs.data_home() else { fail gest.config.Error.XDGDirNotFound { what: "data" } }
+    gest.config.dirs.join(home, "gest")
+}
+
+/// Resolve only an explicit data-dir override, without falling back to XDG.
+///
+/// Returns `None` when neither environment nor config supplies a usable absolute data directory.
+/// This lets startup distinguish "user explicitly asked for this database root" from the default
+/// global fallback.
+pub fn Settings.data_dir_override(s: Settings) -> Option<str> needs { std.sys.Env, gest.logging.Logger } {
+    let env: Option<str> = try gest.config.env.GEST_STORAGE__DATA_DIR.path()
+    if env is .Some(path) {
+        if gest.config.dirs.is_absolute(path) {
+            gest.logging.debug("$$GEST_STORAGE__DATA_DIR is set to ${gest.io.debug_str(path)}")
+            gest.logging.trace("using $$GEST_STORAGE__DATA_DIR")
+            return .Some(path.clone())
+        }
+        gest.logging.debug("$$GEST_STORAGE__DATA_DIR: ${gest.io.debug_str(path)} is not absolute")
+        gest.logging.trace("ignoring $$GEST_STORAGE__DATA_DIR")
+        gest.logging.warn("ignoring $$GEST_STORAGE__DATA_DIR: path is not absolute")
+    } else {
+        gest.logging.debug("$$GEST_STORAGE__DATA_DIR is not set")
+    }
+
+    if s.data_dir is .Some(path) {
+        if gest.config.dirs.is_absolute(path) {
+            gest.logging.debug("storage.data_dir is set to ${gest.io.debug_str(path)}")
+            gest.logging.trace("using storage.data_dir")
+            return .Some(path.clone())
+        }
+        gest.logging.debug("storage.data_dir: ${gest.io.debug_str(path)} is not absolute")
+        gest.logging.trace("ignoring storage.data_dir")
+        gest.logging.warn("ignoring storage.data_dir: path is not absolute")
+    } else {
+        gest.logging.debug("storage.data_dir is not set")
+    }
+    .None
+}
+
+/// Whether automatic file sync with `.gest/` directories is enabled.
+///
+/// Precedence:
+/// 1. `GEST_STORAGE__SYNC` environment variable (boolean)
+/// 2. `storage.sync` from the config file
+/// 3. Defaults to `true`
+pub fn Settings.sync_enabled(s: Settings) -> bool needs { std.sys.Env } {
+    let env: Option<bool> = try gest.config.env.GEST_STORAGE__SYNC.bool()
+    if env is .Some(v) {
+        return v
+    }
+    s.sync ?? true
+}
+
+/// Deserialize the `[storage]` table.
+pub fn Settings.from_value(v: toml.Value) -> Settings fails { gest.config.serde.DeError } {
+    let f = gest.config.serde.de_struct(v, "struct Settings", ["cache_dir", "data_dir", "sync"])?
+    let s = Settings {}
+    for e in f.entries {
+        match e.key {
+            "cache_dir" => {
+                s.cache_dir = match (try gest.config.serde.de_path(e.value)) {
+                    .Ok(p) => .Some(p),
+                    .Err(err) => fail f.under(err, "cache_dir"),
+                }
+            },
+            "data_dir" => {
+                s.data_dir = match (try gest.config.serde.de_path(e.value)) {
+                    .Ok(p) => .Some(p),
+                    .Err(err) => fail f.under(err, "data_dir"),
+                }
+            },
+            "sync" => {
+                s.sync = match (try gest.config.serde.de_bool(e.value)) {
+                    .Ok(b) => .Some(b),
+                    .Err(err) => fail f.under(err, "sync"),
+                }
+            },
+            _ => {},
+        }
+    }
+    f.end()?
+    s
+}
+
+/// Serialize the `[storage]` table: the fields that are set.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    if s.cache_dir is .Some(p) {
+        entries.push(toml.Entry { key: "cache_dir", value: gest.config.serde.string(p) })
+    }
+    if s.data_dir is .Some(p) {
+        entries.push(toml.Entry { key: "data_dir", value: gest.config.serde.string(p) })
+    }
+    if s.sync is .Some(b) {
+        entries.push(toml.Entry { key: "sync", value: toml.Value.Bool { v: b } })
+    }
+    toml.Value.Table { entries }
+}

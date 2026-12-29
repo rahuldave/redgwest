@@ -1,0 +1,51 @@
+namespace gest.cmdline.commands.init
+
+// Port of src/cli/commands/init.rs: `gest init [--local]` creates or reuses the project row for
+// the current directory. The arguments are declared in cli/app.blood (`cmd_init`).
+
+/// `Command::call`: create or reuse a project row for the current working directory.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("init: entry")
+    let local = m.leaf().flag("local")
+    let cwd = current_dir()?
+
+    if local {
+        match (try gest.rust_fs.create_dir_all(gest.path_join(cwd, ".gest"))) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+    }
+
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let project = match (try find_or_create(conn, cwd)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let message = gest.ui.components.molecules.success_message.Component.new("initialized project")
+        .id(project.id.short().clone())
+        .field("root", cwd)
+    if local {
+        message = message.field("gest dir", ".gest/")
+    }
+    gest.cmdline.println(message.to_string())?
+}
+
+/// `repo::project::find_by_path`, else `repo::project::create`.
+priv fn find_or_create(conn: gest.store.sqlite.Conn, cwd: str) -> gest.store.model.project.Model needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, std.sys.Clock, gest.logging.Logger } fails { gest.store.Error } {
+    match gest.store.repo.project.find_by_path(conn, cwd)? {
+        .Some(p) => p,
+        .None => gest.store.repo.project.create(conn, cwd)?,
+    }
+}
+
+/// `std::env::current_dir()?`: the process's current directory; when it cannot be read (it was
+/// removed), Rust's `io::Error` for `getcwd`, `No such file or directory (os error 2)`.
+pub fn current_dir() -> str needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    let cwd = gest.config.loader.current_dir()
+    if cwd.is_empty() {
+        fail gest.cmdline.Error.Io { msg: "No such file or directory (os error 2)" }
+    }
+    cwd
+}

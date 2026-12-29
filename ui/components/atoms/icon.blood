@@ -1,0 +1,50 @@
+namespace gest.ui.components.atoms.icon
+
+// Port of src/ui/components/atoms/icon.rs: a unicode glyph indicator used for task status and
+// blocking state.
+
+/// A unicode glyph indicator with a style.
+@derive(Eq, Show)
+pub struct Component {
+    /// Single glyph to show.
+    pub ch: str
+    /// Theme style painted over the glyph.
+    pub style: gest.ui.yansi.Style
+}
+
+/// Blocked indicator icon: a `⊗` in the `indicator.blocked` style.
+pub fn Component.blocked() -> Component needs { gest.ui.style.Themes } {
+    Component { ch: "\u{2297}", style: gest.ui.style.global().indicator_blocked() }
+}
+
+/// Blocking indicator icon: a `!` in the `indicator.blocking` style.
+pub fn Component.blocking() -> Component needs { gest.ui.style.Themes } {
+    Component { ch: "!", style: gest.ui.style.global().indicator_blocking() }
+}
+
+/// Phase header icon used by the iteration graph: a `◆` in the `iteration.graph.phase.icon` style.
+pub fn Component.phase() -> Component needs { gest.ui.style.Themes } {
+    Component { ch: "\u{25C6}", style: gest.ui.style.global().iteration_graph_phase_icon() }
+}
+
+/// Status icon for the given status string: `○`, `◐`, `●` or `⊘` in the matching
+/// `task.list.icon.*` style; an unknown status gets the open icon.
+pub fn Component.status(status: str) -> Component needs { gest.ui.style.Themes } {
+    let theme = gest.ui.style.global()
+    if status == "open" {
+        Component { ch: "\u{25CB}", style: theme.task_list_icon_open() }
+    } else if status == "in-progress" {
+        Component { ch: "\u{25D0}", style: theme.task_list_icon_in_progress() }
+    } else if status == "done" {
+        Component { ch: "\u{25CF}", style: theme.task_list_icon_done() }
+    } else if status == "cancelled" {
+        Component { ch: "\u{2298}", style: theme.task_list_icon_cancelled() }
+    } else {
+        Component { ch: "\u{25CB}", style: theme.task_list_icon_open() }
+    }
+}
+
+/// `Display`: the glyph painted with the style.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.yansi.Switch } {
+    gest.ui.yansi.paint(c.ch, c.style)
+}

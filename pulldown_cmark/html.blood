@@ -1,0 +1,391 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/html.rs (`html::push_html`) and of the escapes it uses from
+// pulldown-cmark-escape 0.11.0 (`escape_href`, `escape_html`, `escape_html_body_text`). The
+// x86-64 SIMD escape gives the same bytes as the scalar one ported here.
+
+/// `HREF_SAFE`: the ASCII bytes `escape_href` keeps as they are.
+pub fn href_safe(c: u8) -> bool {
+    if c <= 0x20 || c >= 0x7F {
+        return false
+    }
+    !(c == '"' || c == '&' || c == '\'' || c == '<' || c == '>' || c == '[' || c == '\\' || c == ']' || c == '`' || c == '{' || c == '|' || c == '}')
+}
+
+/// `escape_href`: percent-encode every byte outside `HREF_SAFE`, except `&` and `'`, which
+/// become `&amp;` and `&#x27;`.
+pub fn escape_href(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if href_safe(c) {
+            out.push_byte(c)
+        } else if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '\'' {
+            out.push_str("&#x27;")
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 0x0F).to_u64()))
+        }
+    }
+}
+
+priv fn escape_into(mut out: std.bytes.Bytes, s: str, body: bool) {
+    let mark: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let rep: str = if c == '&' {
+            "&amp;"
+        } else if c == '<' {
+            "&lt;"
+        } else if c == '>' {
+            "&gt;"
+        } else if c == '"' && !body {
+            "&quot;"
+        } else if c == '\'' && !body {
+            "&#39;"
+        } else {
+            continue
+        }
+        out.push_str_range(s, mark, i - mark)
+        out.push_str(rep)
+        mark = i + 1
+    }
+    out.push_str_range(s, mark, s.len() - mark)
+}
+
+/// `escape_html`: `&`, `<`, `>`, `"` and `'`.
+pub fn escape_html(mut out: std.bytes.Bytes, s: str) {
+    escape_into(mut out, s, false)
+}
+
+/// `escape_html_body_text`: `&`, `<` and `>` only.
+pub fn escape_html_body_text(mut out: std.bytes.Bytes, s: str) {
+    escape_into(mut out, s, true)
+}
+
+/// `HtmlWriter`. `table_in_head` is `TableState::Head`.
+priv struct HtmlWriter {
+    out: std.bytes.Bytes
+    end_newline: bool = true
+    in_non_writing_block: bool = false
+    table_in_head: bool = true
+    table_alignments: Vec<Alignment> = []
+    table_cell_index: u64 = 0
+    /// Footnote names in order of first use; the number is the position plus one.
+    numbers: Map<str, u64>
+}
+
+priv fn HtmlWriter.write(mut w: HtmlWriter, s: str) {
+    w.out.push_str(s)
+    if !s.is_empty() {
+        w.end_newline = s.ends_with("\n")
+    }
+}
+
+priv fn HtmlWriter.write_newline(mut w: HtmlWriter) {
+    w.end_newline = true
+    w.out.push_str("\n")
+}
+
+/// `*self.numbers.entry(name).or_insert(len)`.
+priv fn HtmlWriter.number(mut w: HtmlWriter, name: str) -> u64 {
+    if w.numbers.lookup(name) is .Some(n) {
+        return n
+    }
+    let n = w.numbers.len() + 1
+    w.numbers.insert(name.clone(), n)
+    n
+}
+
+/// Writes a newline first unless the output ends with one.
+priv fn HtmlWriter.block(mut w: HtmlWriter, s: str) {
+    if !w.end_newline {
+        w.out.push_str("\n")
+    }
+    w.write(s)
+}
+
+priv fn HtmlWriter.start_tag(mut w: HtmlWriter, tag: Tag, events: Vec<Event>, i: u64) -> u64 {
+    match tag {
+        .HtmlBlock => {},
+        .Paragraph => w.block("<p>"),
+        .Heading { level, id, classes, attrs } => {
+            w.block("<")
+            w.out.push_str("h${level}")
+            if id is .Some(v) {
+                w.write(" id=\"")
+                escape_html(mut w.out, v)
+                w.write("\"")
+            }
+            if !classes.is_empty() {
+                w.write(" class=\"")
+                for k in 0..classes.len() {
+                    if k > 0 {
+                        w.write(" ")
+                    }
+                    escape_html(mut w.out, classes[k])
+                }
+                w.write("\"")
+            }
+            for a in attrs {
+                w.write(" ")
+                escape_html(mut w.out, a.key)
+                if a.value is .Some(val) {
+                    w.write("=\"")
+                    escape_html(mut w.out, val)
+                    w.write("\"")
+                } else {
+                    w.write("=\"\"")
+                }
+            }
+            w.write(">")
+        },
+        .Table { alignments } => {
+            w.table_alignments = alignments.clone()
+            w.write("<table>")
+        },
+        .TableHead => {
+            w.table_in_head = true
+            w.table_cell_index = 0
+            w.write("<thead><tr>")
+        },
+        .TableRow => {
+            w.table_cell_index = 0
+            w.write("<tr>")
+        },
+        .TableCell => {
+            w.write(if w.table_in_head { "<th" } else { "<td" })
+            let al: Alignment = w.table_alignments.get_cloned(w.table_cell_index) ?? .None
+            match al {
+                .Left => w.write(" style=\"text-align: left\">"),
+                .Center => w.write(" style=\"text-align: center\">"),
+                .Right => w.write(" style=\"text-align: right\">"),
+                .None => w.write(">"),
+            }
+        },
+        .BlockQuote { kind } => {
+            let class_str = match kind {
+                .None => "",
+                .Some(.Note) => " class=\"markdown-alert-note\"",
+                .Some(.Tip) => " class=\"markdown-alert-tip\"",
+                .Some(.Important) => " class=\"markdown-alert-important\"",
+                .Some(.Warning) => " class=\"markdown-alert-warning\"",
+                .Some(.Caution) => " class=\"markdown-alert-caution\"",
+            }
+            w.block("<blockquote${class_str}>\n")
+        },
+        .CodeBlock { kind } => {
+            if !w.end_newline {
+                w.write_newline()
+            }
+            match kind {
+                .Fenced { info } => {
+                    // `info.split(' ').next()`: up to the first space.
+                    let lang = info[0..(info.find(" ") ?? info.len())]
+                    if lang.is_empty() {
+                        w.write("<pre><code>")
+                    } else {
+                        w.write("<pre><code class=\"language-")
+                        escape_html(mut w.out, lang)
+                        w.write("\">")
+                    }
+                },
+                .Indented => w.write("<pre><code>"),
+            }
+        },
+        .List { start } => {
+            match start {
+                .Some(n) if n == 1 => w.block("<ol>\n"),
+                .Some(n) => {
+                    w.block("<ol start=\"")
+                    w.out.push_u64(n)
+                    w.write("\">\n")
+                },
+                .None => w.block("<ul>\n"),
+            }
+        },
+        .Item => w.block("<li>"),
+        .DefinitionList => w.block("<dl>\n"),
+        .DefinitionListTitle => w.block("<dt>"),
+        .DefinitionListDefinition => w.block("<dd>"),
+        .Subscript => w.write("<sub>"),
+        .Superscript => w.write("<sup>"),
+        .Emphasis => w.write("<em>"),
+        .Strong => w.write("<strong>"),
+        .Strikethrough => w.write("<del>"),
+        .Link { link_type, dest_url, title, .. } => {
+            w.write(if link_type == .Email { "<a href=\"mailto:" } else { "<a href=\"" })
+            escape_href(mut w.out, dest_url)
+            if !title.is_empty() {
+                w.write("\" title=\"")
+                escape_html(mut w.out, title)
+            }
+            w.write("\">")
+        },
+        .Image { dest_url, title, .. } => {
+            w.write("<img src=\"")
+            escape_href(mut w.out, dest_url)
+            w.write("\" alt=\"")
+            let next = w.raw_text(events, i)
+            if !title.is_empty() {
+                w.write("\" title=\"")
+                escape_html(mut w.out, title)
+            }
+            w.write("\" />")
+            return next
+        },
+        .FootnoteDefinition { label } => {
+            w.block("<div class=\"footnote-definition\" id=\"")
+            escape_html(mut w.out, label)
+            w.write("\"><sup class=\"footnote-definition-label\">")
+            let n = w.number(label)
+            w.out.push_u64(n)
+            w.write("</sup>")
+        },
+        .MetadataBlock { .. } => w.in_non_writing_block = true,
+    }
+    i
+}
+
+priv fn HtmlWriter.end_tag(mut w: HtmlWriter, tag: TagEnd) {
+    match tag {
+        .HtmlBlock => {},
+        .Paragraph => w.write("</p>\n"),
+        .Heading { level } => {
+            w.write("</")
+            w.out.push_str("h${level}")
+            w.write(">\n")
+        },
+        .Table => w.write("</tbody></table>\n"),
+        .TableHead => {
+            w.write("</tr></thead><tbody>\n")
+            w.table_in_head = false
+        },
+        .TableRow => w.write("</tr>\n"),
+        .TableCell => {
+            w.write(if w.table_in_head { "</th>" } else { "</td>" })
+            w.table_cell_index += 1
+        },
+        .BlockQuote { .. } => w.write("</blockquote>\n"),
+        .CodeBlock => w.write("</code></pre>\n"),
+        .List { ordered } => w.write(if ordered { "</ol>\n" } else { "</ul>\n" }),
+        .Item => w.write("</li>\n"),
+        .DefinitionList => w.write("</dl>\n"),
+        .DefinitionListTitle => w.write("</dt>\n"),
+        .DefinitionListDefinition => w.write("</dd>\n"),
+        .Emphasis => w.write("</em>"),
+        .Superscript => w.write("</sup>"),
+        .Subscript => w.write("</sub>"),
+        .Strong => w.write("</strong>"),
+        .Strikethrough => w.write("</del>"),
+        .Link => w.write("</a>"),
+        .Image => {},
+        .FootnoteDefinition => w.write("</div>\n"),
+        .MetadataBlock { .. } => w.in_non_writing_block = false,
+    }
+}
+
+/// `raw_text`: the alt text of an image, from `events[i]` up to the image's end. Returns the
+/// index after the last event it read.
+priv fn HtmlWriter.raw_text(mut w: HtmlWriter, events: Vec<Event>, i0: u64) -> u64 {
+    let i = i0
+    let nest: u64 = 0
+    while i < events.len() {
+        let ev = events[i].clone()
+        i += 1
+        match ev {
+            .Start { .. } => nest += 1,
+            .End { .. } => {
+                if nest == 0 {
+                    break
+                }
+                nest -= 1
+            },
+            .Html { .. } => {},
+            .InlineHtml { text } | .Code { text } | .Text { text } => {
+                escape_html(mut w.out, text)
+                w.end_newline = text.ends_with("\n")
+            },
+            .InlineMath { text } => {
+                w.write("$")
+                escape_html(mut w.out, text)
+                w.write("$")
+            },
+            .DisplayMath { text } => {
+                w.write("$$")
+                escape_html(mut w.out, text)
+                w.write("$$")
+            },
+            .SoftBreak | .HardBreak | .Rule => w.write(" "),
+            .FootnoteReference { label } => {
+                let n = w.number(label)
+                w.out.push_str("[${n}]")
+            },
+            .TaskListMarker { checked } => w.write(if checked { "[x]" } else { "[ ]" }),
+        }
+    }
+    i
+}
+
+/// `html::push_html(s, events)`: append the HTML of `events` to `s`.
+pub fn push_html(mut s: str, events: Vec<Event>) {
+    let w = HtmlWriter { out: std.bytes.Bytes.new(), numbers: Map.new() }
+    let i: u64 = 0
+    while i < events.len() {
+        let ev = events[i].clone()
+        i += 1
+        match ev {
+            .Start { tag } => i = w.start_tag(tag, events, i),
+            .End { tag } => w.end_tag(tag),
+            .Text { text } => {
+                if !w.in_non_writing_block {
+                    escape_html_body_text(mut w.out, text)
+                    w.end_newline = text.ends_with("\n")
+                }
+            },
+            .Code { text } => {
+                w.write("<code>")
+                escape_html_body_text(mut w.out, text)
+                w.write("</code>")
+            },
+            .InlineMath { text } => {
+                w.write("<span class=\"math math-inline\">")
+                escape_html(mut w.out, text)
+                w.write("</span>")
+            },
+            .DisplayMath { text } => {
+                w.write("<span class=\"math math-display\">")
+                escape_html(mut w.out, text)
+                w.write("</span>")
+            },
+            .Html { text } | .InlineHtml { text } => w.write(text),
+            .SoftBreak => w.write_newline(),
+            .HardBreak => w.write("<br />\n"),
+            .Rule => w.block("<hr />\n"),
+            .FootnoteReference { label } => {
+                w.write("<sup class=\"footnote-reference\"><a href=\"#")
+                escape_html(mut w.out, label)
+                w.write("\">")
+                let n = w.number(label)
+                w.out.push_u64(n)
+                w.write("</a></sup>")
+            },
+            .TaskListMarker { checked } => {
+                w.write(if checked { "<input disabled=\"\" type=\"checkbox\" checked=\"\"/>\n" } else { "<input disabled=\"\" type=\"checkbox\"/>\n" })
+            },
+        }
+    }
+    // Every escape writes whole chars of valid text, so the buffer is UTF-8.
+    s.push(w.out.to_str() ?? "")
+}
+
+/// The HTML of `text` parsed with `options`: `Parser::new_ext` then `html::push_html` into a
+/// new `String`, as gest's `web::markdown::render_markdown_to_html` does.
+pub fn render_html(text: str, options: u32) -> str {
+    let s = ""
+    push_html(mut s, parse_events_ext(text, options))
+    s
+}

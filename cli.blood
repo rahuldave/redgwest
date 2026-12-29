@@ -1,0 +1,670 @@
+namespace gest.cmdline
+
+// gest's command line (src/cli.rs `App::parse`). The command tree is declared in cli/app.blood,
+// built and parsed by the port of clap 4.6.7 in cli/build.blood and cli/parser.blood. This file
+// turns a parse outcome into what clap prints: help text (the captures in port/cli-help, styled
+// or plain), errors, and their streams and exit codes. Read PORTING.md "Command line" first.
+
+/// What `gest --version` (`-V`) prints, without the newline.
+pub const VERSION_LINE: str = "gest 0.6.0 (rahuldave)"
+
+/// The built command tree: clap's `Command` after its build step, run as `gest`.
+pub fn tree() -> gest.cmdline.spec.Cmd {
+    gest.cmdline.build.build(gest.cmdline.spec.app())
+}
+
+/// The built tree for the program name `bin` (see `gest.cmdline.build.build_for`).
+pub fn tree_for(bin: Option<str>) -> gest.cmdline.spec.Cmd {
+    gest.cmdline.build.build_for(gest.cmdline.spec.app(), bin)
+}
+
+/// Parses `args` (valid text, without the program name) as `App::parse` does when run as `gest`.
+pub fn parse(args: Vec<str>) -> gest.cmdline.parser.Outcome {
+    gest.cmdline.parser.parse(tree(), args)
+}
+
+/// Parses the process's own command line as `App::parse` does: the arguments as the OS bytes
+/// they are (clap reads `env::args_os`), and the program name from argv[0].
+pub fn parse_process() -> gest.cmdline.parser.Outcome needs { std.sys.Env } {
+    let argv0: Option<Vec<u8>> = .None
+    if std.os.argv0_bytes() is .Some(b) {
+        argv0 = .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    let args: Vec<Vec<u8>> = []
+    for b in std.os.args_bytes() {
+        args.push(std.slice.to_vec(b.view_of()))
+    }
+    parse_os(argv0, args)
+}
+
+/// Parses `args` (OS bytes, without the program name) for the program `argv0`, as clap's
+/// `try_get_matches_from` does with `env::args_os()`.
+pub fn parse_os(argv0: Option<Vec<u8>>, args: Vec<Vec<u8>>) -> gest.cmdline.parser.Outcome {
+    let bin: Option<str> = .None
+    if argv0 is .Some(a) {
+        bin = gest.cmdline.build.bin_name_of(a)
+    }
+    let words: Vec<gest.cmdline.parser.Word> = []
+    for a in args {
+        words.push(gest.cmdline.parser.word_of_bytes(a))
+    }
+    gest.cmdline.parser.parse_words(tree_for(bin.clone()), words, bin)
+}
+
+/// Prints what a `Help`, `HelpOnMissing` or `Fail` outcome shows, as clap's `Error::exit` does,
+/// and returns the exit status: help on stdout with 0, the rest on stderr with 2.
+pub fn finish(o: gest.cmdline.parser.Outcome) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    match o {
+        .Help { path, long, bin } => {
+            let colored = gest.cmdline.strip.colored(1)
+            write(1, help_text_for(path, long, colored, banner_colored(), bin), colored)
+            0
+        },
+        .HelpOnMissing { path, bin } => {
+            let colored = gest.cmdline.strip.colored(2)
+            write(2, help_text_for(path, false, colored, banner_colored(), bin), colored)
+            2
+        },
+        .Fail { message } => {
+            write(2, message, gest.cmdline.strip.colored(2))
+            2
+        },
+        .Run { .. } => 0,
+    }
+}
+
+/// Writes clap-styled `text` to `fd` (1 or 2), stripped of styles and control characters unless
+/// `colored` (anstream's `AutoStream`).
+pub fn write(fd: u64, text: str, colored: bool) needs { std.sys.Stdio } {
+    let out = if colored { text.clone() } else { gest.cmdline.strip.strip(text) }
+    if fd == 1 {
+        std.sys.Stdio.write_out(out) ?? ()
+    } else {
+        std.sys.Stdio.write_err_bytes(out) ?? ()
+    }
+}
+
+/// Whether yansi paints, as `ui::init` sets it before clap parses: on with `CLICOLOR_FORCE` set
+/// and not `0`, else on when stdout and stderr are terminals, `CLICOLOR` is unset or not `0`, and
+/// `NO_COLOR` is unset or `0` (yansi `Condition::TTY_AND_COLOR`). Only the banner in the root's
+/// long help uses it; clap's own styles follow `gest.cmdline.strip.colored`.
+/// The variables are read as bytes (`gest.ui.init`), as yansi reads them with `var_os`.
+pub fn banner_colored() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    gest.ui.init()
+}
+
+/// The help of the command at `path` (`["gest", "task", "create"]`) for the program name `bin`:
+/// the capture, whose usage line was taken as `gest`, with that line's program name replaced as
+/// clap builds it (see `gest.cmdline.build.build_for`).
+pub fn help_text_for(path: Vec<str>, long: bool, colored: bool, banner: bool, bin: Option<str>) -> str {
+    if path.len() >= 2 && path[path.len() - 1] == "help" {
+        return help_of_help(path, colored, bin)
+    }
+    let text = help_text(path, long, colored, banner)
+    if bin == .Some("gest") {
+        return text
+    }
+    let names = path.slice(1, path.len())
+    let .Some(was) = tree().at_path(names) else {
+        return text
+    }
+    let .Some(now) = tree_for(bin).at_path(names) else {
+        return text
+    }
+    let head = "${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} "
+    let old = if colored { "${head}${gest.cmdline.style.lit(was.usage_name)}" } else { "Usage: ${was.usage_name}" }
+    let new = if colored { "${head}${gest.cmdline.style.lit(now.usage_name)}" } else { "Usage: ${now.usage_name}" }
+    replace_first(text, old, new)
+}
+
+/// `text` with its first `old` replaced by `new`.
+priv fn replace_first(text: str, old: str, new: str) -> str {
+    let r: Result<u64, NotFound> = try text.find(old)
+    let .Ok(at) = r else {
+        return text.clone()
+    }
+    "${text[0..at]}${new}${text[at + old.len()..text.len()]}"
+}
+
+/// The help of the command at `path` (`["gest", "task", "create"]`) as run as `gest`: the long
+/// help when `long` and the command has one (clap `write_help_err`), styled when `colored`;
+/// `banner` paints the banner of the root's long help.
+pub fn help_text(path: Vec<str>, long: bool, colored: bool, banner: bool) -> str {
+    if path.len() >= 2 && path[path.len() - 1] == "help" {
+        return help_of_help(path, colored, .Some("gest"))
+    }
+    let key = std.text.join(path, "_")
+    let file = "${key}.help.txt"
+    if !long {
+        let short = "${key}.h.txt"
+        if gest.cmdline.help.asset(short).is_some() {
+            file = short
+        }
+    }
+    if !colored {
+        return gest.cmdline.help.asset(file) ?? ""
+    }
+    if file == "gest.help.txt" && !banner {
+        return gest.cmdline.help_styled.asset("gest.nobanner.help.txt") ?? ""
+    }
+    gest.cmdline.help_styled.asset(file) ?? ""
+}
+
+/// The help of a generated `help` subcommand, as clap renders it.
+priv fn help_of_help(path: Vec<str>, colored: bool, bin: Option<str>) -> str {
+    let names = path.slice(1, path.len())
+    let c = tree_for(bin).at_path(names) ?? gest.cmdline.spec.cmd("help")
+    let out = "Print this message or the help of the given subcommand(s)\n\n"
+    out.push(gest.cmdline.usage.usage_with_title(c, .None, []))
+    out.push("\n\n${gest.cmdline.style.HEADER}Arguments:${gest.cmdline.style.RESET}\n  [COMMAND]...  Print help for the subcommand(s)\n")
+    if colored {
+        return out
+    }
+    gest.cmdline.strip.strip(out)
+}
+
+/// `gest` with no subcommand: `Self::command().print_long_help()` on stdout. `no_color` is
+/// `--no-color`, which turns the banner's colors off first.
+pub fn print_long_help(no_color: bool) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let colored = gest.cmdline.strip.colored(1)
+    write(1, help_text(["gest"], true, colored, banner_colored() && !no_color), colored)
+    0
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rest of src/cli.rs: the CLI error type, `App::call` (the dispatch to every subcommand),
+// and the helpers every command body shares. PORTING.md Addenda "WP07 (CLI framework)" has the
+// recipe for adding a command.
+
+/// Every service a command body may use: the whole host (files, processes, clock, randomness,
+/// the terminal, stdio and the environment), SQLite, the logger, the theme, yansi's colour switch
+/// and the terminal-size query. `main` provides all of them; a test provides `std.sys.Host`,
+/// `gest.store.sqlite.Lite`, `gest.logging.Logger.Off`, `gest.ui.style.Themes.Default`,
+/// `gest.ui.yansi.Switch.Off` and `gest.ui.Terminal.None`, then a sandboxed
+/// `std.sys.Env.Fixed(..)` inside.
+pub bundle Services = { std.sys.Host, std.os.Libc, std.tasks.Tasks, gest.store.sqlite.Lite, gest.logging.Logger, gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal }
+
+/// Top-level error type for the CLI layer (`cli::Error`). `message()` is its `Display` text.
+@derive(Eq, Show)
+pub enum Error {
+    /// An invalid command-line argument.
+    Argument { msg: str }
+    /// A configuration loading or validation error (`#[error(transparent)]`).
+    Config { err: gest.config.Error }
+    /// An editor launch or editor-process failure.
+    Editor { msg: str }
+    /// A domain state-transition error, such as "iteration is not active".
+    InvalidState { msg: str }
+    /// An I/O error; `msg` is Rust's `io::Error` text, such as `Broken pipe (os error 32)`.
+    Io { msg: str }
+    /// A metadata key was not found on the entity.
+    MetaKeyNotFound { key: str }
+    /// No tasks are available to claim (`iteration next` on an empty-but-valid iteration).
+    NoTasksAvailable
+    /// A domain entity was not found.
+    NotFound { msg: str }
+    /// A `serde_json::Error`; `msg` is its text.
+    Serialize { msg: str }
+    /// An error originating in the store layer (`#[error(transparent)]`).
+    Store { err: gest.store.Error }
+    /// A `toml::ser::Error`; `msg` is its text, such as `unsupported i32 type`.
+    TomlSerialize { msg: str }
+    /// The current directory has not been initialized as a gest project.
+    UninitializedProject
+}
+
+/// The error's `Display` text, as `thiserror` writes it.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Argument { msg } => msg.clone(),
+        .Config { err } => err.message(),
+        .Editor { msg } => msg.clone(),
+        .InvalidState { msg } => msg.clone(),
+        .Io { msg } => msg.clone(),
+        .MetaKeyNotFound { key } => "metadata key not found: ${key}",
+        .NoTasksAvailable => "no available tasks",
+        .NotFound { msg } => msg.clone(),
+        .Serialize { msg } => msg.clone(),
+        .Store { err } => err.message(),
+        .TomlSerialize { msg } => msg.clone(),
+        .UninitializedProject => "not a gest project (run `gest init` to initialize)",
+    }
+}
+
+/// `#[from] crate::store::Error`.
+pub fn Error.from_store(e: gest.store.Error) -> Error {
+    Error.Store { err: e.clone() }
+}
+
+/// `#[from] std::io::Error` for a failed file or stream operation.
+pub fn Error.from_io(e: std.sys.IoError) -> Error {
+    Error.Io { msg: gest.io.io_error_message(e) }
+}
+
+/// `#[from] serde_json::Error`.
+pub fn Error.from_json(e: gest.serde_json.Error) -> Error {
+    Error.Serialize { msg: e.message() }
+}
+
+/// The sysexits code of the error (`exit_code_u8`), per the ADR "Exit Code Contract":
+///
+/// | Code | Name           | Variants                                                      |
+/// |------|----------------|---------------------------------------------------------------|
+/// | 64   | EX_USAGE       | `Argument`, `Store(InvalidPrefix)`                            |
+/// | 65   | EX_DATAERR     | `Serialize`, `TomlSerialize`, `Store(Serialization \| Yaml)`  |
+/// | 66   | EX_NOINPUT     | `NotFound`, `MetaKeyNotFound`, `Store(NotFound \| Ambiguous)` |
+/// | 69   | EX_UNAVAILABLE | `InvalidState`, `Store(NothingToUndo)`                        |
+/// | 70   | EX_SOFTWARE    | `Editor`                                                      |
+/// | 74   | EX_IOERR       | `Io`, `Store(Database \| InvalidValue \| Io)`                 |
+/// | 75   | EX_TEMPFAIL    | `NoTasksAvailable`                                            |
+/// | 78   | EX_CONFIG      | `Config`, `UninitializedProject`, `Store(Config)`             |
+pub fn Error.exit_code_u8(e: Error) -> u8 {
+    match e {
+        .Argument { .. } => 64,
+        .Serialize { .. } | .TomlSerialize { .. } => 65,
+        .MetaKeyNotFound { .. } | .NotFound { .. } => 66,
+        .InvalidState { .. } => 69,
+        .Editor { .. } => 70,
+        .Io { .. } => 74,
+        .Store { err } => match err {
+            .InvalidPrefix { .. } => 64,
+            .Serialization { .. } | .Yaml { .. } => 65,
+            .Ambiguous { .. } | .NotFound { .. } => 66,
+            .NothingToUndo => 69,
+            .Config { .. } => 78,
+            .Database { .. } | .InvalidValue { .. } | .Io { .. } => 74,
+            // Not an error in Rust: a panic, which exits 101 (`report_or_panic` in main).
+            .Panic { .. } => 101,
+        },
+        .NoTasksAvailable => 75,
+        .Config { .. } | .UninitializedProject => 78,
+    }
+}
+
+/// `Error::exit_code`: the same code (Rust wraps it in an `ExitCode`).
+pub fn Error.exit_code(e: Error) -> u8 {
+    e.exit_code_u8()
+}
+
+/// Where Rust's `print!`/`println!` (and `eprint!`/`eprintln!`) panic when the stream fails
+/// (`std::io::stdio::print_to`).
+pub const PRINT_PANIC_LOCATION: str = "${gest.io.RUST_LIBRARY}/std/src/io/stdio.rs:1165:9"
+
+/// The panic `print!` raises when stdout fails with `e`, such as a closed pipe: Rust ignores
+/// `SIGPIPE`, so the write fails with `EPIPE` and the process exits 101.
+pub fn print_panic(e: std.sys.IoError) -> gest.io.Panic needs { std.sys.Env } {
+    gest.io.Panic { text: gest.io.panic_text(PRINT_PANIC_LOCATION, "failed printing to stdout: ${gest.io.io_error_message(e)}") }
+}
+
+/// `print!("{s}")`: writes `s` to stdout; a failed write is Rust's panic (exit 101), except
+/// `EBADF`, which Rust's stdout counts as written (`gest.io.is_ebadf`).
+pub fn print(s: str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    if s.is_empty() {
+        return
+    }
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())) {
+        .Ok(_) => {},
+        .Err(e) => if !gest.io.is_ebadf(e) {
+            fail print_panic(e)
+        },
+    }
+}
+
+/// `println!("{s}")`: `s` and a newline on stdout; a failed write is Rust's panic (exit 101).
+pub fn println(s: str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    print("${s}\n")?
+}
+
+/// `eprintln!("{s}")`: `s` and a newline on stderr. As in Rust, a failed write panics (exit
+/// 101), such as `EPIPE` when the reader of stderr has gone, except `EBADF`, which counts as
+/// written. The panic's own text then goes to the same broken stderr, so nobody sees it.
+pub fn eprintln(s: str) needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    match (try std.sys.Stdio.write_err_bytes(std.bytes.of_str("${s}\n").view_of())) {
+        .Ok(_) => {},
+        .Err(e) => if !gest.io.is_ebadf(e) {
+            fail gest.io.Panic { text: gest.io.panic_text(PRINT_PANIC_LOCATION, "failed printing to stderr: ${gest.io.io_error_message(e)}") }
+        },
+    }
+}
+
+/// What `main` prints for an error that reached it: `ErrorMessage::new(err.to_string())` on
+/// stderr (`eprintln!`). Returns the error's exit code, or 101 when that `eprintln!` panics
+/// (stderr is a pipe whose reader has gone).
+pub fn report(e: Error) -> u8 needs { std.sys.Stdio, std.sys.Env, gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    match (try eprintln(gest.ui.components.molecules.error_message.Component.new(e.message()).to_string())) {
+        .Ok(_) => e.exit_code_u8(),
+        .Err(p) => {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(p.text).view_of()) ?? ()
+            101
+        },
+    }
+}
+
+/// The root CLI definition after parsing (`App`): the subcommand's matches, and the root's flags.
+@derive(Eq, Show)
+pub struct App {
+    /// The subcommand to execute: the parse result when a subcommand was given, else `None`.
+    pub command: Option<gest.cmdline.matches.Matches>
+    /// `--no-color`: disable ANSI color output.
+    pub no_color: bool = false
+    /// `--no-pager`: disable paging of long command output.
+    pub no_pager: bool = false
+    /// `-V`/`--version`: print the version and platform on one line.
+    pub print_version: bool = false
+    /// `-v` count: `1` info, `2` debug, `3` trace.
+    pub verbosity_level: u8 = 0
+}
+
+/// The `App` that a successful parse describes.
+pub fn App.from_matches(m: gest.cmdline.matches.Matches) -> App {
+    let root = m.root()
+    let command: Option<gest.cmdline.matches.Matches> = if m.command().is_empty() { .None } else { .Some(m.clone()) }
+    App {
+        command,
+        no_color: root.flag("no_color"),
+        no_pager: root.flag("no_pager"),
+        print_version: root.flag("print_version"),
+        verbosity_level: root.count("verbosity_level"),
+    }
+}
+
+/// A parse that did not give a command to run: help, a missing subcommand, or a usage error.
+/// `outcome` is what `finish` prints.
+@derive(Eq, Show)
+pub struct ParseStop {
+    pub outcome: gest.cmdline.parser.Outcome
+}
+
+/// `App::try_parse_from(argv)`: `argv[0]` is the program name, as clap expects.
+pub fn App.try_parse_from(argv: Vec<str>) -> App fails { ParseStop } {
+    let args: Vec<str> = if argv.is_empty() { [] } else { argv.slice(1, argv.len()) }
+    let o = parse(args)
+    let .Run { m } = o else {
+        fail ParseStop { outcome: o }
+    }
+    App.from_matches(m)
+}
+
+/// The command path the app runs (`"task create"`), `""` without a subcommand.
+pub fn App.command_path(app: App) -> str {
+    match app.command {
+        .Some(m) => m.command(),
+        .None => "",
+    }
+}
+
+/// `App::initializes_local_project`: `true` only for `gest init --local`.
+pub fn App.initializes_local_project(app: App) -> bool {
+    let .Some(m) = app.command else {
+        return false
+    }
+    m.command() == "init" && m.leaf().flag("local")
+}
+
+/// `App::call`: dispatch to the selected subcommand.
+///
+/// `--no-color` turns colour off first (yansi's switch; the caller gives `call` the switch and
+/// logger to use, see `main`). `--version` prints the one-line version, and no subcommand prints
+/// the long help. A subcommand that needs a project fails outside one. When the subcommand records
+/// a new transaction, a running web server is told to reload.
+pub fn call(app: App, context: gest.AppContext) needs { Services } fails { Error, gest.io.Panic } {
+    if app.print_version {
+        println(gest.cmdline.commands.version.version_line())?
+        return
+    }
+    let .Some(m) = app.command else {
+        print_long_help_checked(app.no_color)?
+        return
+    }
+    if requires_project(m) && context.project_id.is_none() {
+        fail Error.UninitializedProject
+    }
+    let tx_before = latest_transaction_id(context)?
+    let result = dispatch_result(m, context)?
+    match result {
+        .None => gest.logging.debug("command succeeded"),
+        .Some(e) => gest.logging.debug("command failed: ${e.message()}"),
+    }
+    if result is .Some(e) {
+        fail e
+    }
+    let tx_after = latest_transaction_id(context)?
+    if tx_after != tx_before {
+        notify_web_reload_if_possible(context)
+    }
+}
+
+/// `command.call(context).await`: the command's error as a value, so `call` can log it before it
+/// returns it. A panic is not an error; it passes on.
+pub fn dispatch_result(m: gest.cmdline.matches.Matches, context: gest.AppContext) -> Option<Error> needs { Services } fails { gest.io.Panic } {
+    try {
+        dispatch(m, context)?
+        .None
+    } catch {
+        Error.Argument { msg } => .Some(Error.Argument { msg }),
+        Error.Config { err } => .Some(Error.Config { err }),
+        Error.Editor { msg } => .Some(Error.Editor { msg }),
+        Error.InvalidState { msg } => .Some(Error.InvalidState { msg }),
+        Error.Io { msg } => .Some(Error.Io { msg }),
+        Error.MetaKeyNotFound { key } => .Some(Error.MetaKeyNotFound { key }),
+        Error.NoTasksAvailable => .Some(Error.NoTasksAvailable),
+        Error.NotFound { msg } => .Some(Error.NotFound { msg }),
+        Error.Serialize { msg } => .Some(Error.Serialize { msg }),
+        Error.Store { err } => .Some(Error.Store { err }),
+        Error.TomlSerialize { msg } => .Some(Error.TomlSerialize { msg }),
+        Error.UninitializedProject => .Some(Error.UninitializedProject),
+        _ => ?,
+    }
+}
+
+/// `Self::command().print_long_help()?`: the root's long help on stdout. Unlike clap's own help
+/// exit, a failed write here is an `Error::Io` (exit 74), as `print_long_help` returns it; an
+/// `EBADF` counts as written, as on Rust's stdout.
+pub fn print_long_help_checked(no_color: bool) needs { std.sys.Env, std.sys.Stdio } fails { Error } {
+    let colored = gest.cmdline.strip.colored(1)
+    let text = help_text(["gest"], true, colored, banner_colored() && !no_color)
+    let out = if colored { text } else { gest.cmdline.strip.strip(text) }
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())) {
+        .Ok(_) => {},
+        .Err(e) => if !gest.io.is_ebadf(e) {
+            fail Error.from_io(e)
+        },
+    }
+}
+
+/// `Command::requires_project`: `true` for `artifact`, `iteration`, `search`, `serve` and
+/// `task`; for `tag`, what its own subcommand needs (`tag add` and `tag remove`).
+pub fn requires_project(m: gest.cmdline.matches.Matches) -> bool {
+    let path = m.path()
+    if path.is_empty() {
+        return false
+    }
+    match path[0] {
+        "artifact" | "iteration" | "search" | "serve" | "task" => true,
+        "tag" => path.len() > 1 && (path[1] == "add" || path[1] == "remove"),
+        _ => false,
+    }
+}
+
+/// `Command::call`: run the matched subcommand's handler. A command whose package has not been
+/// ported yet fails loudly (`not_ported`); each such arm carries the stub marker that
+/// `port/scripts/stub_gate.py` lists.
+pub fn dispatch(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { Services } fails { Error, gest.io.Panic } {
+    for line in group_entry_logs(m.path()) {
+        gest.logging.debug(line)
+    }
+    let path = m.command()
+    match path {
+        // WP07: ported here.
+        "version" => gest.cmdline.commands.version.call(m, context)?,
+        // WP08 worked examples (PORTING.md Addenda "WP07 (CLI framework)").
+        "task cancel" => gest.cmdline.commands.task.cancel.call(m, context)?,
+        "task tag" => gest.cmdline.commands.task.tag.call(m, context)?,
+        "task untag" => gest.cmdline.commands.task.untag.call(m, context)?,
+        // WP08: task, tag, search, undo.
+        "task block" => gest.cmdline.commands.task.block.call(m, context)?,
+        "task claim" => gest.cmdline.commands.task.claim.call(m, context)?,
+        "task complete" => gest.cmdline.commands.task.complete.call(m, context)?,
+        "task create" => gest.cmdline.commands.task.create.call(m, context)?,
+        "task delete" => gest.cmdline.commands.task.delete.call(m, context)?,
+        "task link" => gest.cmdline.commands.task.link.call(m, context)?,
+        "task list" => gest.cmdline.commands.task.list.call(m, context)?,
+        "task meta" => gest.cmdline.commands.task.meta.call(m, context)?,
+        "task meta get" => gest.cmdline.commands.task.meta.get.call(m, context)?,
+        "task meta set" => gest.cmdline.commands.task.meta.set.call(m, context)?,
+        "task meta unset" => gest.cmdline.commands.task.meta.unset.call(m, context)?,
+        "task note add" => gest.cmdline.commands.task.note.add.call(m, context)?,
+        "task note delete" => gest.cmdline.commands.task.note.delete.call(m, context)?,
+        "task note list" => gest.cmdline.commands.task.note.list.call(m, context)?,
+        "task note show" => gest.cmdline.commands.task.note.show.call(m, context)?,
+        "task note update" => gest.cmdline.commands.task.note.update.call(m, context)?,
+        "task show" => gest.cmdline.commands.task.show.call(m, context)?,
+        "task unlink" => gest.cmdline.commands.task.unlink.call(m, context)?,
+        "task update" => gest.cmdline.commands.task.update.call(m, context)?,
+        "tag" => gest.cmdline.commands.tag.call(m, context)?,
+        "tag add" => gest.cmdline.commands.tag.add.call(m, context)?,
+        "tag list" => gest.cmdline.commands.tag.list.call(m, context)?,
+        "tag remove" => gest.cmdline.commands.tag.remove.call(m, context)?,
+        "search" => gest.cmdline.commands.search.call(m, context)?,
+        "undo" => gest.cmdline.commands.undo.call(m, context)?,
+        // WP09: artifact and iteration.
+        "artifact archive" => gest.cmdline.commands.artifact.archive.call(m, context)?,
+        "artifact create" => gest.cmdline.commands.artifact.create.call(m, context)?,
+        "artifact delete" => gest.cmdline.commands.artifact.delete.call(m, context)?,
+        "artifact list" => gest.cmdline.commands.artifact.list.call(m, context)?,
+        "artifact meta" => gest.cmdline.commands.artifact.meta.call(m, context)?,
+        "artifact meta get" => gest.cmdline.commands.artifact.meta.get.call(m, context)?,
+        "artifact meta set" => gest.cmdline.commands.artifact.meta.set.call(m, context)?,
+        "artifact meta unset" => gest.cmdline.commands.artifact.meta.unset.call(m, context)?,
+        "artifact note add" => gest.cmdline.commands.artifact.note.add.call(m, context)?,
+        "artifact note delete" => gest.cmdline.commands.artifact.note.delete.call(m, context)?,
+        "artifact note list" => gest.cmdline.commands.artifact.note.list.call(m, context)?,
+        "artifact note show" => gest.cmdline.commands.artifact.note.show.call(m, context)?,
+        "artifact note update" => gest.cmdline.commands.artifact.note.update.call(m, context)?,
+        "artifact show" => gest.cmdline.commands.artifact.show.call(m, context)?,
+        "artifact tag" => gest.cmdline.commands.artifact.tag.call(m, context)?,
+        "artifact untag" => gest.cmdline.commands.artifact.untag.call(m, context)?,
+        "artifact update" => gest.cmdline.commands.artifact.update.call(m, context)?,
+        "iteration add" => gest.cmdline.commands.iteration.add.call(m, context)?,
+        "iteration advance" => gest.cmdline.commands.iteration.advance.call(m, context)?,
+        "iteration cancel" => gest.cmdline.commands.iteration.cancel.call(m, context)?,
+        "iteration complete" => gest.cmdline.commands.iteration.complete.call(m, context)?,
+        "iteration create" => gest.cmdline.commands.iteration.create.call(m, context)?,
+        "iteration delete" => gest.cmdline.commands.iteration.delete.call(m, context)?,
+        "iteration graph" => gest.cmdline.commands.iteration.graph.call(m, context)?,
+        "iteration link" => gest.cmdline.commands.iteration.link.call(m, context)?,
+        "iteration list" => gest.cmdline.commands.iteration.list.call(m, context)?,
+        "iteration meta" => gest.cmdline.commands.iteration.meta.call(m, context)?,
+        "iteration meta get" => gest.cmdline.commands.iteration.meta.get.call(m, context)?,
+        "iteration meta set" => gest.cmdline.commands.iteration.meta.set.call(m, context)?,
+        "iteration meta unset" => gest.cmdline.commands.iteration.meta.unset.call(m, context)?,
+        "iteration next" => gest.cmdline.commands.iteration.next.call(m, context)?,
+        "iteration remove" => gest.cmdline.commands.iteration.remove.call(m, context)?,
+        "iteration reopen" => gest.cmdline.commands.iteration.reopen.call(m, context)?,
+        "iteration show" => gest.cmdline.commands.iteration.show.call(m, context)?,
+        "iteration status" => gest.cmdline.commands.iteration.status.call(m, context)?,
+        "iteration tag" => gest.cmdline.commands.iteration.tag.call(m, context)?,
+        "iteration unlink" => gest.cmdline.commands.iteration.unlink.call(m, context)?,
+        "iteration untag" => gest.cmdline.commands.iteration.untag.call(m, context)?,
+        "iteration update" => gest.cmdline.commands.iteration.update.call(m, context)?,
+        // WP10: project, config, init, migrate, purge, generate, self-update.
+        "project" => gest.cmdline.commands.project.call(m, context)?,
+        "project archive" => gest.cmdline.commands.project.archive.call(m, context)?,
+        "project attach" => gest.cmdline.commands.project.attach.call(m, context)?,
+        "project delete" => gest.cmdline.commands.project.delete.call(m, context)?,
+        "project detach" => gest.cmdline.commands.project.detach.call(m, context)?,
+        "project list" => gest.cmdline.commands.project.list.call(m, context)?,
+        "project unarchive" => gest.cmdline.commands.project.unarchive.call(m, context)?,
+        "config get" => gest.cmdline.commands.config.get.call(m, context)?,
+        "config set" => gest.cmdline.commands.config.set.call(m, context)?,
+        "config show" => gest.cmdline.commands.config.show.call(m, context)?,
+        "init" => gest.cmdline.commands.init.call(m, context)?,
+        "migrate" => gest.cmdline.commands.migrate.call(m, context)?,
+        "purge" => gest.cmdline.commands.purge.call(m, context)?,
+        "generate completions" => gest.cmdline.commands.generate.completions.call(m, context)?,
+        "generate man-pages" => gest.cmdline.commands.generate.man_pages.call(m, context)?,
+        "self-update" => gest.cmdline.commands.self_update.call(m, context)?,
+        // WP12: the web dashboard.
+        "serve" => gest.cmdline.commands.serve.call(m, context)?,
+        // A group that requires a subcommand never parses to `Run` without one.
+        other => not_ported(other)?,
+    }
+}
+
+/// The command groups whose `call` logs `"<group>: entry"` at debug level before it hands over
+/// to its subcommand (src/cli/commands/{artifact,config,generate,iteration,project,tag,task}.rs
+/// and the `meta` and `note` groups under them).
+pub const ENTRY_LOGGING_GROUPS: [str; 12] = [
+    "artifact", "artifact meta", "artifact note", "config", "generate", "iteration",
+    "iteration meta", "project", "tag", "task", "task meta", "task note",
+]
+
+/// The `"<group>: entry"` lines that the groups on the way to the command at `path` log, outermost
+/// first: `task note add` gives `task: entry` and `task note: entry`. A leaf command's own entry
+/// line (such as `task claim: entry`) is the leaf's to log.
+pub fn group_entry_logs(path: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix = ""
+    for seg in path {
+        prefix = if prefix.is_empty() { seg.clone() } else { "${prefix} ${seg}" }
+        for g in ENTRY_LOGGING_GROUPS {
+            if g == prefix {
+                out.push("${prefix}: entry")
+            }
+        }
+    }
+    out
+}
+
+/// A command whose work package has not been ported: `error: `gest <path>` is not ported yet`
+/// on stderr, as `Error::Editor` (exit 70, EX_SOFTWARE). Never silent: a stub must not look like
+/// success.
+pub fn not_ported(path: str) fails { Error } {
+    fail Error.Editor { msg: "`gest ${path}` is not ported yet" }
+}
+
+/// `notify_web_reload_if_possible`: tell a running web server (if any) that a mutation
+/// happened. Every error is swallowed: server absence is the common case.
+pub fn notify_web_reload_if_possible(context: gest.AppContext) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, gest.logging.Logger } {
+    let dir: Option<str> = try context.settings.storage.data_dir()
+    let .Some(data_dir) = dir else {
+        return
+    }
+    gest.cmdline.web_notify.notify_web_reload(context.gest_dir, data_dir)
+}
+
+/// `latest_transaction_id`: the ID of the latest undoable transaction of the current project, or
+/// `None` outside a project or before any transaction. Comparing it before and after a command
+/// shows whether the command committed a mutation.
+pub fn latest_transaction_id(context: gest.AppContext) -> Option<gest.store.model.primitives.id.Id> needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { Error } {
+    let .Some(project_id) = context.project_id else {
+        return .None
+    }
+    let conn = connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let latest = match (try gest.store.repo.transaction.latest_undoable(conn, project_id)) {
+        .Ok(t) => t,
+        .Err(e) => fail Error.from_store(e),
+    }
+    match latest {
+        .Some(tx) => .Some(tx.id.clone()),
+        .None => .None,
+    }
+}
+
+/// `context.store().connect().await?`: a new connection, its failure as `Error::Store`. Close
+/// it with `defer gest.store.sqlite.Conn.close(move conn)`.
+pub fn connect(context: gest.AppContext) -> gest.store.sqlite.Conn needs { gest.store.sqlite.Lite } fails { Error } {
+    match (try context.store.connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail Error.from_store(e),
+    }
+}
+
+/// `context.project_id().as_ref().ok_or(Error::UninitializedProject)?`.
+pub fn require_project(context: gest.AppContext) -> gest.store.model.primitives.id.Id fails { Error } {
+    match context.project_id {
+        .Some(id) => id.clone(),
+        .None => fail Error.UninitializedProject,
+    }
+}

@@ -1,0 +1,228 @@
+namespace gest.io
+
+// Not in the Rust suite: Rust std behaviour that gest's child processes and temp files depend on.
+
+/// Writes `text` to `path` and makes it executable (or not).
+priv fn script(path: str, text: str, exec: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [if exec { "755" } else { "644" }, path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// What starting `tool` with `PATH=path` gives: the stdout of the program that ran, or the
+/// `io::Error` text.
+priv fn spawn_tool(root: str, path: str) -> str needs { std.sys.Host } fails { std.Malformed } {
+    let out = ""
+    provide { std.sys.Env.Fixed(gest.testing.env(root)?.set("PATH", path)?) } {
+        let argv: Vec<std.bytes.Bytes> = [bytes(find_program("tool"))]
+        let cmd = std.sys.RawCommand.new(argv.clone())
+        cmd.env = .Some(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?)
+        let r = try std.sys.run_bytes_batch([cmd], 1)
+        out = match r {
+            .Ok(outs) => {
+                let o = outs[0].clone()
+                if o.spawn is .Some(e) {
+                    if shell_fallback(e) {
+                        let sh = std.sys.RawCommand.new(shell_argv(argv))
+                        let again = try std.sys.run_bytes_batch([sh], 1)
+                        match again {
+                            .Ok(o2) => std.text.from_utf8(o2[0].stdout.clone()) ?? "?",
+                            .Err(e2) => io_error_message(e2),
+                        }
+                    } else {
+                        io_error_message(e)
+                    }
+                } else {
+                    std.text.from_utf8(o.stdout.clone()) ?? "?"
+                }
+            },
+            .Err(e) => io_error_message(e),
+        }
+    }
+    out
+}
+
+// Each expected text is what a Rust program running `Command::new("tool").status()` printed with
+// the same PATH on macOS (rustc 1.95.0; posix_spawnp): a directory or a file without the execute
+// bit gives EACCES, the search goes on, and EACCES is the error only when no later entry runs.
+test "extra::io::find_program::it_searches_path_as_posix_spawnp_does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-path")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        gest.testing.make_dirs(r)?
+        for d in ["d1", "d2", "d3/tool", "d4", "d5"] {
+            std.sys.Fs.make_dir_all("${r}/${d}")?
+        }
+        script("${r}/d1/tool", "#!/bin/sh\necho d1\n", false)?
+        script("${r}/d2/tool", "#!/bin/sh\necho d2\n", true)?
+        script("${r}/d4/tool", "echo d4-without-shebang\n", true)?
+        script("${r}/d5/tool", "#!/bin/sh\necho d5\n", true)?
+        let denied = "Permission denied (os error 13)"
+        assert spawn_tool(r, "${r}/d1:${r}/d2")? == "d2\n"
+        assert spawn_tool(r, "${r}/d1")? == denied
+        assert spawn_tool(r, "${r}/d3:${r}/d2")? == "d2\n"
+        assert spawn_tool(r, "${r}/d3")? == denied
+        assert spawn_tool(r, "${r}/d3:${r}/d1")? == denied
+        assert spawn_tool(r, "${r}/nonexistent:${r}/d1")? == denied
+        assert spawn_tool(r, "${r}/d2/tool:${r}/d1")? == denied
+        assert spawn_tool(r, "${r}/d2/tool:${r}/d5")? == "d5\n"
+        assert spawn_tool(r, "${r}/nonexistent")? == "No such file or directory (os error 2)"
+        if !std.os.linux() {
+            // macOS libc runs an executable text file without `#!` through /bin/sh.
+            assert spawn_tool(r, "${r}/d4:${r}/d2")? == "d4-without-shebang\n"
+        }
+    }
+}
+
+test "extra::io::temp_dir::it_follows_std_env_temp_dir" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", "/x/y")])?) } {
+        assert temp_dir() == "/x/y"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", "")])?) } {
+        assert temp_dir() == ""
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        // Without the PasswdEnv layer, confstr is out of reach: Rust's own fallback.
+        assert temp_dir() == "/tmp"
+    }
+}
+
+test "extra::io::temp_dir::it_asks_confstr_without_tmpdir_on_macos" {
+    provide { std.sys.Host, gest.config.dirs.Sys } {
+        let cmd = std.sys.command("/usr/bin/getconf")
+        cmd.args = ["DARWIN_USER_TEMP_DIR"]
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let o = std.sys.Process.run_status(cmd)?
+        let want = if std.os.linux() { "/tmp" } else { o.stdout.trim().clone() }
+        assert want.starts_with("/")
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
+            provide { std.sys.Env = gest.config.dirs.PasswdEnv } {
+                assert temp_dir() == want
+                // The thread id the panic text prints.
+                let tid = std.sys.Env.var(gest.config.dirs.THREAD_ID) ?? "0"
+                assert tid != "0"
+                assert panic_text("f.rs:1:2", "boom").starts_with("\nthread 'main' (${tid}) panicked at f.rs:1:2:\nboom\n")
+            }
+        }
+    }
+}
+
+test "extra::io::panic_text::it_follows_rust_backtrace" {
+    let head = "\nthread 'main' (0) panicked at f.rs:1:2:\nboom\n"
+    let note = "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert panic_text("f.rs:1:2", "boom") == "${head}${note}"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("RUST_BACKTRACE", "0")])?) } {
+        assert panic_text("f.rs:1:2", "boom") == "${head}${note}"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("RUST_BACKTRACE", "full")])?) } {
+        assert panic_text("f.rs:1:2", "boom") == "${head}stack backtrace:\n"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("RUST_BACKTRACE", "")])?) } {
+        assert panic_text("f.rs:1:2", "boom").starts_with("${head}stack backtrace:\nnote: Some details are omitted")
+    }
+}
+
+// The child environment carries bytes that are not UTF-8 unchanged; `Env.vars()` turned them
+// into U+FFFD.
+test "extra::io::child_env::it_keeps_raw_bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0xFF)
+    raw.push_byte(0xFE)
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty().set_bytes(std.bytes.of_str("ZZ").view_of(), raw.view_of())?) } {
+        let m = child_env()?
+        let .Some(got) = m.get_bytes("ZZ") else { fail std.Malformed { at: 0 } }
+        assert std.bytes.Bytes.into_vec(got) == std.bytes.Bytes.into_vec(raw.clone())
+    }
+}
+
+// `blood test --asan` does not see a C shim write past the end of a buffer that Blood allocated.
+// c/shim_guard_test.c checks every shim that fills an out-buffer with guard bytes around it, under
+// AddressSanitizer. It needs clang, which every build of this port already needs.
+test "extra::io::c_shims_stay_inside_their_out_buffers" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-shim")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let exe = "${t.path()}/shim_guard"
+        let cc = std.sys.command("clang")
+        cc.args = ["-g", "-fsanitize=address,undefined", "-Ic", "c/shim_guard_test.c", "c/gest_sys.c", "c/gest_sqlite.c", "-lsqlite3", "-o", exe.clone()]
+        let _ = std.sys.Process.run(cc)?
+        let run = std.sys.command(exe)
+        run.stdout = .Capture
+        let o = std.sys.Process.run(run)?
+        assert o.stdout == "guards intact\n"
+    }
+}
+
+// Round 3: `find_program` keeps an empty name, so the spawn fails with ENOENT as in Rust, and an
+// empty PATH entry is the current directory, as in posix_spawnp. `blood test` runs in the package
+// root, where `package.blood` is a file without the execute bit: posix_spawnp would report EACCES
+// for `./package.blood`, so that is the candidate.
+test "extra::io::find_program::an_empty_name_and_an_empty_path_entry" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
+            assert find_program("") == ""
+            assert find_program("package.blood") == "package.blood"
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/nonexistent::/usr/bin")])?) } {
+            assert find_program("package.blood") == "./package.blood"
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "")])?) } {
+            assert find_program("package.blood") == "./package.blood"
+        }
+    }
+}
+
+// Round 3: an editor that is an executable text file without `#!` runs through /bin/sh on macOS,
+// as Rust's `Command` (posix_spawnp) runs it; the editor's spawn gets ENOEXEC and retries.
+test "extra::io::shell_fallback::an_editor_without_a_shebang_runs_through_sh" {
+    let enoexec = std.sys.IoError { kind: std.sys.IoKind.Other { code: 8 }, path: "" }
+    assert shell_fallback(enoexec) == !std.os.linux()
+    assert !shell_fallback(std.sys.IoError { kind: std.sys.IoKind.Other { code: 13 }, path: "" })
+    if std.os.linux() {
+        return
+    }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-noshebang")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let ed = "${t.path()}/ed"
+        script(ed, "printf ran > \"$$1\"\n", true)?
+        let path = "${t.path()}/note.txt"
+        std.sys.Fs.write(path, [])?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", ed)?), gest.logging.Logger.Off } {
+            gest.io.editor.open_editor(path)?
+        }
+        assert std.sys.Fs.read_text(path)? == "ran"
+    }
+}
+
+/// Round 2, finding 4: Rust's `Debug` of an OS `io::Error` for every errno 1..=200, as rustc
+/// 1.95 prints it on macOS (port/scripts/wp07_ref/errno_debug_macos.tsv, from errno_debug.rs there),
+/// and each named `IoKind` as the errno it stands for.
+test "extra::io::io_error_debug_follows_decode_error_kind" {
+    if std.os.linux() {
+        return
+    }
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("port/scripts/wp07_ref/errno_debug_macos.tsv")? }
+    let n: u64 = 0
+    for line in text.lines() {
+        let f = line.split("\t")
+        let parsed: Option<i64> = try std.num.parse_i64(f[0])
+        let .Some(code) = parsed else { continue }
+        let got = io_error_debug(std.sys.IoError { kind: .Other { code: code.to_i32() }, path: "" })
+        std.r#test.expect(got, f[1])
+        n += 1
+    }
+    assert n == 200
+    assert io_error_debug(std.sys.IoError { kind: .NotEmpty, path: "" }) == "Os { code: 66, kind: DirectoryNotEmpty, message: \"Directory not empty\" }"
+    assert io_error_debug(std.sys.IoError { kind: .BrokenPipe, path: "" }) == "Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" }"
+    assert io_error_debug(std.sys.IoError { kind: .UnexpectedEof, path: "" }) == "Error { kind: UnexpectedEof, message: \"failed to fill whole buffer\" }"
+    assert decode_error_kind(28) == "StorageFull"
+    assert io_error_message(std.sys.IoError { kind: .Other { code: 28 }, path: "" }) == "No space left on device (os error 28)"
+    assert io_error_message(std.sys.IoError { kind: .Other { code: 6 }, path: "" }) == "Device not configured (os error 6)"
+}

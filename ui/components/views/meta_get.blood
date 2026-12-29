@@ -1,0 +1,16 @@
+namespace gest.ui.components.views.meta_get
+
+// Port of src/ui/components/views/meta_get.rs: one metadata value in the `meta.value` style.
+
+pub struct Component {
+    pub value: str
+}
+
+pub fn Component.new(value: str) -> Component {
+    Component { value: value.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    gest.ui.yansi.paint(c.value, theme.meta_value())
+}

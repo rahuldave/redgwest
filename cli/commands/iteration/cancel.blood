@@ -1,0 +1,20 @@
+namespace gest.cmdline.commands.iteration.cancel
+
+// Port of src/cli/commands/iteration/cancel.rs: `gest iteration cancel <id>` cancels an iteration
+// (status `cancelled`) through the shared status-transition action.
+
+/// Transition the iteration `id` names, recording a `cancelled` event.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    gest.actions.transition.transition_status(
+        context,
+        .Iteration,
+        id,
+        gest.actions.Status.Iteration { s: .Cancelled },
+        "iteration cancel",
+        "cancelled",
+        "cancelled iteration",
+        gest.ui.json_output.Flags.from_level(args),
+    )?
+}

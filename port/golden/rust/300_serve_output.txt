@@ -1,0 +1,9 @@
+cmd: gest serve --no-open --port <PORT> (background, killed)
+cwd: <ROOT>/proj
+exit: -
+--- stdout ---
+  ✓  starting gest dashboard
+
+  url  http://127.0.0.1:<PORT>
+--- stderr ---
+WARN  csrf_layer: rejected POST /tasks -- missing or mismatched token

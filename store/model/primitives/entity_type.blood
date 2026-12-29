@@ -1,0 +1,34 @@
+namespace gest.store.model.primitives.entity_type
+
+// Port of src/store/model/primitives/entity_type.rs: the kind of entity that an id refers to.
+
+/// The type of entity in the system.
+@derive(Copy, Eq, Hash, Show)
+pub enum EntityType {
+    /// Persistent document such as a spec or ADR.
+    Artifact
+    /// Time-boxed collection of tasks.
+    Iteration
+    /// Unit of work.
+    Task
+}
+
+/// `Display`; serde writes the same lowercase name.
+pub fn EntityType.to_string(t: EntityType) -> str {
+    match t {
+        .Artifact => "artifact",
+        .Iteration => "iteration",
+        .Task => "task",
+    }
+}
+
+/// `FromStr`: case-insensitive.
+pub fn EntityType.parse(s: str) -> EntityType fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "artifact" => .Artifact,
+        "iteration" => .Iteration,
+        "task" => .Task,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid entity type: ${other}" },
+    }
+}

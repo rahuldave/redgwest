@@ -1,0 +1,559 @@
+namespace gest_itest
+
+// Port of tests/install.rs and tests/release.rs of the gest repository. Those test the release
+// tooling of the Rust repository: scripts/install.sh, the Justfile, scripts/release_tag.py,
+// scripts/rust.just, scripts/cargo_version.py, .agents/stack.json, .github/workflows/build.yml
+// and Cargo.toml. Copies of those files, unchanged, sit under `release/` at the package root,
+// laid out as at the root of the Rust repository; `wp10_release_root()` stands for Rust's
+// `CARGO_MANIFEST_DIR`, and 0.6.0 for `CARGO_PKG_VERSION`.
+//
+// The tests need sh, tar, shasum, git, just and uv on the PATH, as Rust's do. Each program runs
+// with the environment of the test minus the variables Rust's helpers remove.
+
+/// The copy of the Rust repository's release files (Rust: `CARGO_MANIFEST_DIR`).
+priv fn wp10_release_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve("../../release")?
+}
+
+priv fn wp10_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in std.crypto.sha256(bytes) {
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+priv fn wp10_run_out(move cmd: std.sys.Command) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+// ---- install.rs -------------------------------------------------------------------------------
+
+const WP10_TARGETS: [str; 4] = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+const WP10_DOWNLOAD: str = "https://github.com/rahuldave/gest/releases/download"
+
+/// uname prints FAKE_UNAME_S or FAKE_UNAME_M.
+const WP10_UNAME: str = "#!/bin/sh\ncase \"$$1\" in -s) echo \"$$FAKE_UNAME_S\" ;; -m) echo \"$$FAKE_UNAME_M\" ;; esac\n"
+
+/// curl logs each URL and copies the file of the fake release for it.
+const WP10_CURL: str = "#!/bin/sh\nout=\"\"\nurl=\"\"\nwhile [ \"$$#\" -gt 0 ]; do\n    case \"$$1\" in\n        -o) out=\"$$2\"; shift 2 ;;\n        -*) shift ;;\n        *) url=\"$$1\"; shift ;;\n    esac\ndone\necho \"$$url\" >> \"$$FAKE_RELEASE/curl.log\"\ncase \"$$url\" in\n    https://api.github.com/repos/rahuldave/gest/releases/latest) file=\"$$FAKE_RELEASE/latest.json\" ;;\n    https://github.com/rahuldave/gest/releases/download/*) file=\"$$FAKE_RELEASE/$${url#https://github.com/rahuldave/gest/releases/download/}\" ;;\n    *) exit 22 ;;\nesac\n[ -f \"$$file\" ] || exit 22\nif [ -n \"$$out\" ]; then cp \"$$file\" \"$$out\"; else cat \"$$file\"; fi\n"
+
+/// `write_program`: write `text` to `path` and make it executable.
+priv fn wp10_write_program(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    wp10_write(path, text)?
+    wp10_sh(["/bin/chmod", "755", path.clone()])?
+}
+
+/// `Fake`: a fake release v9.9.9 under `root`, with an archive and a hash for each target. Each
+/// archive holds a gest that prints "gest 9.9.9 <target>".
+priv fn wp10_fake(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    std.sys.Fs.make_dir_all("${root}/stubs")?
+    wp10_write_program("${root}/stubs/uname", WP10_UNAME)?
+    wp10_write_program("${root}/stubs/curl", WP10_CURL)?
+    std.sys.Fs.make_dir_all("${root}/release/v9.9.9")?
+    wp10_write("${root}/release/latest.json", "{\n  \"url\": \"x\",\n  \"tag_name\": \"v9.9.9\",\n  \"name\": \"v9.9.9\"\n}\n")?
+    for target in WP10_TARGETS {
+        let pack = "${root}/pack/${target}"
+        std.sys.Fs.make_dir_all(pack)?
+        wp10_write_program("${pack}/gest", "#!/bin/sh\necho \"gest 9.9.9 ${target}\"\n")?
+        let archive = "${root}/release/v9.9.9/gest-${target}.tar.gz"
+        let tar = std.sys.command("/usr/bin/tar")
+        tar.args = ["-czf", archive.clone(), "-C", pack, "gest"]
+        tar.env = .Some(["COPYFILE_DISABLE=1", "PATH=/usr/bin:/bin"])
+        let r = wp10_run_out(move tar)?
+        assert r.code == 0
+        wp10_write_hash(root, target, wp10_hex(std.sys.Fs.read(archive)?.view_of()))?
+    }
+}
+
+priv fn wp10_write_hash(root: str, target: str, hash: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wp10_write("${root}/release/v9.9.9/gest-${target}.tar.gz.sha256", "${hash}  gest-${target}.tar.gz\n")?
+}
+
+/// `Fake::install`: run install.sh with the stubs first on the PATH, on the platform `system`
+/// and `machine`.
+priv fn wp10_install(root: str, system: str, machine: str, args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let script = "${wp10_release_root()?}/scripts/install.sh"
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k != "PATH" && k != "HOME" && !k.starts_with("FAKE_") {
+            env.push("${k}=${v}")
+        }
+    }
+    env.push("PATH=${root}/stubs:${std.sys.Env.var("PATH") ?? ""}")
+    env.push("HOME=${root}/home")
+    env.push("FAKE_UNAME_S=${system}")
+    env.push("FAKE_UNAME_M=${machine}")
+    env.push("FAKE_RELEASE=${root}/release")
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = [script]
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.env = .Some(env)
+    wp10_run_out(move cmd)?
+}
+
+/// `Fake::urls`: the URLs curl was asked for, in order.
+priv fn wp10_urls(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("${root}/release/curl.log")
+    rust_lines(text ?? "")
+}
+
+priv fn wp10_text(r: Run) -> str {
+    "${r.stdout}${r.stderr}"
+}
+
+test "install::each_platform_gets_its_target" {
+    provide { std.sys.Host } {
+        let platforms: Vec<(str, str, str)> = [
+            ("Darwin", "arm64", "aarch64-apple-darwin"),
+            ("Darwin", "x86_64", "x86_64-apple-darwin"),
+            ("Linux", "x86_64", "x86_64-unknown-linux-musl"),
+            ("Linux", "amd64", "x86_64-unknown-linux-musl"),
+            ("Linux", "aarch64", "aarch64-unknown-linux-musl"),
+            ("Linux", "arm64", "aarch64-unknown-linux-musl"),
+        ]
+        for (system, machine, target) in platforms {
+            let t = std.r#test.TempDir.with_prefix("gest-install")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let root = t.path()
+            wp10_fake(root)?
+            let r = wp10_install(root, system, machine, ["--tag", "v9.9.9", "--dir", "${root}/bin"])?
+            assert r.code == 0
+            assert r.stdout == "gest 9.9.9 ${target}\n"
+            let asset = "${WP10_DOWNLOAD}/v9.9.9/gest-${target}.tar.gz"
+            assert wp10_urls(root) == [asset.clone(), "${asset}.sha256"]
+        }
+    }
+}
+
+test "install::no_tag_installs_the_latest_release" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        let r = wp10_install(root, "Darwin", "arm64", ["--dir", "${root}/bin"])?
+        assert r.code == 0
+        let urls = wp10_urls(root)
+        assert urls[0] == "https://api.github.com/repos/rahuldave/gest/releases/latest"
+        assert urls[1] == "${WP10_DOWNLOAD}/v9.9.9/gest-aarch64-apple-darwin.tar.gz"
+    }
+}
+
+test "install::the_default_dir_is_local_bin" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        let r = wp10_install(root, "Linux", "x86_64", ["--tag", "v9.9.9"])?
+        assert r.code == 0
+        assert wp10_is_file("${root}/home/.local/bin/gest")
+    }
+}
+
+test "install::a_wrong_hash_fails_and_installs_nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        wp10_write_hash(root, "aarch64-apple-darwin", "0000000000000000000000000000000000000000000000000000000000000000")?
+        let r = wp10_install(root, "Darwin", "arm64", ["--tag", "v9.9.9", "--dir", "${root}/bin"])?
+        assert r.code != 0
+        assert wp10_text(r).contains("does not match")
+        assert !wp10_exists("${root}/bin")
+    }
+}
+
+test "install::an_empty_hash_fails" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        wp10_write_hash(root, "aarch64-apple-darwin", "")?
+        let r = wp10_install(root, "Darwin", "arm64", ["--tag", "v9.9.9", "--dir", "${root}/bin"])?
+        assert r.code != 0
+        assert !wp10_exists("${root}/bin")
+    }
+}
+
+test "install::a_missing_release_fails" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        let r = wp10_install(root, "Darwin", "arm64", ["--tag", "v0.0.1", "--dir", "${root}/bin"])?
+        assert r.code != 0
+        assert !wp10_exists("${root}/bin")
+    }
+}
+
+test "install::an_unknown_platform_fails_before_any_download" {
+    provide { std.sys.Host } {
+        let platforms: Vec<(str, str)> = [("FreeBSD", "amd64"), ("Linux", "riscv64"), ("Darwin", "ppc")]
+        for (system, machine) in platforms {
+            let t = std.r#test.TempDir.with_prefix("gest-install")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let root = t.path()
+            wp10_fake(root)?
+            let r = wp10_install(root, system, machine, ["--tag", "v9.9.9", "--dir", "${root}/bin"])?
+            assert r.code != 0
+            assert wp10_text(r).contains("no release for")
+            assert wp10_urls(root).is_empty()
+        }
+    }
+}
+
+test "install::a_second_install_replaces_the_binary_with_a_new_file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        wp10_fake(root)?
+        let args: Vec<str> = ["--tag", "v9.9.9", "--dir", "${root}/bin"]
+        assert wp10_install(root, "Darwin", "arm64", args)?.code == 0
+        let first = std.sys.Fs.stat("${root}/bin/gest")?.inode
+        let r = wp10_install(root, "Darwin", "arm64", args)?
+        assert r.code == 0
+        // A rename gives a new inode. A copy over the old file keeps the inode, and fails on a
+        // running binary.
+        assert std.sys.Fs.stat("${root}/bin/gest")?.inode != first
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("${root}/bin")?]
+        assert names == ["gest"]
+    }
+}
+
+// ---- release.rs -------------------------------------------------------------------------------
+
+/// The variables Rust's `run_with` removes: a git hook sets the first three for the repository
+/// of the hook, and the commit gate's commit-msg hook sets the last two.
+priv fn wp10_removed(k: str) -> bool {
+    k == "GIT_DIR" || k == "GIT_INDEX_FILE" || k == "GIT_WORK_TREE" || k == "JN_RELEASE_MESSAGE" || k == "JN_RELEASE_AMEND"
+}
+
+/// `run_with`: run `program` in `dir` with the environment `parent` minus the removed variables,
+/// no git config of the user, a fixed author, and the variables of `extra` set as well.
+priv fn wp10_run_git_env(parent: Vec<(str, str)>, dir: str, program: str, args: Vec<str>, extra: Vec<(str, str)>) -> Run needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let fixed: Vec<(str, str)> = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@example.com"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ]
+    let env: Vec<str> = []
+    for (k, v) in parent {
+        let overridden = false
+        for (fk, _) in fixed {
+            if fk == k {
+                overridden = true
+            }
+        }
+        for (ek, _) in extra {
+            if ek == k {
+                overridden = true
+            }
+        }
+        if !wp10_removed(k) && !overridden {
+            env.push("${k}=${v}")
+        }
+    }
+    for (k, v) in fixed {
+        env.push("${k}=${v}")
+    }
+    for (k, v) in extra {
+        env.push("${k}=${v}")
+    }
+    let cmd = std.sys.command(wp10_which(program, parent))
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env)
+    wp10_run_out(move cmd)?
+}
+
+/// `program` found on the PATH of `env` (as `Command::new` finds it), else `program` itself.
+priv fn wp10_which(program: str, env: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    for (k, v) in env {
+        if k == "PATH" {
+            for dir in v.split(":") {
+                if wp10_is_file("${dir}/${program}") {
+                    return "${dir}/${program}"
+                }
+            }
+        }
+    }
+    program.clone()
+}
+
+/// `run`.
+priv fn wp10_run_git(dir: str, program: str, args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    wp10_run_git_env(std.sys.Env.vars(), dir, program, args, [])?
+}
+
+/// `ok`: `run`, failing the test unless it exits 0; its stdout.
+priv fn wp10_git_ok(dir: str, program: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let r = wp10_run_git(dir, program, args)?
+    if r.code != 0 {
+        fail StepFailed { what: "${program} ${args}", stderr: "${r.stdout}${r.stderr}" }
+    }
+    r.stdout
+}
+
+priv fn wp10_set_version(repo: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wp10_write("${repo}/Cargo.toml", "[package]\nname = \"x\"\nversion = \"${version}\"\nedition = \"2024\"\n")?
+}
+
+priv fn wp10_commit(repo: str, message: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let _ = wp10_git_ok(repo, "git", ["add", "-A"])?
+    let _ = wp10_git_ok(repo, "git", ["commit", "-q", "--allow-empty", "-m", message.clone()])?
+}
+
+/// `scratch`: under `temp`, a repository `repo` with the release files of gest, Cargo.toml at
+/// `version`, a bare remote, and the tag v0.1.0.
+priv fn wp10_scratch(temp: str, version: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let repo = "${temp}/repo"
+    for d in ["repo/scripts", "repo/.agents"] {
+        std.sys.Fs.make_dir_all("${temp}/${d}")?
+    }
+    let root = wp10_release_root()?
+    for file in ["Justfile", "scripts/release_tag.py", "scripts/rust.just", "scripts/cargo_version.py", ".agents/stack.json"] {
+        std.sys.Fs.write("${repo}/${file}", std.sys.Fs.read("${root}/${file}")?)?
+    }
+    wp10_set_version(repo, version)?
+    let _ = wp10_git_ok(temp, "git", ["init", "-q", "--bare", "remote.git"])?
+    let _ = wp10_git_ok(repo, "git", ["init", "-q", "-b", "main"])?
+    let _ = wp10_git_ok(repo, "git", ["remote", "add", "origin", "../remote.git"])?
+    wp10_commit(repo, "feat: start")?
+    let _ = wp10_git_ok(repo, "git", ["tag", "-a", "v0.1.0", "-m", "v0.1.0"])?
+    let _ = wp10_git_ok(repo, "git", ["push", "-q", "origin", "main", "v0.1.0"])?
+    repo
+}
+
+/// The Git blob of .agents/skills/gpa/scripts/release_tag.py at commit 26ef730 of
+/// agent_gest_git_skills, which scripts/release_tag.py copies.
+const WP10_UPSTREAM_BLOB: str = "7869b962ca04da0efb9d6756c79a15da587fcaa8"
+
+test "release::the_script_is_the_copy_of_upstream" {
+    provide { std.sys.Host } {
+        let blob = wp10_git_ok(wp10_release_root()?, "git", ["hash-object", "scripts/release_tag.py"])?
+        assert blob.trim() == WP10_UPSTREAM_BLOB
+    }
+}
+
+test "release::check_runs_release_check" {
+    provide { std.sys.Host } {
+        let dump = wp10_json(wp10_git_ok(wp10_release_root()?, "just", ["--dump", "--dump-format", "json"])?)?
+        let deps = wp10_items(wp10_get(wp10_get(wp10_get(dump, "recipes"), "check"), "dependencies"))
+        let names: Vec<str> = []
+        for d in deps {
+            names.push(wp10_str(d, "recipe") ?? "")
+        }
+        assert names.contains("release-check")
+        assert names.contains("verify")
+    }
+}
+
+@timeout(secs: 300)
+test "release::rust_version_prints_the_version_of_cargo_toml" {
+    provide { std.sys.Host } {
+        let version = wp10_git_ok(wp10_release_root()?, "just", ["rust::version"])?
+        assert version.trim() == "0.6.0"
+    }
+}
+
+@timeout(secs: 300)
+test "release::release_check_fails_when_cargo_toml_is_below_the_bump" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = wp10_scratch(t.path(), "0.1.0")?
+        wp10_commit(repo, "fix: a bug")?
+        let r = wp10_run_git(repo, "just", ["release-check"])?
+        assert r.code != 0
+        assert r.stderr.contains("the version must be at least 0.1.1")
+        wp10_set_version(repo, "0.1.1")?
+        wp10_commit(repo, "chore: release 0.1.1")?
+        assert wp10_git_ok(repo, "just", ["release-check"])?.contains("the next tag is v0.1.1")
+    }
+}
+
+@timeout(secs: 300)
+test "release::a_capitalized_bullet_in_a_chore_body_asks_for_no_bump" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = wp10_scratch(t.path(), "0.1.0")?
+        wp10_commit(repo, "chore: tidy\n\n- Removed: an old file")?
+        let r = wp10_run_git(repo, "just", ["release-check"])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "release::release_check_counts_the_message_of_the_commit_being_made" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = wp10_scratch(t.path(), "0.1.0")?
+        let message = "${t.path()}/COMMIT_EDITMSG"
+        wp10_write(message, "fix: a bug\n")?
+        let r = wp10_run_git_env(std.sys.Env.vars(), repo, "just", ["release-check"], [("JN_RELEASE_MESSAGE", message.clone())])?
+        assert r.code != 0
+        assert r.stderr.contains("the version must be at least 0.1.1")
+        wp10_write(message, "docs: a typo\n")?
+        let r2 = wp10_run_git_env(std.sys.Env.vars(), repo, "just", ["release-check"], [("JN_RELEASE_MESSAGE", message.clone())])?
+        assert r2.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "release::release_tags_the_version_of_cargo_toml" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = wp10_scratch(t.path(), "0.1.0")?
+        wp10_set_version(repo, "0.3.0")?
+        wp10_commit(repo, "fix: a bug")?
+        assert wp10_git_ok(repo, "just", ["release", "--dry-run"])?.contains("next tag: v0.3.0")
+        assert wp10_git_ok(repo, "just", ["release"])?.contains("tagged v0.3.0")
+        let tags = wp10_git_ok(repo, "git", ["ls-remote", "--tags", "origin"])?
+        assert tags.contains("refs/tags/v0.3.0")
+        assert wp10_git_ok(repo, "just", ["release"])?.contains("no release")
+    }
+}
+
+priv fn wp10_job_if_starts_with_tag(step: std.json.Value) -> bool {
+    match wp10_str(step, "if") {
+        .Some(s) => s.starts_with("steps.tag.outputs.tag != ''"),
+        .None => false,
+    }
+}
+
+@timeout(secs: 300)
+test "release::only_the_jobs_release_and_publish_can_write" {
+    provide { std.sys.Host } {
+        let read = "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))"
+        let root = wp10_release_root()?
+        let workflow = "${root}/.github/workflows/build.yml"
+        let text = wp10_git_ok(root, "uv", ["run", "--no-project", "--quiet", "--with", "pyyaml==6.0.2", "python", "-c", read, workflow])?
+        let flow = wp10_json(text)?
+        assert wp10_get(flow, "permissions") == wp10_json("{\"contents\": \"read\"}")?
+        let jobs = wp10_get(flow, "jobs")
+        let .Object { keys, .. } = jobs else {
+            assert false
+            return
+        }
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let job = wp10_get(jobs, name)
+            let write = wp10_str(wp10_get(job, "permissions"), "contents") == .Some("write")
+            assert write == (name == "release" || name == "publish")
+        }
+        let release = wp10_get(jobs, "release")
+        assert wp10_get(release, "needs") == wp10_json("[\"lint\", \"check\", \"test_unit\", \"test_integration\", \"package\"]")?
+        let condition = wp10_str(release, "if") ?? ""
+        assert condition.contains("github.event_name == 'push'") && condition.contains("refs/heads/main")
+        let steps = wp10_items(wp10_get(release, "steps"))
+        assert wp10_get(wp10_get(steps[0], "with"), "fetch-depth").as_u64() == .Some(0)
+        assert wp10_str(steps[steps.len() - 1], "run") == .Some("just release")
+        // The jobs binaries and publish run after the job release, on a push to main, and find
+        // the tag of HEAD.
+        let binaries = wp10_get(jobs, "binaries")
+        let publish = wp10_get(jobs, "publish")
+        assert wp10_str(binaries, "needs") == .Some("release")
+        assert wp10_str(publish, "needs") == .Some("binaries")
+        for job in [binaries.clone(), publish.clone()] {
+            assert wp10_get(job, "if") == wp10_get(release, "if")
+            let job_steps = wp10_items(wp10_get(job, "steps"))
+            assert wp10_get(wp10_get(job_steps[0], "with"), "fetch-depth").as_u64() == .Some(0)
+            assert wp10_get(wp10_get(job_steps[0], "with"), "fetch-tags").as_bool() == .Some(true)
+            assert (wp10_str(job_steps[1], "run") ?? "").contains("git tag --points-at HEAD")
+            // With no tag, each step after the checkout and the tag step is skipped.
+            for i in 2..job_steps.len() {
+                assert wp10_job_if_starts_with_tag(job_steps[i])
+            }
+        }
+        let targets: Vec<(str, str)> = []
+        for leg in wp10_items(wp10_get(wp10_get(wp10_get(binaries, "strategy"), "matrix"), "include")) {
+            targets.push((wp10_str(leg, "runner") ?? "", wp10_str(leg, "target") ?? ""))
+        }
+        assert targets == [
+            ("macos-15", "aarch64-apple-darwin"),
+            ("macos-15", "x86_64-apple-darwin"),
+            ("ubuntu-24.04", "x86_64-unknown-linux-musl"),
+            ("ubuntu-24.04-arm", "aarch64-unknown-linux-musl"),
+        ]
+        let bsteps = wp10_items(wp10_get(binaries, "steps"))
+        let runs: Vec<str> = []
+        for s in bsteps {
+            if wp10_str(s, "run") is .Some(r) {
+                runs.push(r)
+            }
+        }
+        assert runs.contains("just dist $${{ matrix.target }}")
+        // Each binary is checked before it is published: run, or its architecture, or that it is
+        // static.
+        for check in ["release/gest --version", "lipo -archs", "grep -Eq 'statically linked|static-pie linked'"] {
+            let found = false
+            for r in runs {
+                if r.contains(check) {
+                    found = true
+                }
+            }
+            assert found
+        }
+        let psteps = wp10_items(wp10_get(publish, "steps"))
+        let upload = wp10_str(psteps[psteps.len() - 1], "run") ?? ""
+        assert upload.contains("gh release create \"$$TAG\" dist/* --verify-tag --notes-from-tag")
+        let check = wp10_items(wp10_get(wp10_get(jobs, "check"), "steps"))
+        assert wp10_get(wp10_get(check[0], "with"), "fetch-depth").as_u64() == .Some(0)
+        let has_release_check = false
+        for s in check {
+            if wp10_str(s, "run") == .Some("just release-check") {
+                has_release_check = true
+            }
+        }
+        assert has_release_check
+    }
+}
+
+test "release::the_installer_of_jnterfaces_can_read_the_stack_record" {
+    provide { std.sys.Host } {
+        // install_stack.py reads the keys version, choices and profiles of .agents/stack.json, and
+        // stops without choices.
+        let record = wp10_json(std.sys.Fs.read_text("${wp10_release_root()?}/.agents/stack.json")?)?
+        assert wp10_get(record, "version").as_u64() == .Some(2)
+        assert wp10_get(record, "choices").is_object()
+        assert wp10_get(record, "profiles") == wp10_json("[\"rust\"]")?
+    }
+}
+
+test "release::the_tests_ignore_the_git_repository_of_a_hook" {
+    provide { std.sys.Host } {
+        // A pre-commit hook sets GIT_INDEX_FILE. The scratch repository must still use its own
+        // index. Rust sets the variable in its own process; the port hands `run_with` a parent
+        // environment that holds it, which is what the spawned program would inherit.
+        let t = std.r#test.TempDir.with_prefix("gest-release")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let _ = wp10_git_ok(t.path(), "git", ["init", "-q", "-b", "main"])?
+        let bogus = "${t.path()}/bogus-index"
+        let parent = std.sys.Env.vars()
+        parent.push(("GIT_INDEX_FILE", bogus.clone()))
+        wp10_write("${t.path()}/a", "a")?
+        let r = wp10_run_git_env(parent, t.path(), "git", ["add", "a"], [])?
+        assert r.code == 0
+        assert !wp10_exists(bogus)
+        assert wp10_exists("${t.path()}/.git/index")
+    }
+}

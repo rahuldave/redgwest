@@ -1,0 +1,69 @@
+namespace gest.ui.components.views.iteration_detail
+
+// Port of the tests in src/ui/components/views/iteration_detail.rs, plus extra cases.
+
+priv fn render(detail: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { detail.to_string() }
+}
+
+priv fn sample_counts() -> TaskCounts {
+    TaskCounts { total: 7, done: 2, in_progress: 1, open: 3, blocked: 1 }
+}
+
+priv fn sample() -> Component {
+    Component.new("q1ebvmxp", "Q1 LLM Benchmark Evaluation", 3, sample_counts())
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_blank_line_after_id" {
+    let lines = gest.ui.markdown.render.rust_lines(render(sample()))
+    assert lines[1] == ""
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_five_lines_of_output" {
+    assert gest.ui.markdown.render.rust_lines(render(sample())).len() == 5
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_id_on_first_line" {
+    let lines = gest.ui.markdown.render.rust_lines(render(sample()))
+    assert lines[0].contains("q1ebvmxp")
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_phases_field" {
+    let output = render(sample())
+    assert output.contains("phases")
+    assert output.contains("3")
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_task_counts_separated_by_dot" {
+    let lines = gest.ui.markdown.render.rust_lines(render(sample()))
+    assert lines[lines.len() - 1].contains(" \u{00b7} ")
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_tasks_field_with_counts" {
+    let output = render(sample())
+    assert output.contains("tasks")
+    assert output.contains("7")
+    assert output.contains("2 done")
+    assert output.contains("1 in progress")
+    assert output.contains("3 open")
+    assert output.contains("1 blocked")
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_title_field" {
+    let output = render(sample())
+    assert output.contains("title")
+    assert output.contains("Q1 LLM Benchmark Evaluation")
+}
+
+test "gest::ui::components::views::iteration_detail::tests::display::it_renders_zero_counts" {
+    let counts = TaskCounts { total: 0, done: 0, in_progress: 0, open: 0, blocked: 0 }
+    let output = render(Component.new("zerotest", "Empty Iteration", 0, counts))
+    assert output.contains("0 done")
+    assert output.contains("0 in progress")
+    assert output.contains("0 open")
+    assert output.contains("0 blocked")
+}
+
+test "extra::iteration_detail::exact_plain_layout" {
+    assert render(sample().prefix_len(4)) == "q1ebvmxp\n\n  title   Q1 LLM Benchmark Evaluation\n  phases  3\n  tasks   7 · 2 done · 1 in progress · 3 open · 1 blocked"
+}

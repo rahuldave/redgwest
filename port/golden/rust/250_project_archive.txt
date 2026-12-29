@@ -1,0 +1,12 @@
+cmd: gest project archive <id1> --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  archived project  <id1>
+
+  root                 <ROOT>/proj
+  workspaces detached  0
+  tasks hidden         13
+  iterations hidden    3
+  artifacts hidden     6
+--- stderr ---

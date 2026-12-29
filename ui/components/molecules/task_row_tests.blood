@@ -1,0 +1,39 @@
+namespace gest.ui.components.molecules.task_row
+
+// Port of the tests in src/ui/components/molecules/task_row.rs.
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "gest::ui::components::molecules::task_row::tests::it_renders_blocked_icon_when_task_has_blockers" {
+    let blocked: Vec<str> = ["aaaaaaaa"]
+    let row = Component.new(0, 1, "bbbbbbbb", "title", "open", .None, 0, 2, blocked, false)
+    assert render(row).contains("\u{2297}")
+}
+
+test "gest::ui::components::molecules::task_row::tests::it_renders_pipes_in_sibling_columns" {
+    let row = Component.new(1, 3, "cccccccc", "title", "open", .None, 0, 2, [], false)
+    assert render(row).starts_with("\u{2502} \u{25CB} \u{2502}")
+}
+
+test "gest::ui::components::molecules::task_row::tests::it_renders_priority_badge_when_present" {
+    let row = Component.new(0, 1, "dddddddd", "title", "open", .Some(1), 4, 2, [], false)
+    assert render(row).contains("[P1]")
+}
+
+// Not in the Rust suite: the full plain layout (title cut at 35 columns and padded, the priority
+// slot padded for a task without a priority, blocked status and indicators), and the pad width.
+test "extra::task_row::layout" {
+    let long = "a title that is much longer than thirty-five columns"
+    let row = Component.new(0, 2, "abcdefghij", long, "cancelled", .None, 4, 2, ["zzzzzzzzzz"], true)
+    assert render(row) == "\u{2297} \u{2502}  abcdefgh        a title that is much longer than t\u{2026}  \u{2297} blocked  ! blocking  blocked-by zzzzzzzz"
+    let short = Component.new(0, 1, "abcdefgh", "hi", "done", .Some(3), 4, 2, [], false)
+    assert render(short) == "\u{25CF}  abcdefgh  [P3]  hi${" ".repeat(33)}  \u{25CF} done"
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        let none: Vec<Option<u8>> = [.None, .None]
+        assert priority_pad_width(none) == 0
+        let some: Vec<Option<u8>> = [.None, .Some(1), .Some(12)]
+        assert priority_pad_width(some) == 5
+    }
+}

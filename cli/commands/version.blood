@@ -1,0 +1,1818 @@
+namespace gest.cmdline.commands.version
+
+// Port of src/cli/commands/version.rs: `gest version` prints the banner with the author, the
+// version and the platform, and an update notice when GitHub has a newer release; `version_line`
+// is what `gest --version` prints.
+//
+// Rust asks GitHub through the `self_update` crate (1.3.3), `ReleaseList::fetch()`, on a blocking
+// thread while the banner prints. The port prints the banner, then runs the same check through
+// `curl` (found on the Env service's `PATH`), one run per request: every page of
+// `GET /repos/rahuldave/gest/releases?per_page=100`, following `Link: rel="next"`, at most 100
+// pages, each body at most 4 MiB. The port picks the proxy as reqwest does (hyper-util's
+// environment matcher), applies reqwest's redirect policy and 30 s timeout itself, and parses each
+// page as serde parses self_update's typed DTOs. The first release of the list is the latest;
+// when its version is semver-greater than 0.6.0 the notice prints. Any failure prints nothing
+// more, as in Rust.
+
+/// The `self_update` crate's version, in its `User-Agent` (`self-update/<version>`).
+pub const SELF_UPDATE_USER_AGENT: str = "self-update/1.3.3"
+
+/// `https://api.github.com/repos/rahuldave/gest/releases` with `first_page_url`'s `per_page`.
+pub const RELEASES_URL: str = "https://api.github.com/repos/rahuldave/gest/releases?per_page=100"
+
+/// `MAX_RELEASE_PAGES` of self_update's pagination driver.
+pub const MAX_RELEASE_PAGES: u64 = 100
+
+/// `MAX_LISTING_BODY_BYTES`: a page body over 4 MiB fails the listing.
+pub const MAX_LISTING_BODY_BYTES: u64 = 4194304
+
+/// The one-line version that `gest --version` and `gest -V` print: `gest 0.6.0 (rahuldave)`.
+/// The marker `(rahuldave)` tells this fork from the `gest` crate on crates.io.
+pub fn version_line() -> str {
+    "gest ${gest.ui.components.molecules.banner.VERSION} (rahuldave)"
+}
+
+/// `gest version`: the banner with author and version, then (after a blank line) the update
+/// notice when a newer release exists. The context is unused.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let _ = m
+    let _ = context
+    gest.cmdline.println(gest.ui.components.molecules.banner.Component.new().with_author().with_version().to_string())?
+    if newer_release() is .Some(new_version) {
+        gest.cmdline.println("\n${gest.ui.components.molecules.update_notice.Component.new(new_version).to_string()}")?
+    }
+}
+
+/// The body of Rust's `spawn_blocking` closure: the latest release's version when it is greater
+/// than this build's, else `None` (also when anything fails).
+pub fn newer_release() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } {
+    let releases = fetch_releases() ?? []
+    let .Some(latest) = releases.get_cloned(0) else {
+        return .None
+    }
+    newer_than_current(latest)
+}
+
+/// `remote > current` for the release version `latest` (already checked as semver), against
+/// `CARGO_PKG_VERSION`: the version text when it is greater.
+pub fn newer_than_current(latest: str) -> Option<str> {
+    let current: Option<Version> = try Version.parse(gest.ui.components.molecules.banner.VERSION)
+    let remote: Option<Version> = try Version.parse(latest)
+    let .Some(c) = current else { return .None }
+    let .Some(r) = remote else { return .None }
+    if r.cmp(c) == .Greater {
+        return .Some(latest.clone())
+    }
+    .None
+}
+
+/// The listing failed: a transport error, a non-2xx status, a body that is not the expected
+/// JSON, or a release without a required field.
+@derive(Eq, Show)
+pub struct FetchFailed {
+    pub reason: str
+}
+
+/// `ReleaseList::fetch()` for rahuldave/gest: the versions of every release, newest first, with
+/// the non-semver tags skipped.
+pub fn fetch_releases() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { FetchFailed } {
+    fetch_releases_from(RELEASES_URL)?
+}
+
+/// `fetch_releases` with the first page at `first` (tests point it at a local server).
+pub fn fetch_releases_from(first: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { FetchFailed } {
+    let out: Vec<str> = []
+    let url = first.clone()
+    let pages: u64 = 0
+    loop {
+        let page = get(url)?
+        if page.raw.len() > MAX_LISTING_BODY_BYTES {
+            fail FetchFailed { reason: "listing page body exceeded the ${MAX_LISTING_BODY_BYTES}-byte cap; real release listing pages are much smaller" }
+        }
+        for v in parse_page_bytes(page.raw)? {
+            out.push(v.clone())
+        }
+        pages += 1
+        if pages >= MAX_RELEASE_PAGES {
+            if page.next.is_some() {
+                gest.logging.warn("self_update: stopped paginating releases after ${MAX_RELEASE_PAGES} pages; older releases may be omitted")
+            }
+            break
+        }
+        let .Some(next) = page.next else {
+            break
+        }
+        url = next
+    }
+    out
+}
+
+/// One fetched page: the body as bytes, the body as text when it is UTF-8 (`utf8`, else `body`
+/// is empty), and the `rel="next"` link of its `Link` header.
+@derive(Eq, Show)
+pub struct Page {
+    pub raw: Vec<u8>
+    pub body: str
+    pub utf8: bool
+    pub next: Option<str>
+}
+
+// ---------------------------------------------------------------------------------------------
+// The proxies, as reqwest 0.13.5 finds them: hyper-util 0.1.21's `Matcher::from_system()`
+// (`client/proxy/matcher.rs`). gest's reqwest has neither the `client-proxy-system` nor the
+// `socks` feature, so only the environment counts, and a request through a `socks*` proxy fails
+// before it connects.
+
+/// A proxy the matcher picked (`Intercept`): its URI as hyper-util builds it (the scheme as
+/// `http::Uri` shows it, the authority after the first `@`, the path `/`), and for an `http` or
+/// `https` proxy the user part as `Auth::Basic` holds it: the user and the password (`None`
+/// without a `:`), each percent-decoded with bytes that are not UTF-8 as U+FFFD. curl gets them;
+/// they are never shown.
+@derive(Eq, Show)
+pub struct Intercept {
+    pub scheme: str
+    pub authority: str
+    pub user: Option<str>
+    pub pass: Option<str>
+}
+
+/// The proxy as reqwest's `Debug` shows it, which is the `http::Uri`'s: `scheme://authority/`.
+pub fn Intercept.uri(i: Intercept) -> str {
+    "${i.scheme}://${i.authority}/"
+}
+
+/// `Uri::host()` of the proxy: what hyper connects to (a bracketed IPv6 host keeps its brackets).
+pub fn Intercept.host(i: Intercept) -> str {
+    gest.uri.host(i.authority)
+}
+
+/// The port hyper connects to: `Uri::port_u16`, else 443 for `https` and 80 for any other scheme.
+pub fn Intercept.port(i: Intercept) -> u64 {
+    gest.uri.port_or_default(.Some(i.scheme.clone()), i.authority)
+}
+
+/// Whether reqwest can connect through the proxy: an `http` proxy, or an `https` one whose host
+/// rustls takes as a server name (hyper-rustls's `DefaultServerNameResolver`, checked before the
+/// connection). A `socks*` proxy cannot be used: reqwest has no `socks` feature here, and
+/// hyper-rustls refuses the scheme before it connects.
+pub fn Intercept.usable(i: Intercept) -> bool {
+    if i.scheme == "http" {
+        return true
+    }
+    i.scheme == "https" && server_name_ok(gest.uri.strip_brackets(i.host()))
+}
+
+/// The proxy URL curl gets, which makes curl connect where hyper connects and send the
+/// `Proxy-Authorization` hyper-util sends: the scheme, the user and password percent-encoded
+/// byte by byte (`user:` without a password, as `encode_basic_auth` writes it), `Uri::host()`,
+/// and the port hyper uses. `None` when the proxy cannot be used (`usable`).
+pub fn Intercept.curl_url(i: Intercept) -> Option<str> {
+    if !i.usable() {
+        return .None
+    }
+    let user = match i.user {
+        .Some(u) => "${encode_all(u)}:${encode_all(i.pass ?? "")}@",
+        .None => "",
+    }
+    .Some("${i.scheme}://${user}${i.host()}:${i.port()}")
+}
+
+/// Every byte of `s` as `%XX`, apart from letters, digits and `-._~`.
+priv fn encode_all(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789ABCDEF"
+    for k in 0..s.len() {
+        let b = s.byte(k)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// rustls-pki-types 1.16's `ServerName::try_from(String)`: a DNS name (`validate`) or an IP
+/// address (`IpAddr::try_from`, Rust's address syntax).
+pub fn server_name_ok(name: str) -> bool {
+    dns_name_ok(name) || gest.cmdline.values.ip_addr(name).is_some()
+}
+
+/// `DnsName` validation: 1 to 253 bytes of labels of `[A-Za-z0-9_-]`, each 1 to 63 bytes, not
+/// starting with or ending in `-`, a trailing dot allowed; the last label may not be a number
+/// (all digits, or `0x` and hex digits).
+pub fn dns_name_ok(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 253 {
+        return false
+    }
+    // 0 start, 1 non-numeric, 2 all-numeric, 3 zero, 4 hex, 5 ends in hyphen
+    let state: u8 = 0
+    let start: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if idx < n && name.byte(idx) != '.' {
+            let c = name.byte(idx)
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+                if state == 3 && (c == 'x' || c == 'X') {
+                    state = 4
+                } else if state == 4 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                    state = 4
+                } else {
+                    state = 1
+                }
+            } else if c >= '0' && c <= '9' {
+                if state == 0 && c == '0' {
+                    state = 3
+                } else if state == 0 || state == 2 || state == 3 {
+                    state = 2
+                } else if state == 4 {
+                    state = 4
+                } else {
+                    state = 1
+                }
+            } else if c == '-' {
+                if idx == start {
+                    return false
+                }
+                state = 5
+            } else {
+                return false
+            }
+            idx += 1
+            continue
+        }
+        let len = idx - start
+        if len == 0 || len > 63 || state == 5 {
+            return false
+        }
+        if idx + 1 >= n {
+            break
+        }
+        idx += 1
+        start = idx
+        state = 0
+    }
+    state != 2 && state != 3 && state != 4
+}
+
+/// `Matcher`: the proxy for `http` and for `https` destinations, and the `NO_PROXY` list, its
+/// IP entries (`addr` or `addr/len`, in Rust's canonical form) apart from its domains.
+@derive(Eq, Show)
+pub struct Matcher {
+    pub http: Option<Intercept>
+    pub https: Option<Intercept>
+    pub no_ips: Vec<str>
+    pub no_domains: Vec<str>
+}
+
+/// `get_first_env`: the value of the first of `names` that is set and UTF-8 (`env::var`), even
+/// when it is empty; `""` when none is.
+pub fn get_first_env(names: Vec<str>) -> str needs { std.sys.Env } {
+    for n in names {
+        if std.sys.Env.var(n) is .Some(v) {
+            return v
+        }
+    }
+    ""
+}
+
+/// `Builder::from_env().build()`. Under CGI (`REQUEST_METHOD` set, to anything) no proxy is used
+/// at all, since `HTTP_PROXY` there comes from a request header. An empty or unusable
+/// `HTTPS_PROXY` does not fall back to `https_proxy`; it falls back to `ALL_PROXY`.
+pub fn Matcher.from_env() -> Matcher needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("REQUEST_METHOD").is_some() {
+        return Matcher { http: .None, https: .None, no_ips: [], no_domains: [] }
+    }
+    let all = parse_env_uri(get_first_env(["ALL_PROXY", "all_proxy"]))
+    let http = parse_env_uri(get_first_env(["HTTP_PROXY", "http_proxy"]))
+    let https = parse_env_uri(get_first_env(["HTTPS_PROXY", "https_proxy"]))
+    let m = Matcher { http: if http.is_some() { http } else { all.clone() }, https: if https.is_some() { https } else { all }, no_ips: [], no_domains: [] }
+    no_proxy_into(get_first_env(["NO_PROXY", "no_proxy"]), mut m)
+    m
+}
+
+/// `NoProxy::from_string`: comma-separated entries, each trimmed; an IP network or address goes
+/// to the IP list, any other non-empty entry is a domain.
+priv fn no_proxy_into(list: str, mut m: Matcher) {
+    for raw in list.split(",") {
+        let part = rust_trim(raw)
+        if ip_net(part) is .Some(net) {
+            m.no_ips.push(net)
+        } else if gest.cmdline.values.ip_addr(part) is .Some(a) {
+            m.no_ips.push(a)
+        } else if !part.is_empty() {
+            m.no_domains.push(part)
+        }
+    }
+}
+
+/// `str::trim` (Unicode white space), as hyper-util trims a `NO_PROXY` entry.
+priv fn rust_trim(s: str) -> str {
+    gest.cmdline.style.trim(s)
+}
+
+/// `IpNet::from_str`: `addr/len` with `len` at most 32 (IPv4) or 128 (IPv6), as
+/// `canonical-addr/len`; `None` for anything else.
+pub fn ip_net(s: str) -> Option<str> {
+    let r: Option<u64> = try s.find("/")
+    let .Some(slash) = r else { return .None }
+    let .Some(addr) = gest.cmdline.values.ip_addr(s[0..slash].clone()) else { return .None }
+    let digits = s[slash + 1..s.len()].clone()
+    if digits.is_empty() || digits.len() > 3 {
+        return .None
+    }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let len: u64 = std.num.parse_u64(digits) ?? 999
+    let max: u64 = if addr.contains(":") { 128 } else { 32 }
+    if len > max {
+        return .None
+    }
+    .Some("${addr}/${len}")
+}
+
+/// `Matcher::intercept(dst)` for the request URL `url` (parsed as `http::Uri`).
+pub fn Matcher.intercept(m: Matcher, url: str) -> Option<Intercept> {
+    let .Some(u) = gest.uri.parse(url) else {
+        return .None
+    }
+    m.intercept_uri(u)
+}
+
+/// `Matcher::intercept(dst)`: the proxy for `dst`'s scheme (`http` or `https`; none for another),
+/// unless `NO_PROXY` names its host. No host, no proxy.
+pub fn Matcher.intercept_uri(m: Matcher, dst: gest.uri.Uri) -> Option<Intercept> {
+    let .Some(a) = dst.authority else {
+        return .None
+    }
+    if no_proxy_contains(m, gest.uri.host(a)) {
+        return .None
+    }
+    let scheme = dst.scheme ?? ""
+    if scheme == "http" {
+        return m.http.clone()
+    }
+    if scheme == "https" {
+        return m.https.clone()
+    }
+    .None
+}
+
+/// The scheme of the request URL `url` as `http::Uri` reads it, `""` without one.
+pub fn scheme_of(url: str) -> str {
+    match gest.uri.parse(url) {
+        .Some(u) => u.scheme ?? "",
+        .None => "",
+    }
+}
+
+/// `NoProxy::contains(host)`: an IP host (brackets stripped) against the IP entries, any other
+/// host against the domains (`DomainMatcher::contains`, curl's rules).
+pub fn no_proxy_contains(m: Matcher, host: str) -> bool {
+    let h = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if gest.cmdline.values.ip_addr(h) is .Some(ip) {
+        for e in m.no_ips {
+            if e == ip || in_net(ip, e) {
+                return true
+            }
+        }
+        return false
+    }
+    for d in m.no_domains {
+        if std.text.ascii_lower_str(d) == std.text.ascii_lower_str(h) {
+            return true
+        }
+        if d.starts_with(".") && std.text.ascii_lower_str(d[1..d.len()].clone()) == std.text.ascii_lower_str(h) {
+            return true
+        }
+        if h.len() >= d.len() && std.text.ascii_lower_str(h[h.len() - d.len()..h.len()].clone()) == std.text.ascii_lower_str(d) {
+            if d.starts_with(".") {
+                return true
+            }
+            if h.len() > d.len() && h.byte(h.len() - d.len() - 1) == '.' {
+                return true
+            }
+        } else if d == "*" {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the canonical address `ip` lies in the network `net` (`addr/len`) of the same family.
+priv fn in_net(ip: str, net: str) -> bool {
+    let r: Option<u64> = try net.find("/")
+    let .Some(slash) = r else { return false }
+    let base = net[0..slash].clone()
+    let len: u64 = std.num.parse_u64(net[slash + 1..net.len()].clone()) ?? 0
+    if ip.contains(":") != base.contains(":") {
+        return false
+    }
+    let a = addr_bits(ip)
+    let b = addr_bits(base)
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..len {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// The bits of a canonical address as a text of `0`s and `1`s (32 or 128 of them).
+priv fn addr_bits(ip: str) -> str {
+    let out = ""
+    if !ip.contains(":") {
+        for part in ip.split(".") {
+            push_bits(mut out, std.num.parse_u64(part) ?? 0, 8)
+        }
+        return out
+    }
+    // `a:b::c`, possibly ending in a dotted IPv4 part (`::ffff:1.2.3.4`).
+    let halves = ip.split("::")
+    let groups = groups_of(halves[0])
+    if halves.len() == 2 {
+        let tail = groups_of(halves[1])
+        while groups.len() + tail.len() < 8 {
+            groups.push(0)
+        }
+        for t in tail {
+            groups.push(t)
+        }
+    }
+    for g in groups {
+        push_bits(mut out, g, 16)
+    }
+    out
+}
+
+/// The 16-bit groups of one side of `::` in a canonical IPv6 address.
+priv fn groups_of(half: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if half.is_empty() {
+        return out
+    }
+    for g in half.split(":") {
+        if g.contains(".") {
+            let o = g.split(".")
+            out.push(((std.num.parse_u64(o[0]) ?? 0) << 8) | (std.num.parse_u64(o[1]) ?? 0))
+            out.push(((std.num.parse_u64(o[2]) ?? 0) << 8) | (std.num.parse_u64(o[3]) ?? 0))
+        } else {
+            out.push(hex_u64(g))
+        }
+    }
+    out
+}
+
+priv fn push_bits(mut out: str, v: u64, n: u64) {
+    for i in 0..n {
+        out.push(if ((v >> (n - 1 - i)) & 1) == 1 { "1" } else { "0" })
+    }
+}
+
+priv fn hex_u64(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
+        v = v * 16 + d
+    }
+    v
+}
+
+/// `parse_env_uri`: the proxy value parsed as `http::Uri` (http 1.5), then rebuilt as hyper-util
+/// 0.1.21 rebuilds it. No scheme means `http`; `http`, `https` and the four `socks` schemes (as
+/// written) are kept, any other makes the value unusable (`None`), as does a value `http::Uri`
+/// refuses or one without an authority. The authority splits at its first `@`: the part after it
+/// must be an authority again (`builder.authority`); the part before it is the user and, after
+/// its first `:`, the password.
+pub fn parse_env_uri(val: str) -> Option<Intercept> {
+    let .Some(u) = gest.uri.parse(val) else {
+        return .None
+    }
+    let scheme = u.scheme ?? "http"
+    let httpish = scheme == "http" || scheme == "https"
+    if !httpish && scheme != "socks4" && scheme != "socks4a" && scheme != "socks5" && scheme != "socks5h" {
+        return .None
+    }
+    let .Some(authority) = u.authority else {
+        return .None
+    }
+    let b = std.bytes.of_str(authority)
+    let at = b.len()
+    for k in 0..b.len() {
+        if b[k] == '@' {
+            at = k
+            break
+        }
+    }
+    if at == b.len() {
+        return .Some(Intercept { scheme, authority: authority.clone(), user: .None, pass: .None })
+    }
+    let host_port = text_of(b, at + 1, b.len())
+    if !gest.uri.is_authority(host_port) {
+        return .None
+    }
+    if !httpish {
+        // `Auth::Raw`: a socks proxy is refused before its credentials are used.
+        return .Some(Intercept { scheme, authority: host_port, user: .None, pass: .None })
+    }
+    let colon = at
+    for k in 0..at {
+        if b[k] == ':' {
+            colon = k
+            break
+        }
+    }
+    let user = lossy(percent_decode_bytes(b.slice(0, colon)))
+    let pass: Option<str> = if colon < at { .Some(lossy(percent_decode_bytes(b.slice(colon + 1, at)))) } else { .None }
+    .Some(Intercept { scheme, authority: host_port, user: .Some(user), pass })
+}
+
+/// `percent_decode_str`: each `%` and two hex digits as that byte.
+priv fn percent_decode_bytes(b: Vec<u8>) -> Vec<u8> {
+    gest.rust_url.percent_decode(b)
+}
+
+/// `String::from_utf8_lossy`.
+priv fn lossy(b: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn text_of(b: Vec<u8>, from: u64, to: u64) -> str {
+    lossy(b.slice(from, to))
+}
+
+// ---------------------------------------------------------------------------------------------
+// One GET as self_update's per-call reqwest blocking client sends it, through one curl run per
+// request: the proxy above, HTTP/1.1, reqwest's redirect policy, its 30 s timeout, and no curl
+// left behind when gest is stopped by a signal.
+
+/// reqwest's blocking client timeout (`ClientBuilder::new()`'s default): 30 s from the start of
+/// the request until the final response's headers, redirects included, then 30 s for each read
+/// of the body.
+pub const TIMEOUT_NS: u64 = 30000000000
+
+/// How long one wait for curl's output lasts, so a signal and the deadlines are seen in time.
+priv const POLL_NS: u64 = 20000000
+
+/// reqwest's default redirect policy (`Policy::limited(10)`): the 11th redirect fails.
+pub const MAX_REDIRECTS: u64 = 10
+
+/// The signals whose default action ends gest. Rust installs no handler for them, so gest dies
+/// at once and its in-process connection with it; the port catches them while curl runs, stops
+/// curl, and then dies of the same signal.
+pub fn fatal_signals() -> Vec<std.sys.Signal> {
+    [.Int, .Term, .Hup, .Quit, .Usr1, .Usr2]
+}
+
+/// A backstop for curl when gest dies of a signal it cannot watch (`std.sys.Signal` has only the
+/// six above; SIGKILL, SIGALRM, SIGXCPU, SIGXFSZ, SIGVTALRM and SIGPROF also end gest): curl gives
+/// up on its own after this many seconds without a connection or with less than 1 byte a second.
+/// It is twice reqwest's 30 s, so gest's own deadlines always end the request first.
+pub const CURL_STALL_SECS: u64 = 60
+
+/// curl's arguments for one request as reqwest sends it: no `~/.curlrc` (`-q`), HTTP/1.1 (gest's
+/// reqwest has no `http2` feature), only `http` and `https` (`--proto`), hyper-util's 300 ms
+/// happy-eyeballs delay, self_update's `User-Agent`, the URL taken as it is (`--globoff`,
+/// `--path-as-is`: the url crate has already normalized it), the stall backstop, and the URL
+/// after `--`, so a URL that starts with `-` is no option. `-v` writes the connection attempts and
+/// the response headers on stderr. curl follows no redirect itself; `get` applies reqwest's policy.
+pub fn curl_args(url: str) -> Vec<str> {
+    [
+        "-q", "-s", "-v", "--http1.1", "--proto", "=http,https", "--happy-eyeballs-timeout-ms", "300",
+        "--globoff", "--path-as-is", "--connect-timeout", "${CURL_STALL_SECS}", "--speed-limit", "1",
+        "--speed-time", "${CURL_STALL_SECS}",
+        "-H", "User-Agent: ${SELF_UPDATE_USER_AGENT}", "--", url.clone(),
+    ]
+}
+
+/// curl's environment: gest's, without any proxy variable curl would read itself, and with the
+/// one proxy `proxy` the matcher picked for `url`'s scheme. The proxy goes through the
+/// environment, not the command line, so its password does not show in the process list.
+pub fn curl_env(url: str, proxy: Option<Intercept>) -> Vec<str> needs { std.sys.Env } {
+    curl_env_for(scheme_of(url), proxy)
+}
+
+/// `curl_env` for a request whose URL has the scheme `scheme`.
+pub fn curl_env_for(scheme: str, proxy: Option<Intercept>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        let lk = std.text.ascii_lower_str(k)
+        if lk == "http_proxy" || lk == "https_proxy" || lk == "all_proxy" || lk == "no_proxy" {
+            continue
+        }
+        env.push("${k}=${v}")
+    }
+    if proxy is .Some(p) {
+        if p.curl_url() is .Some(u) {
+            env.push("${scheme}_proxy=${u}")
+        }
+    }
+    env
+}
+
+/// The debug lines reqwest logs before it connects to `host`: the host, and the proxy that
+/// intercepts it. hyper's `connecting to <addr>` lines follow from curl's own attempts.
+pub fn connection_log(host: str, proxy: Option<Intercept>) -> Vec<str> {
+    let shown = "Some(${gest.io.debug_str(host)})"
+    let lines: Vec<str> = ["starting new connection '${shown}'"]
+    if proxy is .Some(p) {
+        lines.push("proxy(${p.uri()}) intercepts '${shown}'")
+    }
+    lines
+}
+
+/// One response as curl reported it: the status, the header lines of the final response (proxy
+/// `CONNECT` answers and `1xx` answers left out, each line with bytes that are not UTF-8 as
+/// U+FFFD), the bytes of its first `Location` value, and the body.
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u64
+    pub headers: Vec<str>
+    pub location: Option<Vec<u8>>
+    pub body: Vec<u8>
+}
+
+/// One GET of `url` with self_update's request, through curl: the body and the next-page link.
+/// A transport failure, a timeout, a non-2xx status, more than 10 redirects or a scheme other
+/// than `http` and `https` fails.
+pub fn get(url: str) -> Page needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { FetchFailed } {
+    let matcher = Matcher.from_env()
+    let deadline = std.sys.Clock.now() + TIMEOUT_NS
+    let .Some(first) = request_target(url) else {
+        fail FetchFailed { reason: "builder error: URL scheme is not allowed" }
+    }
+    let target = first
+    let redirects: u64 = 0
+    let connected: Vec<str> = []
+    loop {
+        let scheme = target.scheme ?? ""
+        let authority = target.authority ?? ""
+        let host = gest.uri.host(authority)
+        let proxy = matcher.intercept_uri(target)
+        let origin = std.text.ascii_lower_str("${scheme}://${host_port(authority)}")
+        if !connected.contains(origin) {
+            connected.push(origin)
+            for line in connection_log(host, proxy) {
+                gest.logging.debug(line)
+            }
+        }
+        if proxy is .Some(p) {
+            if p.curl_url().is_none() {
+                fail FetchFailed { reason: "error sending request: the proxy cannot be used" }
+            }
+        }
+        if scheme == "https" && !server_name_ok(gest.uri.strip_brackets(host)) {
+            fail FetchFailed { reason: "error sending request: invalid dns name" }
+        }
+        let r = request(curl_target(target), scheme, proxy, deadline)?
+        if is_followed_redirect(r.status) {
+            if r.location is .Some(loc) {
+                match redirect_target(target, loc) {
+                    .Follow { uri } => {
+                        redirects += 1
+                        if redirects > MAX_REDIRECTS {
+                            fail FetchFailed { reason: "error following redirect: too many redirects" }
+                        }
+                        let s = uri.scheme ?? ""
+                        if s != "http" && s != "https" {
+                            fail FetchFailed { reason: "builder error: URL scheme is not allowed" }
+                        }
+                        target = uri
+                        continue
+                    },
+                    .Refused => fail FetchFailed { reason: "builder error: the redirect URL is not valid" },
+                    .Kept => {},
+                }
+            }
+        }
+        if r.status < 200 || r.status > 299 {
+            fail FetchFailed { reason: "status ${r.status}" }
+        }
+        let text: Option<str> = try std.text.from_utf8(r.body.clone())
+        let utf8 = text.is_some()
+        let body = match text {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        return Page { raw: r.body.clone(), body, utf8, next: next_link(r.headers) }
+    }
+}
+
+/// The authority without its user part: what follows the last `@`.
+priv fn host_port(authority: str) -> str {
+    let b = std.bytes.of_str(authority)
+    let k = b.len()
+    while k > 0 {
+        if b[k - 1] == '@' {
+            return text_of(b, k, b.len())
+        }
+        k -= 1
+    }
+    authority.clone()
+}
+
+/// The URL curl requests for `target`: its scheme, host and port, path and query, without the
+/// user part (hyper sends only the path and query, and no credentials from the URL).
+pub fn curl_target(target: gest.uri.Uri) -> str {
+    let pq = target.path.clone()
+    if target.query is .Some(q) {
+        pq.push("?${q}")
+    }
+    "${target.scheme ?? "http"}://${host_port(target.authority ?? "")}${pq}"
+}
+
+/// reqwest's redirect statuses: 301, 302, 303, 307 and 308. A `300` or `305` with a `Location`
+/// is the final response (and not a success).
+pub fn is_followed_redirect(status: u64) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// The value of the first header `name` (any case) of `headers`, trimmed, when it is visible
+/// ASCII (`HeaderValue::to_str`).
+pub fn header_value(headers: Vec<str>, name: str) -> Option<str> {
+    for h in headers {
+        let colon: Option<u64> = try h.find(":")
+        let .Some(i) = colon else { continue }
+        if std.text.ascii_lower_str(h[0..i].clone()) != name {
+            continue
+        }
+        let v = gest.cmdline.style.trim(h[i + 1..h.len()].clone())
+        if visible_ascii(v) {
+            return .Some(v)
+        }
+        return .None
+    }
+    .None
+}
+
+/// `HeaderValue::to_str`'s test: every byte is a tab or in `0x20..=0x7E`.
+pub fn visible_ascii(v: str) -> bool {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c != '\t' && (c < 0x20 || c > 0x7E) {
+            return false
+        }
+    }
+    true
+}
+
+/// What stopped the read loop of one curl run.
+@derive(Eq, Show)
+priv enum Stop {
+    /// curl closed both streams.
+    Ended
+    /// The final headers are a redirect reqwest follows: its body is not read.
+    Redirect
+    /// One of `fatal_signals` arrived.
+    Signal { sig: std.sys.Signal }
+    /// A deadline passed, the body grew past the cap, or a read failed.
+    Failed { reason: str }
+}
+
+/// What the read loop has seen of curl's stderr: the bytes scanned so far, whether the next
+/// header block is a proxy's `CONNECT` answer, the block being read (as text and as bytes), and
+/// the final one.
+pub struct Seen {
+    pub scanned: u64
+    pub connect: bool
+    pub block: Vec<str>
+    pub raw: Vec<Vec<u8>>
+    pub headers: Option<Vec<str>>
+    pub raw_headers: Vec<Vec<u8>>
+    pub status: u64
+}
+
+/// One curl run for `url` through `proxy`, within `deadline` (a `Clock.now` reading) for the
+/// headers.
+priv fn request(url: str, scheme: str, proxy: Option<Intercept>, deadline: u64) -> Response needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { FetchFailed } {
+    let cmd = std.sys.command(gest.io.find_program("curl"))
+    cmd.args = curl_args(url)
+    cmd.env = .Some(curl_env_for(scheme, proxy))
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(fatal_signals())
+    let watcher = match opened {
+        .Ok(w) => w,
+        .Err(_) => fail FetchFailed { reason: "error sending request" },
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try std.sys.SignalWatcher.close(move watcher)
+            fail FetchFailed { reason: "curl did not run" }
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let seen = Seen { scanned: 0, connect: false, block: [], raw: [], headers: .None, raw_headers: [], status: 0 }
+    let stop = pump(mut child, watcher, deadline, mut out, mut err, mut seen)
+    let exit: std.sys.Exit = std.sys.Exit.Unknown
+    match stop {
+        .Ended => {
+            let waited: Option<std.sys.Exit> = try std.sys.IoChild.wait(move child)
+            exit = waited ?? std.sys.Exit.Unknown
+        },
+        _ => std.sys.IoChild.abort(move child),
+    }
+    let _ = try std.sys.SignalWatcher.close(move watcher)
+    if stop is .Signal { sig } {
+        // Die of the signal, as Rust does; curl is already gone.
+        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), sig.number())
+        std.time.sleep(std.time.seconds(5))
+        fail FetchFailed { reason: "stopped by a signal" }
+    }
+    if stop is .Failed { reason } {
+        fail FetchFailed { reason: reason.clone() }
+    }
+    let .Some(headers) = seen.headers else {
+        fail FetchFailed { reason: "error sending request" }
+    }
+    let clean = exit == std.sys.Exit.Code { code: 0 }
+    if stop == .Ended && !clean {
+        fail FetchFailed { reason: "error sending request" }
+    }
+    Response { status: seen.status, headers, location: location_value(seen.raw_headers), body: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// Reads curl's stdout and stderr until both close, logging each connection attempt as hyper
+/// does, and stops early on a fatal signal, a passed deadline, a body over the cap, or the final
+/// headers of a redirect.
+priv fn pump(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, deadline: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, mut seen: Seen) -> Stop needs { std.sys.Clock, std.sys.Signals, gest.logging.Logger } {
+    let out_open = true
+    let err_open = true
+    let last = std.sys.Clock.now()
+    loop {
+        let sig: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+        if sig is .Some(.Some(s)) {
+            return .Signal { sig: s }
+        }
+        if out_open {
+            let before = out.len()
+            match (try child.read_stdout_within(mut out, POLL_NS)) {
+                .Ok(n) => if n == 0 { out_open = false } else if out.len() > before { last = std.sys.Clock.now() },
+                .Err(e) => if e.kind != .TimedOut {
+                    return .Failed { reason: "error reading body" }
+                },
+            }
+        }
+        if err_open {
+            match (try child.read_stderr_within(mut err, if out_open { 0 } else { POLL_NS })) {
+                .Ok(n) => if n == 0 { err_open = false },
+                .Err(e) => if e.kind != .TimedOut {
+                    return .Failed { reason: "error sending request" }
+                },
+            }
+        }
+        scan(err, mut seen)
+        let now = std.sys.Clock.now()
+        if seen.headers.is_some() {
+            if is_followed_redirect(seen.status) && location_value(seen.raw_headers).is_some() {
+                return .Redirect
+            }
+            if out.len() > MAX_LISTING_BODY_BYTES {
+                return .Failed { reason: "listing page body exceeded the ${MAX_LISTING_BODY_BYTES}-byte cap; real release listing pages are much smaller" }
+            }
+            if now > last + TIMEOUT_NS {
+                return .Failed { reason: "error decoding response body: operation timed out" }
+            }
+        } else {
+            last = now
+            if now > deadline {
+                return .Failed { reason: "error sending request: operation timed out" }
+            }
+        }
+        if !out_open && !err_open {
+            return .Ended
+        }
+    }
+}
+
+/// Reads the complete lines of curl's `-v` stderr after `seen.scanned`: each `Trying <addr>...`
+/// is hyper's `connecting to <addr>` (debug); `<` lines are response headers, a block ending at
+/// the empty one; the block after a `> CONNECT` is the proxy's and a `1xx` block is interim, so
+/// neither is final.
+pub fn scan(err: std.bytes.Bytes, mut seen: Seen) needs { gest.logging.Logger } {
+    let bytes = std.bytes.Bytes.into_vec(err.clone())
+    let start = seen.scanned
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] != '\n' {
+            i += 1
+            continue
+        }
+        let end = i
+        let from = start
+        start = i + 1
+        i += 1
+        if end > from && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        let raw = bytes.slice(from, end)
+        let line = lossy(raw)
+        if line.starts_with("* ") {
+            let info = gest.cmdline.style.trim(line[2..line.len()].clone())
+            if info.starts_with("Trying ") && info.ends_with("...") {
+                gest.logging.debug("connecting to ${info[7..info.len() - 3]}")
+            }
+            continue
+        }
+        if line.starts_with("> ") {
+            if line.starts_with("> CONNECT ") {
+                seen.connect = true
+            }
+            continue
+        }
+        if line == "<" || line == "< " {
+            let block = seen.block.clone()
+            let raw_block = seen.raw.clone()
+            seen.block = []
+            seen.raw = []
+            if block.is_empty() {
+                continue
+            }
+            if seen.connect {
+                seen.connect = false
+                continue
+            }
+            let code = status_of_line(block[0])
+            if code >= 100 && code <= 199 {
+                continue
+            }
+            seen.status = code
+            seen.headers = .Some(block.slice(1, block.len()))
+            seen.raw_headers = raw_block.slice(1, raw_block.len())
+            continue
+        }
+        if line.starts_with("< ") {
+            seen.block.push(line[2..line.len()].clone())
+            seen.raw.push(raw.slice(2, raw.len()))
+        }
+    }
+    seen.scanned = start
+}
+
+/// The first `Location` value's bytes, as `HeaderMap::get` gives it: httparse drops the spaces
+/// and tabs around a value.
+pub fn location_value(raw_headers: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    for h in raw_headers {
+        let colon = h.len()
+        for k in 0..h.len() {
+            if h[k] == ':' {
+                colon = k
+                break
+            }
+        }
+        if colon == h.len() || std.text.ascii_lower_str(lossy(h.slice(0, colon))) != "location" {
+            continue
+        }
+        let a = colon + 1
+        let b = h.len()
+        while a < b && (h[a] == ' ' || h[a] == '\t') {
+            a += 1
+        }
+        while b > a && (h[b - 1] == ' ' || h[b - 1] == '\t') {
+            b -= 1
+        }
+        return .Some(h.slice(a, b))
+    }
+    .None
+}
+
+/// The status code of an `HTTP/x nnn reason` line, 0 when it has none.
+pub fn status_of_line(line: str) -> u64 {
+    let parts = line.split(" ")
+    if parts.len() < 2 || !parts[0].starts_with("HTTP/") {
+        return 0
+    }
+    let n: Option<u64> = try std.num.parse_u64(parts[1])
+    n ?? 0
+}
+
+/// Runs `cmd` as reqwest's process would have done the work: the child starts with `SIGPIPE` at
+/// its default action (as Rust's `Command` sets it), stdin empty, stdout captured and stderr
+/// captured or on the terminal (`stderr_inherit`); a fatal signal to gest stops the child and
+/// then gest. The child's exit, or `None` when it could not run.
+pub fn run_watched(cmd: std.sys.Command, stderr_inherit: bool) -> Option<std.sys.Exit> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(fatal_signals())
+    let watcher = match opened {
+        .Ok(w) => w,
+        .Err(_) => return .None,
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: if stderr_inherit { .Inherit } else { .Capture }, own_group: false, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try std.sys.SignalWatcher.close(move watcher)
+            return .None
+        },
+    }
+    let sig: Option<std.sys.Signal> = .None
+    loop {
+        let got: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+        if got is .Some(.Some(s)) {
+            sig = .Some(s)
+            break
+        }
+        let done: Option<Option<std.sys.Exit>> = try child.wait_within(POLL_NS)
+        match done {
+            .Some(.Some(_)) => break,
+            .Some(.None) => {},
+            .None => break,
+        }
+    }
+    let exit: Option<std.sys.Exit> = .None
+    if sig.is_some() {
+        std.sys.IoChild.abort(move child)
+    } else {
+        let closed: Option<std.sys.Exit> = try std.sys.IoChild.close_exit(move child)
+        exit = closed
+    }
+    let _ = try std.sys.SignalWatcher.close(move watcher)
+    if sig is .Some(s) {
+        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), s.number())
+        std.time.sleep(std.time.seconds(5))
+        return .None
+    }
+    exit
+}
+
+/// `next_link`: the `rel="next"` URL of the first `Link` header that has one.
+pub fn next_link(headers: Vec<str>) -> Option<str> {
+    for h in headers {
+        let colon: Option<u64> = try h.find(":")
+        let .Some(i) = colon else { continue }
+        if std.text.ascii_lower_str(h[0..i].clone()) != "link" {
+            continue
+        }
+        // `HeaderValue::to_str` fails on a byte that is not visible ASCII: that link is skipped.
+        let value = gest.cmdline.style.trim(h[i + 1..h.len()].clone())
+        if !visible_ascii(value) {
+            continue
+        }
+        if find_rel_next_link(value) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    .None
+}
+
+/// `find_rel_next_link`: in a `Link` value, the URI of the first link whose `rel` is `next`.
+pub fn find_rel_next_link(link_str: str) -> Option<str> {
+    for link in link_str.split(",") {
+        let uri: Option<str> = .None
+        let is_rel_next = false
+        for raw in link.split(";") {
+            let part = gest.cmdline.style.trim(raw)
+            if part.starts_with("<") && part.ends_with(">") {
+                uri = .Some(trim_matches(part, '<', '>'))
+            } else if part.starts_with("rel=") {
+                // `trim_start_matches("rel=")` strips every leading `rel=`, then the quotes.
+                let rest = part.clone()
+                while rest.starts_with("rel=") {
+                    rest = rest[4..rest.len()].clone()
+                }
+                let value = trim_start_byte(trim_end_byte(rest, '"'), '"')
+                if value == "next" {
+                    is_rel_next = true
+                }
+            }
+            if is_rel_next && uri.is_some() {
+                return uri
+            }
+        }
+    }
+    .None
+}
+
+priv fn trim_matches(s: str, open: u8, close: u8) -> str {
+    trim_end_byte(trim_start_byte(s, open), close)
+}
+
+/// `trim_start_matches(c)` for an ASCII `c`.
+priv fn trim_start_byte(s: str, c: u8) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == c {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+/// `trim_end_matches(c)` for an ASCII `c`.
+priv fn trim_end_byte(s: str, c: u8) -> str {
+    let j = s.len()
+    while j > 0 && s.byte(j - 1) == c {
+        j -= 1
+    }
+    s[0..j].clone()
+}
+
+/// One page of the listing (`release_array_page`'s parse): each element's version, in order.
+///
+/// The body is decoded as serde_json 1.0.154 decodes `Vec<ReleaseDto>` with
+/// `serde_json::from_slice` (gest.serde_json_de): an array whose elements are `ReleaseDto`
+/// structs, each an object or a 6-element array (`tag_name`, `created_at`, `name`, `body`,
+/// `html_url`, `assets`); `assets` an array of `AssetDto` (`name`, `url`, `digest`, an object or
+/// a 3-element array). Each field is an `Option`: absent or `null` is none, else it must have its
+/// type. A repeated field fails, an unknown one is skipped whatever it holds (any depth, any
+/// number, any escape, and bytes that are not UTF-8). Any failure fails the whole listing
+/// (`InvalidResponse`), as does a release without `tag_name`, `created_at` or `assets`, or an
+/// asset without `url` or `name`. A tag whose version (the tag without its leading `v`s) is not
+/// semver is skipped.
+pub fn parse_page(body: str) -> Vec<str> fails { FetchFailed } {
+    parse_page_bytes(std.bytes.of_str(body))?
+}
+
+/// `parse_page` of the raw body bytes.
+pub fn parse_page_bytes(body: Vec<u8>) -> Vec<str> fails { FetchFailed } {
+    let (text, bad) = lossy_with_marks(body)
+    let d = gest.serde_json_de.De.new(text)
+    let r: Result<Vec<ReleaseDto>, gest.serde_json.Error> = try releases(mut d, bad)
+    let dtos = match r {
+        .Ok(v) => v,
+        .Err(e) => fail FetchFailed { reason: e.message() },
+    }
+    let out: Vec<str> = []
+    for dto in dtos {
+        let .Some(tag_name) = dto.tag_name else {
+            fail FetchFailed { reason: "missing asset field: tag_name" }
+        }
+        if dto.created_at.is_none() {
+            fail FetchFailed { reason: "missing asset field: created_at" }
+        }
+        let .Some(list) = dto.assets else {
+            fail FetchFailed { reason: "missing asset field: assets" }
+        }
+        for a in list {
+            if a.url.is_none() {
+                fail FetchFailed { reason: "missing asset field: url" }
+            }
+            if a.name.is_none() {
+                fail FetchFailed { reason: "missing asset field: name" }
+            }
+        }
+        let version = trim_start_byte(tag_name, 'v')
+        let parsed: Option<Version> = try Version.parse(version)
+        if parsed.is_none() {
+            // Rust logs `self_update: skipping listed release: {e}` at debug level here; the
+            // port skips the release without the line (see PORTING.md Addenda, WP07).
+            continue
+        }
+        out.push(version)
+    }
+    out
+}
+
+/// The fields of `ReleaseDto` that the listing reads.
+@derive(Eq, Show)
+pub struct ReleaseDto {
+    pub tag_name: Option<str>
+    pub created_at: Option<str>
+    pub assets: Option<Vec<AssetDto>>
+}
+
+/// The fields of `AssetDto` that the listing reads.
+@derive(Eq, Show)
+pub struct AssetDto {
+    pub name: Option<str>
+    pub url: Option<str>
+}
+
+/// `body` as text, each byte that is not part of valid UTF-8 replaced by U+FFFD, and the offsets
+/// of those replacements in the text. serde_json's `from_slice` lets such a byte pass in a string
+/// it skips, and refuses it in one it keeps.
+pub fn lossy_with_marks(body: Vec<u8>) -> (str, Vec<u64>) {
+    let t: Option<str> = try std.text.from_utf8(body.clone())
+    if t is .Some(s) {
+        return (s, [])
+    }
+    let out = std.bytes.Bytes.new()
+    let marks: Vec<u64> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let n = utf8_len(body, i)
+        if n == 0 {
+            marks.push(out.len())
+            out.push_str("\u{FFFD}")
+            i += 1
+        } else {
+            for k in 0..n {
+                out.push_byte(body[i + k])
+            }
+            i += n
+        }
+    }
+    (out.to_str() ?? "", marks)
+}
+
+/// The length of the valid UTF-8 sequence that starts at `i`, 0 when none does.
+priv fn utf8_len(b: Vec<u8>, i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 {
+        return 1
+    }
+    let n: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 }
+    if n == 0 || i + n > b.len() {
+        return 0
+    }
+    let lo: u8 = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+    let hi: u8 = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+    if b[i + 1] < lo || b[i + 1] > hi {
+        return 0
+    }
+    for k in 2..n {
+        if b[i + k] < 0x80 || b[i + k] > 0xBF {
+            return 0
+        }
+    }
+    n
+}
+
+/// Whether a replaced byte lies in `[from, to)`: a string there was not UTF-8, which serde_json
+/// refuses (`invalid unicode code point`) where it reads the string.
+priv fn marked(bad: Vec<u64>, from: u64, to: u64) -> bool {
+    for m in bad {
+        if m >= from && m < to {
+            return true
+        }
+    }
+    false
+}
+
+/// serde_json's `as_str` refusal of the string `text` (decoded, with U+FFFD for each byte of
+/// `bad`) that ends just before `d.i` and opens at the first `"` from `start`: the column of the
+/// closing quote's successor less the bytes from the first bad one to the string's end, in the
+/// raw bytes of the body (where each U+FFFD of `bad` was one byte). With escapes it is only
+/// near the bad byte, as in serde_json.
+priv fn not_utf8(d: gest.serde_json_de.De, bad: Vec<u64>, start: u64, text: str) -> gest.serde_json.Error {
+    let (line, lossy_column) = d.position_of(d.i)
+    let line_start = d.i - lossy_column
+    let open = start
+    while open < d.i && d.src.byte(open) != '"' {
+        open += 1
+    }
+    let first = d.i
+    let inside: u64 = 0
+    let before_line: u64 = 0
+    for m in bad {
+        if m >= line_start && m < d.i {
+            before_line += 1
+        }
+        if m > open && m < d.i {
+            inside += 1
+            if m < first {
+                first = m
+            }
+        }
+    }
+    let column = lossy_column - 2 * before_line
+    let content = std.bytes.of_str(text).len() - 2 * inside
+    let valid = unescaped_len(d, open + 1, first)
+    let tail = content - std.num.min(valid, content)
+    let at = if column > tail { column - tail } else { 0 }
+    gest.serde_json.Error { code: "invalid unicode code point", line, column: at }
+}
+
+/// The length of the JSON string body `d.src[from..to]` once its escapes are decoded.
+priv fn unescaped_len(d: gest.serde_json_de.De, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < to {
+        if d.src.byte(i) != '\\' {
+            n += 1
+            i += 1
+            continue
+        }
+        if i + 1 < to && d.src.byte(i + 1) == 'u' {
+            let c = hex4(d, i + 2, to)
+            if c >= 0xD800 && c <= 0xDBFF && i + 7 < to && d.src.byte(i + 6) == '\\' && d.src.byte(i + 7) == 'u' {
+                n += 4
+                i += 12
+            } else {
+                n += if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 }
+                i += 6
+            }
+        } else {
+            n += 1
+            i += 2
+        }
+    }
+    n
+}
+
+priv fn hex4(d: gest.serde_json_de.De, at: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..4 {
+        if at + k >= to {
+            return v
+        }
+        let c = d.src.byte(at + k)
+        let h: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 0 }
+        v = v * 16 + h
+    }
+    v
+}
+
+/// `Vec<ReleaseDto>::deserialize` and `Deserializer::end`.
+pub fn releases(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> Vec<ReleaseDto> fails { gest.serde_json.Error } {
+    let .Some(c) = d.ws() else {
+        fail d.peek_error("EOF while parsing a value")
+    }
+    if c != '[' {
+        fail d.peek_invalid_type("a sequence")
+    }
+    let kind = d.struct_begin("a sequence")?
+    let r: Result<Vec<ReleaseDto>, gest.serde_json.Error> = try release_elements(mut d, bad)
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    d.end()?
+    match r {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn release_elements(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> Vec<ReleaseDto> fails { gest.serde_json.Error } {
+    let out: Vec<ReleaseDto> = []
+    let first = true
+    while d.next_element(mut first)? {
+        out.push(release(mut d, bad)?)
+    }
+    out
+}
+
+/// `ReleaseDto::deserialize` (`deserialize_struct`): a map by key or a sequence by position.
+pub fn release(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> ReleaseDto fails { gest.serde_json.Error } {
+    let kind = d.struct_begin("struct ReleaseDto")?
+    let r: Result<ReleaseDto, gest.serde_json.Error> = try release_fields(mut d, kind, bad)
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    match r {
+        .Ok(v) => v,
+        .Err(_) => ReleaseDto { tag_name: .None, created_at: .None, assets: .None },
+    }
+}
+
+priv fn is_one_of(key: str, names: Vec<str>) -> bool {
+    for n in names {
+        if n == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The `ReleaseDto` fields in declaration order (the sequence form reads them by position).
+priv fn release_field_name(k: u64) -> str {
+    match k {
+        0 => "tag_name",
+        1 => "created_at",
+        2 => "name",
+        3 => "body",
+        4 => "html_url",
+        _ => "assets",
+    }
+}
+
+priv fn release_fields(mut d: gest.serde_json_de.De, kind: u8, bad: Vec<u64>) -> ReleaseDto fails { gest.serde_json.Error } {
+    let dto = ReleaseDto { tag_name: .None, created_at: .None, assets: .None }
+    let seen: Vec<str> = []
+    if kind == '[' {
+        let first = true
+        for k in 0..6 {
+            if !d.next_element(mut first)? {
+                fail gest.serde_json_de.custom("invalid length ${k}, expected struct ReleaseDto with 6 elements")
+            }
+            release_field(mut d, mut dto, release_field_name(k), bad)?
+        }
+        return dto
+    }
+    let first = true
+    loop {
+        let _ = d.ws()
+        let start = d.i
+        let .Some(key) = d.next_key(mut first)? else {
+            break
+        }
+        if marked(bad, start, d.i) {
+            fail not_utf8(d, bad, start, key)
+        }
+        let known = is_one_of(key, ["tag_name", "created_at", "name", "body", "html_url", "assets"])
+        if known && seen.contains(key) {
+            fail gest.serde_json_de.custom("duplicate field `${key}`")
+        }
+        d.colon()?
+        if known {
+            seen.push(key.clone())
+            release_field(mut d, mut dto, key, bad)?
+        } else {
+            d.ignore()?
+        }
+    }
+    dto
+}
+
+priv fn release_field(mut d: gest.serde_json_de.De, mut dto: ReleaseDto, key: str, bad: Vec<u64>) fails { gest.serde_json.Error } {
+    match key {
+        "tag_name" => dto.tag_name = opt_string(mut d, bad)?,
+        "created_at" => dto.created_at = opt_string(mut d, bad)?,
+        "assets" => dto.assets = opt_assets(mut d, bad)?,
+        _ => {
+            let _ = opt_string(mut d, bad)?
+        },
+    }
+}
+
+/// `Option<String>::deserialize`: `null` is `None`; else a string, which must be UTF-8.
+priv fn opt_string(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> Option<str> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    let _ = d.ws()
+    let start = d.i
+    let s = d.string()?
+    if marked(bad, start, d.i) {
+        fail not_utf8(d, bad, start, s)
+    }
+    .Some(s)
+}
+
+/// `Option<Vec<AssetDto>>::deserialize`.
+priv fn opt_assets(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> Option<Vec<AssetDto>> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    let .Some(c) = d.ws() else {
+        fail d.peek_error("EOF while parsing a value")
+    }
+    if c != '[' {
+        fail d.peek_invalid_type("a sequence")
+    }
+    let kind = d.struct_begin("a sequence")?
+    let r: Result<Vec<AssetDto>, gest.serde_json.Error> = try asset_elements(mut d, bad)
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .Some([]),
+    }
+}
+
+priv fn asset_elements(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> Vec<AssetDto> fails { gest.serde_json.Error } {
+    let out: Vec<AssetDto> = []
+    let first = true
+    while d.next_element(mut first)? {
+        out.push(asset(mut d, bad)?)
+    }
+    out
+}
+
+/// `AssetDto::deserialize`: a map by key or a 3-element sequence.
+priv fn asset(mut d: gest.serde_json_de.De, bad: Vec<u64>) -> AssetDto fails { gest.serde_json.Error } {
+    let kind = d.struct_begin("struct AssetDto")?
+    let r: Result<AssetDto, gest.serde_json.Error> = try asset_fields(mut d, kind, bad)
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    match r {
+        .Ok(v) => v,
+        .Err(_) => AssetDto { name: .None, url: .None },
+    }
+}
+
+priv fn asset_fields(mut d: gest.serde_json_de.De, kind: u8, bad: Vec<u64>) -> AssetDto fails { gest.serde_json.Error } {
+    let a = AssetDto { name: .None, url: .None }
+    if kind == '[' {
+        let first = true
+        for k in 0..3 {
+            if !d.next_element(mut first)? {
+                fail gest.serde_json_de.custom("invalid length ${k}, expected struct AssetDto with 3 elements")
+            }
+            let v = opt_string(mut d, bad)?
+            if k == 0 { a.name = v } else if k == 1 { a.url = v }
+        }
+        return a
+    }
+    let seen: Vec<str> = []
+    let first = true
+    loop {
+        let _ = d.ws()
+        let start = d.i
+        let .Some(key) = d.next_key(mut first)? else {
+            break
+        }
+        if marked(bad, start, d.i) {
+            fail not_utf8(d, bad, start, key)
+        }
+        let known = is_one_of(key, ["name", "url", "digest"])
+        if known && seen.contains(key) {
+            fail gest.serde_json_de.custom("duplicate field `${key}`")
+        }
+        d.colon()?
+        if known {
+            seen.push(key.clone())
+            let v = opt_string(mut d, bad)?
+            if key == "name" { a.name = v } else if key == "url" { a.url = v }
+        } else {
+            d.ignore()?
+        }
+    }
+    a
+}
+
+// ---- semver 1.0.28: `Version::parse` and `Ord for Version`, which the check needs.
+
+/// A semantic version: numbers, and the pre-release and build texts (`""` when absent).
+@derive(Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: str
+    pub build: str
+}
+
+/// `semver::Version::parse` failed.
+@derive(Eq, Show)
+pub struct SemverError {
+    pub text: str
+}
+
+/// `semver::Version::parse`: `MAJOR.MINOR.PATCH`, numbers without leading zeros that fit a
+/// `u64`, then an optional `-pre` and `+build` of dot-separated non-empty `[0-9A-Za-z-]`
+/// identifiers (a numeric pre-release identifier without leading zeros), and nothing after.
+pub fn Version.parse(text: str) -> Version fails { SemverError } {
+    let bad = SemverError { text: text.clone() }
+    if text.is_empty() {
+        fail bad
+    }
+    let i: u64 = 0
+    let (major, a) = numeric(text, i) ?? fail bad
+    i = a
+    if i >= text.len() || text.byte(i) != '.' {
+        fail bad
+    }
+    let (minor, b) = numeric(text, i + 1) ?? fail bad
+    i = b
+    if i >= text.len() || text.byte(i) != '.' {
+        fail bad
+    }
+    let (patch, c) = numeric(text, i + 1) ?? fail bad
+    i = c
+    let pre = ""
+    let build = ""
+    if i < text.len() && text.byte(i) == '-' {
+        let (p, d) = identifier(text, i + 1, true) ?? fail bad
+        if p.is_empty() {
+            fail bad
+        }
+        pre = p
+        i = d
+    }
+    if i < text.len() && text.byte(i) == '+' {
+        let (bd, e) = identifier(text, i + 1, false) ?? fail bad
+        if bd.is_empty() {
+            fail bad
+        }
+        build = bd
+        i = e
+    }
+    if i < text.len() {
+        fail bad
+    }
+    Version { major, minor, patch, pre, build }
+}
+
+/// `numeric_identifier`: digits from `at`, no leading zero, within `u64`; the value and the end.
+priv fn numeric(text: str, at: u64) -> (u64, u64) fails { SemverError } {
+    let len: u64 = 0
+    let value: u64 = 0
+    while at + len < text.len() {
+        let d = text.byte(at + len)
+        if d < '0' || d > '9' {
+            break
+        }
+        if value == 0 && len > 0 {
+            fail SemverError { text: text.clone() }
+        }
+        let digit = (d - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            fail SemverError { text: text.clone() }
+        }
+        value = value * 10 + digit
+        len += 1
+    }
+    if len == 0 {
+        fail SemverError { text: text.clone() }
+    }
+    (value, at + len)
+}
+
+/// `identifier`: dot-separated segments of `[0-9A-Za-z-]` from `at`; `("", at)` when the first
+/// segment is empty and not followed by `.`; an empty segment otherwise fails, and so does a
+/// pre-release (`pre`) numeric segment with a leading zero.
+priv fn identifier(text: str, at: u64, pre: bool) -> (str, u64) fails { SemverError } {
+    let accumulated: u64 = 0
+    let segment: u64 = 0
+    let nondigit = false
+    loop {
+        let k = at + accumulated + segment
+        let b: Option<u8> = if k < text.len() { .Some(text.byte(k)) } else { .None }
+        let alpha = b is .Some(x) && ((x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z') || x == '-')
+        let digit = b is .Some(x) && x >= '0' && x <= '9'
+        if alpha {
+            segment += 1
+            nondigit = true
+            continue
+        }
+        if digit {
+            segment += 1
+            continue
+        }
+        let dot = b == .Some('.')
+        if segment == 0 {
+            if accumulated == 0 && !dot {
+                return ("", at)
+            }
+            fail SemverError { text: text.clone() }
+        }
+        if pre && segment > 1 && !nondigit && text.byte(at + accumulated) == '0' {
+            fail SemverError { text: text.clone() }
+        }
+        accumulated += segment
+        if dot {
+            accumulated += 1
+            segment = 0
+            nondigit = false
+        } else {
+            return (text[at..at + accumulated].clone(), at + accumulated)
+        }
+    }
+}
+
+/// `Ord for Version`: major, minor, patch, then the pre-release (a release is greater than any
+/// pre-release), then the build metadata (none is less than any).
+pub fn Version.cmp(a: Version, b: Version) -> Ordering {
+    let n = cmp_u64(a.major, b.major)
+    if n != .Equal { return n }
+    let m = cmp_u64(a.minor, b.minor)
+    if m != .Equal { return m }
+    let p = cmp_u64(a.patch, b.patch)
+    if p != .Equal { return p }
+    let q = cmp_pre(a.pre, b.pre)
+    if q != .Equal { return q }
+    cmp_build(a.build, b.build)
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let c = cmp_u64(a.byte(i).to_u64(), b.byte(i).to_u64())
+        if c != .Equal { return c }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// `Ord for Prerelease`.
+pub fn cmp_pre(a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    if a.is_empty() { return .Greater }
+    if b.is_empty() { return .Less }
+    let rhs = b.split(".")
+    let i: u64 = 0
+    for l in a.split(".") {
+        let .Some(r) = rhs.get_cloned(i) else { return .Greater }
+        i += 1
+        let ld = all_digits(l)
+        let rd = all_digits(r)
+        let o: Ordering = if ld && rd {
+            let c = cmp_u64(l.len(), r.len())
+            if c != .Equal { c } else { cmp_str(l, r) }
+        } else if ld {
+            return .Less
+        } else if rd {
+            return .Greater
+        } else {
+            cmp_str(l, r)
+        }
+        if o != .Equal { return o }
+    }
+    if i >= rhs.len() { .Equal } else { .Less }
+}
+
+/// `Ord for BuildMetadata` (an empty build splits into one empty identifier, which is numeric).
+pub fn cmp_build(a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    let rhs = b.split(".")
+    let i: u64 = 0
+    for l in a.split(".") {
+        let .Some(r) = rhs.get_cloned(i) else { return .Greater }
+        i += 1
+        let ld = all_digits(l)
+        let rd = all_digits(r)
+        let o: Ordering = if ld && rd {
+            let lv = trim_start_byte(l, '0')
+            let rv = trim_start_byte(r, '0')
+            let c = cmp_u64(lv.len(), rv.len())
+            if c != .Equal {
+                c
+            } else {
+                let d = cmp_str(lv, rv)
+                if d != .Equal { d } else { cmp_u64(l.len(), r.len()) }
+            }
+        } else if ld {
+            return .Less
+        } else if rd {
+            return .Greater
+        } else {
+            cmp_str(l, r)
+        }
+        if o != .Equal { return o }
+    }
+    if i >= rhs.len() { .Equal } else { .Less }
+}
+
+// ---- Request URLs, as reqwest 0.13.5 and tower-http 0.6.11 make them (url 2.5.8, http 1.5).
+
+/// The URL reqwest requests for `text` (`client.get(text)`): `Url::parse`, the `http` or
+/// `https` scheme (`execute_request`), and `http::Uri` of the serialization (`try_uri`). `None`
+/// when reqwest refuses it before any connection.
+pub fn request_target(text: str) -> Option<gest.uri.Uri> {
+    let r: Option<gest.rust_url.Url> = try gest.rust_url.parse(text)
+    let .Some(u) = r else { return .None }
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return .None
+    }
+    gest.uri.parse(u.text)
+}
+
+/// What reqwest does with a redirect from `base` to the `Location` value `location` (its bytes).
+@derive(Eq, Show)
+pub enum Redirect {
+    /// tower-http resolves it and reqwest's policy parses it: the next request (the count and
+    /// the scheme are checked by `get`).
+    Follow { uri: gest.uri.Uri }
+    /// tower-http cannot resolve it (not UTF-8, `Url::join` fails, or no `http::Uri`): the
+    /// redirect response is the final one.
+    Kept
+    /// reqwest's policy cannot parse the resolved URI: a builder error.
+    Refused
+}
+
+/// tower-http's `resolve_uri` (UTF-8, `Url::parse(base).join`, `http::Uri::try_from`) and the
+/// `Url::parse` reqwest's policy runs on its result. A join the port cannot do (see
+/// `gest.rust_url`: a host that needs idna's Unicode tables) is `Kept`.
+pub fn redirect_target(base: gest.uri.Uri, location: Vec<u8>) -> Redirect {
+    let t: Option<str> = try std.text.from_utf8(location)
+    let .Some(loc) = t else { return .Kept }
+    let b: Option<gest.rust_url.Url> = try gest.rust_url.parse(base.display)
+    let .Some(bu) = b else { return .Kept }
+    let j: Option<gest.rust_url.Url> = try gest.rust_url.join(bu, loc)
+    let .Some(ju) = j else { return .Kept }
+    let whole = match gest.rust_url.fragment(loc) {
+        .Some(f) => "${ju.text}#${f}",
+        .None => ju.text.clone(),
+    }
+    let .Some(next) = gest.uri.parse(whole) else { return .Kept }
+    let p: Option<gest.rust_url.Url> = try gest.rust_url.parse(next.display)
+    if p.is_none() {
+        return .Refused
+    }
+    .Follow { uri: next }
+}

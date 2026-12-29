@@ -1,0 +1,21 @@
+cmd: gest task list --all
+cwd: <ROOT>/proj
+env: COLUMNS=40
+exit: 0
+--- stdout ---
+tasks  13 tasks
+
+○  <id38>        Phase two            ○ open       
+◐  <id37>  [P1]  Phase one B          ◐ in progress  #green  #red     
+○  <id36>        Phase one A          ○ open       
+○  <id11>        Bad                  ○ open       
+○  <id12>        Batch two            ○ open         #batch           
+○  <id13>  [P2]  Batch one            ○ open       
+⊘  <id8>        Meta JSON            ⊘ cancelled  
+○  <id7>        Raw shaped           ○ open       
+○  <id6>        JSON shaped          ○ open       
+◐  <id5>  [P0]  Ship release         ◐ in progress  #release  #urgent
+○  <id4>        Plain human create   ○ open       
+●  <id3>  [P1]  Design the schema    ● done       
+◐  <id2>  [P2]  Write the parser v2  ◐ in progress  #parser          
+--- stderr ---

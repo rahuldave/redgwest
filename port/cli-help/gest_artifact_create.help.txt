@@ -1,0 +1,22 @@
+Create a new artifact
+
+Usage: gest artifact create [OPTIONS] [TITLE]
+
+Arguments:
+  [TITLE]  The artifact title (extracted from the first `# heading` when piping stdin)
+
+Options:
+      --batch                  Read NDJSON artifacts from stdin (one JSON object per line)
+  -b, --body <BODY>            The artifact body (markdown; opens `$EDITOR` if omitted and stdin is a terminal)
+  -i, --iteration <ITERATION>  Link the artifact to an iteration by ID or prefix
+  -m, --metadata <KEY=VALUE>   Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)
+      --metadata-json <JSON>   Merge a JSON object into metadata (repeatable; applied after --metadata pairs)
+  -s, --source <SOURCE>        Read the body from a file path instead of stdin or `$EDITOR`
+  -t, --tag <TAG>              Add a tag to the artifact (can be repeated; comma-separated values split into multiple tags)
+  -j, --json                   Emit output as JSON
+  -q, --quiet                  Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw                    Emit script-friendly plain output (no themed styling)
+      --no-color               Disable ANSI color output
+      --no-pager               Disable paging of long command output
+  -v, --verbose...             Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help                   Print help

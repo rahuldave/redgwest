@@ -1,0 +1,418 @@
+namespace gest.cmdline.usage
+
+// clap's usage lines (output/usage.rs) and argument rendering (builder/arg.rs `stylized`,
+// `render_arg_val`, `name_no_brackets`; builder/command.rs `format_group`, `required_graph`,
+// `unroll_args_in_group`, `unroll_arg_requires`). Everything is built styled; see
+// gest.cmdline.strip for the plain form.
+
+/// `[OPTIONS]`, `<VALUE>`: clap's placeholder style is plain.
+priv fn placeholder(s: str) -> str {
+    s.clone()
+}
+
+/// `Arg::stylized`: `--long` (or `-s`), then the value names.
+pub fn stylized(a: gest.cmdline.spec.Arg, required: Option<bool>) -> str {
+    let out = ""
+    if a.long is .Some(l) {
+        out.push(gest.cmdline.style.lit("--${l}"))
+    } else if a.short is .Some(s) {
+        out.push(gest.cmdline.style.lit("-${s}"))
+    }
+    out.push(suffix(a, required))
+    out
+}
+
+/// `Arg`'s `Display`: the plain `stylized`, such as `--priority <PRIORITY>` or `--verbose...`.
+pub fn display(a: gest.cmdline.spec.Arg) -> str {
+    gest.cmdline.strip.strip(stylized(a, .None))
+}
+
+/// `stylize_arg_suffix`.
+priv fn suffix(a: gest.cmdline.spec.Arg, required: Option<bool>) -> str {
+    let out = ""
+    let need_closing = false
+    let r = a.range()
+    if a.takes_value() && !a.positional {
+        if r.min == 0 {
+            need_closing = true
+            out.push(placeholder(" ["))
+        } else {
+            out.push(placeholder(" "))
+        }
+    }
+    if a.takes_value() || a.positional {
+        let req = required ?? a.required
+        out.push(placeholder(render_arg_val(a, req)))
+    } else if a.action_or_set() == .Count {
+        out.push(placeholder("..."))
+    }
+    if need_closing {
+        out.push(placeholder("]"))
+    }
+    out
+}
+
+/// `render_arg_val`: `<NAME>`, `[NAME]`, `<NAME>...`.
+priv fn render_arg_val(a: gest.cmdline.spec.Arg, required: bool) -> str {
+    let r = a.range()
+    let names: Vec<str> = if a.value_names.is_empty() { [a.id.clone()] } else { a.value_names.clone() }
+    if names.len() == 1 {
+        let min = if r.min > 1 { r.min } else { 1 }
+        let one = names[0].clone()
+        names = []
+        for _k in 0..min {
+            names.push(one.clone())
+        }
+    }
+    let out = ""
+    for n in 0..names.len() {
+        let is_optional_val = r.min == 0
+        let is_past_min = r.min <= n
+        let is_optional = if a.positional { !required || is_past_min } else { !is_optional_val && is_past_min }
+        if n != 0 {
+            out.push(" ")
+        }
+        if is_optional {
+            out.push("[${names[n]}]")
+        } else {
+            out.push("<${names[n]}>")
+        }
+    }
+    let extra = names.len() < r.max
+    if extra || (a.positional && a.action_or_set() == .Append) {
+        out.push("...")
+    }
+    out
+}
+
+/// `name_no_brackets`: the value name of a positional, as group usage shows it.
+pub fn name_no_brackets(a: gest.cmdline.spec.Arg) -> str {
+    if a.value_names.len() > 1 {
+        return std.text.join([("<${n}>") for n in a.value_names], " ")
+    }
+    if a.value_names.len() == 1 {
+        return a.value_names[0].clone()
+    }
+    a.id.clone()
+}
+
+/// `required_graph`: the required arguments, then the required groups, without repeats.
+pub fn required_graph(c: gest.cmdline.spec.Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in c.args {
+        if a.required && !out.contains(a.id) {
+            out.push(a.id.clone())
+        }
+    }
+    for g in c.groups {
+        if g.required && !out.contains(g.id) {
+            out.push(g.id.clone())
+        }
+    }
+    out
+}
+
+/// `unroll_args_in_group`: the arguments of group `g`, through nested groups.
+pub fn unroll_group(c: gest.cmdline.spec.Cmd, g: str) -> Vec<str> {
+    let stack: Vec<str> = [g.clone()]
+    let args: Vec<str> = []
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? ""
+        let .Some(grp) = c.find_group(cur) else {
+            continue
+        }
+        for n in grp.args {
+            if !args.contains(n) {
+                if c.has_arg(n) {
+                    args.push(n.clone())
+                } else {
+                    stack.push(n.clone())
+                }
+            }
+        }
+    }
+    args
+}
+
+/// `unroll_arg_requires` with every `requires` relevant: what `arg` requires, transitively.
+pub fn unroll_requires(c: gest.cmdline.spec.Cmd, arg: str) -> Vec<str> {
+    let processed: Vec<str> = []
+    let stack: Vec<str> = [arg.clone()]
+    let out: Vec<str> = []
+    while !stack.is_empty() {
+        let a = stack.pop() ?? ""
+        if processed.contains(a) {
+            continue
+        }
+        processed.push(a.clone())
+        let .Some(found) = c.find(a) else {
+            continue
+        }
+        for r in found.needs_args {
+            if c.find(r) is .Some(req) {
+                if !req.needs_args.is_empty() {
+                    stack.push(req.id.clone())
+                }
+            }
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// `format_group`: `<--json|--quiet|--raw>`.
+pub fn format_group(c: gest.cmdline.spec.Cmd, g: str) -> str {
+    let parts: Vec<str> = []
+    for id in unroll_group(c, g) {
+        if c.find(id) is .Some(a) {
+            if a.positional {
+                parts.push(name_no_brackets(a))
+            } else {
+                parts.push(display(a))
+            }
+        }
+    }
+    placeholder("<${std.text.join(parts, "|")}>")
+}
+
+priv fn push_unique(mut v: Vec<str>, s: str) {
+    if !v.contains(s) {
+        v.push(s.clone())
+    }
+}
+
+/// The required arguments, each followed by what it requires (`unrolled_reqs`).
+priv fn unrolled(c: gest.cmdline.spec.Cmd, required: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in required {
+        for aa in unroll_requires(c, a) {
+            out.push(aa.clone())
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+/// `get_required_usage_from`: the required arguments and groups as usage shows them, skipping
+/// those in `present` when it is given.
+pub fn required_usage_from(c: gest.cmdline.spec.Cmd, required: Option<Vec<str>>, incls: Vec<str>, present: Option<Vec<str>>, incl_last: bool) -> Vec<str> {
+    let reqs = required ?? required_graph(c)
+    let all = unrolled(c, reqs)
+    for i in incls {
+        all.push(i.clone())
+    }
+    let members: Vec<str> = []
+    let groups: Vec<str> = []
+    for req in all {
+        if c.find_group(req).is_some() {
+            let group_members = unroll_group(c, req)
+            if present is .Some(p) {
+                let any = false
+                for m in group_members {
+                    if p.contains(m) {
+                        any = true
+                    }
+                }
+                if any {
+                    continue
+                }
+            }
+            push_unique(mut groups, format_group(c, req))
+            for m in group_members {
+                push_unique(mut members, m)
+            }
+        }
+    }
+    let opts: Vec<str> = []
+    let positionals: Vec<Option<str>> = []
+    for req in all {
+        let .Some(a) = c.find(req) else {
+            continue
+        }
+        if members.contains(a.id) {
+            continue
+        }
+        if present is .Some(p) {
+            if p.contains(req) {
+                continue
+            }
+        }
+        let s = stylized(a, .Some(true))
+        if a.index is .Some(index) {
+            if !a.last || incl_last {
+                while positionals.len() < index + 1 {
+                    positionals.push(.None)
+                }
+                let _old = std.mem.replace(mut positionals[index], .Some(s))
+            }
+        } else {
+            push_unique(mut opts, s)
+        }
+    }
+    let out: Vec<str> = []
+    for o in opts {
+        out.push(o.clone())
+    }
+    for g in groups {
+        out.push(g.clone())
+    }
+    for p in positionals {
+        if p is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// `write_args`: the required options and groups (unless `force_optional`), then every
+/// positional.
+priv fn write_args(c: gest.cmdline.spec.Cmd, required: Vec<str>, incls: Vec<str>, force_optional: bool) -> str {
+    let all = unrolled(c, required)
+    for i in incls {
+        all.push(i.clone())
+    }
+    let members: Vec<str> = []
+    let groups: Vec<str> = []
+    for req in all {
+        if c.find_group(req).is_some() {
+            push_unique(mut groups, format_group(c, req))
+            for m in unroll_group(c, req) {
+                push_unique(mut members, m)
+            }
+        }
+    }
+    let opts: Vec<str> = []
+    let positionals: Vec<Option<str>> = []
+    for req in all {
+        let .Some(a) = c.find(req) else {
+            continue
+        }
+        if members.contains(a.id) {
+            continue
+        }
+        let s = stylized(a, .Some(!force_optional))
+        if a.index is .Some(index) {
+            while positionals.len() < index + 1 {
+                positionals.push(.None)
+            }
+            let _old = std.mem.replace(mut positionals[index], .Some(s))
+        } else {
+            push_unique(mut opts, s)
+        }
+    }
+    for pos in c.positionals() {
+        if pos.hide || members.contains(pos.id) {
+            continue
+        }
+        let index = pos.index ?? 0
+        while positionals.len() < index + 1 {
+            positionals.push(.None)
+        }
+        if positionals[index].is_some() {
+            if pos.last {
+                let prev = positionals[index].clone() ?? ""
+                let _old = std.mem.replace(mut positionals[index], .Some("${gest.cmdline.style.lit("--")} ${prev}"))
+            }
+        } else {
+            let s = if pos.last {
+                "${gest.cmdline.style.lit("[--")} ${stylized(pos, .Some(true))}${gest.cmdline.style.lit("]")}"
+            } else {
+                stylized(pos, .Some(false))
+            }
+            let _old = std.mem.replace(mut positionals[index], .Some(s))
+        }
+        if pos.last && force_optional {
+            let _old = std.mem.replace(mut positionals[index], .None)
+        }
+    }
+    let out = ""
+    if !force_optional {
+        for o in opts {
+            out.push(o)
+            out.push(" ")
+        }
+        for g in groups {
+            out.push(g)
+            out.push(" ")
+        }
+    }
+    for p in positionals {
+        if p is .Some(s) {
+            out.push(s)
+            out.push(" ")
+        }
+    }
+    out
+}
+
+/// `needs_options_tag`: some visible, optional, non-help flag or option.
+priv fn needs_options_tag(c: gest.cmdline.spec.Cmd) -> bool {
+    for f in c.args {
+        if f.positional {
+            continue
+        }
+        if f.long == .Some("help") || f.long == .Some("version") {
+            continue
+        }
+        if f.action_or_set().is_builtin() || f.hide || f.required {
+            continue
+        }
+        let in_required_group = false
+        for g in c.groups_for(f.id) {
+            if c.find_group(g) is .Some(grp) {
+                if grp.required {
+                    in_required_group = true
+                }
+            }
+        }
+        if in_required_group {
+            continue
+        }
+        return true
+    }
+    false
+}
+
+/// `has_visible_subcommands`: a subcommand other than `help` that is not hidden.
+pub fn has_visible_subcommands(c: gest.cmdline.spec.Cmd) -> bool {
+    for s in c.subs {
+        if s.name != "help" && !s.hide {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_arg_usage(c: gest.cmdline.spec.Cmd, required: Vec<str>, used: Vec<str>, incl_reqs: bool) -> str {
+    let out = ""
+    if !c.usage_name.is_empty() {
+        out.push(gest.cmdline.style.lit(c.usage_name))
+        out.push(" ")
+    }
+    if used.is_empty() && needs_options_tag(c) {
+        out.push(placeholder("[OPTIONS]"))
+        out.push(" ")
+    }
+    out.push(write_args(c, required, used, !incl_reqs))
+    out
+}
+
+/// `create_usage_with_title`: `Usage: ...`, the help form when `used` is empty, else the form
+/// that names the arguments already given. `required` is the validator's graph, if any.
+pub fn usage_with_title(c: gest.cmdline.spec.Cmd, required: Option<Vec<str>>, used: Vec<str>) -> str {
+    let reqs = required ?? required_graph(c)
+    let out = "${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} "
+    out.push(write_arg_usage(c, reqs, used, true))
+    if used.is_empty() {
+        if has_visible_subcommands(c) {
+            if c.subcommand_required {
+                out.push(placeholder("<COMMAND>"))
+            } else {
+                out.push(placeholder("[COMMAND]"))
+            }
+        }
+    } else if c.subcommand_required {
+        out.push(placeholder("<COMMAND>"))
+    }
+    std.text.trim_end(out)
+}

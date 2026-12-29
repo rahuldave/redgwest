@@ -1,0 +1,85 @@
+namespace gest.cmdline.commands.iteration.list
+
+// Port of src/cli/commands/iteration/list.rs: `gest iteration list [--all] [-s STATUS]
+// [--has-available] [-t TAG] [--limit N]`.
+
+/// List iterations with optional filtering: the envelopes under `--json`, the short ids under
+/// `--quiet`, else the list view (with a phase and task summary) through the pager.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration list: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let limit = gest.cmdline.limit.LimitArgs.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let status: Option<gest.store.model.primitives.iteration_status.IterationStatus> = match args.one("status") {
+        .Some(s) => {
+            let parsed: Option<gest.store.model.primitives.iteration_status.IterationStatus> = try gest.store.model.primitives.iteration_status.IterationStatus.parse(s)
+            parsed
+        },
+        .None => .None,
+    }
+    let filter = gest.store.model.iteration.Filter {
+        all: args.flag("all"),
+        has_available: args.flag("has_available"),
+        status,
+        tag: args.one("tag"),
+    }
+
+    let iterations = st(try gest.store.repo.iteration.all(conn, project_id, filter))?
+    limit.apply(mut iterations)
+
+    let id_shorts: Vec<str> = [i.id.short().clone() for i in iterations]
+    let full_ids: Vec<str> = [i.id.to_string() for i in iterations]
+
+    if output.json {
+        let pairs: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)> = [(i.id.clone(), i.to_json()) for i in iterations]
+        let envelopes = st(try gest.ui.envelope.load_many(conn, .Iteration, pairs, false))?
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.ui.json_output.envelopes_json(envelopes)))?
+        return
+    }
+
+    if output.quiet {
+        output.print_short_ids(id_shorts)?
+        return
+    }
+
+    let prefix_lengths = st(try gest.store.repo.iteration.prefix_lengths_for_project(conn, project_id, full_ids))?
+    let iteration_ids: Vec<gest.store.model.primitives.id.Id> = [i.id.clone() for i in iterations]
+    let phase_map = st(try gest.store.repo.iteration.max_phases_batch(conn, iteration_ids))?
+    let counts_map = st(try gest.store.repo.iteration.task_status_counts_batch(conn, iteration_ids))?
+
+    let entries: Vec<gest.ui.components.views.iteration_list.IterationEntry> = []
+    let k: u64 = 0
+    for iteration in iterations {
+        let phase_count: u64 = match phase_map.lookup(iteration.id) {
+            .Some(.Some(top)) => top.to_u64() + 1,
+            _ => 0,
+        }
+        let total: i64 = match counts_map.lookup(iteration.id) {
+            .Some(c) => c.total,
+            .None => 0,
+        }
+        let summary = "${phase_count} ${if phase_count == 1 { "phase" } else { "phases" }} \u{b7} ${total} tasks"
+        entries.push(gest.ui.components.views.iteration_list.IterationEntry {
+            id: id_shorts[k].clone(),
+            prefix_len: prefix_lengths[k],
+            summary,
+            title: iteration.title.clone(),
+        })
+        k += 1
+    }
+
+    let view = gest.ui.components.views.iteration_list.Component.new(entries)
+    gest.io.pager.page("${view.to_string()}\n", context)?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

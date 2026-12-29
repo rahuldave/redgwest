@@ -1,0 +1,232 @@
+namespace gest.web.handlers
+
+// HTTP request handlers for the web dashboard (src/web/handlers.rs): the handler ids the router
+// stores, the dispatch from an id to its handler, and the `not_found` fallback. The entity
+// handlers (task, artifact, iteration, graph) live in gest.web.handlers.{task, artifact,
+// iteration, graph}.
+
+pub const DASHBOARD: u32 = 1
+pub const DASHBOARD_FRAGMENT: u32 = 2
+pub const AVATAR_GET: u32 = 3
+pub const EVENTS: u32 = 4
+pub const API_SEARCH: u32 = 5
+pub const API_RENDER_MARKDOWN: u32 = 6
+pub const SEARCH: u32 = 7
+pub const STATIC: u32 = 8
+pub const ARTIFACT_ARCHIVE: u32 = 9
+pub const ARTIFACT_CREATE_FORM: u32 = 10
+pub const ARTIFACT_CREATE_SUBMIT: u32 = 11
+pub const ARTIFACT_DETAIL: u32 = 12
+pub const ARTIFACT_DETAIL_FRAGMENT: u32 = 13
+pub const ARTIFACT_EDIT_FORM: u32 = 14
+pub const ARTIFACT_LIST: u32 = 15
+pub const ARTIFACT_LIST_FRAGMENT: u32 = 16
+pub const ARTIFACT_NOTE_ADD: u32 = 17
+pub const ARTIFACT_UPDATE: u32 = 18
+pub const GRAPH_RELATIONSHIPS: u32 = 19
+pub const GRAPH_PHASES: u32 = 20
+pub const ITERATION_BOARD: u32 = 21
+pub const ITERATION_BOARD_FRAGMENT: u32 = 22
+pub const ITERATION_DETAIL: u32 = 23
+pub const ITERATION_DETAIL_FRAGMENT: u32 = 24
+pub const ITERATION_LIST: u32 = 25
+pub const ITERATION_LIST_FRAGMENT: u32 = 26
+pub const NOTE_ADD: u32 = 27
+pub const TASK_BOARD: u32 = 28
+pub const TASK_BOARD_FRAGMENT: u32 = 29
+pub const TASK_CREATE_FORM: u32 = 30
+pub const TASK_CREATE_SUBMIT: u32 = 31
+pub const TASK_DETAIL: u32 = 32
+pub const TASK_DETAIL_FRAGMENT: u32 = 33
+pub const TASK_EDIT_FORM: u32 = 34
+pub const TASK_LIST: u32 = 35
+pub const TASK_LIST_FRAGMENT: u32 = 36
+pub const TASK_UPDATE: u32 = 37
+
+/// The name of the handler `id` (Rust: the function the route names).
+pub fn name_of(id: u32) -> str {
+    if id == DASHBOARD {
+        return "dashboard"
+    } else if id == DASHBOARD_FRAGMENT {
+        return "dashboard_fragment"
+    } else if id == AVATAR_GET {
+        return "avatar_get"
+    } else if id == EVENTS {
+        return "events"
+    } else if id == API_SEARCH {
+        return "api_search"
+    } else if id == API_RENDER_MARKDOWN {
+        return "api_render_markdown"
+    } else if id == SEARCH {
+        return "search"
+    } else if id == STATIC {
+        return "serve"
+    } else if id == ARTIFACT_ARCHIVE {
+        return "artifact_archive"
+    } else if id == ARTIFACT_CREATE_FORM {
+        return "artifact_create_form"
+    } else if id == ARTIFACT_CREATE_SUBMIT {
+        return "artifact_create_submit"
+    } else if id == ARTIFACT_DETAIL {
+        return "artifact_detail"
+    } else if id == ARTIFACT_DETAIL_FRAGMENT {
+        return "artifact_detail_fragment"
+    } else if id == ARTIFACT_EDIT_FORM {
+        return "artifact_edit_form"
+    } else if id == ARTIFACT_LIST {
+        return "artifact_list"
+    } else if id == ARTIFACT_LIST_FRAGMENT {
+        return "artifact_list_fragment"
+    } else if id == ARTIFACT_NOTE_ADD {
+        return "artifact_note_add"
+    } else if id == ARTIFACT_UPDATE {
+        return "artifact_update"
+    } else if id == GRAPH_RELATIONSHIPS {
+        return "graph_relationships"
+    } else if id == GRAPH_PHASES {
+        return "graph_phases"
+    } else if id == ITERATION_BOARD {
+        return "iteration_board"
+    } else if id == ITERATION_BOARD_FRAGMENT {
+        return "iteration_board_fragment"
+    } else if id == ITERATION_DETAIL {
+        return "iteration_detail"
+    } else if id == ITERATION_DETAIL_FRAGMENT {
+        return "iteration_detail_fragment"
+    } else if id == ITERATION_LIST {
+        return "iteration_list"
+    } else if id == ITERATION_LIST_FRAGMENT {
+        return "iteration_list_fragment"
+    } else if id == NOTE_ADD {
+        return "note_add"
+    } else if id == TASK_BOARD {
+        return "task_board"
+    } else if id == TASK_BOARD_FRAGMENT {
+        return "task_board_fragment"
+    } else if id == TASK_CREATE_FORM {
+        return "task_create_form"
+    } else if id == TASK_CREATE_SUBMIT {
+        return "task_create_submit"
+    } else if id == TASK_DETAIL {
+        return "task_detail"
+    } else if id == TASK_DETAIL_FRAGMENT {
+        return "task_detail_fragment"
+    } else if id == TASK_EDIT_FORM {
+        return "task_edit_form"
+    } else if id == TASK_LIST {
+        return "task_list"
+    } else if id == TASK_LIST_FRAGMENT {
+        return "task_list_fragment"
+    } else if id == TASK_UPDATE {
+        return "task_update"
+    }
+    ""
+}
+
+/// Run handler `id` for `request`, whose `params` the router filled.
+pub fn call(id: u32, state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers }
+{
+    if id == DASHBOARD {
+        return gest.web.handlers.dashboard.dashboard(state)
+    } else if id == DASHBOARD_FRAGMENT {
+        return gest.web.handlers.dashboard.dashboard_fragment(state)
+    } else if id == AVATAR_GET {
+        return gest.web.handlers.avatar.avatar_get_response(state, request)
+    } else if id == EVENTS {
+        return gest.web.sse.events()
+    } else if id == API_SEARCH {
+        return gest.web.handlers.search.api_search(state, request)
+    } else if id == API_RENDER_MARKDOWN {
+        return gest.web.handlers.api.api_render_markdown(request)
+    } else if id == SEARCH {
+        return gest.web.handlers.search.search(state, request)
+    } else if id == STATIC {
+        return static_serve(request)
+    }
+    entity_handler(id, state, request)
+}
+
+/// `GET /static/{*path}`: `assets::serve` with the percent-decoded path.
+pub fn static_serve(request: gest.web.axum.Request) -> gest.web.axum.Response {
+    match (try gest.web.axum.path_param(request)) {
+        .Ok(path) => gest.web.assets.serve(path),
+        .Err(r) => r.into_response(),
+    }
+}
+
+/// The router fallback: the 404 page.
+pub fn not_found() -> gest.web.axum.Response needs { gest.logging.Logger, gest.web.nonce.Markers } {
+    gest.web.Error.NotFound.into_response()
+}
+
+/// The answer of a WP12 handler that is not ported yet: 501, and an error log line.
+pub fn not_ported(name: str) -> gest.web.axum.Response needs { gest.logging.Logger } {
+    gest.logging.error("web handler ${name} is not ported yet")
+    gest.web.axum.Response.text(501, "not ported yet: ${name}")
+}
+
+priv fn entity_handler(id: u32, state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    if id == ARTIFACT_ARCHIVE {
+        return gest.web.handlers.artifact.artifact_archive(state, request)
+    } else if id == ARTIFACT_CREATE_FORM {
+        return gest.web.handlers.artifact.artifact_create_form()
+    } else if id == ARTIFACT_CREATE_SUBMIT {
+        return gest.web.handlers.artifact.artifact_create_submit(state, request)
+    } else if id == ARTIFACT_DETAIL {
+        return gest.web.handlers.artifact.artifact_detail(state, request)
+    } else if id == ARTIFACT_DETAIL_FRAGMENT {
+        return gest.web.handlers.artifact.artifact_detail_fragment(state, request)
+    } else if id == ARTIFACT_EDIT_FORM {
+        return gest.web.handlers.artifact.artifact_edit_form(state, request)
+    } else if id == ARTIFACT_LIST {
+        return gest.web.handlers.artifact.artifact_list(state, request)
+    } else if id == ARTIFACT_LIST_FRAGMENT {
+        return gest.web.handlers.artifact.artifact_list_fragment(state, request)
+    } else if id == ARTIFACT_NOTE_ADD {
+        return gest.web.handlers.artifact.artifact_note_add(state, request)
+    } else if id == ARTIFACT_UPDATE {
+        return gest.web.handlers.artifact.artifact_update(state, request)
+    } else if id == GRAPH_RELATIONSHIPS {
+        return gest.web.handlers.graph.graph_relationships(state, request)
+    } else if id == GRAPH_PHASES {
+        return gest.web.handlers.graph.graph_phases(state, request)
+    } else if id == ITERATION_BOARD {
+        return gest.web.handlers.iteration.iteration_board(state, request)
+    } else if id == ITERATION_BOARD_FRAGMENT {
+        return gest.web.handlers.iteration.iteration_board_fragment(state, request)
+    } else if id == ITERATION_DETAIL {
+        return gest.web.handlers.iteration.iteration_detail(state, request)
+    } else if id == ITERATION_DETAIL_FRAGMENT {
+        return gest.web.handlers.iteration.iteration_detail_fragment(state, request)
+    } else if id == ITERATION_LIST {
+        return gest.web.handlers.iteration.iteration_list(state, request)
+    } else if id == ITERATION_LIST_FRAGMENT {
+        return gest.web.handlers.iteration.iteration_list_fragment(state, request)
+    } else if id == NOTE_ADD {
+        return gest.web.handlers.task.note_add(state, request)
+    } else if id == TASK_BOARD {
+        return gest.web.handlers.task.task_board(state, request)
+    } else if id == TASK_BOARD_FRAGMENT {
+        return gest.web.handlers.task.task_board_fragment(state, request)
+    } else if id == TASK_CREATE_FORM {
+        return gest.web.handlers.task.task_create_form()
+    } else if id == TASK_CREATE_SUBMIT {
+        return gest.web.handlers.task.task_create_submit(state, request)
+    } else if id == TASK_DETAIL {
+        return gest.web.handlers.task.task_detail(state, request)
+    } else if id == TASK_DETAIL_FRAGMENT {
+        return gest.web.handlers.task.task_detail_fragment(state, request)
+    } else if id == TASK_EDIT_FORM {
+        return gest.web.handlers.task.task_edit_form(state, request)
+    } else if id == TASK_LIST {
+        return gest.web.handlers.task.task_list(state, request)
+    } else if id == TASK_LIST_FRAGMENT {
+        return gest.web.handlers.task.task_list_fragment(state, request)
+    } else if id == TASK_UPDATE {
+        return gest.web.handlers.task.task_update(state, request)
+    }
+    not_ported("unknown")
+}

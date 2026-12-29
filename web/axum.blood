@@ -1,0 +1,620 @@
+namespace gest.web.axum
+
+// The parts of axum 0.8.9 (with http 1.x, http-body and matchit) that gest's web layer relies on,
+// as plain data: the request and response, the header map, the router with its method routing and
+// `Allow` header, the extractors gest uses (`Path`, `Query`, `Form`, `Bytes` with the 2 MiB
+// default limit) with their rejection texts, the `IntoResponse` shapes (`Html`, `(StatusCode,
+// &str)`, `Json`, `Redirect::to`) and the top-level route future that sets `allow`,
+// `content-length` and empties a `HEAD` body.
+//
+// The wire (hyper) lives in `gest.web.hyper`. A handler runs synchronously; see `gest.web.serve`.
+
+// ---------------------------------------------------------------------------------------------
+// Header map
+
+/// One header name with its values, in insertion order (Rust: an entry of `http::HeaderMap`).
+@derive(Eq, Show)
+pub struct HeaderEntry {
+    /// The lower-case name.
+    pub name: str
+    /// The values, each as the raw bytes received or set.
+    pub values: Vec<Vec<u8>>
+}
+
+/// `http::HeaderMap`: names in the order they were first inserted, each with all its values.
+/// `insert` replaces the values in place, `append` adds a value, and `remove` is a swap-remove,
+/// as in `http` 1.x, so the last entry takes the removed entry's place.
+@derive(Eq, Show)
+pub struct HeaderMap {
+    pub entries: Vec<HeaderEntry> = []
+}
+
+priv fn HeaderMap.index(m: HeaderMap, name: str) -> Option<u64> {
+    let lname = std.text.ascii_lower_str(name)
+    for i in 0..m.entries.len() {
+        if m.entries[i].name == lname {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `HeaderMap::insert`: the only value of `name` becomes `value`; a new name goes last.
+pub fn HeaderMap.insert(mut m: HeaderMap, name: str, value: str) {
+    m.insert_bytes(name, std.bytes.of_str(value))
+}
+
+/// `insert` with a raw value.
+pub fn HeaderMap.insert_bytes(mut m: HeaderMap, name: str, move value: Vec<u8>) {
+    if m.index(name) is .Some(i) {
+        let vs: Vec<Vec<u8>> = []
+        vs.push(value)
+        m.entries[i].values = vs
+        return
+    }
+    let vs: Vec<Vec<u8>> = []
+    vs.push(value)
+    m.entries.push(HeaderEntry { name: std.text.ascii_lower_str(name), values: vs })
+}
+
+/// `HeaderMap::append`: adds a value after the others of the same name.
+pub fn HeaderMap.append(mut m: HeaderMap, name: str, value: str) {
+    m.append_bytes(name, std.bytes.of_str(value))
+}
+
+/// `append` with a raw value.
+pub fn HeaderMap.append_bytes(mut m: HeaderMap, name: str, move value: Vec<u8>) {
+    if m.index(name) is .Some(i) {
+        m.entries[i].values.push(value)
+        return
+    }
+    let vs: Vec<Vec<u8>> = []
+    vs.push(value)
+    m.entries.push(HeaderEntry { name: std.text.ascii_lower_str(name), values: vs })
+}
+
+/// `HeaderMap::remove`: drops every value of `name`; the last entry moves into its place.
+pub fn HeaderMap.remove(mut m: HeaderMap, name: str) -> bool {
+    let .Some(i) = m.index(name) else {
+        return false
+    }
+    let last = m.entries.len() - 1
+    if i != last {
+        let moved = m.entries[last].clone()
+        m.entries[i] = moved
+    }
+    let _ = m.entries.pop() ?? HeaderEntry { name: "", values: [] }
+    true
+}
+
+/// `HeaderMap::contains_key`.
+pub fn HeaderMap.contains(m: HeaderMap, name: str) -> bool {
+    m.index(name).is_some()
+}
+
+/// `HeaderMap::get`: the first value's raw bytes.
+pub fn HeaderMap.get_bytes(m: HeaderMap, name: str) -> Option<Vec<u8>> {
+    let .Some(i) = m.index(name) else {
+        return .None
+    }
+    m.entries[i].values.get_cloned(0)
+}
+
+/// `headers.get(name).and_then(|v| v.to_str().ok())`: the first value when it is all visible
+/// ASCII or tabs, the rule of `HeaderValue::to_str`.
+pub fn HeaderMap.get_str(m: HeaderMap, name: str) -> Option<str> {
+    let .Some(b) = m.get_bytes(name) else {
+        return .None
+    }
+    value_to_str(b)
+}
+
+/// `HeaderValue::to_str`: `None` unless every byte is a tab or in `0x20..=0x7e`.
+pub fn value_to_str(b: Vec<u8>) -> Option<str> {
+    for c in b {
+        if c != 9 && (c < 32 || c > 126) {
+            return .None
+        }
+    }
+    let r: Option<str> = try std.text.from_utf8(b)
+    r
+}
+
+/// Every value of `name`, in order.
+pub fn HeaderMap.get_all(m: HeaderMap, name: str) -> Vec<Vec<u8>> {
+    let .Some(i) = m.index(name) else {
+        return []
+    }
+    m.entries[i].values.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request and response
+
+/// An incoming request (`http::Request<Body>` with the parts gest reads).
+@derive(Eq, Show)
+pub struct Request {
+    /// The method as received, such as `GET` or an extension method like `get`.
+    pub method: str
+    /// The request target as `http::Uri` displays it, for log lines.
+    pub uri: str
+    /// `uri.path()`: the raw, still percent-encoded path.
+    pub path: str
+    /// `uri.query()`: the raw query string, without `?`.
+    pub query: Option<str>
+    /// 10 for HTTP/1.0, 11 for HTTP/1.1.
+    pub version: u8 = 11
+    pub headers: HeaderMap = HeaderMap {}
+    /// The whole body.
+    pub body: Vec<u8> = []
+    /// The CSP nonce the nonce layer put in the extensions (Rust: `CspNonce`).
+    pub nonce: Option<str> = .None
+    /// The raw path parameters the router matched, in pattern order.
+    pub params: Vec<Param> = []
+}
+
+/// One path parameter as matched, before percent-decoding.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub raw: str
+}
+
+/// A request with `method` and a target `uri` such as `/tasks?status=all`.
+pub fn Request.new(method: str, uri: str) -> Request {
+    let path = uri.clone()
+    let query: Option<str> = .None
+    if (try uri.find("?")) is .Ok(q) {
+        path = uri[0..q].clone()
+        query = .Some(uri[q + 1..].clone())
+    }
+    Request { method: method.clone(), uri: uri.clone(), path, query }
+}
+
+/// A response body: complete bytes, or the `/events` stream, whose length is not known.
+@derive(Eq, Show)
+pub enum Body {
+    Full { bytes: Vec<u8> }
+    Stream
+}
+
+/// A response (`axum::response::Response`).
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16
+    pub headers: HeaderMap = HeaderMap {}
+    pub body: Body = .Full { bytes: [] }
+    /// The handler signalled the live reload (Rust's `state.reload_tx().send(())`); the server
+    /// sends one reload to every `/events` stream. Not part of the HTTP response.
+    pub reload: bool = false
+    /// The request panicked in Rust (a store panic, `gest.store.Error.Panic`) at `panic_at` with
+    /// this payload: there is no response; the server writes the panic text and drops the
+    /// connection, as tokio does with the panicked connection task. Empty when it did not.
+    pub panic_at: str = ""
+    pub panic_payload: str = ""
+}
+
+/// A response with `status` and an empty body (`StatusCode::into_response`).
+pub fn Response.status_only(status: u16) -> Response {
+    Response { status }
+}
+
+/// `(status, Html(body)).into_response()`: `content-type: text/html; charset=utf-8`.
+pub fn Response.html(status: u16, body: str) -> Response {
+    let r = Response { status, body: .Full { bytes: std.bytes.of_str(body) } }
+    r.headers.insert("content-type", "text/html; charset=utf-8")
+    r
+}
+
+/// `(status, &str).into_response()` and `(status, String)`: `content-type: text/plain; charset=utf-8`.
+pub fn Response.text(status: u16, body: str) -> Response {
+    let r = Response { status, body: .Full { bytes: std.bytes.of_str(body) } }
+    r.headers.insert("content-type", "text/plain; charset=utf-8")
+    r
+}
+
+/// `(status, axum::Json(value)).into_response()` for already-serialized JSON text.
+pub fn Response.json(status: u16, json: str) -> Response {
+    let r = Response { status, body: .Full { bytes: std.bytes.of_str(json) } }
+    r.headers.insert("content-type", "application/json")
+    r
+}
+
+/// `Redirect::to(uri)`: `303 See Other` with `location` and an empty body.
+pub fn Response.redirect_to(uri: str) -> Response {
+    let r = Response { status: 303 }
+    r.headers.insert("location", uri)
+    r
+}
+
+/// The `content-type` header as text, if it is valid header text.
+pub fn Response.content_type(r: Response) -> Option<str> {
+    r.headers.get_str("content-type")
+}
+
+/// The test `content_type.starts_with("text/html")` the rewrite layers use.
+pub fn Response.is_html(r: Response) -> bool {
+    if r.headers.get_str("content-type") is .Some(ct) {
+        return ct.starts_with("text/html")
+    }
+    false
+}
+
+/// The body bytes; empty for a stream.
+pub fn Response.body_bytes(r: Response) -> Vec<u8> {
+    match r.body {
+        .Full { bytes } => bytes.clone(),
+        .Stream => [],
+    }
+}
+
+/// The body as UTF-8 text, or `None` for invalid UTF-8 or a stream.
+pub fn Response.body_text(r: Response) -> Option<str> {
+    match r.body {
+        .Full { bytes } => {
+            let r: Option<str> = try std.text.from_utf8(bytes)
+            r
+        },
+        .Stream => .None,
+    }
+}
+
+/// Replaces the body with `text`.
+pub fn Response.set_body_text(mut r: Response, text: str) {
+    r.body = .Full { bytes: std.bytes.of_str(text) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Router (matchit 0.8 priorities, axum's MethodRouter)
+
+/// One method a path answers and the handler for it.
+@derive(Eq, Show)
+pub struct MethodRoute {
+    pub method: str
+    pub handler: u32
+}
+
+/// One `.route(path, method_router)` call.
+@derive(Eq, Show)
+pub struct Route {
+    /// The pattern, such as `/tasks/{id}/edit` or `/static/{*path}`.
+    pub pattern: str
+    pub methods: Vec<MethodRoute> = []
+}
+
+/// The routes of a router, in `.route` order.
+@derive(Eq, Show)
+pub struct Router {
+    pub routes: Vec<Route> = []
+}
+
+/// Adds `method` for `pattern`, as `axum::routing::get(..)` (which also answers `HEAD`) or
+/// `post(..)` and the chained `.post(..)` do.
+pub fn Router.route(mut r: Router, method: str, pattern: str, handler: u32) {
+    let at: Option<u64> = .None
+    for i in 0..r.routes.len() {
+        if r.routes[i].pattern == pattern {
+            at = .Some(i)
+        }
+    }
+    let i = match at {
+        .Some(i) => i,
+        .None => {
+            r.routes.push(Route { pattern: pattern.clone() })
+            r.routes.len() - 1
+        },
+    }
+    r.routes[i].methods.push(MethodRoute { method: method.clone(), handler })
+    if method == "GET" {
+        r.routes[i].methods.push(MethodRoute { method: "HEAD", handler })
+    }
+}
+
+/// What the router does with a request.
+@derive(Eq, Show)
+pub enum Target {
+    /// The route answers the method: run `handler` with `params`.
+    Handler { handler: u32, pattern: str, params: Vec<Param> }
+    /// The path matches but not the method: axum's 405 fallback, with the `allow` value.
+    MethodNotAllowed { allow: str, params: Vec<Param> }
+    /// No route matches the path: the router's fallback.
+    Fallback
+}
+
+/// The target of `method` and the raw `path`.
+pub fn Router.resolve(r: Router, method: str, path: str) -> Target {
+    let .Some((ri, params)) = r.match_path(path) else {
+        return .Fallback
+    }
+    let route = r.routes[ri].clone()
+    for m in route.methods {
+        if m.method == method {
+            return .Handler { handler: m.handler, pattern: route.pattern.clone(), params }
+        }
+    }
+    let names: Vec<str> = []
+    for m in route.methods {
+        names.push(m.method.clone())
+    }
+    .MethodNotAllowed { allow: std.text.join(names, ","), params }
+}
+
+/// The route whose pattern matches `path`, with its parameters. Static segments win over
+/// parameters and parameters over a catch-all; a failed static branch falls back to the
+/// parameter branch (matchit's backtracking). A parameter matches one non-empty segment and a
+/// catch-all the non-empty rest.
+pub fn Router.match_path(r: Router, path: str) -> Option<(u64, Vec<Param>)> {
+    // matchit compares the whole path with patterns that all start with `/`: an
+    // authority-form target (path `""`) or `*` matches nothing.
+    if !path.starts_with("/") {
+        return .None
+    }
+    let segs = split_segments(path)
+    let candidates: Vec<u64> = []
+    for i in 0..r.routes.len() {
+        candidates.push(i)
+    }
+    match_from(r, segs, 0, candidates, [])
+}
+
+priv fn match_from(r: Router, segs: Vec<str>, at: u64, candidates: Vec<u64>, move params: Vec<Param>) -> Option<(u64, Vec<Param>)> {
+    if at == segs.len() {
+        for c in candidates {
+            if split_segments(r.routes[c].pattern).len() == at {
+                return .Some((c, params.clone()))
+            }
+        }
+        return .None
+    }
+    let seg = segs[at].clone()
+    // 1. static
+    let statics: Vec<u64> = []
+    let dynamics: Vec<u64> = []
+    let catchalls: Vec<u64> = []
+    for c in candidates {
+        let ps = split_segments(r.routes[c].pattern)
+        if at >= ps.len() {
+            continue
+        }
+        let p = ps[at].clone()
+        if p.starts_with("{*") {
+            catchalls.push(c)
+        } else if p.starts_with("{") {
+            dynamics.push(c)
+        } else if p == seg {
+            statics.push(c)
+        }
+    }
+    if statics.len() > 0 {
+        let got = match_from(r, segs, at + 1, statics, params.clone())
+        if got.is_some() {
+            return got
+        }
+    }
+    // matchit 0.8.4 (tree.rs `NodeType::Param`): a parameter matches an empty segment when a `/`
+    // follows it, but not as the last segment.
+    if dynamics.len() > 0 && (!seg.is_empty() || at + 1 < segs.len()) {
+        // Group by parameter name so each branch records its own name.
+        for c in dynamics {
+            let ps = split_segments(r.routes[c].pattern)
+            let pname = ps[at][1..ps[at].len() - 1].clone()
+            let more = params.clone()
+            more.push(Param { name: pname, raw: seg.clone() })
+            let one: Vec<u64> = []
+            one.push(c)
+            let got = match_from(r, segs, at + 1, one, move more)
+            if got.is_some() {
+                return got
+            }
+        }
+    }
+    for c in catchalls {
+        let ps = split_segments(r.routes[c].pattern)
+        let pname = ps[at][2..ps[at].len() - 1].clone()
+        let rest = std.text.join(segs.slice(at, segs.len()), "/")
+        if !rest.is_empty() {
+            let more = params.clone()
+            more.push(Param { name: pname, raw: rest })
+            return .Some((c, more))
+        }
+    }
+    .None
+}
+
+/// The segments of a path after its leading `/`: `/a//b` gives `a`, ``, `b`; `/` gives one
+/// empty segment.
+pub fn split_segments(path: str) -> Vec<str> {
+    let p = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            out.push(p[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(p[start..].clone())
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extractors
+
+/// A rejection an extractor answers with, before the handler runs.
+@derive(Eq, Show)
+pub struct Rejection {
+    pub status: u16
+    pub body: str
+}
+
+/// The rejection as a response: plain text with its status.
+pub fn Rejection.into_response(r: Rejection) -> Response {
+    Response.text(r.status, r.body)
+}
+
+/// `Path<String>` for a route with one parameter: the percent-decoded value. Invalid UTF-8 after
+/// decoding answers 400 `Invalid URL: Invalid UTF-8 in `<name>``.
+pub fn path_param(req: Request) -> str fails { Rejection } {
+    let .Some(p) = req.params.get_cloned(0) else {
+        fail Rejection { status: 500, body: "No paths parameters found for matched route" }
+    }
+    let .Some(v) = percent_decode_utf8(p.raw) else {
+        fail Rejection { status: 400, body: "Invalid URL: Invalid UTF-8 in `${p.name}`" }
+    }
+    v
+}
+
+/// `percent_encoding::percent_decode_str(s).decode_utf8()`: `%XX` with two hex digits becomes
+/// its byte (`+` stays), then the bytes must be UTF-8.
+pub fn percent_decode_utf8(s: str) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi = hexval(s.byte(i + 1))
+            let lo = hexval(s.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                b.push_byte(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    let r: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    r
+}
+
+priv fn hexval(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// serde_urlencoded into a struct whose fields are all `Option<String>`: the value of each name
+/// in `fields` (an absent name is `None`; unknown names are ignored). A name given twice fails
+/// with serde's `duplicate field `<name>``.
+pub fn decode_optional_fields(pairs: Vec<gest.web.form_urlencoded.Pair>, fields: Vec<str>) -> Vec<Option<str>> fails { DeError } {
+    let out: Vec<Option<str>> = []
+    for _ in fields {
+        out.push(.None)
+    }
+    for p in pairs {
+        for i in 0..fields.len() {
+            if fields[i] == p.name {
+                if out[i].is_some() {
+                    fail DeError { msg: "duplicate field `${p.name}`" }
+                }
+                out[i] = .Some(p.value.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A serde deserialization error message.
+@derive(Eq, Show)
+pub struct DeError {
+    pub msg: str
+}
+
+/// `Query<T>` for a struct of `Option<String>` fields: the fields in `fields` order, or 400
+/// `Failed to deserialize query string: <serde error>`.
+pub fn query_fields(req: Request, fields: Vec<str>) -> Vec<Option<str>> fails { Rejection } {
+    let q = req.query.clone() ?? ""
+    match (try decode_optional_fields(gest.web.form_urlencoded.parse_str(q), fields)) {
+        .Ok(v) => v,
+        .Err(e) => fail Rejection { status: 400, body: "Failed to deserialize query string: ${e.msg}" },
+    }
+}
+
+/// The default body limit of the `Bytes`, `String` and `Form` extractors: 2 MiB.
+pub const DEFAULT_BODY_LIMIT: u64 = 2_097_152
+
+/// `Bytes` (`req.into_limited_body()` collected): the body, or 413 `Failed to buffer the request
+/// body: length limit exceeded` past the default limit.
+pub fn bytes_body(req: Request) -> Vec<u8> fails { Rejection } {
+    if req.body.len() > DEFAULT_BODY_LIMIT {
+        fail Rejection { status: 413, body: "Failed to buffer the request body: length limit exceeded" }
+    }
+    req.body.clone()
+}
+
+/// axum's `has_content_type`: the `content-type` header is valid header text and starts with
+/// `expected`.
+pub fn has_content_type(req: Request, expected: str) -> bool {
+    let .Some(ct) = req.headers.get_str("content-type") else {
+        return false
+    }
+    ct.starts_with(expected)
+}
+
+/// The pairs of a `Form<T>` (RawForm): the query string for `GET` and `HEAD`; otherwise the body,
+/// after the content-type check (415) and the body limit (413).
+pub fn form_pairs(req: Request) -> Vec<gest.web.form_urlencoded.Pair> fails { Rejection } {
+    if req.method == "GET" || req.method == "HEAD" {
+        return gest.web.form_urlencoded.parse_str(req.query.clone() ?? "")
+    }
+    if !has_content_type(req, "application/x-www-form-urlencoded") {
+        fail Rejection { status: 415, body: "Form requests must have `Content-Type: application/x-www-form-urlencoded`" }
+    }
+    let bytes = bytes_body(req)?
+    gest.web.form_urlencoded.parse(bytes.view_of())
+}
+
+/// `Form<T>` for a struct of required `String` fields: each value, or 422 `Failed to deserialize
+/// form body: missing field `<name>`` / `duplicate field `<name>``. serde visits the pairs in order
+/// and fails at the first duplicate; a missing field is reported after the last pair.
+pub fn form_required_fields(req: Request, fields: Vec<str>) -> Vec<str> fails { Rejection } {
+    let pairs = form_pairs(req)?
+    let got = match (try decode_optional_fields(pairs, fields)) {
+        .Ok(v) => v,
+        .Err(e) => fail form_deserialize_rejection(req, e.msg),
+    }
+    let out: Vec<str> = []
+    for i in 0..fields.len() {
+        let .Some(v) = got[i].clone() else {
+            fail form_deserialize_rejection(req, "missing field `${fields[i]}`")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn form_deserialize_rejection(req: Request, msg: str) -> Rejection {
+    if req.method == "GET" || req.method == "HEAD" {
+        Rejection { status: 400, body: "Failed to deserialize form: ${msg}" }
+    } else {
+        Rejection { status: 422, body: "Failed to deserialize form body: ${msg}" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The top-level route future
+
+/// What axum's top-level `RouteFuture` does to the response of the layered route: set `allow`
+/// for a method that the path does not answer (unless already set), set `content-length` from an
+/// exactly known body length (unless set), and empty the body of a `HEAD` response.
+pub fn finish_top_level(move response: Response, method: str, allow: Option<str>) -> Response {
+    if allow is .Some(a) && !response.headers.contains("allow") {
+        response.headers.insert("allow", a)
+    }
+    if !response.headers.contains("content-length") {
+        if response.body is .Full { bytes } {
+            let n = bytes.len()
+            response.headers.insert("content-length", "${n}")
+        }
+    }
+    if method == "HEAD" {
+        response.body = .Full { bytes: [] }
+    }
+    response
+}

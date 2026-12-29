@@ -1,0 +1,17 @@
+cmd: gest task show <id2>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id2>
+
+  title     Write the parser v2
+  status    ◐ in progress
+  priority  P2
+  tags      #parser
+
+  ───────────────────────────────── description ──────────────────────────────────
+
+  New description
+
+  ────────────────────────────────────────────────────────────────────────────────
+--- stderr ---

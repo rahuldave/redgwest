@@ -1,0 +1,200 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 (src/lib.rs): the event types of the pull parser.
+//
+// gest parses terminal markdown with `Parser::new_ext(input, Options::all())` and web markdown
+// with `TABLES | STRIKETHROUGH | TASKLISTS` and `html::push_html`. The options are a `u32`
+// bitset with the crate's bit values (`ENABLE_*` below). Offsets and the broken-link callback
+// are not ported; gest uses neither.
+
+/// `Options::ENABLE_TABLES` and the other flags of the `Options` bitflags, with the crate's bits.
+pub const ENABLE_TABLES: u32 = 2
+pub const ENABLE_FOOTNOTES: u32 = 4
+pub const ENABLE_STRIKETHROUGH: u32 = 8
+pub const ENABLE_TASKLISTS: u32 = 16
+pub const ENABLE_SMART_PUNCTUATION: u32 = 32
+pub const ENABLE_HEADING_ATTRIBUTES: u32 = 64
+pub const ENABLE_YAML_STYLE_METADATA_BLOCKS: u32 = 128
+pub const ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS: u32 = 256
+/// Two bits: it implies `ENABLE_FOOTNOTES`.
+pub const ENABLE_OLD_FOOTNOTES: u32 = 516
+pub const ENABLE_MATH: u32 = 1024
+pub const ENABLE_GFM: u32 = 2048
+pub const ENABLE_DEFINITION_LIST: u32 = 4096
+pub const ENABLE_SUPERSCRIPT: u32 = 8192
+pub const ENABLE_SUBSCRIPT: u32 = 16384
+pub const ENABLE_WIKILINKS: u32 = 32768
+/// `Options::all()`: every flag above.
+pub const OPTIONS_ALL: u32 = 65534
+/// `Options::empty()`: CommonMark only.
+pub const OPTIONS_EMPTY: u32 = 0
+
+/// `Options::contains`: every bit of `flag` is set in `options`.
+pub fn options_contain(options: u32, flag: u32) -> bool {
+    (options & flag) == flag
+}
+
+/// `Options::has_gfm_footnotes`: footnotes with the new (GitHub) rules.
+pub fn has_gfm_footnotes(options: u32) -> bool {
+    options_contain(options, ENABLE_FOOTNOTES) && !options_contain(options, ENABLE_OLD_FOOTNOTES)
+}
+
+/// GitHub alert kind of a block quote (`> [!NOTE]`).
+@derive(Copy, Eq, Show)
+pub enum BlockQuoteKind {
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+}
+
+/// Metadata block fence style: `---` (YAML) or `+++` (pluses).
+@derive(Copy, Eq, Show)
+pub enum MetadataBlockKind {
+    YamlStyle
+    PlusesStyle
+}
+
+/// Column alignment of a table.
+@derive(Copy, Eq, Show)
+pub enum Alignment {
+    None
+    Left
+    Center
+    Right
+}
+
+/// How a link was written.
+@derive(Copy, Eq, Show)
+pub enum LinkType {
+    Inline
+    Reference
+    ReferenceUnknown
+    Collapsed
+    CollapsedUnknown
+    Shortcut
+    ShortcutUnknown
+    Autolink
+    Email
+    WikiLink { has_pothole: bool }
+}
+
+/// Code block kind: indented, or fenced with its info string.
+@derive(Eq, Show)
+pub enum CodeBlockKind {
+    Indented
+    Fenced { info: str }
+}
+
+/// A heading attribute pair from `{key=value}`.
+@derive(Eq, Show)
+pub struct HeadingAttr {
+    pub key: str
+    pub value: Option<str>
+}
+
+/// The start of a container element.
+@derive(Eq, Show)
+pub enum Tag {
+    Paragraph
+    /// `level` is 1 to 6.
+    Heading { level: u8, id: Option<str>, classes: Vec<str>, attrs: Vec<HeadingAttr> }
+    BlockQuote { kind: Option<BlockQuoteKind> }
+    CodeBlock { kind: CodeBlockKind }
+    HtmlBlock
+    /// `start` is the first number of an ordered list, `.None` for a bullet list.
+    List { start: Option<u64> }
+    Item
+    FootnoteDefinition { label: str }
+    DefinitionList
+    DefinitionListTitle
+    DefinitionListDefinition
+    Table { alignments: Vec<Alignment> }
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Superscript
+    Subscript
+    Link { link_type: LinkType, dest_url: str, title: str, id: str }
+    Image { link_type: LinkType, dest_url: str, title: str, id: str }
+    MetadataBlock { kind: MetadataBlockKind }
+}
+
+/// The end of a container element.
+@derive(Copy, Eq, Show)
+pub enum TagEnd {
+    Paragraph
+    Heading { level: u8 }
+    BlockQuote { kind: Option<BlockQuoteKind> }
+    CodeBlock
+    HtmlBlock
+    List { ordered: bool }
+    Item
+    FootnoteDefinition
+    DefinitionList
+    DefinitionListTitle
+    DefinitionListDefinition
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Superscript
+    Subscript
+    Link
+    Image
+    MetadataBlock { kind: MetadataBlockKind }
+}
+
+/// One event of the pull parser.
+@derive(Eq, Show)
+pub enum Event {
+    Start { tag: Tag }
+    End { tag: TagEnd }
+    Text { text: str }
+    Code { text: str }
+    InlineMath { text: str }
+    DisplayMath { text: str }
+    Html { text: str }
+    InlineHtml { text: str }
+    FootnoteReference { label: str }
+    SoftBreak
+    HardBreak
+    Rule
+    TaskListMarker { checked: bool }
+}
+
+/// `Tag::to_end`.
+pub fn Tag.to_end(t: Tag) -> TagEnd {
+    match t {
+        .Paragraph => .Paragraph,
+        .Heading { level, .. } => .Heading { level },
+        .BlockQuote { kind } => .BlockQuote { kind },
+        .CodeBlock { .. } => .CodeBlock,
+        .HtmlBlock => .HtmlBlock,
+        .List { start } => .List { ordered: start is .Some(_) },
+        .Item => .Item,
+        .FootnoteDefinition { .. } => .FootnoteDefinition,
+        .DefinitionList => .DefinitionList,
+        .DefinitionListTitle => .DefinitionListTitle,
+        .DefinitionListDefinition => .DefinitionListDefinition,
+        .Table { .. } => .Table,
+        .TableHead => .TableHead,
+        .TableRow => .TableRow,
+        .TableCell => .TableCell,
+        .Emphasis => .Emphasis,
+        .Strong => .Strong,
+        .Strikethrough => .Strikethrough,
+        .Superscript => .Superscript,
+        .Subscript => .Subscript,
+        .Link { .. } => .Link,
+        .Image { .. } => .Image,
+        .MetadataBlock { kind } => .MetadataBlock { kind },
+    }
+}

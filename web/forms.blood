@@ -1,0 +1,222 @@
+namespace gest.web.forms
+
+// Form helpers shared by the web handlers (src/web/forms.rs): tag lists, the `link_rel[]` /
+// `link_ref[]` pairs of the create and edit forms, and syncing them to the store.
+
+/// One relationship as the edit form shows it.
+@derive(Eq, Show)
+pub struct ExistingLink {
+    pub rel: str
+    /// `tasks/<id>`, `artifacts/<id>` or `iterations/<id>`.
+    pub ref_: str
+}
+
+/// A store failure, as the `String` Rust's helpers return (`e.to_string()`).
+@derive(Eq, Show)
+pub struct Failed {
+    pub msg: str
+}
+
+priv fn failed(e: gest.store.Error) -> Failed {
+    Failed { msg: e.message() }
+}
+
+/// One wanted or existing link, seen from the entity: `(rel_type, other_type, other_id)`.
+@derive(Eq, Show)
+pub struct Row {
+    pub rel_type: gest.store.model.primitives.relationship_type.RelationshipType
+    pub other_type: gest.store.model.primitives.entity_type.EntityType
+    pub other_id: gest.store.model.primitives.id.Id
+}
+
+/// The links of an entity as the edit form lists them, each seen from the entity.
+pub fn build_existing_links_for_entity(
+    entity_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    rels: Vec<gest.store.model.relationship.Model>,
+) -> Vec<ExistingLink> {
+    let out: Vec<ExistingLink> = []
+    for rel in rels {
+        let row = seen_from(entity_type, entity_id, rel)
+        let type_prefix = match row.other_type {
+            .Task => "tasks",
+            .Artifact => "artifacts",
+            .Iteration => "iterations",
+        }
+        out.push(ExistingLink { rel: row.rel_type.to_string(), ref_: "${type_prefix}/${row.other_id.to_string()}" })
+    }
+    out
+}
+
+/// A relationship seen from `entity`: as stored when the entity is its source (same id and
+/// type), else inverted.
+pub fn seen_from(
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    rel: gest.store.model.relationship.Model,
+) -> Row {
+    if rel.source_id == entity_id && rel.source_type == entity_type {
+        Row { rel_type: rel.rel_type, other_type: rel.target_type, other_id: rel.target_id.clone() }
+    } else {
+        Row { rel_type: rel.rel_type.inverse(), other_type: rel.source_type, other_id: rel.source_id.clone() }
+    }
+}
+
+/// The `link_rel[]` and `link_ref[]` values of a url-encoded body, each list in body order.
+pub fn extract_link_fields(bytes: [u8]) -> (Vec<str>, Vec<str>) {
+    let rels: Vec<str> = []
+    let refs: Vec<str> = []
+    for p in gest.web.form_urlencoded.parse(bytes) {
+        if p.name == "link_rel[]" {
+            rels.push(p.value.clone())
+        } else if p.name == "link_ref[]" {
+            refs.push(p.value.clone())
+        }
+    }
+    (rels, refs)
+}
+
+/// Split a comma-separated tag string: each piece trimmed (Unicode whitespace), empty pieces
+/// dropped, duplicates kept.
+pub fn parse_tags(tags_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags_str.split(",") {
+        let trimmed = gest.cmdline.style.trim(t)
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Make the entity's relationships match the form's link pairs, recording each change in
+/// `transaction_id`. Pairs are zipped (extra entries of the longer list are ignored); a pair
+/// whose type, `kind/` prefix or id does not parse is skipped. An existing link that the form
+/// still lists is kept (one wanted copy is used up per existing link); every other existing link
+/// is recorded and deleted, in store order; then each wanted link not kept or already created is
+/// created and recorded, in form order.
+pub fn sync_form_links(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    link_rels: Vec<str>,
+    link_refs: Vec<str>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { Failed }
+{
+    let rows: Vec<Row> = []
+    let n = if link_rels.len() < link_refs.len() { link_rels.len() } else { link_refs.len() }
+    for i in 0..n {
+        let rt = try gest.store.model.primitives.relationship_type.RelationshipType.parse(link_rels[i])
+        let .Ok(rel_type) = rt else {
+            continue
+        }
+        let ref_str = link_refs[i].clone()
+        let .Ok(slash) = (try ref_str.find("/")) else {
+            continue
+        }
+        let kind = ref_str[0..slash].clone()
+        let target_id_str = ref_str[slash + 1..].clone()
+        let target_type: gest.store.model.primitives.entity_type.EntityType = if kind == "tasks" {
+            .Task
+        } else if kind == "artifacts" {
+            .Artifact
+        } else if kind == "iterations" {
+            .Iteration
+        } else {
+            continue
+        }
+        let parsed = try gest.store.model.primitives.id.Id.parse(target_id_str)
+        let .Ok(target_id) = parsed else {
+            continue
+        }
+        rows.push(Row { rel_type, other_type: target_type, other_id: target_id })
+    }
+    let existing = match (try gest.store.repo.relationship.for_entity(conn, entity_type, entity_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail failed(e),
+    }
+    let kept: Vec<Row> = []
+    for rel in existing {
+        let row = seen_from(entity_type, entity_id, rel)
+        let pos: Option<u64> = .None
+        for i in 0..rows.len() {
+            if pos.is_none() && rows[i] == row {
+                pos = .Some(i)
+            }
+        }
+        if pos is .Some(p) {
+            let _ = try rows.remove(p)
+            kept.push(row)
+            continue
+        }
+        let payload = gest.store.repo.relationship.relationship_audit_payload(rel)
+        let r1 = try gest.store.repo.transaction.record_event(conn, transaction_id, "relationships", rel.id.to_string(), "deleted", .Some(payload))
+        if r1 is .Err(e) {
+            fail failed(e)
+        }
+        let r2 = try gest.store.repo.relationship.delete(conn, rel.id)
+        if r2 is .Err(e) {
+            fail failed(e)
+        }
+    }
+    let created: Vec<Row> = []
+    for row in rows {
+        if kept.contains(row) || created.contains(row) {
+            continue
+        }
+        created.push(row.clone())
+        let made = match (try gest.store.repo.relationship.create(conn, row.rel_type, entity_type, entity_id, row.other_type, row.other_id)) {
+            .Ok(m) => m,
+            .Err(e) => fail failed(e),
+        }
+        let r = try gest.store.repo.transaction.record_event(conn, transaction_id, "relationships", made.id.to_string(), "created", .None)
+        if r is .Err(e) {
+            fail failed(e)
+        }
+    }
+}
+
+/// Make the entity's tags match `labels`: detach each stored tag the form dropped (store order),
+/// then attach each label not stored (form order), all recorded in `transaction_id`.
+pub fn sync_form_tags(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+    labels: Vec<str>,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { Failed }
+{
+    let stored = match (try gest.store.repo.tag.for_entity(conn, entity_type, entity_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail failed(e),
+    }
+    for label in stored {
+        if !labels.contains(label) {
+            let r = try gest.store.repo.tag.detach_recorded(conn, transaction_id, entity_type, entity_id, label)
+            if r is .Err(e) {
+                fail failed(e)
+            }
+        }
+    }
+    for label in labels {
+        if !stored.contains(label) {
+            let r = try gest.store.repo.tag.attach_recorded(conn, transaction_id, entity_type, entity_id, label)
+            if r is .Err(e) {
+                fail failed(e)
+            }
+        }
+    }
+}
+
+/// Open a transaction for a web write, attributed to the server's author when known.
+pub fn begin(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, command: str) -> gest.store.model.transaction.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.transaction.begin_with_author(conn, state.project_id(), command, state.author_id())?
+}

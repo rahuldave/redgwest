@@ -1,0 +1,125 @@
+namespace gest.web.reload_ipc
+
+// Socket paths must stay under macOS's 104-byte limit, so the temp dirs live in /tmp.
+
+priv fn nap_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    f.close()
+}
+
+test "gest::web::reload_ipc::tests::bind_reload_socket::it_binds_when_path_is_free" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        let listener = bind_reload_socket(path)?
+        assert std.sys.Fs.exists(path)?
+        close_listener(listener)
+    }
+}
+
+test "gest::web::reload_ipc::tests::bind_reload_socket::it_recovers_from_a_stale_socket_file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        std.sys.Fs.write(path, std.bytes.of_str("stale"))?
+        let listener = bind_reload_socket(path)?
+        assert std.sys.Fs.exists(path)?
+        close_listener(listener)
+    }
+}
+
+test "gest::web::reload_ipc::tests::bind_reload_socket::it_refuses_to_steal_a_live_socket" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        let live = bind_reload_socket(path)?
+        let result = try bind_reload_socket(path)
+        assert result.is_err()
+        if result is .Ok(fd) {
+            close_listener(fd)
+        }
+        close_listener(live)
+    }
+}
+
+test "gest::web::reload_ipc::tests::reload_socket_guard::it_removes_the_socket_file_on_drop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        std.sys.Fs.write(path, [])?
+        let guard = ReloadSocketGuard.new(path)
+        guard.drop()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "gest::web::reload_ipc::tests::reload_socket_guard::it_tolerates_a_missing_file_on_drop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/missing.sock"
+        let guard = ReloadSocketGuard.new(path)
+        guard.drop()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+// Rust spawns the accept loop and waits up to 1 s for the signal on a broadcast channel; the
+// port polls the listener for up to 1 s.
+test "gest::web::reload_ipc::tests::spawn_reload_listener::it_forwards_connections_as_reload_signals" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        let listener = bind_reload_socket(path)?
+        let client = std.sys.Unix.connect(path)?
+        let got: u64 = 0
+        let tries: u64 = 0
+        while got == 0 && tries < 100 {
+            got += accept_signals(listener)
+            if got == 0 {
+                nap_ms(10)
+            }
+            tries += 1
+        }
+        std.sys.Net.close_quiet(move client)
+        close_listener(listener)
+        assert got == 1
+    }
+}
+
+test "extra::web::reload_ipc::a_client_that_already_closed_is_still_a_signal" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/web.sock"
+        let listener = bind_reload_socket(path)?
+        // What a CLI write does: connect and close at once, three times.
+        for _ in 0..3 {
+            let c = std.sys.Unix.connect(path)?
+            std.sys.Net.close_quiet(move c)
+        }
+        nap_ms(20)
+        let got = accept_signals(listener)
+        assert got == 3
+        assert accept_signals(listener) == 0
+        close_listener(listener)
+    }
+}
+
+test "extra::web::reload_ipc::a_failing_bind_that_is_not_addr_in_use_is_returned" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "gx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let got = try bind_reload_socket("${tmp.path()}/no/such/dir/web.sock")
+        assert got.is_err()
+        if got is .Ok(fd) {
+            close_listener(fd)
+        }
+    }
+}

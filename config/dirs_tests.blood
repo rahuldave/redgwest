@@ -1,0 +1,171 @@
+namespace gest.config.dirs
+
+// Not in the Rust suite: dir_spec 0.5.3 (src/xdg.rs, src/macos.rs, src/unix.rs) and
+// `std::env::home_dir`, function by function, for both platforms. Every environment is fixed and
+// lives in a temp dir; the password database is read but nothing under the real home is touched.
+
+priv fn sandbox(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", "${root}/home"), ("PATH", "/usr/bin:/bin")])?
+}
+
+/// The current user's home directory as perl's `getpwuid` reports it, independent of the shim.
+priv fn perl_passwd_home() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/perl")
+    cmd.args = ["-e", "print((getpwuid($$<))[7])"]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    assert o.status == std.sys.Exit.Code { code: 0 }
+    o.stdout.clone()
+}
+
+test "extra::dirs::home::it_uses_home_when_set" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h/x")])?) } {
+        assert home() == .Some("/h/x")
+    }
+}
+
+test "extra::dirs::home::it_falls_back_to_the_password_database_without_home" {
+    provide { std.sys.Host, Sys } {
+        let want = perl_passwd_home()?
+        assert !want.is_empty()
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?) } {
+            provide { std.sys.Env = PasswdEnv } {
+                assert home() == .Some(want.clone())
+                assert passwd_home() == .Some(want)
+                // The fallback is not an environment variable: children never see it.
+                for (k, _) in std.sys.Env.vars() {
+                    assert k != PASSWD_HOME
+                }
+            }
+        }
+    }
+}
+
+test "extra::dirs::home::it_falls_back_to_the_password_database_for_empty_home" {
+    provide { std.sys.Host, Sys } {
+        let want = perl_passwd_home()?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "")])?) } {
+            provide { std.sys.Env = PasswdEnv } {
+                assert home() == .Some(want.clone())
+                assert config_home_on(true) == .Some("${want}/Library/Application Support")
+                assert config_home_on(false) == .Some("${want}/.config")
+            }
+        }
+    }
+}
+
+test "extra::dirs::home::it_is_none_without_home_or_password_layer" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert home() == .None
+        assert config_home() == .None
+        assert state_home() == .None
+    }
+}
+
+test "extra::dirs::resolve_path::it_accepts_only_absolute_values" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("A", "/abs"), ("R", "rel/x"), ("E", ""), ("D", "./x"), ("T", "~/x")])?) } {
+        assert resolve_path("A") == .Some("/abs")
+        assert resolve_path("R") == .None
+        assert resolve_path("E") == .None
+        assert resolve_path("D") == .None
+        assert resolve_path("T") == .None
+        assert resolve_path("UNSET") == .None
+    }
+}
+
+test "extra::dirs::resolve_with_fallback::it_joins_default_under_home" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h/"), ("K", "relative")])?) } {
+        assert resolve_with_fallback("K", "d/e") == .Some("/h/d/e")
+        assert resolve_with_fallback("UNSET", "f") == .Some("/h/f")
+    }
+}
+
+test "extra::dirs::join::it_matches_pathbuf_join" {
+    assert join("/a", "b") == "/a/b"
+    assert join("/a/", "b") == "/a/b"
+    assert join("/a", "/b") == "/b"
+    assert join("", "b") == "b"
+    assert is_absolute("/x")
+    assert !is_absolute("x")
+    assert !is_absolute("")
+}
+
+test "extra::dirs::config_home::it_matches_dir_spec_per_platform" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-dirs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Fixed(sandbox(r)?) } {
+            assert config_home_on(true) == .Some("${r}/home/Library/Application Support")
+            assert config_home_on(false) == .Some("${r}/home/.config")
+            assert config_home() == config_home_on(macos())
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_CONFIG_HOME", "${r}/x")])?) } {
+            assert config_home_on(true) == .Some("${r}/x")
+            assert config_home_on(false) == .Some("${r}/x")
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_CONFIG_HOME", "x")])?) } {
+            assert config_home_on(false) == .Some("${r}/home/.config")
+        }
+    }
+}
+
+test "extra::dirs::data_home::it_matches_dir_spec_per_platform" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-dirs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Fixed(sandbox(r)?) } {
+            assert data_home_on(true) == .Some("${r}/home/Library/Application Support")
+            assert data_home_on(false) == .Some("${r}/home/.local/share")
+            assert data_home() == data_home_on(macos())
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_DATA_HOME", "${r}/x")])?) } {
+            assert data_home_on(true) == .Some("${r}/x")
+            assert data_home_on(false) == .Some("${r}/x")
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_DATA_HOME", "x")])?) } {
+            assert data_home_on(true) == .Some("${r}/home/Library/Application Support")
+        }
+    }
+}
+
+test "extra::dirs::cache_home::it_matches_dir_spec_per_platform" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-dirs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Fixed(sandbox(r)?) } {
+            assert cache_home_on(true) == .Some("${r}/home/Library/Caches")
+            assert cache_home_on(false) == .Some("${r}/home/.cache")
+            assert cache_home() == cache_home_on(macos())
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_CACHE_HOME", "${r}/x")])?) } {
+            assert cache_home_on(true) == .Some("${r}/x")
+            assert cache_home_on(false) == .Some("${r}/x")
+        }
+    }
+}
+
+test "extra::dirs::state_home::it_matches_dir_spec_per_platform" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-dirs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        provide { std.sys.Env.Fixed(sandbox(r)?) } {
+            assert state_home_on(true) == .Some("${r}/home/Library/Application Support")
+            assert state_home_on(false) == .Some("${r}/home/.local/state")
+            assert state_home() == state_home_on(macos())
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "${r}/home"), ("XDG_STATE_HOME", "${r}/x")])?) } {
+            assert state_home_on(true) == .Some("${r}/x")
+            assert state_home_on(false) == .Some("${r}/x")
+        }
+    }
+}
+
+test "extra::dirs::macos::it_is_the_target" {
+    assert macos() == (std.os.target() is .MacOs)
+}

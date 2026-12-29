@@ -1,0 +1,303 @@
+namespace gest.store.repo.artifact
+
+// Port of the tests in src/store/repo/artifact.rs. Rust's `setup` is
+// `crate::store::testing::setup_project_db`, which is `gest.store.testing.setup_project_db`.
+
+priv fn new(title: str) -> gest.store.model.artifact.New {
+    gest.store.model.artifact.New { title: title.clone() }
+}
+
+/// The `semantic_type` of the one event of a transaction.
+priv fn semantic_type(conn: gest.store.sqlite.Conn, tx_id: gest.store.model.primitives.id.Id) -> Option<str>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, "SELECT semantic_type FROM transaction_events WHERE transaction_id = ?1", [.Text(tx_id.to_string())])?
+    gest.store.opt_text_at(rows[0], 0)
+}
+
+test "gest::store::repo::artifact::tests::all_fn::it_excludes_archived_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, pid, new("Active"))?
+        let to_archive = create(conn, pid, new("Archive me"))?
+        let _ = archive(conn, to_archive.id)?
+
+        let artifacts = all(conn, pid, gest.store.model.artifact.Filter {})?
+
+        assert artifacts.len() == 1
+        assert artifacts[0].title == "Active"
+    }
+}
+
+test "gest::store::repo::artifact::tests::archive_fn::it_archives_an_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let artifact = create(conn, pid, new("To archive"))?
+
+        let archived = archive(conn, artifact.id)?
+
+        assert archived.is_archived()
+    }
+}
+
+test "gest::store::repo::artifact::tests::create_fn::it_creates_an_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let n = gest.store.model.artifact.New { body: "# Spec\nSome content", title: "My spec" }
+        let artifact = create(conn, pid, n)?
+
+        assert artifact.title == "My spec"
+        assert artifact.body == "# Spec\nSome content"
+        assert !artifact.is_archived()
+    }
+}
+
+test "gest::store::repo::artifact::tests::prefix_length_for_id_fn::it_matches_prefix_lengths_for_active_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let ids: Vec<str> = []
+        for i in 0..3 {
+            let a = create(conn, pid, new("Active ${i}"))?
+            ids.push(a.id.to_string())
+        }
+
+        let batch = prefix_lengths(conn, pid, ids)?
+        assert batch.len() == 3
+        for i in 0..ids.len() {
+            let narrow = prefix_length_for_id(conn, pid, ids[i])?
+            assert narrow == batch[i]
+        }
+    }
+}
+
+test "gest::store::repo::artifact::tests::prefix_length_for_id_fn::it_matches_prefix_lengths_for_archived_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active = create(conn, pid, new("Active"))?
+        let archived_row = create(conn, pid, new("To archive"))?
+        let _ = archive(conn, archived_row.id)?
+
+        let ids: Vec<str> = [active.id.to_string(), archived_row.id.to_string()]
+        let batch = prefix_lengths(conn, pid, ids)?
+
+        let active_narrow = prefix_length_for_id(conn, pid, ids[0])?
+        let archived_narrow = prefix_length_for_id(conn, pid, ids[1])?
+
+        assert active_narrow == batch[0]
+        assert archived_narrow == batch[1]
+    }
+}
+
+test "gest::store::repo::artifact::tests::prefix_length_for_id_fn::it_returns_one_when_no_other_artifacts_exist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let artifact = create(conn, pid, new("Only"))?
+
+        let got = prefix_length_for_id(conn, pid, artifact.id.to_string())?
+
+        assert got == 1
+    }
+}
+
+test "gest::store::repo::artifact::tests::semantic_events::it_records_a_created_event_when_creating_an_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "artifact create")?
+        let artifact = create(conn, pid, new("Spec"))?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+
+        assert semantic_type(conn, tx.id)? == .Some("created")
+    }
+}
+
+test "gest::store::repo::artifact::tests::semantic_events::it_records_an_archived_event_when_archiving" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let artifact = create(conn, pid, new("Spec"))?
+        let before = artifact.to_json()
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "artifact archive")?
+        let _ = archive(conn, artifact.id)?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", artifact.id.to_string(), "modified", .Some(before), .Some("archived"), .None, .None)?
+
+        assert semantic_type(conn, tx.id)? == .Some("archived")
+    }
+}
+
+test "gest::store::repo::artifact::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_active_artifacts" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active_ids: Vec<str> = []
+        for i in 0..5 {
+            let a = create(conn, pid, new("Active ${i}"))?
+            active_ids.push(a.id.to_string())
+        }
+
+        let archived = create(conn, pid, new("Archived"))?
+        let _ = archive(conn, archived.id)?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(active_ids)
+        let got = shortest_active_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::artifact::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_all_artifacts" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let all_ids: Vec<str> = []
+        for i in 0..3 {
+            let a = create(conn, pid, new("Active ${i}"))?
+            all_ids.push(a.id.to_string())
+        }
+        let arch = create(conn, pid, new("Archived"))?
+        all_ids.push(arch.id.to_string())
+        let _ = archive(conn, arch.id)?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(all_ids)
+        let got = shortest_all_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::artifact::tests::shortest_prefix_fns::it_returns_one_for_empty_population" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        assert shortest_active_prefix(conn, pid)? == 1
+        assert shortest_all_prefix(conn, pid)? == 1
+    }
+}
+
+// Beyond the Rust suite.
+
+test "extra::all with only_archived wins over all, and the tag filter applies to both" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let active = create(conn, pid, new("Active"))?
+        let gone = create(conn, pid, new("Gone"))?
+        let _ = archive(conn, gone.id)?
+        let _ = gest.store.repo.tag.attach(conn, .Artifact, active.id, "x")?
+
+        let archived_only = all(conn, pid, gest.store.model.artifact.Filter { all: true, only_archived: true })?
+        assert archived_only.len() == 1 && archived_only[0].id == gone.id
+        assert all(conn, pid, gest.store.model.artifact.Filter { all: true })?.len() == 2
+        assert all(conn, pid, gest.store.model.artifact.Filter { all: true, tag: .Some("x") })?.len() == 1
+        assert all(conn, pid, gest.store.model.artifact.Filter { only_archived: true, tag: .Some("x") })?.is_empty()
+    }
+}
+
+test "extra::archive, update and find_required_by_id of a missing artifact fail not found with its short id" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let missing = gest.store.model.primitives.id.Id.new()
+        let want = "not found: artifact ${missing.short()}"
+
+        let a = try archive(conn, missing)
+        assert a is .Err(e) && e.message() == want
+        let u = try update(conn, missing, gest.store.model.artifact.Patch { body: .Some("b") })
+        assert u is .Err(e2) && e2.message() == want
+        let f = try find_required_by_id(conn, missing)
+        assert f is .Err(e3) && e3.message() == want
+    }
+}
+
+test "extra::archive of an archived artifact sets archived_at again" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = create(conn, pid, new("A"))?
+        let _ = gest.store.repo.execute(conn, "UPDATE artifacts SET archived_at = '2001-01-01T00:00:00Z' WHERE id = ?1", [.Text(a.id.to_string())])?
+
+        let again = archive(conn, a.id)?
+
+        assert again.is_archived()
+        let rows = gest.store.repo.query(conn, "SELECT archived_at FROM artifacts WHERE id = ?1", [.Text(a.id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? != "2001-01-01T00:00:00Z"
+    }
+}
+
+test "extra::update changes only the fields the patch sets" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = create(conn, pid, gest.store.model.artifact.New { body: "old body", title: "Old" })?
+
+        let meta = gest.store.json_object([gest.store.json_entry("k", gest.serde_json.Value.from_i64(1))])
+        let u = update(conn, a.id, gest.store.model.artifact.Patch { metadata: .Some(meta) })?
+
+        assert u.title == "Old" && u.body == "old body"
+        let rows = gest.store.repo.query(conn, "SELECT metadata FROM artifacts WHERE id = ?1", [.Text(a.id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "{\"k\":1}"
+    }
+}
+
+test "extra::prefix_lengths gives 1 for an id outside the project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-artifact")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = create(conn, pid, new("Only"))?
+
+        let ids: Vec<str> = [gest.store.model.primitives.id.Id.new().to_string(), a.id.to_string()]
+        let want: Vec<u64> = [1, 1]
+        assert prefix_lengths(conn, pid, ids)? == want
+        assert prefix_length_for_id(conn, pid, "")? == 1
+    }
+}

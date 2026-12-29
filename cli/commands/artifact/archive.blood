@@ -1,0 +1,60 @@
+namespace gest.cmdline.commands.artifact.archive
+
+// Port of src/cli/commands/artifact/archive.rs: `gest artifact archive <id>` marks an artifact
+// archived inside a recorded transaction. The arguments are declared in cli/app.blood
+// (`cmd_artifact_archive`).
+
+/// What the store part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    artifact: gest.store.model.artifact.Model
+    prefix_len: u64
+}
+
+/// Resolve the artifact and mark it archived within a recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact archive: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let done = store_part(conn, project_id, raw_id)?
+    let short_id = done.artifact.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("archived artifact")
+        gest.ui.components.molecules.success_message.Component.new("archived artifact")
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("title", done.artifact.title)
+            .to_string()
+    })?
+}
+
+priv fn store_part(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, raw_id: str) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.cmdline.Error } {
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Artifacts, raw_id))?
+    let found = st(try gest.store.repo.artifact.find_by_id(conn, id))?
+    let .Some(before_artifact) = found else {
+        fail gest.cmdline.Error.NotFound { msg: "artifact not found: ${raw_id}" }
+    }
+    let before = before_artifact.to_json()
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "artifact archive"))?
+    let artifact = st(try gest.store.repo.artifact.archive(conn, id))?
+    st(try gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", id.to_string(), "modified", .Some(before), .Some("archived"), .None, .None))?
+
+    let id_str = artifact.id.to_string()
+    let prefix_lens = st(try gest.store.repo.artifact.prefix_lengths(conn, project_id, [id_str]))?
+    let prefix_len = prefix_lens[0]
+    let envelope = st(try gest.ui.envelope.load_one(conn, .Artifact, artifact.id, artifact.to_json(), true))?
+    Done { envelope, artifact, prefix_len }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

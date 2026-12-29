@@ -1,0 +1,284 @@
+namespace gest.store.sync.entities.task
+
+// Port of src/store/sync/entities/task.rs: the task sync adapter, which writes
+// `.gest/task/<id>.yaml` and task notes under `.gest/task/notes/<note_id>.yaml`.
+//
+// Each task YAML file carries the task's scalar fields plus its tag labels. Notes are stored in
+// sibling files so that edits to notes do not churn the parent task file's git diff.
+
+/// The on-disk shape of a task file (`TaskFile`).
+@derive(Eq, Show)
+pub struct TaskFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub title: str
+    pub status: str
+    pub priority: Option<u8>
+    pub assigned_to: Option<gest.store.model.primitives.id.Id>
+    pub description: str
+    pub tags: Vec<str>
+    pub metadata: gest.serde_json.Value
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+    pub resolved_at: Option<gest.chrono.DateTime>
+}
+
+/// `Serialize` for `TaskFile`.
+pub fn TaskFile.to_node(f: TaskFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("title", gest.yaml_serde.str_node(f.title)))
+    fields.push(gest.yaml_serde.field("status", gest.yaml_serde.str_node(f.status)))
+    if f.priority is .Some(p) {
+        fields.push(gest.yaml_serde.field("priority", gest.yaml_serde.u64_node(p.to_u64())))
+    }
+    gest.store.sync.entities.push_opt_id(mut fields, "assigned_to", f.assigned_to)
+    if !f.description.is_empty() {
+        fields.push(gest.yaml_serde.field("description", gest.yaml_serde.str_node(f.description)))
+    }
+    if !f.tags.is_empty() {
+        fields.push(gest.yaml_serde.field("tags", gest.store.sync.entities.str_seq(f.tags)))
+    }
+    gest.store.sync.entities.push_json(mut fields, "metadata", f.metadata)
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    gest.store.sync.entities.push_opt_dt(mut fields, "resolved_at", f.resolved_at)
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `TaskFile`.
+pub fn TaskFile.from_de(mut de: gest.yaml_serde.De) -> TaskFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct TaskFile")?
+    let r: Result<TaskFile, gest.yaml_serde.Error> = try TaskFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<TaskFile>` on a loaded document.
+pub fn TaskFile.decode(mut de: gest.yaml_serde.De) -> TaskFile fails { gest.yaml_serde.Error } {
+    let f = TaskFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `TaskFile`.
+priv fn TaskFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> TaskFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "title", "status", "priority", "assigned_to", "description", "tags", "metadata", "created_at", "updated_at", "resolved_at"]
+    let seen: Vec<str> = []
+    let f = TaskFile {
+        deleted_at: .None,
+        id: gest.store.sync.entities.zero_id(),
+        title: "",
+        status: "",
+        priority: .None,
+        assigned_to: .None,
+        description: "",
+        tags: [],
+        metadata: gest.serde_json.Value.Null,
+        created_at: gest.store.sync.entities.zero_time(),
+        updated_at: gest.store.sync.entities.zero_time(),
+        resolved_at: .None,
+    }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "title" {
+            f.title = de.de_string()?
+        } else if k == "status" {
+            f.status = de.de_string()?
+        } else if k == "priority" {
+            let o = de.opt_begin()?
+            f.priority = if o.some { .Some(de.de_unsigned("u8", 255)?.to_u8()) } else { .None }
+            de.opt_end(o)
+        } else if k == "assigned_to" {
+            f.assigned_to = gest.store.sync.entities.de_opt_id(mut de)?
+        } else if k == "description" {
+            f.description = de.de_string()?
+        } else if k == "tags" {
+            f.tags = de.de_string_vec()?
+        } else if k == "metadata" {
+            f.metadata = de.de_json()?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        } else if k == "resolved_at" {
+            f.resolved_at = de.de_opt_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "title")?
+    gest.store.sync.entities.require(seen, "status")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml::read::<TaskFile>`.
+pub fn read_file(path: str) -> Option<TaskFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try TaskFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every task file under `.gest/task/` (excluding notes) and every task note file under
+/// `.gest/task/notes/` into SQLite. Tombstoned files hard-delete the matching row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let task_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR)
+    let notes_dir = gest.store.sync.paths.join(task_dir, gest.store.sync.paths.NOTES_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(task_dir, "yaml")? {
+        if gest.store.sync.paths.path_starts_with(path, notes_dir) {
+            continue
+        }
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for task ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM tasks WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        upsert_task(conn, project_id, file)?
+        gest.store.sync.entities.sync_tags(
+            conn,
+            "DELETE FROM entity_tags WHERE entity_type = 'task' AND entity_id = ?1",
+            "INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('task', ?1, ?2)",
+            file.id,
+            file.tags,
+        )?
+    }
+    gest.store.sync.entities.read_notes(
+        conn,
+        notes_dir,
+        "TaskNoteFile",
+        "task note",
+        "INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'task', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6",
+    )?
+}
+
+/// Export every task and task note for `project_id` to disk.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive_tasks: Vec<str> = []
+    // Tasks
+    let rows = gest.store.sync.entities.open_rows(
+        conn,
+        "SELECT id, assigned_to, created_at, description, metadata, priority, resolved_at, status, title, updated_at FROM tasks WHERE project_id = ?1 ORDER BY id",
+        [gest.store.sync.entities.text(project_id.to_string())],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let assigned_to = gest.store.opt_text_at(row, 1)
+        let created_at = gest.store.text_at(row, 2)?
+        let description = gest.store.text_at(row, 3)?
+        let metadata_str = gest.store.sync.entities.text_or_empty_object(row, 4)
+        let priority = gest.store.opt_i64_at(row, 5)
+        let resolved_at = gest.store.opt_text_at(row, 6)
+        let status = gest.store.text_at(row, 7)?
+        let title = gest.store.text_at(row, 8)?
+        let updated_at = gest.store.text_at(row, 9)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let assigned = gest.store.sync.entities.parse_opt_id(assigned_to)?
+        let created = gest.store.sync.entities.parse_dt(created_at)?
+        let updated = gest.store.sync.entities.parse_dt(updated_at)?
+        let resolved = gest.store.sync.entities.parse_opt_dt(resolved_at)?
+        let metadata = gest.store.sync.entities.json_or_null(metadata_str)
+        let tags = gest.store.sync.entities.tag_labels(
+            conn,
+            "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'task' AND et.entity_id = ?1 ORDER BY t.label",
+            id,
+        )?
+        // `priority.and_then(|p| u8::try_from(p).ok())`.
+        let prio: Option<u8> = match priority {
+            .Some(p) => if p >= 0 && p <= 255 { .Some(p.to_u8()) } else { .None },
+            .None => .None,
+        }
+        let file = TaskFile {
+            deleted_at: .None,
+            id: id.clone(),
+            title,
+            status,
+            priority: prio,
+            assigned_to: assigned,
+            description,
+            tags,
+            metadata,
+            created_at: created,
+            updated_at: updated,
+            resolved_at: resolved,
+        }
+        let path = gest.store.sync.paths.task_path(gest_dir, id)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive_tasks.push(id.to_string())
+    }
+    // Task notes
+    let alive_notes = gest.store.sync.entities.write_notes(
+        conn,
+        project_id,
+        gest_dir,
+        "SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'task' AND n.entity_id IN (SELECT id FROM tasks WHERE project_id = ?1) ORDER BY n.id",
+        gest.store.sync.paths.TASK_DIR,
+    )?
+    // Clean up files for tasks/notes that no longer exist in SQLite. The notes directory is a
+    // child of the task directory, so prune notes first to avoid walking newly-deleted files when
+    // pruning tasks.
+    let task_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.TASK_DIR)
+    let notes_dir = gest.store.sync.paths.join(task_dir, gest.store.sync.paths.NOTES_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, notes_dir, "yaml", alive_notes)?
+    // Walk only direct children of task_dir, skipping the notes subdirectory.
+    gest.store.sync.entities.prune_direct_children(conn, project_id, gest_dir, task_dir, "yaml", alive_tasks, false)?
+}
+
+priv fn upsert_task(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, file: TaskFile) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let metadata_str = gest.serde_json.to_string(file.metadata)
+    let prio: gest.store.sqlite.Val = match file.priority {
+        .Some(p) => gest.store.sqlite.Val.Int(p.to_i64()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, assigned_to, created_at, description, metadata, priority, resolved_at, status, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO UPDATE SET assigned_to = ?3, description = ?5, metadata = ?6, priority = ?7, resolved_at = ?8, status = ?9, title = ?10, updated_at = ?11",
+        [
+            gest.store.sync.entities.text(file.id.to_string()),
+            gest.store.sync.entities.text(project_id.to_string()),
+            gest.store.sync.entities.opt_id(file.assigned_to),
+            gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+            gest.store.sync.entities.text(file.description),
+            gest.store.sync.entities.text(metadata_str),
+            prio,
+            gest.store.sync.entities.opt_time(file.resolved_at),
+            gest.store.sync.entities.text(file.status),
+            gest.store.sync.entities.text(file.title),
+            gest.store.sync.entities.text(file.updated_at.to_rfc3339()),
+        ],
+    )?
+}

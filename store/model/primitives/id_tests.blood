@@ -1,0 +1,159 @@
+namespace gest.store.model.primitives.id
+
+// Port of the tests in src/store/model/primitives/id.rs.
+
+priv fn bytes_of(b: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..16 {
+        out.push(b)
+    }
+    out
+}
+
+priv fn parses(s: str) -> bool {
+    let r: Option<Id> = try Id.parse(s)
+    r.is_some()
+}
+
+priv fn prefix_ok(s: str) -> bool {
+    let r: Option<str> = try Id.validate_prefix(s)
+    r.is_some()
+}
+
+test "gest::store::model::primitives::id::tests::encode_decode::it_encodes_ff_bytes_as_k" {
+    assert encode(bytes_of(255)) == "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+}
+
+test "gest::store::model::primitives::id::tests::encode_decode::it_encodes_zero_bytes_as_z" {
+    assert encode(bytes_of(0)) == "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+}
+
+test "gest::store::model::primitives::id::tests::encode_decode::it_roundtrips_encode_decode" {
+    let bytes: Vec<u8> = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
+    let encoded = encode(bytes)
+    let decoded = decode(encoded)?
+    assert bytes == decoded
+}
+
+test "gest::store::model::primitives::id::tests::from_id_for_value::it_converts_to_text_value" {
+    let id = Id.parse("zyxwvutsrqponmlkzyxwvutsrqponmlk")?
+    let value = id.to_value()
+    assert value == gest.store.sqlite.Val.Text("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+}
+
+test "gest::store::model::primitives::id::tests::from_str::it_parses_valid_id" {
+    let id = Id.parse("zyxwvutsrqponmlkzyxwvutsrqponmlk")?
+    assert id.to_string() == "zyxwvutsrqponmlkzyxwvutsrqponmlk"
+}
+
+test "gest::store::model::primitives::id::tests::from_str::it_rejects_digits" {
+    assert !parses("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz1")
+}
+
+test "gest::store::model::primitives::id::tests::from_str::it_rejects_out_of_range_chars" {
+    assert !parses("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzja")
+}
+
+test "gest::store::model::primitives::id::tests::from_str::it_rejects_too_long" {
+    assert !parses("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+test "gest::store::model::primitives::id::tests::from_str::it_rejects_too_short" {
+    assert !parses("zzz")
+}
+
+test "gest::store::model::primitives::id::tests::new::it_generates_valid_ids" {
+    provide { std.sys.Host } {
+        let id = Id.new()
+        let s = id.to_string()
+        assert s.len() == 32
+        for i in 0..s.len() {
+            assert s.byte(i) >= 'k' && s.byte(i) <= 'z'
+        }
+    }
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_accepts_full_id" {
+    assert prefix_ok("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_accepts_short_prefix" {
+    assert Id.validate_prefix("zyxw")? == "zyxw"
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_accepts_single_char" {
+    assert prefix_ok("k")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_chars_below_range" {
+    assert !prefix_ok("kkkj")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_digits" {
+    assert !prefix_ok("kkkk1")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_dots" {
+    assert !prefix_ok("..")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_empty" {
+    assert !prefix_ok("")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_path_separator" {
+    assert !prefix_ok("../etc")
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_too_long" {
+    let long = ""
+    for _ in 0..33 {
+        long.push("k")
+    }
+    assert !prefix_ok(long)
+}
+
+test "gest::store::model::primitives::id::tests::validate_prefix::it_rejects_uppercase" {
+    assert !prefix_ok("kkkK")
+}
+
+test "gest::store::model::primitives::id::tests::display::it_encodes_all_ff_bytes_as_all_k" {
+    let id = Id.from_bytes(bytes_of(255))
+    assert id.to_string() == "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+}
+
+test "gest::store::model::primitives::id::tests::display::it_formats_as_the_encoded_string" {
+    let id = Id.parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")?
+    assert id.to_string() == "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+}
+
+test "gest::store::model::primitives::id::tests::roundtrip::it_roundtrips_through_string" {
+    provide { std.sys.Host } {
+        let id = Id.new()
+        let s = id.to_string()
+        let parsed = Id.parse(s)?
+        assert id == parsed
+    }
+}
+
+test "gest::store::model::primitives::id::tests::short::it_returns_first_eight_characters" {
+    let id = Id.parse("zyxwvutsrqponmlkzyxwvutsrqponmlk")?
+    assert id.short() == "zyxwvuts"
+}
+
+// Beyond the Rust suite: the error texts, which reach the user through store::Error::InvalidValue.
+test "id error messages match Rust's" {
+    let a: Result<Id, gest.store.model.primitives.Invalid> = try Id.parse("zzz")
+    assert a is .Err(e) && e.msg == "Id must be exactly 32 characters, got 3"
+    let b: Result<Id, gest.store.model.primitives.Invalid> = try Id.parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz1")
+    assert b is .Err(e) && e.msg == "Id must contain only characters k-z, found '1'"
+    // A multibyte character shows its first byte as Rust's `c as char` does.
+    let c: Result<Id, gest.store.model.primitives.Invalid> = try Id.parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\u{e9}")
+    assert c is .Err(e) && e.msg == "Id must contain only characters k-z, found '\u{c3}'"
+    let d: Result<str, gest.store.model.primitives.Invalid> = try Id.validate_prefix("kk\u{e9}")
+    assert d is .Err(e) && e.msg == "Id prefix must contain only characters k-z, found '\u{e9}'"
+    let f: Result<str, gest.store.model.primitives.Invalid> = try Id.validate_prefix("")
+    assert f is .Err(e) && e.msg == "Id prefix must not be empty"
+    assert encode_prefix(bytes_of(0)) == "zzzzzzzz"
+    assert Id.from_bytes(bytes_of(7)).bytes() == bytes_of(7)
+}

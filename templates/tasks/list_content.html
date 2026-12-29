@@ -1,0 +1,123 @@
+<h1 class="section-heading">Tasks</h1>
+<div class="summary">
+  {{ rows.len() }} task{{ rows.len()|pluralize }}
+  &middot;
+  <a href="/tasks/board">kanban board</a>
+  &middot;
+  <a href="/tasks/new">+ new</a>
+</div>
+
+<div class="summary" style="margin-bottom: 12px;">
+  {% if current_status == "all" %}
+    <strong>All ({{ open_count + in_progress_count + done_count + cancelled_count }})</strong>
+  {% else %}
+    <a href="/tasks?status=all">All ({{ open_count + in_progress_count + done_count + cancelled_count }})</a>
+  {% endif %}
+  &middot;
+  {% if current_status == "open" %}
+    <strong class="status-open">Open ({{ open_count }})</strong>
+  {% else %}
+    <a href="/tasks?status=open" class="status-open">Open ({{ open_count }})</a>
+  {% endif %}
+  &middot;
+  {% if current_status == "in-progress" %}
+    <strong class="status-in-progress">In Progress ({{ in_progress_count }})</strong>
+  {% else %}
+    <a href="/tasks?status=in-progress" class="status-in-progress">In Progress ({{ in_progress_count }})</a>
+  {% endif %}
+  &middot;
+  {% if current_status == "done" %}
+    <strong class="status-done">Done ({{ done_count }})</strong>
+  {% else %}
+    <a href="/tasks?status=done" class="status-done">Done ({{ done_count }})</a>
+  {% endif %}
+  &middot;
+  {% if current_status == "cancelled" %}
+    <strong class="status-cancelled">Cancelled ({{ cancelled_count }})</strong>
+  {% else %}
+    <a href="/tasks?status=cancelled" class="status-cancelled">Cancelled ({{ cancelled_count }})</a>
+  {% endif %}
+</div>
+
+{% if rows.is_empty() %}
+<p class="empty">No tasks found.</p>
+{% else %}
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest task list{% if !current_status.is_empty() %} --status {{ current_status }}{% endif %}</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:30px"></th>
+          <th style="width:90px">ID</th>
+          <th style="width:60px">Pri</th>
+          <th style="width:auto">Title</th>
+          <th style="width:100px">Info</th>
+          <th style="width:auto">Tags</th>
+          <th style="width:100px">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>
+            {% if row.task.status().to_string() == "open" %}
+              <span class="status-open">&#9675;</span>
+            {% else if row.task.status().to_string() == "in-progress" %}
+              <span class="status-in-progress">&#9680;</span>
+            {% else if row.task.status().to_string() == "done" %}
+              <span class="status-done">&#9679;</span>
+            {% else if row.task.status().to_string() == "cancelled" %}
+              <span class="status-cancelled">&#10007;</span>
+            {% endif %}
+          </td>
+          <td>
+            <a href="/tasks/{{ row.task.id() }}">
+              <span class="id-prefix">{{ row.task.id().short() }}</span>
+            </a>
+          </td>
+          <td>
+            {% if let Some(p) = row.task.priority() %}
+              <span class="priority">[P{{ p }}]</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if row.task.status().is_terminal() %}
+              <span class="c-dim">{{ row.task.title() }}</span>
+            {% else %}
+              {{ row.task.title() }}
+            {% endif %}
+          </td>
+          <td>
+            {% if row.is_blocked %}
+              <span class="status-blocked" title="{{ row.blocked_by_display }}">blocked</span>
+            {% endif %}
+            {% if row.blocking %}
+              <span class="status-blocking">blocking</span>
+            {% endif %}
+          </td>
+          <td>
+            {% for tag in row.tags %}
+              <a href="/search?q=tag:{{ tag }}" class="tag">#{{ tag }}</a>{{ " " }}
+            {% endfor %}
+          </td>
+          <td>
+            {% if row.task.status().to_string() == "open" %}
+              <span class="status-open">open</span>
+            {% else if row.task.status().to_string() == "in-progress" %}
+              <span class="status-in-progress">in-progress</span>
+            {% else if row.task.status().to_string() == "done" %}
+              <span class="status-done">done</span>
+            {% else if row.task.status().to_string() == "cancelled" %}
+              <span class="status-cancelled">cancelled</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}

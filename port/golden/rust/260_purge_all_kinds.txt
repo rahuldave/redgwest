@@ -1,0 +1,13 @@
+cmd: gest purge --iterations --artifacts --relationships --tombstones --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+Purge summary:
+  iterations: 1 (0 completed, 1 cancelled)
+  artifacts: 1
+  ✓  Purged
+
+  total  2
+
+  Run `gest undo` to restore.
+--- stderr ---

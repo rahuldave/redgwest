@@ -1,0 +1,12 @@
+sh: curl -s -i --noproxy '*' --max-time 5 -X POST -d title=x http://127.0.0.1:<PORT>/tasks
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+HTTP/1.1 403 Forbidden
+content-type: text/plain; charset=utf-8
+content-length: 29
+date: <HTTPDATE>
+
+csrf token missing or invalid
+<no newline at end>
+--- stderr ---

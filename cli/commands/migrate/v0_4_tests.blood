@@ -1,0 +1,472 @@
+namespace gest.cmdline.commands.migrate.v0_4
+
+// Port of the tests in src/cli/commands/migrate/v0_4.rs. Rust's `setup_db` opens a temp store and
+// creates a project at the current directory. Here the project is rooted at `<dir>/project`, a
+// sandbox inside the test's temp dir: `project.create` writes `<root>/.gest/project.yaml` when the
+// root has a `.gest/`, and the current directory of `blood test` is this repository, whose
+// `.gest/` is its live tracker.
+
+priv fn setup_legacy_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for sub in ["tasks", "tasks/resolved", "artifacts", "artifacts/archive", "iterations", "iterations/resolved"] {
+        std.sys.Fs.make_dir_all("${dir}/${sub}")?
+    }
+}
+
+/// Rust `setup_db`: a temp store in `dir` and a project rooted at `<dir>/project` (Rust: the
+/// current directory).
+priv fn setup_db(dir: str) -> (gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    fails { gest.store.Error, std.sys.IoError }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let root = gest.testing.make_dirs(dir)?
+    let project = gest.store.repo.project.create(conn, root)?
+    (conn, project.id.clone())
+}
+
+/// The relationship rows, as `source_type rel target_type` lines, sorted.
+priv fn relationship_rows(conn: gest.store.sqlite.Conn) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let out: Vec<str> = []
+    for row in gest.store.repo.query(conn, "SELECT source_type, rel_type, target_type FROM relationships", [])? {
+        out.push("${gest.store.text_at(row, 0)?} ${gest.store.text_at(row, 1)?} ${gest.store.text_at(row, 2)?}")
+    }
+    out.sort()
+    out
+}
+
+priv fn int_cell(v: gest.store.sqlite.Val) -> i64 {
+    match v {
+        .Int(n) => n,
+        _ => -1,
+    }
+}
+
+// ---- migrate_integration ----------------------------------------------------------------------
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_imports_artifacts" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let md = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: My Artifact\ntype: adr\ntags:\n  - design\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-02T00:00:00Z\"\n---\n\n# Hello\n\nThis is the body.\n"
+        gest.rust_fs.write_str("${source}/artifacts/zyxwvutsrqponmlkzyxwvutsrqponmlk.md", md)?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        let _ = migrate_artifacts(conn, project_id, source, mut counts)?
+        assert counts.artifacts == 1
+        let artifacts = gest.store.repo.artifact.all(conn, project_id, gest.store.model.artifact.Filter { all: true })?
+        assert artifacts.len() == 1
+        assert artifacts[0].title == "My Artifact"
+        let tags = gest.store.repo.tag.for_entity(conn, .Artifact, artifacts[0].id)?
+        assert tags.contains("adr")
+        assert tags.contains("design")
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_imports_iterations_with_task_associations" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let task_toml = "\n        id = \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"\n        title = \"Linked task\"\n        status = \"open\"\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-01T00:00:00Z\"\n      "
+        gest.rust_fs.write_str("${source}/tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.toml", task_toml)?
+        let iter_toml = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Sprint 1\"\n        description = \"First sprint\"\n        status = \"active\"\n        tags = [\"sprint\"]\n        tasks = [\"tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"]\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-02T00:00:00Z\"\n      "
+        gest.rust_fs.write_str("${source}/iterations/zyxwvutsrqponmlkzyxwvutsrqponmlk.toml", iter_toml)?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        let links: Vec<PendingLink> = []
+        let task_id_map = migrate_tasks(conn, project_id, source, mut counts, mut links)?
+        let _ = migrate_iterations(conn, project_id, source, mut counts, task_id_map, mut links)?
+        assert counts.tasks == 1
+        assert counts.iterations == 1
+        let iterations = gest.store.repo.iteration.all(conn, project_id, gest.store.model.iteration.Filter { all: true })?
+        assert iterations.len() == 1
+        assert iterations[0].title == "Sprint 1"
+        assert iterations[0].description == "First sprint"
+        let tasks = gest.store.repo.iteration.tasks_with_phase(conn, iterations[0].id)?
+        assert tasks.len() == 1
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_points_every_link_at_the_new_ids" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let later = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        let artifact = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+        let iteration = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+        gest.rust_fs.write_str("${source}/tasks/${first}.toml", "id = \"${first}\"\ntitle = \"First\"\nstatus = \"open\"\n[[links]]\nref = \"tasks/${later}\"\nrel = \"blocks\"\n[[links]]\nref = \"artifacts/${artifact}\"\nrel = \"relates-to\"\n")?
+        gest.rust_fs.write_str("${source}/tasks/${later}.toml", "id = \"${later}\"\ntitle = \"Later\"\nstatus = \"open\"\n")?
+        gest.rust_fs.write_str("${source}/artifacts/${artifact}.md", "---\nid: ${artifact}\ntitle: Spec\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n\nBody\n")?
+        gest.rust_fs.write_str("${source}/iterations/${iteration}.toml", "id = \"${iteration}\"\ntitle = \"Sprint\"\n[[links]]\nref = \"artifacts/${artifact}\"\nrel = \"relates-to\"\n")?
+        gest.rust_fs.write_str("${source}/tasks/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.toml", "id = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\ntitle = \"Back\"\nstatus = \"open\"\n[[links]]\nref = \"iterations/${iteration}\"\nrel = \"relates-to\"\n")?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        migrate_all(conn, project_id, source, mut counts)?
+        let rows = gest.store.repo.query(conn, "SELECT count(*), count(CASE WHEN target_id IN (SELECT id FROM tasks UNION SELECT id FROM artifacts UNION SELECT id FROM iterations) THEN 1 END) FROM relationships", [])?
+        assert int_cell(rows[0][0]) == 4
+        assert int_cell(rows[0][1]) == 4
+        assert counts.relationships == 4
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_imports_one_row_for_a_task_link_that_v0_4_wrote_on_both_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let specs: Vec<(str, str, str)> = [(a.clone(), b.clone(), "blocks"), (b.clone(), a.clone(), "blocked-by")]
+        for (id, other, rel) in specs {
+            gest.rust_fs.write_str("${source}/tasks/${id}.toml", "id = \"${id}\"\ntitle = \"T\"\nstatus = \"open\"\n[[links]]\nref = \"tasks/${other}\"\nrel = \"${rel}\"\n")?
+        }
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        migrate_all(conn, project_id, source, mut counts)?
+        assert relationship_rows(conn)? == ["task blocks task"]
+        assert counts.relationships == 1
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_keeps_both_rows_of_an_iteration_pair_as_iteration_link_does" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let specs: Vec<(str, str, str)> = [(a.clone(), b.clone(), "blocks"), (b.clone(), a.clone(), "blocked-by")]
+        for (id, other, rel) in specs {
+            gest.rust_fs.write_str("${source}/iterations/${id}.toml", "id = \"${id}\"\ntitle = \"I\"\n[[links]]\nref = \"iterations/${other}\"\nrel = \"${rel}\"\n")?
+        }
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        migrate_all(conn, project_id, source, mut counts)?
+        assert relationship_rows(conn)? == ["iteration blocked-by iteration", "iteration blocks iteration"]
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_links_an_artifact_listed_among_an_iterations_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let artifact = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+        gest.rust_fs.write_str("${source}/artifacts/${artifact}.md", "---\nid: ${artifact}\ntitle: Spec\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n\nBody\n")?
+        gest.rust_fs.write_str("${source}/iterations/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.toml", "id = \"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"\ntitle = \"Sprint\"\ntasks = [\"artifacts/${artifact}\"]\n")?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        migrate_all(conn, project_id, source, mut counts)?
+        assert relationship_rows(conn)? == ["iteration relates-to artifact"]
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_counts_only_the_links_it_imported" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        gest.rust_fs.write_str("${source}/tasks/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.toml", "id = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ntitle = \"Lonely\"\nstatus = \"open\"\n[[links]]\nref = \"tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"\nrel = \"blocks\"\n")?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        migrate_all(conn, project_id, source, mut counts)?
+        assert counts.relationships == 0
+    }
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::migrate_integration::it_imports_tasks_with_notes_and_metadata" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/legacy"
+        setup_legacy_dir(source)?
+        let task_toml = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Test task\"\n        description = \"A description\"\n        status = \"open\"\n        priority = 1\n        assigned_to = \"agent-1\"\n        tags = [\"bug\", \"urgent\"]\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-02T00:00:00Z\"\n\n        [metadata]\n        custom_key = \"value\"\n\n        [[notes]]\n        author = \"alice\"\n        author_email = \"alice@example.com\"\n        body = \"A note on this task\"\n      "
+        gest.rust_fs.write_str("${source}/tasks/zyxwvutsrqponmlkzyxwvutsrqponmlk.toml", task_toml)?
+        let (conn, project_id) = setup_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let counts = MigrationCounts {}
+        let links: Vec<PendingLink> = []
+        let id_map = migrate_tasks(conn, project_id, source, mut counts, mut links)?
+        assert counts.tasks == 1
+        assert counts.notes == 1
+        assert id_map.len() == 1
+        let .Some(new_id) = id_map.lookup("zyxwvutsrqponmlkzyxwvutsrqponmlk") else {
+            assert false
+            return
+        }
+        let .Some(task) = gest.store.repo.task.find_by_id(conn, new_id)? else {
+            assert false
+            return
+        }
+        assert task.title == "Test task"
+        assert task.description == "A description"
+        assert task.priority == .Some(1)
+        assert task.metadata.get("custom_key") == .Some(gest.serde_json.Value.String { s: "value" })
+        let notes = gest.store.repo.note.for_entity(conn, .Task, new_id)?
+        assert notes.len() == 1
+        assert notes[0].body == "A note on this task"
+    }
+}
+
+// ---- parse_legacy_artifact --------------------------------------------------------------------
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_artifact::it_falls_back_to_updated_at_when_archived_at_missing" {
+    let content = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: Archived\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-02T00:00:00Z\"\n---\n\nOld.\n"
+    let artifact = parse_legacy_artifact(content, true)?
+    assert artifact.archived_at == .Some("2026-01-02T00:00:00Z")
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_artifact::it_parses_artifact_with_body" {
+    let content = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: Test\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n\nBody content here.\n"
+    let artifact = parse_legacy_artifact(content, false)?
+    assert artifact.title == "Test"
+    assert artifact.body == "Body content here.\n"
+    assert artifact.archived_at == .None
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_artifact::it_parses_artifact_with_kind" {
+    let content = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: ADR\ntype: adr\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n\nDecision.\n"
+    let artifact = parse_legacy_artifact(content, false)?
+    assert artifact.kind == .Some("adr")
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_artifact::it_parses_artifact_with_tags" {
+    let content = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: Tagged\ntags:\n  - design\n  - adr\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-01T00:00:00Z\"\n---\n\nContent.\n"
+    let artifact = parse_legacy_artifact(content, false)?
+    assert artifact.tags == ["design", "adr"]
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_artifact::it_sets_archived_at_for_archived_artifacts" {
+    let content = "---\nid: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: Archived\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-02T00:00:00Z\"\narchived_at: \"2026-01-03T00:00:00Z\"\n---\n\nOld.\n"
+    let artifact = parse_legacy_artifact(content, true)?
+    assert artifact.archived_at == .Some("2026-01-03T00:00:00Z")
+}
+
+// ---- parse_legacy_iteration / parse_legacy_task (`toml::from_str`) ----------------------------
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_iteration::it_parses_iteration_with_tasks" {
+    let toml_str = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Sprint 1\"\n        description = \"First sprint\"\n        status = \"active\"\n        tags = [\"sprint\"]\n        tasks = [\"tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"]\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-02T00:00:00Z\"\n      "
+    let iteration = parse_legacy_iteration(toml_str)?
+    assert iteration.tasks == .Some(["tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"])
+    assert iteration.tags == .Some(["sprint"])
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_iteration::it_parses_minimal_iteration" {
+    let toml_str = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Sprint\"\n        status = \"active\"\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-01T00:00:00Z\"\n      "
+    let iteration = parse_legacy_iteration(toml_str)?
+    assert iteration.title == "Sprint"
+    assert iteration.description == .None
+    assert (iteration.tasks ?? []).is_empty()
+    assert (iteration.tags ?? []).is_empty()
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_task::it_parses_minimal_task" {
+    let toml_str = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Minimal\"\n        status = \"open\"\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-01T00:00:00Z\"\n      "
+    let task = parse_legacy_task(toml_str)?
+    assert task.title == "Minimal"
+    assert task.description == .None
+    assert task.assigned_to == .None
+    assert task.priority == .None
+    assert (task.tags ?? []).is_empty()
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_legacy_task::it_parses_task_with_all_fields" {
+    let toml_str = "\n        id = \"zyxwvutsrqponmlkzyxwvutsrqponmlk\"\n        title = \"Full task\"\n        description = \"A description\"\n        status = \"done\"\n        priority = 1\n        assigned_to = \"agent-1\"\n        tags = [\"bug\", \"urgent\"]\n        created_at = \"2026-01-01T00:00:00Z\"\n        updated_at = \"2026-01-02T00:00:00Z\"\n        resolved_at = \"2026-01-02T00:00:00Z\"\n\n        [[notes]]\n        author = \"alice\"\n        body = \"A note\"\n\n        [[links]]\n        ref = \"tasks/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"\n        rel = \"blocked-by\"\n      "
+    let task = parse_legacy_task(toml_str)?
+    assert task.title == "Full task"
+    assert task.description == .Some("A description")
+    assert task.assigned_to == .Some("agent-1")
+    assert task.priority == .Some(1)
+    assert task.tags == .Some(["bug", "urgent"])
+    assert task.resolved_at == .Some("2026-01-02T00:00:00Z")
+    assert (task.notes ?? []).len() == 1
+    assert (task.links ?? []).len() == 1
+}
+
+// ---- parse_yaml_frontmatter -------------------------------------------------------------------
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_yaml_frontmatter::it_parses_list_values" {
+    let fields = parse_yaml_frontmatter("tags:\n  - bug\n  - urgent")
+    assert parse_yaml_list_field(fields, "tags") == ["bug", "urgent"]
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_yaml_frontmatter::it_parses_simple_key_value_pairs" {
+    let fields = parse_yaml_frontmatter("id: zyxwvutsrqponmlkzyxwvutsrqponmlk\ntitle: Test")
+    assert fields.lookup("id") == .Some("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+    assert fields.lookup("title") == .Some("Test")
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::parse_yaml_frontmatter::it_strips_quotes" {
+    let fields = parse_yaml_frontmatter("created_at: \"2026-01-01T00:00:00Z\"")
+    assert fields.lookup("created_at") == .Some("2026-01-01T00:00:00Z")
+}
+
+// ---- toml_table_to_json -----------------------------------------------------------------------
+
+test "gest::cli::commands::migrate::v0_4::tests::toml_table_to_json_fn::it_converts_toml_table_to_json" {
+    let table = gest.config.serde.insert(gest.config.serde.table(), "key", toml.Value.Str { v: "value" })
+    let .Some(json) = toml_table_to_json(table) else {
+        assert false
+        return
+    }
+    assert json.get("key") == .Some(gest.serde_json.Value.String { s: "value" })
+}
+
+test "gest::cli::commands::migrate::v0_4::tests::toml_table_to_json_fn::it_returns_none_for_empty_table" {
+    assert toml_table_to_json(gest.config.serde.table()) == .None
+}
+
+// ---- extra: serde's error order, spans and the frontmatter quirks the oracle shows ------------
+
+priv fn task_error(text: str) -> str {
+    match (try parse_legacy_task(text)) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+test "extra::migrate::v0_4 a missing field is reported at the table, in declaration order" {
+    // `status` and `title` are both missing; serde names the first in field order after `id`.
+    assert task_error("id = \"k\"\n") == "TOML parse error at line 1, column 1\n  |\n1 | id = \"k\"\n  | ^\nmissing field `status`\n"
+    assert task_error("") == "TOML parse error at line 1, column 1\n  |\n1 | \n  | ^\nmissing field `id`\n"
+}
+
+test "extra::migrate::v0_4 a bad value wins over a later missing field and points at the value" {
+    assert task_error("status = \"open\"\ntitle=1\n") == "TOML parse error at line 2, column 7\n  |\n2 | title=1\n  |       ^\ninvalid type: integer `1`, expected a string\n"
+    assert task_error("id = \"k\"\ntitle = \"t\"\nstatus = \"open\"\npriority = 300\n") == "TOML parse error at line 4, column 12\n  |\n4 | priority = 300\n  |            ^^^\ninvalid value: integer `300`, expected u8\n"
+}
+
+test "extra::migrate::v0_4 a date-time where a string is expected is a map to serde" {
+    assert task_error("id = 1979-05-27\ntitle = \"t\"\nstatus = \"open\"\n") == "TOML parse error at line 1, column 6\n  |\n1 | id = 1979-05-27\n  |      ^^^^^^^^^^\ninvalid type: map, expected a string\n"
+}
+
+test "extra::migrate::v0_4 a note without a body points at its header" {
+    assert task_error("id = \"k\"\ntitle = \"t\"\nstatus = \"open\"\n[[notes]]\nauthor = \"x\"\n") == "TOML parse error at line 4, column 1\n  |\n4 | [[notes]]\n  | ^^^^^^^^^\nmissing field `body`\n"
+}
+
+test "extra::migrate::v0_4 unknown fields are ignored" {
+    let task = parse_legacy_task("id = \"k\"\ntitle = \"t\"\nstatus = \"open\"\nbogus = [1, {a = 2}]\n")?
+    assert task.id == "k"
+}
+
+test "extra::migrate::v0_4 frontmatter needs both delimiters and the three dates" {
+    let a: Result<LegacyArtifact, ParseFailed> = try parse_legacy_artifact("title: x\n", false)
+    assert a == .Err(ParseFailed { msg: "missing opening frontmatter delimiter" })
+    let b: Result<LegacyArtifact, ParseFailed> = try parse_legacy_artifact("---\ntitle: T\ncreated_at: 1\nupdated_at: 2\n---", false)
+    assert b == .Err(ParseFailed { msg: "missing closing frontmatter delimiter" })
+    let c: Result<LegacyArtifact, ParseFailed> = try parse_legacy_artifact("---\ntitle: T\ncreated_at: 1\n---\n", false)
+    assert c == .Err(ParseFailed { msg: "missing updated_at" })
+    let d: Result<LegacyArtifact, ParseFailed> = try parse_legacy_artifact("---\ncreated_at: 1\nupdated_at: 2\n---\n", false)
+    assert d == .Err(ParseFailed { msg: "missing title" })
+}
+
+test "extra::migrate::v0_4 list items join with commas and split again, a lone quote stays" {
+    let fields = parse_yaml_frontmatter("title: \"T\ntags:\n- a, b\n-  c \nother: x\n- y")
+    assert fields.lookup("title") == .Some("\"T")
+    assert parse_yaml_list_field(fields, "tags") == ["a", "b", "c"]
+    // A `- item` after a `key: value` line belongs to no key.
+    assert fields.lookup("other") == .Some("x")
+}
+
+test "extra::migrate::v0_4 an empty archived_at falls back to updated_at; an empty id is none" {
+    let a = parse_legacy_artifact("---\ntitle: T\nid: \ncreated_at: 1\nupdated_at: 2\narchived_at: \"\"\n---\n", true)?
+    assert a.archived_at == .Some("2")
+    assert a.id == .None
+}
+
+test "extra::migrate::v0_4 file_stem and extension follow Path" {
+    assert file_stem("/a/b/x.toml") == .Some("x")
+    assert file_stem("/a/b/.toml") == .Some(".toml")
+    assert file_stem("/a/b/x.tar.gz") == .Some("x.tar")
+    assert extension(".toml") == .None
+    assert extension("x.tar.gz") == .Some("gz")
+    assert extension("x") == .None
+}
+
+test "extra::migrate::v0_4 toml_table_to_json sorts keys and nulls a NaN" {
+    let inner = gest.config.serde.insert(gest.config.serde.table(), "n", toml.Value.Float { v: std.f64.NAN })
+    let t = gest.config.serde.insert(gest.config.serde.insert(gest.config.serde.table(), "z", toml.Value.Int { v: 1 }), "a", inner)
+    let .Some(json) = toml_table_to_json(t) else {
+        assert false
+        return
+    }
+    assert gest.serde_json.to_string(json) == "{\"a\":{\"n\":null},\"z\":1}"
+}
+
+test "extra::migrate::v0_4 resolve_link_ref needs a known prefix and a migrated id" {
+    provide { std.sys.Host } {
+        let id = gest.store.model.primitives.id.Id.new()
+        let tasks: Map<str, gest.store.model.primitives.id.Id> = Map.new()
+        tasks.insert("old", id.clone())
+        let maps = IdMaps { tasks, artifacts: Map.new(), iterations: Map.new() }
+        assert resolve_link_ref("tasks/old", maps) == .Some((.Task, id))
+        assert resolve_link_ref("tasks/new", maps) == .None
+        assert resolve_link_ref("artifacts/old", maps) == .None
+        assert resolve_link_ref("old", maps) == .None
+    }
+}
+
+// Not in the Rust suite: serde's derived visitor reads a note or a link written as an array, the
+// fields in declaration order. The texts are the oracle's (`migrate --from v0.4` warnings).
+
+/// The `ParseFailed` text of `parse_legacy_task` on a minimal task plus `extra`, or "".
+priv fn legacy_task_error(extra: str) -> str {
+    let text = "id = \"a\"\nstatus = \"open\"\ntitle = \"t\"\n${extra}\n"
+    match (try parse_legacy_task(text)) {
+        .Ok(_) => "",
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+test "extra::migrate::v0_4::notes_and_links_written_as_arrays_load_as_in_rust" {
+    let task = parse_legacy_task("id = \"a\"\nstatus = \"open\"\ntitle = \"t\"\nnotes = [[\"me\", \"e\", \"agent\", \"hello\"], [\"x\", \"y\", \"z\", \"b\", 5]]\nlinks = [[\"tasks/b\", \"blocks\", \"extra\"]]\n")?
+    let notes = task.notes ?? []
+    assert notes.len() == 2
+    assert notes[0].author == .Some("me")
+    assert notes[0].author_email == .Some("e")
+    assert notes[0].author_type == .Some("agent")
+    assert notes[0].body == "hello"
+    assert notes[1].body == "b"
+    let links = task.links ?? []
+    assert links.len() == 1
+    assert links[0].ref_ == "tasks/b"
+    assert links[0].rel == "blocks"
+    assert legacy_task_error("notes = [[\"me\"]]") == "TOML parse error at line 4, column 10\n  |\n4 | notes = [[\"me\"]]\n  |          ^^^^^^\ninvalid length 3, expected struct LegacyNote with 4 elements\n"
+    assert legacy_task_error("notes = [[1]]") == "TOML parse error at line 4, column 11\n  |\n4 | notes = [[1]]\n  |           ^\ninvalid type: integer `1`, expected a string\n"
+    assert legacy_task_error("links = [[\"x\"]]") == "TOML parse error at line 4, column 10\n  |\n4 | links = [[\"x\"]]\n  |          ^^^^^\ninvalid length 1, expected struct LegacyLink with 2 elements\n"
+    assert legacy_task_error("links = [[]]") == "TOML parse error at line 4, column 10\n  |\n4 | links = [[]]\n  |          ^^\ninvalid length 0, expected struct LegacyLink with 2 elements\n"
+    assert legacy_task_error("links = [{ref = \"x\"}]") != ""
+    assert legacy_task_error("notes = [5]") != ""
+}
+
+// The toml crate hands serde a table's keys in sorted order (its tables are `BTreeMap`s), so the
+// first bad value reported is the first in key order, not in the file. The oracle (gest 0.6.0
+// `migrate --from v0.4`) reports these three, as WP10 review round 2, finding 3, found.
+test "extra::migrate::v0_4 the first bad value is the first in key order, as the toml crate visits them" {
+    assert task_error("id = \"a\"\ntitle = \"t\"\nstatus = \"open\"\ntags = -1\npriority = 1.5\n") == "TOML parse error at line 5, column 12\n  |\n5 | priority = 1.5\n  |            ^^^\ninvalid type: floating point `1.5`, expected u8\n"
+    assert task_error("id = \"b\"\ntitle = \"t\"\nstatus = \"open\"\n[[notes]]\nbody = 1\nauthor = 2\n") == "TOML parse error at line 6, column 10\n  |\n6 | author = 2\n  |          ^\ninvalid type: integer `2`, expected a string\n"
+    let it: str = match (try parse_legacy_iteration("title = \"I\"\ntasks = 3\ndescription = 4\n")) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+    assert it == "TOML parse error at line 3, column 15\n  |\n3 | description = 4\n  |               ^\ninvalid type: integer `4`, expected a string\n"
+}

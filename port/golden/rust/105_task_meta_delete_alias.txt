@@ -1,0 +1,8 @@
+cmd: gest task meta delete <id10> data
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  unset metadata  <id10>
+
+  path  data
+--- stderr ---

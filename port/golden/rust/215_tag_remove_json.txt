@@ -1,0 +1,6 @@
+cmd: gest tag remove <id37> green --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{}
+--- stderr ---

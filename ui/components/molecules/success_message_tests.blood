@@ -1,0 +1,65 @@
+namespace gest.ui.components.molecules.success_message
+
+// Port of the tests in src/ui/components/molecules/success_message.rs (rendered with
+// `to_string()` under the switch the Rust harness leaves on).
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { c.to_string() }
+}
+
+test "gest::ui::components::molecules::success_message::tests::fmt::it_renders_action_only" {
+    let output = render(Component.new("initialized gest"))
+    assert output.contains("\u{2713}")
+    assert output.contains("initialized gest")
+    assert !output.contains("\n")
+}
+
+test "gest::ui::components::molecules::success_message::tests::fmt::it_renders_action_with_fields" {
+    let component = Component.new("initialized gest").field("data dir", ".gest/").field("config", ".gest/config.toml")
+    let output = render(component)
+    assert output.contains("\u{2713}")
+    assert output.contains("initialized gest")
+    assert output.contains("data dir")
+    assert output.contains(".gest/")
+    assert output.contains("config")
+    assert output.contains(".gest/config.toml")
+}
+
+test "gest::ui::components::molecules::success_message::tests::fmt::it_renders_action_with_id" {
+    let output = render(Component.new("created project").id("xqnuktro"))
+    assert output.contains("\u{2713}")
+    assert output.contains("created project")
+    assert output.contains("xq")
+    assert output.contains("nuktro")
+}
+
+test "gest::ui::components::molecules::success_message::tests::fmt::it_renders_action_with_id_and_fields" {
+    let component = Component.new("created task")
+        .id("nfkbqmrx")
+        .field("title", "openai streaming adapter")
+        .field("status", "open")
+    let output = render(component)
+    assert output.contains("\u{2713}")
+    assert output.contains("created task")
+    assert output.contains("nf")
+    assert output.contains("kbqmrx")
+    assert output.contains("title")
+    assert output.contains("openai streaming adapter")
+    assert output.contains("status")
+    assert output.contains("open")
+}
+
+test "gest::ui::components::molecules::success_message::tests::fmt::it_renders_with_styled_field" {
+    let output = render(Component.new("created task").styled_field("status", "\u{25CB} open"))
+    assert output.contains("status")
+    assert output.contains("\u{25CB} open")
+}
+
+// Not in the Rust suite: the plain bytes in port/output.md section 1.
+test "extra::success_message::plain_bytes" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let c = Component.new("created task").id("uolsworxabc").field("title", "x")
+        assert c.to_string() == "  \u{2713}  created task  uolsworx\n\n  title  x"
+        assert Component.new("done").to_string() == "  \u{2713}  done"
+    }
+}

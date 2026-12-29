@@ -1,0 +1,84 @@
+namespace gest.config.serve
+
+// Port of the tests in src/config/serve.rs. `toml::from_str::<Settings>` is `from_toml` below.
+
+priv fn from_toml(text: str) -> Settings fails { gest.config.serde.SyntaxError, gest.config.serde.DeError } {
+    Settings.from_value(gest.config.serde.parse(text)?)?
+}
+
+test "gest::config::serve::tests::it_defaults_to_bind_address_localhost" {
+    let settings = Settings.default()
+    assert settings.bind_address == IpAddr.localhost_v4()
+}
+
+test "gest::config::serve::tests::it_defaults_to_debounce_ms_2000" {
+    let settings = Settings.default()
+    assert settings.debounce_ms == 2000
+}
+
+test "gest::config::serve::tests::it_defaults_to_no_log_level" {
+    let settings = Settings.default()
+    assert settings.log_level == .None
+}
+
+test "gest::config::serve::tests::it_defaults_to_open_true" {
+    let settings = Settings.default()
+    assert settings.open
+}
+
+test "gest::config::serve::tests::it_defaults_to_port_2300" {
+    let settings = Settings.default()
+    assert settings.port == 2300
+}
+
+test "gest::config::serve::tests::it_deserializes_bind_address" {
+    let settings = from_toml("bind_address = \"0.0.0.0\"")?
+    assert settings.bind_address == IpAddr.unspecified_v4()
+}
+
+test "gest::config::serve::tests::it_deserializes_debounce_ms" {
+    let settings = from_toml("debounce_ms = 500")?
+    assert settings.debounce_ms == 500
+}
+
+test "gest::config::serve::tests::it_deserializes_log_level" {
+    let settings = from_toml("log_level = \"debug\"")?
+    assert settings.log_level == .Some(.Debug)
+}
+
+test "gest::config::serve::tests::it_deserializes_open" {
+    let settings = from_toml("open = false")?
+    assert !settings.open
+}
+
+test "gest::config::serve::tests::it_deserializes_port" {
+    let settings = from_toml("port = 8080")?
+    assert settings.port == 8080
+}
+
+test "gest::config::serve::tests::it_omits_none_log_level_on_serialize" {
+    let settings = Settings.default()
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    assert !serialized.contains("log_level")
+}
+
+test "gest::config::serve::tests::it_round_trips_through_toml" {
+    let settings = Settings.new(IpAddr.unspecified_v4(), .Some("deadbeef"), 500, .Some(.Debug), false, 9090)
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    let deserialized = from_toml(serialized)?
+    assert settings == deserialized
+}
+
+// Not in the Rust suite: the display and parse rules of `IpAddr` that `[serve] bind_address`
+// relies on, checked against Rust's `IpAddr` behaviour.
+test "extra::serve::ip_addr::it_parses_and_displays_as_rust_does" {
+    assert IpAddr.parse("::1")?.to_string() == "::1"
+    assert IpAddr.parse("::")?.to_string() == "::"
+    assert IpAddr.parse("2001:DB8:0:0:1:0:0:1")?.to_string() == "2001:db8::1:0:0:1"
+    assert IpAddr.parse("::ffff:10.0.0.1")?.to_string() == "::ffff:10.0.0.1"
+    assert IpAddr.parse("192.168.0.1")?.to_string() == "192.168.0.1"
+    let bad: Option<IpAddr> = try IpAddr.parse("01.2.3.4")
+    assert bad == .None
+    let bad2: Option<IpAddr> = try IpAddr.parse("nope")
+    assert bad2 == .None
+}

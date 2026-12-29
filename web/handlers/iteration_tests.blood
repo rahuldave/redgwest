@@ -1,0 +1,184 @@
+namespace gest.web.handlers.iteration
+
+// Port of the tests in src/web/handlers/iteration.rs.
+
+/// Rust's `setup`: two active iterations, one completed, one cancelled.
+priv fn seed_statuses(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let rows: Vec<(str, gest.store.model.primitives.iteration_status.IterationStatus)> = [
+        ("Active A", .Active), ("Active B", .Active), ("Completed", .Completed), ("Cancelled", .Cancelled),
+    ]
+    for (title, status) in rows {
+        let it = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: title.clone() })?
+        if status != .Active {
+            let _ = gest.store.repo.iteration.update(conn, it.id, gest.store.model.iteration.Patch { status: .Some(status) })?
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_board::it_buckets_tasks_by_status_including_in_progress" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Sprint" })?
+            let rows: Vec<(str, str)> = [
+                ("Open task", "open"), ("In progress task", "in-progress"), ("Done task", "done"), ("Cancelled task", "cancelled"),
+            ]
+            for (title, status) in rows {
+                let task_id = gest.store.model.primitives.id.Id.new()
+                let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)", [
+                    gest.store.repo.text(task_id.to_string()),
+                    gest.store.repo.text(pid.to_string()),
+                    gest.store.repo.text(title.clone()),
+                    gest.store.repo.text(status.clone()),
+                ])?
+                gest.store.repo.iteration.add_task(conn, iter.id, task_id, 0)?
+            }
+            let data = load_iteration_board(gest.web.state.AppState.new(store, pid), iter.id.to_string())?
+            assert data.open_tasks.len() == 1
+            assert data.open_tasks[0].title == "Open task"
+            assert data.in_progress_tasks.len() == 1
+            assert data.in_progress_tasks[0].title == "In progress task"
+            assert data.done_tasks.len() == 1
+            assert data.done_tasks[0].title == "Done task"
+            assert data.cancelled_tasks.len() == 1
+            assert data.cancelled_tasks[0].title == "Cancelled task"
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_board::it_returns_not_found_for_an_unknown_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let result = try load_iteration_board(gest.web.state.AppState.new(store, pid), "kkkkkkkk")
+            assert result is .Err(.NotFound)
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_list::it_defaults_to_all_when_no_status_given" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_iteration_list(gest.web.state.AppState.new(store, pid), .None)?
+            assert data.current_status == "all"
+            assert data.rows.len() == 4
+            assert (data.active_count, data.completed_count, data.cancelled_count) == (2, 1, 1)
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_list::it_filters_to_a_specific_status" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_iteration_list(gest.web.state.AppState.new(store, pid), .Some("completed"))?
+            assert data.current_status == "completed"
+            assert data.rows.len() == 1
+            assert data.rows[0].iteration.status == .Completed
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_list::it_reports_counts_across_every_status_regardless_of_filter" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let a = load_iteration_list(state, .None)?
+            let b = load_iteration_list(state, .Some("completed"))?
+            assert (a.active_count, a.completed_count, a.cancelled_count) == (2, 1, 1)
+            assert (b.active_count, b.completed_count, b.cancelled_count) == (2, 1, 1)
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::load_iteration_list::it_returns_every_iteration_when_status_is_all" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_iteration_list(gest.web.state.AppState.new(store, pid), .Some("all"))?
+            assert data.current_status == "all"
+            assert data.rows.len() == 4
+            assert (data.active_count, data.completed_count, data.cancelled_count) == (2, 1, 1)
+        }
+    }
+}
+
+test "gest::web::handlers::iteration::tests::iteration_detail_timeline::it_merges_notes_and_semantic_events_in_chronological_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Sprint" })?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "iteration create")?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "iterations", iter.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+        let _ = gest.store.repo.note.create(conn, .Iteration, iter.id, gest.store.model.note.New { body: "iteration note", author_id: .None })?
+        let items = gest.web.timeline.build_timeline(conn, .Iteration, iter.id)?
+        assert items.len() == 2
+        assert items[0].as_event().is_some()
+        assert items[1].as_note().is_some()
+    }
+}
+
+// --- extra -------------------------------------------------------------------------------------
+
+test "extra::web::iteration::the_board_puts_an_unknown_status_text_in_open_and_detail_sorts_phases" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-iter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let iter = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "Sprint" })?
+            let rows: Vec<(str, str, u32)> = [("late", "in_progress", 3), ("early", "open", 1), ("mid", "done", 2)]
+            for (title, status, phase) in rows {
+                let task_id = gest.store.model.primitives.id.Id.new()
+                let _ = gest.store.repo.execute(conn, "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)", [
+                    gest.store.repo.text(task_id.to_string()),
+                    gest.store.repo.text(pid.to_string()),
+                    gest.store.repo.text(title.clone()),
+                    gest.store.repo.text(status.clone()),
+                ])?
+                gest.store.repo.iteration.add_task(conn, iter.id, task_id, phase)?
+            }
+            let state = gest.web.state.AppState.new(store, pid)
+            let board = load_iteration_board(state, iter.id.short())?
+            // The board compares the stored text; `in_progress` is not `in-progress`.
+            assert board.open_tasks.len() == 2
+            assert board.in_progress_tasks.is_empty()
+            assert board.done_tasks.len() == 1
+            let detail = load_iteration_detail(state, iter.id.to_string())?
+            assert detail.phases.len() == 3
+            assert (detail.phases[0].number, detail.phases[1].number, detail.phases[2].number) == (1, 2, 3)
+            assert detail.task_count == 3
+        }
+    }
+}

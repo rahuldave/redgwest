@@ -1,0 +1,44 @@
+namespace gest.store.model.primitives.iteration_status
+
+// Port of src/store/model/primitives/iteration_status.rs: active, completed or cancelled.
+
+/// The lifecycle status of an iteration.
+@derive(Copy, Eq, Hash, Show)
+pub enum IterationStatus {
+    /// In-progress iteration accepting work (the default).
+    Active
+    /// Terminal: iteration was abandoned before completion.
+    Cancelled
+    /// Terminal: iteration finished successfully.
+    Completed
+}
+
+/// `IterationStatus::default()`.
+pub fn IterationStatus.default() -> IterationStatus {
+    .Active
+}
+
+/// Whether this status represents a terminal (final) state: `Completed` or `Cancelled`.
+pub fn IterationStatus.is_terminal(s: IterationStatus) -> bool {
+    s == .Cancelled || s == .Completed
+}
+
+/// `Display`; serde writes the same lowercase name.
+pub fn IterationStatus.to_string(s: IterationStatus) -> str {
+    match s {
+        .Active => "active",
+        .Cancelled => "cancelled",
+        .Completed => "completed",
+    }
+}
+
+/// `FromStr`: case-insensitive.
+pub fn IterationStatus.parse(s: str) -> IterationStatus fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "active" => .Active,
+        "cancelled" => .Cancelled,
+        "completed" => .Completed,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid iteration status: ${other}" },
+    }
+}

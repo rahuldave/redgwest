@@ -1,0 +1,173 @@
+namespace gest.cmdline.dump
+
+// The parse half of the replay corpus, tests/integration/cli_corpus.txt (written from the oracle
+// by `port/scripts/cli_fuzz.py corpus`): every `P` line is a command line the instrumented oracle
+// parses; the port must give the same raw dump and the same typed values. Needs no oracle.
+
+/// FNV-1a 64 of `b`, as the corpus writer computes it for long texts.
+@overflow(wrap)
+pub fn fnv1a64(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in b {
+        h = h ^ x.to_u64()
+        h = h * 0x100000001b3
+    }
+    h
+}
+
+priv fn hex_value(c: u8) -> u64 {
+    if c >= 'a' {
+        return (c - 'a').to_u64() + 10
+    }
+    (c - '0').to_u64()
+}
+
+/// The bytes of the hex text `h`.
+pub fn unhex(h: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < h.len() {
+        out.push((hex_value(h.byte(i)) * 16 + hex_value(h.byte(i + 1))).to_u8())
+        i += 2
+    }
+    out
+}
+
+/// Whether the corpus text `want` (escaped, or `#len:hash`) is `got`.
+pub fn text_is(want: str, got: [u8]) -> bool {
+    if want.starts_with("#") {
+        let colon: Result<u64, NotFound> = try want.find(":")
+        let .Ok(c) = colon else {
+            return false
+        }
+        let len = want[1..c]
+        let hash = want[c + 1..want.len()]
+        return len == "${got.len()}" && unhex(hash) == be_bytes(fnv1a64(got))
+    }
+    unescape(want) == std.slice.to_vec(got)
+}
+
+priv fn be_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..8 {
+        out.push(((v >> (56 - 8 * k)) & 0xff).to_u8())
+    }
+    out
+}
+
+/// The corpus escapes: `\\`, `\n`, `\t` and `\xNN`.
+pub fn unescape(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let e = s.byte(i + 1)
+        if e == 'n' {
+            out.push('\n')
+            i += 2
+        } else if e == 't' {
+            out.push('\t')
+            i += 2
+        } else if e == 'x' {
+            out.push((hex_value(s.byte(i + 2)) * 16 + hex_value(s.byte(i + 3))).to_u8())
+            i += 4
+        } else {
+            out.push(e)
+            i += 2
+        }
+    }
+    out
+}
+
+/// The `P` lines of shard `shard` (of `SHARDS`, by line number) that the port does not
+/// reproduce, each as its argv in hex and what differs.
+priv fn parse_failures(corpus: str, shard: u64) -> Vec<str> {
+    let failed: Vec<str> = []
+    let root = gest.cmdline.tree()
+    let n: u64 = 0
+    for line in corpus.lines() {
+        n += 1
+        if n % SHARDS != shard {
+            continue
+        }
+        let f = line.split("\t")
+        if f.is_empty() {
+            continue
+        }
+        if f[0] != "P" || f.len() != 4 {
+            continue
+        }
+        let argv: Vec<Vec<u8>> = []
+        if !f[1].is_empty() {
+            for w in f[1].split(",") {
+                argv.push(unhex(w))
+            }
+        }
+        let .Run { m } = gest.cmdline.parse_os(.Some(std.bytes.of_str("gest")), argv) else {
+            failed.push("${f[1]}: no parse")
+            continue
+        }
+        if !text_is(f[2], std.bytes.of_str(m.dump())) {
+            failed.push("${f[1]}: raw dump ${m.dump()}")
+        }
+        let typed = typed_canonical(root, m)
+        if typed != f[3] {
+            failed.push("${f[1]}: typed ${typed}, oracle ${f[3]}")
+        }
+    }
+    failed
+}
+
+/// The parse replay runs in this many tests, so each stays well inside the test time limit.
+priv const SHARDS: u64 = 8
+
+priv fn shard_failures(shard: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let corpus = std.sys.Fs.read_text("tests/integration/cli_corpus.txt")?
+    assert corpus.contains("\nP\t")
+    std.text.join(parse_failures(corpus, shard), "\n")
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 0)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(0)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 1)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(1)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 2)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(2)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 3)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(3)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 4)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(4)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 5)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(5)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 6)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(6)?, "") }
+}
+
+test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 7)" {
+    provide { std.sys.Host } { std.r#test.expect(shard_failures(7)?, "") }
+}
+
+test "corpus texts: escapes and long-text hashes" {
+    assert unescape("a\\\\b\\n\\t\\x1b") == [0x61, 0x5c, 0x62, 0x0a, 0x09, 0x1b]
+    assert fnv1a64([]) == 0xcbf29ce484222325
+    assert fnv1a64(std.bytes.of_str("a")) == 0xaf63dc4c8601ec8c
+    assert text_is("#1:af63dc4c8601ec8c", std.bytes.of_str("a"))
+    assert !text_is("#1:af63dc4c8601ec8d", std.bytes.of_str("a"))
+}

@@ -1,0 +1,42 @@
+namespace gest.config.log_settings
+
+// Port of the tests in src/config/log.rs (Blood namespace `log_settings`).
+
+test "gest::config::log::tests::level::it_falls_back_to_config_value_when_env_var_is_invalid" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-log")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.with_level(.Info)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_LOG__LEVEL", "not_a_level")?) } {
+                assert settings.level() == .Info
+            }
+        }
+    }
+}
+
+test "gest::config::log::tests::level::it_prefers_env_var_over_config_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-log")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.with_level(.Warn)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_LOG__LEVEL", "debug")?) } {
+                assert settings.level() == .Debug
+            }
+        }
+    }
+}
+
+test "gest::config::log::tests::level::it_uses_config_value_when_env_var_is_unset" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-log")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let settings = Settings.with_level(.Error)
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().unset("GEST_LOG__LEVEL")) } {
+                assert settings.level() == .Error
+            }
+        }
+    }
+}

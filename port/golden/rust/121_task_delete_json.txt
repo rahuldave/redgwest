@@ -1,0 +1,28 @@
+cmd: gest task delete <id10> --yes --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "created_at": "<TS1:T.6Z>",
+  "description": "# Piped heading title\n\nBody from **stdin**.\n- item one\n- item two\n",
+  "id": "<ID10>",
+  "metadata": {
+    "review": {
+      "state": "approved"
+    }
+  },
+  "priority": null,
+  "project_id": "<ID1>",
+  "resolved_at": null,
+  "status": "open",
+  "title": "Piped heading title",
+  "updated_at": "<TS2:T.6Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": [
+    "alpha,beta",
+    "docs"
+  ]
+}
+--- stderr ---

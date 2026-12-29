@@ -1,0 +1,262 @@
+namespace gest.actions.note
+
+// Port of src/actions/note.rs: the `note` subcommands (add, delete, list, show, update) of the
+// kinds with notes (artifact, task).
+
+/// The error for a note body that is empty after trimming.
+priv fn empty_body() -> gest.cmdline.Error {
+    gest.cmdline.Error.Editor { msg: "Aborting: empty note body" }
+}
+
+/// `<kind> note show <note-id>`: print one note.
+pub fn show(context: gest.AppContext, raw_note_id: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let note = match (try find_note(conn, raw_note_id)) {
+        .Ok(n) => n,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let short_id = note.id.short().clone()
+    let body = note.body.clone()
+    let created = note.created_at.to_rfc3339()
+    let author: Option<str> = match note.author_id {
+        .Some(a) => .Some(a.short().clone()),
+        .None => .None,
+    }
+    let updated = note.updated_at.to_rfc3339()
+    output.print_entity(note.to_json(), short_id, { =>
+        let fields = gest.ui.components.molecules.field_list.Component.new()
+            .field("id", short_id.clone())
+            .field("body", body.clone())
+            .field("created", created.clone())
+        if author is .Some(a) {
+            fields = fields.field("author", a.clone())
+        }
+        fields = fields.field("updated", updated.clone())
+        fields.to_string()
+    })?
+}
+
+priv fn find_note(conn: gest.store.sqlite.Conn, raw_note_id: str) -> gest.store.model.note.Model needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let note_id = gest.store.repo.resolve.resolve_id(conn, .Notes, raw_note_id)?
+    gest.store.repo.note.find_required_by_id(conn, note_id)?
+}
+
+/// `<kind> note add <id> --body <text>`: attach a note to the entity. A body of `-` opens the
+/// editor; a blank body aborts with `Error::Editor`. The author is the `--agent` name (an agent
+/// author), else the git or `$USER` author (a human author), else none.
+pub fn add(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, body: str, agent: Option<str>, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let entity_type = kind.entity_type()
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let parent_id = match (try gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)) {
+        .Ok(id) => id,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let text = if body == "-" {
+        edit("")?
+    } else {
+        body.clone()
+    }
+    if gest.cmdline.style.trim(text).is_empty() {
+        fail empty_body()
+    }
+    let note = match (try add_store(conn, project_id, entity_type, parent_id, text, agent)) {
+        .Ok(n) => n,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let entity_label = entity_type.to_string()
+    let short_id = note.id.short().clone()
+    let parent_short = parent_id.short().clone()
+    output.print_entity(note.to_json(), short_id, { =>
+        gest.logging.info("added note")
+        gest.ui.components.molecules.success_message.Component.new("added note")
+            .id(short_id.clone())
+            .field(entity_label, parent_short.clone())
+            .to_string()
+    })?
+}
+
+priv fn add_store(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    parent_id: gest.store.model.primitives.id.Id,
+    body: str,
+    agent: Option<str>,
+) -> gest.store.model.note.Model needs { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let author_id: Option<gest.store.model.primitives.id.Id> = match agent {
+        .Some(name) => {
+            let author = gest.store.repo.author.find_or_create(conn, name, .None, .Agent)?
+            .Some(author.id.clone())
+        },
+        .None => {
+            if gest.io.git.resolve_author_or_env() is .Some(ga) {
+                let author = gest.store.repo.author.find_or_create(conn, ga.name, ga.email, .Human)?
+                .Some(author.id.clone())
+            } else {
+                .None
+            }
+        },
+    }
+    let new = gest.store.model.note.New { author_id, body: body.clone() }
+    let label = "${entity_type.to_string()} note add"
+    let tx = gest.store.repo.transaction.begin(conn, project_id, label)?
+    let note = gest.store.repo.note.create(conn, entity_type, parent_id, new)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "notes", note.id.to_string(), "created", .None)?
+    note
+}
+
+/// `edit_text_with_suffix(initial, ".md")`, its error as `Error::Editor`.
+priv fn edit(initial: str) -> str needs { std.sys.Host, gest.logging.Logger } fails { gest.cmdline.Error } {
+    match (try gest.io.editor.edit_text_with_suffix(initial, ".md")) {
+        .Ok(s) => s,
+        .Err(e) => fail gest.cmdline.Error.Editor { msg: e.message() },
+    }
+}
+
+/// `<kind> note delete <note-id>`: delete a note after confirmation (`yes` skips it), in a
+/// transaction `<entity_label> note delete`. Declining logs and does nothing.
+pub fn delete(context: gest.AppContext, raw_note_id: str, yes: bool, entity_label: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let (note_id, before_note) = match (try find_optional(conn, raw_note_id)) {
+        .Ok(p) => p,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    if !gest.cmdline.prompt.confirm_destructive("delete", "${entity_label} note ${note_id.short().clone()}", yes)? {
+        gest.logging.info("${entity_label} note delete: aborted by user")
+        return
+    }
+
+    match (try delete_store(conn, project_id, note_id, before_note, entity_label)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = note_id.short().clone()
+    output.print_delete({ => gest.ui.components.molecules.success_message.Component.new("deleted note").id(short_id).to_string() })?
+}
+
+priv fn find_optional(conn: gest.store.sqlite.Conn, raw_note_id: str) -> (gest.store.model.primitives.id.Id, Option<gest.store.model.note.Model>) needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let note_id = gest.store.repo.resolve.resolve_id(conn, .Notes, raw_note_id)?
+    let before = gest.store.repo.note.find_by_id(conn, note_id)?
+    (note_id, before)
+}
+
+priv fn delete_store(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    note_id: gest.store.model.primitives.id.Id,
+    before_note: Option<gest.store.model.note.Model>,
+    entity_label: str,
+) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_label} note delete")?
+    let _ = gest.store.repo.note.delete(conn, note_id)?
+    if before_note is .Some(note) {
+        gest.store.repo.transaction.record_event(conn, tx.id, "notes", note_id.to_string(), "deleted", .Some(note.to_json()))?
+    }
+}
+
+/// `<kind> note list <id>`: the entity's notes (at most `--limit`), as JSON or short IDs, else a
+/// field list per note through the pager (`  no notes` when none).
+pub fn list(context: gest.AppContext, kind: gest.actions.Entity, raw_id: str, limit: gest.cmdline.limit.LimitArgs, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let notes = match (try notes_of(conn, kind, raw_id)) {
+        .Ok(n) => n,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    limit.apply(mut notes)
+
+    if output.json || output.quiet {
+        let values: Vec<gest.serde_json.Value> = []
+        for n in notes {
+            values.push(n.to_json())
+        }
+        output.print_entities(values, { =>
+            let ids: Vec<str> = []
+            for n in notes {
+                ids.push(n.id.short().clone())
+            }
+            ids
+        }, { =>
+            // `unreachable!`: json or quiet is set, so the normal branch never runs.
+            assert false
+            ""
+        })?
+        return
+    }
+
+    if notes.is_empty() {
+        gest.io.pager.page("  no notes\n", context)?
+        return
+    }
+
+    let buf = ""
+    let i: u64 = 0
+    for note in notes {
+        if i > 0 {
+            buf.push("\n")
+        }
+        let fields = gest.ui.components.molecules.field_list.Component.new()
+            .field("id", note.id.short().clone())
+            .field("body", note.body)
+        buf.push(fields.to_string())
+        buf.push("\n")
+        i += 1
+    }
+    gest.io.pager.page(buf, context)?
+}
+
+priv fn notes_of(conn: gest.store.sqlite.Conn, kind: gest.actions.Entity, raw_id: str) -> Vec<gest.store.model.note.Model> needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let parent_id = gest.store.repo.resolve.resolve_id(conn, kind.table(), raw_id)?
+    gest.store.repo.note.for_entity(conn, kind.entity_type(), parent_id)?
+}
+
+/// `<kind> note update <note-id> [--body <text>]`: replace a note's body, in a transaction
+/// `<entity_label> note update`. No body, or `-`, opens the editor on the current body; a blank
+/// body aborts with `Error::Editor`.
+pub fn update(context: gest.AppContext, raw_note_id: str, body: Option<str>, entity_label: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let existing = match (try find_note(conn, raw_note_id)) {
+        .Ok(n) => n,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let text = match body {
+        .Some(b) => if b == "-" { edit(existing.body)? } else { b.clone() },
+        .None => edit(existing.body)?,
+    }
+    if gest.cmdline.style.trim(text).is_empty() {
+        fail empty_body()
+    }
+
+    let note = match (try update_store(conn, project_id, existing, text, entity_label)) {
+        .Ok(n) => n,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    let short_id = note.id.short().clone()
+    output.print_entity(note.to_json(), short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("updated note").id(short_id.clone()).to_string()
+    })?
+}
+
+priv fn update_store(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    existing: gest.store.model.note.Model,
+    body: str,
+    entity_label: str,
+) -> gest.store.model.note.Model needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let before = existing.to_json()
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_label} note update")?
+    let note = gest.store.repo.note.update(conn, existing.id, gest.store.model.note.Patch { body: .Some(body.clone()) })?
+    gest.store.repo.transaction.record_event(conn, tx.id, "notes", existing.id.to_string(), "modified", .Some(before))?
+    note
+}

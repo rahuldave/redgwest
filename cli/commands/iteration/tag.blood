@@ -1,0 +1,11 @@
+namespace gest.cmdline.commands.iteration.tag
+
+// Port of src/cli/commands/iteration/tag.rs: `gest iteration tag <id> <label>`.
+
+/// Attach `label` to the iteration `id` names, through the shared tag action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let label = args.one("label") ?? ""
+    gest.actions.tag.tag(context, .Iteration, id, label, gest.ui.json_output.Flags.from_level(args))?
+}

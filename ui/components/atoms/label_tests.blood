@@ -1,0 +1,37 @@
+namespace gest.ui.components.atoms.label
+
+// Port of the tests in src/ui/components/atoms/label.rs. Rust renders with `to_string()` under
+// whatever the global color switch is; with `Style::default()` no escape is written either way.
+
+priv fn plain() -> gest.ui.yansi.Style {
+    gest.ui.yansi.Style.new()
+}
+
+test "gest::ui::components::atoms::label::tests::fmt::it_does_not_truncate_when_pad_is_smaller_than_text" {
+    provide { gest.ui.yansi.Switch.On } {
+        let component = Component.new("Priority", plain()).pad_to(3)
+        let output = component.to_string()
+        assert output.contains("Priority")
+    }
+}
+
+test "gest::ui::components::atoms::label::tests::fmt::it_pads_to_requested_width" {
+    provide { gest.ui.yansi.Switch.On } {
+        let component = Component.new("Status", plain()).pad_to(12)
+        let output = component.to_string()
+        assert output.contains("Status")
+        assert output.ends_with("      ")
+    }
+}
+
+// Not in the Rust suite: the pad counts bytes, not columns, and stays outside the painted span.
+test "extra::label::pad_counts_bytes_and_sits_outside_the_span" {
+    provide { gest.ui.yansi.Switch.On } {
+        let red = gest.ui.yansi.Style.new().fg(.Red)
+        assert Component.new("ab", red).pad_to(5).to_string() == "\x1b[31mab\x1b[0m   "
+        // "é" is 2 bytes, so a pad to 4 adds 2 spaces although the label shows 2 columns.
+        assert Component.new("\u{E9}x", plain()).pad_to(4).to_string() == "\u{E9}x "
+        assert Component.new("abc", plain()).to_string() == "abc"
+        assert Component.new("abc", plain()).pad_to(0).to_string() == "abc"
+    }
+}

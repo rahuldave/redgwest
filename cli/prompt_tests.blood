@@ -1,0 +1,11 @@
+namespace gest.cmdline.prompt
+
+// Port of the tests in src/cli/prompt.rs.
+
+test "gest::cli::prompt::tests::confirm_destructive::it_bypasses_prompt_when_yes_is_true" {
+    // No terminal at all: a prompt that ran would fail; `yes` must answer without one.
+    provide { std.sys.Host, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let confirmed = confirm_destructive("delete", "task abc", true)?
+        assert confirmed
+    }
+}

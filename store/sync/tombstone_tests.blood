@@ -1,0 +1,202 @@
+namespace gest.store.sync.tombstone
+
+// Port of the tests in src/store/sync/tombstone.rs.
+
+priv fn sample_deleted_at() -> gest.chrono.DateTime {
+    gest.store.sync.paths.utc(2026, 4, 8, 12, 0, 0)
+}
+
+priv fn sample_id() -> gest.store.model.primitives.id.Id {
+    gest.store.model.primitives.id.Id.from("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")
+}
+
+priv fn get_str(path: str, key: str) -> Option<str> needs { std.sys.Fs } fails { gest.yaml_serde.Error, std.sys.IoError, std.Malformed } {
+    let v = gest.yaml_serde.from_str(std.sys.Fs.read_text(path)?)?
+    assert v.is_mapping()
+    match v.get(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_artifact::it_is_a_noop_when_gest_dir_is_none" {
+    provide { std.sys.Host } {
+        let r = try tombstone_artifact(.None, sample_id(), sample_deleted_at())
+        assert r is .Ok(_)
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_artifact::it_is_a_noop_when_file_is_missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tombstone_artifact(.Some(tmp.path()), sample_id(), sample_deleted_at())?
+        assert !std.sys.Fs.exists(gest.store.sync.paths.artifact_path(tmp.path(), sample_id()))?
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_artifact::it_sets_deleted_at_and_preserves_body_and_other_fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = sample_id()
+        let path = gest.store.sync.paths.artifact_path(tmp.path(), id)
+        std.sys.Fs.make_dir_all(gest.store.sync.paths.parent(path) ?? "")?
+        std.sys.Fs.write(path, std.bytes.of_str("---\nid: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Spec\ntags:\n- design\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n---\n# Heading\n\nBody text.\n"))?
+        tombstone_artifact(.Some(tmp.path()), id, sample_deleted_at())?
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("deleted_at: 2026-04-08T12:00:00+00:00")
+        assert raw.contains("title: Spec")
+        assert raw.contains("- design")
+        assert raw.contains("# Heading")
+        assert raw.contains("Body text.")
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_iteration::it_is_a_noop_when_gest_dir_is_none" {
+    provide { std.sys.Host } {
+        let r = try tombstone_iteration(.None, sample_id(), sample_deleted_at())
+        assert r is .Ok(_)
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_iteration::it_is_a_noop_when_file_is_missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tombstone_iteration(.Some(tmp.path()), sample_id(), sample_deleted_at())?
+        assert !std.sys.Fs.exists(gest.store.sync.paths.iteration_path(tmp.path(), sample_id()))?
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_iteration::it_sets_deleted_at_and_preserves_other_fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = sample_id()
+        let path = gest.store.sync.paths.iteration_path(tmp.path(), id)
+        std.sys.Fs.make_dir_all(gest.store.sync.paths.parent(path) ?? "")?
+        std.sys.Fs.write(path, std.bytes.of_str("id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Sprint\nstatus: active\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n"))?
+        tombstone_iteration(.Some(tmp.path()), id, sample_deleted_at())?
+        assert get_str(path, "deleted_at")? == .Some("2026-04-08T12:00:00+00:00")
+        assert get_str(path, "title")? == .Some("Sprint")
+        assert get_str(path, "status")? == .Some("active")
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_project::it_is_a_noop_when_gest_dir_is_none" {
+    provide { std.sys.Host } {
+        let r = try tombstone_project(.None, sample_deleted_at())
+        assert r is .Ok(_)
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_project::it_is_a_noop_when_file_is_missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tombstone_project(.Some(tmp.path()), sample_deleted_at())?
+        assert !std.sys.Fs.exists(gest.store.sync.paths.project_path(tmp.path()))?
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_project::it_sets_deleted_at_and_preserves_other_fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = gest.store.sync.paths.project_path(tmp.path())
+        std.sys.Fs.write(path, std.bytes.of_str("id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n"))?
+        tombstone_project(.Some(tmp.path()), sample_deleted_at())?
+        assert get_str(path, "deleted_at")? == .Some("2026-04-08T12:00:00+00:00")
+        assert get_str(path, "id")? == .Some("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_task::it_is_a_noop_when_gest_dir_is_none" {
+    provide { std.sys.Host } {
+        let r = try tombstone_task(.None, sample_id(), sample_deleted_at())
+        assert r is .Ok(_)
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_task::it_is_a_noop_when_file_is_missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tombstone_task(.Some(tmp.path()), sample_id(), sample_deleted_at())?
+        assert !std.sys.Fs.exists(gest.store.sync.paths.task_path(tmp.path(), sample_id()))?
+    }
+}
+
+test "gest::store::sync::tombstone::tests::tombstone_task::it_sets_deleted_at_and_preserves_other_fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = sample_id()
+        let path = gest.store.sync.paths.task_path(tmp.path(), id)
+        std.sys.Fs.make_dir_all(gest.store.sync.paths.parent(path) ?? "")?
+        std.sys.Fs.write(path, std.bytes.of_str("id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ntitle: Fix bug\nstatus: open\ndescription: detail\ntags:\n- bug\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n"))?
+        tombstone_task(.Some(tmp.path()), id, sample_deleted_at())?
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("deleted_at: 2026-04-08T12:00:00+00:00")
+        assert raw.contains("title: Fix bug")
+        assert raw.contains("description: detail")
+        assert raw.contains("- bug")
+    }
+}
+
+test "extra::sync::tombstone::exact bytes, overwrite in place and non-mapping files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = sample_id()
+        let path = gest.store.sync.paths.task_path(tmp.path(), id)
+        std.sys.Fs.make_dir_all(gest.store.sync.paths.parent(path) ?? "")?
+        // An existing `deleted_at` keeps its position; quoting is re-derived by the emitter.
+        std.sys.Fs.write(path, std.bytes.of_str("deleted_at: old\nid: x\ntitle: \"yes\"\nn: 007\nbody: |\n  a\n  b\n"))?
+        tombstone_task(.Some(tmp.path()), id, sample_deleted_at())?
+        assert std.sys.Fs.read_text(path)? == "deleted_at: 2026-04-08T12:00:00+00:00\nid: x\ntitle: yes\nn: '007'\nbody: |\n  a\n  b\n"
+        // A list is replaced by a mapping that holds only `deleted_at`.
+        std.sys.Fs.write(path, std.bytes.of_str("- a\n- b\n"))?
+        tombstone_task(.Some(tmp.path()), id, sample_deleted_at())?
+        assert std.sys.Fs.read_text(path)? == "deleted_at: 2026-04-08T12:00:00+00:00\n"
+        // A file that does not parse fails with the YAML error and is left alone.
+        std.sys.Fs.write(path, std.bytes.of_str("a: [\n"))?
+        let r: Result<(), gest.store.Error> = try tombstone_task(.Some(tmp.path()), id, sample_deleted_at())
+        assert r is .Err(.Yaml { .. })
+        assert std.sys.Fs.read_text(path)? == "a: [\n"
+    }
+}
+
+test "extra::sync::tombstone::artifact frontmatter splitting" {
+    let (f, b) = split_frontmatter("---\nid: x\n---\nbody")?
+    assert f == "id: x\n"
+    assert b == "body"
+    let (f2, b2) = split_frontmatter("---\nid: x\n---\n\n# T\n")?
+    assert f2 == "id: x\n"
+    assert b2 == "\n# T\n"
+    // The closing delimiter only needs `\n---`: `---x` closes too, leaving `x` before the body.
+    let (f3, b3) = split_frontmatter("---\nid: x\n---x\nbody\n")?
+    assert f3 == "id: x\n"
+    assert b3 == "x\nbody\n"
+    // Empty frontmatter is not closed: the search starts after the opening delimiter.
+    let e1: Result<(str, str), gest.store.Error> = try split_frontmatter("---\n---\nbody\n")
+    assert e1 == .Err(gest.store.Error.Io { kind: .Other { code: 0 }, msg: "artifact frontmatter is not closed with `---`" })
+    let e2: Result<(str, str), gest.store.Error> = try split_frontmatter("id: x\n")
+    assert e2 == .Err(gest.store.Error.Io { kind: .Other { code: 0 }, msg: "artifact file is missing the leading `---` frontmatter delimiter" })
+    assert compose_frontmatter("a: 1", "") == "---\na: 1\n---\n\n"
+    assert compose_frontmatter("a: 1\n", "b\n") == "---\na: 1\n---\nb\n"
+}
+
+test "extra::sync::tombstone::artifact body is kept byte for byte" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-tomb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = sample_id()
+        let path = gest.store.sync.paths.artifact_path(tmp.path(), id)
+        std.sys.Fs.make_dir_all(gest.store.sync.paths.parent(path) ?? "")?
+        std.sys.Fs.write(path, std.bytes.of_str("---\nid: x\ntitle: T\n---\n\n  body  \n---\nmore"))?
+        tombstone_artifact(.Some(tmp.path()), id, sample_deleted_at())?
+        assert std.sys.Fs.read_text(path)? == "---\nid: x\ntitle: T\ndeleted_at: 2026-04-08T12:00:00+00:00\n---\n\n  body  \n---\nmore\n"
+    }
+}

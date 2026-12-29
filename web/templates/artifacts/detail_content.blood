@@ -1,0 +1,238 @@
+namespace gest.web.templates.artifacts.detail_content
+
+/// Generated from templates/artifacts/detail_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_detail_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactDetailData) needs { gest.web.nonce.Markers } {
+    h.raw(r#"<h1 class="section-heading">"#)
+    h.text("${ctx.artifact.title}")
+    h.raw(r#"</h1>
+<div class="summary">
+  <a href="/artifacts">&larr; artifacts</a>
+  "#)
+    if !ctx.artifact.is_archived() {
+        h.raw(r#"
+  &middot; <a href="/artifacts/"#)
+        h.text("${ctx.artifact.id.to_string()}")
+        h.raw(r#"/edit">edit</a>
+  "#)
+    }
+    h.raw(r#"
+</div>
+
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest artifact show "#)
+    h.text("${ctx.artifact.id.short()}")
+    h.raw(r#"</span>
+  </div>
+  <div class="term-body">
+    <table>
+      <tbody>
+        <tr>
+          <td class="c-pewter" style="width:120px">ID</td>
+          <td>
+            <span class="id-prefix">"#)
+    h.text("${ctx.artifact.id.short()}")
+    h.raw(r#"</span>
+          </td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Title</td>
+          <td>"#)
+    h.text("${ctx.artifact.title}")
+    h.raw(r#"</td>
+        </tr>
+        "#)
+    if !ctx.tags.is_empty() {
+        h.raw(r#"
+        <tr>
+          <td class="c-pewter">Tags</td>
+          <td>
+            "#)
+        for tag in ctx.tags {
+            h.raw(r#"
+              <a href="/search?q=tag:"#)
+            h.text("${tag}")
+            h.raw(r#"" class="tag">#"#)
+            h.text("${tag}")
+            h.raw(r#"</a>"#)
+            h.text(" ")
+            h.raw(r#"
+            "#)
+        }
+        h.raw(r#"
+          </td>
+        </tr>
+        "#)
+    }
+    h.raw(r#"
+        <tr>
+          <td class="c-pewter">Created</td>
+          <td class="c-dim">"#)
+    h.text(gest.web.timeline.format_display(ctx.artifact.created_at))
+    h.raw(r#"</td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Updated</td>
+          <td class="c-dim">"#)
+    h.text(gest.web.timeline.format_display(ctx.artifact.updated_at))
+    h.raw(r#"</td>
+        </tr>
+        "#)
+    if ctx.artifact.is_archived() {
+        h.raw(r#"
+        <tr>
+          <td class="c-pewter">Archived</td>
+          <td class="c-dim">"#)
+        if ctx.artifact.archived_at is .Some(dt) {
+            h.text(gest.web.timeline.format_display(dt))
+        }
+        h.raw(r#"</td>
+        </tr>
+        "#)
+    }
+    h.raw(r#"
+      </tbody>
+    </table>
+
+    "#)
+    if !ctx.artifact.body.is_empty() {
+        h.raw(r#"
+    <hr class="rule">
+    <div class="md-content">
+      "#)
+        h.raw(ctx.body_html)
+        h.raw(r#"
+    </div>
+    "#)
+    }
+    h.raw(r#"
+  </div>
+</div>
+
+"#)
+    if !ctx.artifact.is_archived() {
+        h.raw(r#"
+<div style="margin-bottom: 16px;">
+  <form method="post" action="/artifacts/"#)
+        h.text("${ctx.artifact.id.to_string()}")
+        h.raw(r#"/archive" style="display:inline;">
+    <input type="hidden" name="_csrf" value=""#)
+        h.text("${gest.web.csrf.csrf_token_placeholder()}")
+        h.raw(r#"">
+    <button type="submit" class="btn btn-danger" onclick="return confirm('Archive this artifact?');">Archive</button>
+  </form>
+</div>
+"#)
+    }
+    h.raw(r#"
+
+"#)
+    if !ctx.timeline_items.is_empty() {
+        h.raw(r#"
+<h2 class="section-heading" style="margin-top: 24px;">Activity</h2>
+"#)
+        for item in ctx.timeline_items {
+            h.raw(r#"
+  "#)
+            if item.as_note() is .Some(note) {
+                h.raw(r#"
+    <div class="note-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          "#)
+                if note.author_gravatar.is_some() {
+                    h.raw(r#"
+          <img class="note-avatar" src=""#)
+                    h.text(note.author_gravatar.clone() ?? "")
+                    h.raw(r#"" alt="" />
+          "#)
+                }
+                h.raw(r#"
+          "#)
+                if note.author_name.is_some() {
+                    h.raw(r#"
+          <span style="font-weight: 600;">"#)
+                    h.text(note.author_name.clone() ?? "")
+                    h.raw(r#"</span>
+          "#)
+                    if note.author_is_agent {
+                        h.raw(r#"<span class="note-agent-badge">agent</span>"#)
+                    }
+                    h.raw(r#"
+          "#)
+                }
+                h.raw(r#"
+          <span class="c-dim">"#)
+                h.text("${note.id_short}")
+                h.raw(r#"</span>
+          <span class="c-dim">&middot; "#)
+                h.text("${note.created_at_display}")
+                h.raw(r#"</span>
+        </div>
+      </div>
+      <div class="note-body md-content">
+        "#)
+                h.raw(note.body_html)
+                h.raw(r#"
+      </div>
+    </div>
+  "#)
+            } else if item.as_event() is .Some(event) {
+                h.raw(r#"
+    <div class="note-card event-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          "#)
+                if event.author_gravatar.is_some() {
+                    h.raw(r#"
+          <img class="note-avatar" src=""#)
+                    h.text(event.author_gravatar.clone() ?? "")
+                    h.raw(r#"" alt="" />
+          "#)
+                }
+                h.raw(r#"
+          <span>"#)
+                h.text("${event.display_text}")
+                h.raw(r#"</span>
+          <span class="c-dim">&middot; "#)
+                h.text("${event.created_at_display}")
+                h.raw(r#"</span>
+        </div>
+      </div>
+    </div>
+  "#)
+            }
+            h.raw(r#"
+"#)
+        }
+        h.raw(r#"
+"#)
+    }
+    h.raw(r#"
+
+<div class="note-card">
+  <form method="post" action="/artifacts/"#)
+    h.text("${ctx.artifact.id.to_string()}")
+    h.raw(r#"/notes">
+    <input type="hidden" name="_csrf" value=""#)
+    h.text("${gest.web.csrf.csrf_token_placeholder()}")
+    h.raw(r#"">
+    <div class="form-group md-preview-container">
+      <label for="note-body">Add a note</label>
+      <button type="button" class="btn md-preview-btn md-preview-toggle" data-target="note-body">Preview</button>
+      <textarea
+        id="note-body"
+        name="body"
+        class="form-textarea"
+        placeholder="Write a note... (Markdown supported)"
+        rows="3"
+        style="min-height: 80px;"
+      ></textarea>
+      <div id="note-body-preview" class="md-preview md-content"></div>
+    </div>
+    <div class="form-actions" style="margin-top: 12px;">
+      <button type="submit" class="btn btn-primary">Add Note</button>
+    </div>
+  </form>
+</div>"#)
+}

@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.note.list
+
+// Port of src/cli/commands/task/note/list.rs: `gest task note list <id> [--limit <N>]`.
+
+/// List the notes of the task.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task note list: entry")
+    let args = m.leaf()
+    gest.actions.note.list(context, .Task, args.one("id") ?? "", gest.cmdline.limit.LimitArgs.from_level(args), gest.ui.json_output.Flags.from_level(args))?
+}

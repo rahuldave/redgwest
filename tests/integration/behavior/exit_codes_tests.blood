@@ -1,0 +1,95 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_exit_codes.rs.
+
+test "integration::behavior::when_exit_codes::it_exits_0_on_success" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["--version"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_64_on_argument_error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("usage sprint")?
+        assert g.run(["iteration", "next", iter_id, "--agent", "noone"])?.code == 64
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_65_on_data_error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("dataerr task")?
+        assert g.run(["task", "meta", "set", task_id, "foo", "{not json", "--as-json"])?.code == 65
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_66_on_missing_metadata_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("noinput task")?
+        assert g.run(["task", "meta", "get", task_id, "never.set.here"])?.code == 66
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_69_on_invalid_state" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration_with_phases("done sprint", [["only task"]])?
+        let claim = g.run(["iteration", "next", iter_id.clone(), "--claim", "--agent", "test", "-q"])?
+        assert claim.code == 0
+        g.complete_task(claim.stdout.trim())?
+        assert g.run(["iteration", "advance", iter_id])?.code == 69
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_70_on_editor_failure" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("editor task")?
+        let r = wp10_run_env(g, g.temp_dir_path(), ["EDITOR=false", "VISUAL="], ["task", "note", "add", task_id, "-b", "-"])?
+        assert r.code == 70
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_74_on_io_error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        std.sys.Fs.make_dir_all(g.db_path())?
+        assert g.run(["init"])?.code == 74
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_75_on_no_tasks_available" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("empty sprint")?
+        assert g.run(["iteration", "next", iter_id])?.code == 75
+    }
+}
+
+test "integration::behavior::when_exit_codes::it_exits_78_on_uninitialized_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["task", "list"])?.code == 78
+    }
+}

@@ -1,0 +1,260 @@
+namespace gest.web.server
+
+// The entity routes (tasks, artifacts, iterations, graphs) against the oracle, byte for byte,
+// with the database rows and `.gest/` files after each write: port/scripts/web_entities.py
+// through web_diff.py. The project is local (`init --local`), so every web write is exported to
+// `.gest/` as `gest serve` does.
+
+/// Run the entity comparison in MODE `empty` or `full`; "" when everything matches, else the
+/// script's report. Without python3 or the oracle it fails (`gest.testing.require_tool`), or
+/// gives "" under GEST_SKIP_ORACLE=1.
+priv fn entity_diff(mode: str) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.store.WebWriteLock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.store.Error, gest.testing.ToolMissing }
+{
+    // Not a silent pass: without python3 or the oracle the comparison cannot run, so it fails.
+    let .Some(py) = gest.testing.require_tool("python3", find_python())? else {
+        return ""
+    }
+    if gest.testing.oracle()?.is_none() {
+        return ""
+    }
+    let tmp = std.r#test.TempDir.new_in("/tmp", "gwe")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let setup = python(py, ["setup-entities", root.clone(), mode.clone()])?
+    let set_up = setup.status == .Code { code: 0 }
+    if !set_up {
+        return "setup failed: ${setup.stdout}${setup.stderr}"
+    }
+    let sock = "${root}/port.sock"
+    let port = free_port()?
+    let (stop_a, stop_b) = std.sys.Unix.pair()?
+    let stop_raw = std.os.into_raw(move stop_a)
+    let client_end = std.os.into_raw(move stop_b)
+    let report = provide { std.sys.Env.Fixed(sandbox_env(root)?) } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let gest_dir = "${root}/proj/.gest"
+            let store = gest.store.open_with_gest_dir(gest.config.Settings.default(), .Some(gest_dir.clone()))?
+            let conn = store.connect()?
+            let listed = try gest.store.repo.project.all(conn, false)
+            gest.store.sqlite.Conn.close(move conn)
+            let projects = listed?
+            let pid = projects[0].id.clone()
+            // As main does after resolving the project: sync with `.gest/` and import it once.
+            store.configure_sync(pid, gest_dir)
+            store.import_if_needed()?
+            let (served, result) = scope {
+                let client = fork {
+                    let tries: u64 = 0
+                    while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                        nap_ms(10)
+                        tries += 1
+                    }
+                    let out = try python(py, ["entities", root.clone(), "${port}", sock.clone(), mode.clone()])
+                    signal_stop(client_end)
+                    out
+                }
+                // No watcher: the script swaps `.gest/` between the two runs.
+                let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .None, .Some(sock.clone()), 0, gest.web.csrf.CsrfKey.generate(), "${root}/tmp/gest-avatars", .Some(stop_raw))
+                (served, std.tasks.Task.join(move client))
+            }
+            close_fd(stop_raw)
+            if served is .Err(e) {
+                "serve failed: ${e.message()}"
+            } else if result is .Ok(.Ok(out)) {
+                let passed = out.status == .Code { code: 0 }
+                if passed {
+                    std.sys.Stdio.eprintln(out.stdout)
+                    ""
+                } else {
+                    "${out.stdout}${out.stderr}"
+                }
+            } else {
+                "the client task failed"
+            }
+        }
+    }
+    report
+}
+
+@timeout(secs: 900)
+test "extra::web::entities::populated_project_answers_and_writes_like_the_oracle" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = entity_diff("full")?
+        if !report.is_empty() {
+            std.sys.Stdio.eprintln(report)
+        }
+        assert report == ""
+    }
+}
+
+@timeout(secs: 600)
+test "extra::web::entities::empty_project_answers_and_writes_like_the_oracle" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = entity_diff("empty")?
+        if !report.is_empty() {
+            std.sys.Stdio.eprintln(report)
+        }
+        assert report == ""
+    }
+}
+
+/// The cookie pair and the form token of the dashboard page `raw` (a whole HTTP response).
+priv fn csrf_of(raw: str) -> (str, str) {
+    let cookie = match (try raw.find("set-cookie: ")) {
+        .Ok(i) => {
+            let rest = raw[i + 12..].clone()
+            match (try rest.find(";")) {
+                .Ok(j) => rest[0..j].clone(),
+                .Err(_) => "",
+            }
+        },
+        .Err(_) => "",
+    }
+    let marker = "<meta name=\"csrf-token\" content=\""
+    let token = match (try raw.find(marker)) {
+        .Ok(i) => {
+            let rest = raw[i + marker.len()..].clone()
+            match (try rest.find("\"")) {
+                .Ok(j) => rest[0..j].clone(),
+                .Err(_) => "",
+            }
+        },
+        .Err(_) => "",
+    }
+    (cookie, token)
+}
+
+/// The number of reload pings in the `/events` stream text `text`.
+priv fn ping_count(text: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    loop {
+        match (try text.find_from("event: ping\ndata: reload\n\n", from)) {
+            .Ok(i) => {
+                n += 1
+                from = i + 1
+            },
+            .Err(_) => break,
+        }
+    }
+    n
+}
+
+/// Reads the stream `fd` for `ms` more milliseconds into `buf`.
+priv fn read_for(fd: std.os.Fd, mut buf: std.bytes.Bytes, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4096)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(_) => nap_ms(5),
+        }
+    }
+}
+
+/// Opens `/events`, then sends a GET of `/tasks` and a POST of a new task. Returns the stream's
+/// head, the pings counted in the `settle_ms` after the GET's answer, and those counted in the
+/// `settle_ms` after the POST's answer (the server queues the ping before it writes that answer).
+priv fn pings_around_writes(port: u16, settle_ms: u64) -> (str, u64, u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let (cookie, token) = csrf_of(exchange(port, "GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n", 30000)?)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /events HTTP/1.1\r\nhost: x\r\n\r\n").view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    // The head first (at most 30 s: the dev build is slow under load).
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < deadline && !std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") {
+        match (try std.sys.Net.recv_upto(fd, mut buf, 4096)) {
+            .Ok(0) => break,
+            .Ok(_) => {},
+            .Err(_) => nap_ms(5),
+        }
+    }
+    let head = std.text.from_utf8_lossy(buf.view_of())
+    let read = exchange(port, "GET /tasks HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n", 30000)?
+    if !read.starts_with("HTTP/1.1 200 ") {
+        return ("the get answered: ${read}", 0, 0)
+    }
+    read_for(fd, mut buf, settle_ms)
+    let after_get = ping_count(std.text.from_utf8_lossy(buf.view_of()))
+    let body = "_csrf=${token}&title=Made+on+the+web&description=&priority="
+    let req = "POST /tasks HTTP/1.1\r\nhost: x\r\ncookie: ${cookie}\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body}"
+    let answer = exchange(port, req, 30000)?
+    if !answer.starts_with("HTTP/1.1 303 ") {
+        return ("the post answered: ${answer}", 0, 0)
+    }
+    read_for(fd, mut buf, settle_ms)
+    let after_post = ping_count(std.text.from_utf8_lossy(buf.view_of()))
+    (head, after_get, after_post - after_get)
+}
+
+/// Serves a fresh project with the reload socket at `socket` (or none) and runs
+/// `pings_around_writes` against it.
+priv fn reload_pings(socket: bool) -> (str, u64, u64)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.store.WebWriteLock, std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, gest.store.Error }
+{
+    let tmp = std.r#test.TempDir.new_in("/tmp", "gwr")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let port = free_port()?
+    let (stop_a, stop_b) = std.sys.Unix.pair()?
+    let stop_raw = std.os.into_raw(move stop_a)
+    let client_end = std.os.into_raw(move stop_b)
+    let sock: Option<str> = if socket { .Some("${root}/w.sock") } else { .None }
+    let out = provide { std.sys.Env.Fixed(sandbox_env(root)?) } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(root)?
+            gest.store.sqlite.Conn.close(move conn)
+            let (served, result) = scope {
+                let client = fork {
+                    let tries: u64 = 0
+                    while tries < 500 && (try exchange(port, "", 1)).is_err() {
+                        nap_ms(10)
+                        tries += 1
+                    }
+                    let got = try pings_around_writes(port, 1500)
+                    signal_stop(client_end)
+                    got
+                }
+                let served = try serve(store, pid, std.sys.Ipv4Addr.LOCALHOST, port, .None, sock, 0, gest.web.csrf.CsrfKey.generate(), "${root}/cache", .Some(stop_raw))
+                (served, std.tasks.Task.join(move client))
+            }
+            close_fd(stop_raw)
+            if served is .Err(e) {
+                ("serve failed: ${e.message()}", 0, 0)
+            } else if result is .Ok(.Ok(got)) {
+                got
+            } else {
+                ("the client task failed", 0, 0)
+            }
+        }
+    }
+    out
+}
+
+// As in Rust, each web write sends one ping (`reload_tx.send(())`) to every `/events` stream and a
+// read sends none, with or without the reload socket. Exact counts: a ping that came only through
+// the reload socket, or twice, fails.
+@timeout(secs: 300)
+test "extra::web::entities::a_web_write_pings_every_events_stream" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (head, after_get, after_post) = reload_pings(true)?
+        assert head.starts_with("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n")
+        assert after_get == 0
+        assert after_post == 1
+    }
+}
+
+@timeout(secs: 300)
+test "extra::web::entities::a_web_write_pings_once_without_the_reload_socket" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (head, after_get, after_post) = reload_pings(false)?
+        assert head.starts_with("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n")
+        assert after_get == 0
+        assert after_post == 1
+    }
+}

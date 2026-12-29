@@ -1,0 +1,89 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH gest 1  "gest " 
+.SH NAME
+gest \- Manage agent\-generated artifacts and task backlogs alongside your project
+.SH SYNOPSIS
+\fBgest\fR [\fB\-\-no\-color\fR] [\fB\-\-no\-pager\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
+.SH DESCRIPTION
+.PP
+ ██████╗ ███████╗███████╗████████╗
+██╔════╝ ██╔════╝██╔════╝╚══██╔══╝
+██║  ███╗█████╗  ███████╗   ██║
+██║   ██║██╔══╝  ╚════██║   ██║
+╚██████╔╝███████╗███████║   ██║
+ ╚═════╝ ╚══════╝╚══════╝   ╚═╝
+                   by @aaronmallen
+.PP
+Manage agent\-generated artifacts and task backlogs alongside your project
+.PP
+https://rahuldave.com/gest/
+.PP
+Gest provides a lightweight, file\-based system for organizing the artifacts, specs, ADRs, and task backlogs that AI coding agents produce. Instead of letting generated context scatter across chat logs and throwaway files, gest stores it in a structured, version\-controlled directory right inside your repo — so every decision, plan, and backlog item travels with the code it describes. It includes a local web dashboard for browsing and managing your project\*(Aqs knowledge base, and a CLI that integrates naturally into agent\-driven workflows.
+.SH OPTIONS
+.TP
+\fB\-\-no\-color\fR
+Disable ANSI color output
+.TP
+\fB\-\-no\-pager\fR
+Disable paging of long command output
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print the version and platform on one line. `gest version` also checks for updates
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Increase log verbosity (`\-v` = info, `\-vv` = debug, `\-vvv` = trace)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH SUBCOMMANDS
+.TP
+gest\-artifact(1)
+Manage artifacts
+.TP
+gest\-config(1)
+View or modify configuration
+.TP
+gest\-generate(1)
+Generate shell completions and man pages
+.TP
+gest\-init(1)
+Initialize gest for the current directory
+.TP
+gest\-iteration(1)
+Manage iterations
+.TP
+gest\-migrate(1)
+Import v0.4.x flat\-file data into the current project store
+.TP
+gest\-project(1)
+Show or manage the current project
+.TP
+gest\-purge(1)
+Purge terminal, archived, and orphaned data from the store
+.TP
+gest\-search(1)
+Search across all entity types
+.TP
+gest\-self\-update(1)
+Download and install the latest release from GitHub
+.TP
+gest\-serve(1)
+Start the web dashboard server
+.TP
+gest\-tag(1)
+List all tags
+.TP
+gest\-task(1)
+Manage tasks
+.TP
+gest\-undo(1)
+Undo the last command
+.TP
+gest\-version(1)
+Print the current version, platform info, and check for available updates
+.TP
+gest\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH AUTHORS
+Aaron Allen <hello@aaronmallen.me>

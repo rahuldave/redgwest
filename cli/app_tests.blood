@@ -1,0 +1,195 @@
+namespace gest.cmdline.spec
+
+// The spec in cli/app.blood against the help captures in port/cli-help: every visible command,
+// alias, flag, option, value name, positional and possible value a capture lists is declared, and
+// every one declared is listed, in the same order. Hidden aliases (such as `t` for `task`) cannot
+// show in help; port/scripts/cli_fuzz.py checks them against the oracle.
+
+/// The entry lines of section `header` (`Options:`) of a help text: the text before the two
+/// spaces that start the description, and the description.
+priv fn section(help: str, header: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inside = false
+    for line in help.lines() {
+        if line == header {
+            inside = true
+            continue
+        }
+        if !inside {
+            continue
+        }
+        if line.is_empty() || !line.starts_with("  ") {
+            break
+        }
+        let body = std.text.trim_start(line)
+        let r: Result<u64, NotFound> = try body.find("  ")
+        if r is .Ok(k) {
+            out.push((body[0..k].clone(), std.text.trim(body[k..body.len()])))
+        } else {
+            out.push((body.clone(), ""))
+        }
+    }
+    out
+}
+
+/// clap's `[alias: x]` / `[aliases: x, y]` for the visible names in `names`.
+priv fn alias_note(names: Vec<str>) -> str {
+    if names.is_empty() {
+        return ""
+    }
+    if names.len() == 1 {
+        return "[alias: ${names[0]}]"
+    }
+    "[aliases: ${std.text.join(names, ", ")}]"
+}
+
+/// The help-line signature clap writes for an option: `-p, --priority <PRIORITY>`.
+priv fn signature(a: Arg) -> str {
+    let shown = gest.cmdline.usage.display(a)
+    if a.short is .Some(s) {
+        if a.long.is_some() {
+            return "-${s}, ${shown}"
+        }
+    }
+    shown
+}
+
+/// Every difference between command `c` and its capture, as text.
+priv fn differences(c: Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    let key = std.text.join(c.path, "_")
+    // A command with `long_about` or long argument help has a short capture (`-h`) with one line per
+    // entry; the long one puts descriptions on their own lines.
+    let short = gest.cmdline.help.asset("${key}.h.txt")
+    let .Some(help) = if short.is_some() { short } else { gest.cmdline.help.asset("${key}.help.txt") } else {
+        out.push("${key}: no capture")
+        return out
+    }
+    let where = std.text.join(c.path, " ")
+    // Usage line.
+    let want_usage = gest.cmdline.strip.strip(gest.cmdline.usage.usage_with_title(c, .None, []))
+    if !help.contains("\n${want_usage}\n") {
+        out.push("${where}: usage line is not `${want_usage}`")
+    }
+    // Commands.
+    let got_cmds = section(help, "Commands:")
+    let want_cmds: Vec<(str, str)> = []
+    for s in c.subs {
+        if s.hide {
+            continue
+        }
+        let visible: Vec<str> = []
+        for al in s.aliases {
+            if al.visible {
+                visible.push(al.name.clone())
+            }
+        }
+        want_cmds.push((s.name.clone(), alias_note(visible)))
+    }
+    if got_cmds.len() != want_cmds.len() {
+        out.push("${where}: ${got_cmds.len()} commands in help, ${want_cmds.len()} declared")
+    } else {
+        for i in 0..got_cmds.len() {
+            let (gn, gd) = got_cmds[i]
+            let (wn, wa) = want_cmds[i]
+            if gn != wn {
+                out.push("${where}: command ${i} is `${gn}` in help, `${wn}` declared")
+            }
+            if !wa.is_empty() && !gd.ends_with(wa) {
+                out.push("${where} ${wn}: help does not end with `${wa}`")
+            }
+            if wa.is_empty() && gd.contains("[alias") {
+                out.push("${where} ${wn}: help lists an alias the spec does not")
+            }
+        }
+    }
+    // Arguments and options.
+    let want_args: Vec<(str, Arg)> = []
+    let want_opts: Vec<(str, Arg)> = []
+    for a in c.args {
+        if a.hide {
+            continue
+        }
+        if a.positional {
+            want_args.push((gest.cmdline.usage.display(a), a.clone()))
+        } else {
+            want_opts.push((signature(a), a.clone()))
+        }
+    }
+    for (header, want) in [("Arguments:", want_args), ("Options:", want_opts)] {
+        let got = section(help, header)
+        if got.len() != want.len() {
+            out.push("${where}: ${got.len()} entries under ${header}, ${want.len()} declared")
+            continue
+        }
+        for i in 0..got.len() {
+            let (gs, gd) = got[i]
+            let (ws, a) = want[i]
+            if gs != ws {
+                out.push("${where}: `${gs}` in help, `${ws}` declared")
+            }
+            let visible: Vec<str> = []
+            for al in a.aliases {
+                if al.visible {
+                    visible.push("--${al.name}")
+                }
+            }
+            let note = alias_note(visible)
+            if !note.is_empty() && !gd.contains(note) {
+                out.push("${where} ${ws}: help lacks `${note}`")
+            }
+            if note.is_empty() && gd.contains("[alias") {
+                out.push("${where} ${ws}: help lists an alias the spec does not")
+            }
+            let choices: Vec<str> = if a.kind is .Some(.Choice { values }) { values.clone() } else { [] }
+            if !choices.is_empty() && !gd.contains("[possible values: ${std.text.join(choices, ", ")}]") {
+                out.push("${where} ${ws}: help lacks the possible values")
+            }
+            if choices.is_empty() && gd.contains("[possible values:") {
+                out.push("${where} ${ws}: help lists possible values the spec does not")
+            }
+        }
+    }
+    for s in c.subs {
+        if !s.is_help {
+            for d in differences(s) {
+                out.push(d.clone())
+            }
+        }
+    }
+    out
+}
+
+test "every command, alias, flag, value name and positional in port/cli-help is in the spec, and back" {
+    std.r#test.expect(std.text.join(differences(gest.cmdline.tree()), "\n"), "")
+}
+
+test "the spec declares 93 commands, each with a capture" {
+    let count: u64 = 0
+    let stack: Vec<Cmd> = [gest.cmdline.tree()]
+    while !stack.is_empty() {
+        let c = stack.pop() ?? cmd("")
+        count += 1
+        for s in c.subs {
+            if !s.is_help {
+                stack.push(s.clone())
+            }
+        }
+    }
+    assert count == 93
+}
+
+test "every hidden alias of src/cli.rs and src/cli/** is declared" {
+    let t = gest.cmdline.tree()
+    let hidden: Vec<str> = []
+    for s in t.subs {
+        for al in s.aliases {
+            if !al.visible {
+                hidden.push("${s.name}=${al.name}")
+            }
+        }
+    }
+    assert hidden == ["artifact=a", "iteration=i", "search=grep", "serve=s", "task=t", "undo=u"]
+    let bind = (t.at_path(["serve"]) ?? cmd("")).find("bind_address") ?? flag("")
+    assert bind.aliases == [Alias { name: "host", visible: false }]
+}

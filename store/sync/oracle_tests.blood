@@ -1,0 +1,514 @@
+namespace gest.store.sync
+
+// Differential tests against the oracle, the Rust gest 0.6.0 binary (`gest.testing.oracle()`),
+// run in a sandbox (`gest.testing.make_dirs`): HOME, XDG_*, TMPDIR all point inside a temp dir.
+//
+// The oracle builds a local project (`init --local`, so the database is `.gest/gest.db`) with
+// data chosen to stress the YAML writer. Then:
+// - export: a copy of the oracle's database, with its digest cache cleared, is exported by the
+//   port into an empty `.gest/`; every file must be byte-identical to the oracle's;
+// - tombstone: the port's `tombstone_task` and `tombstone_artifact` applied to the files as they
+//   were before the oracle deleted them must give the oracle's tombstones;
+// - import: the oracle's `.gest/` is imported by the port into a fresh database; the rows must
+//   equal the oracle's, the import must not touch the files, and exporting the imported rows
+//   must give the oracle's files again.
+
+/// Runs the oracle with `args`; its stdout without the trailing newline, or `None` when it exits
+/// with a failure.
+priv fn run(oracle: str, root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let o = gest.testing.run_oracle(oracle, root, args, [])?
+    let success = std.sys.Exit.Code { code: 0 }
+    if o.status != success {
+        dbg(o.stderr.clone())
+        return .None
+    }
+    .Some(o.stdout.trim().clone())
+}
+
+/// Runs the oracle with `args` and `y` on its stdin, for the commands that ask to confirm, through
+/// `/bin/sh` in the same sandbox environment as `gest.testing.run_oracle`.
+priv fn run_yes(oracle: str, root: str, args: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", "echo y | \"$0\" \"$@\"", oracle.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.cwd = "${root}/project"
+    cmd.env = .Some([
+        "NO_COLOR=1",
+        "HOME=${root}/home",
+        "XDG_CONFIG_HOME=${root}/xdg/config",
+        "XDG_DATA_HOME=${root}/xdg/data",
+        "XDG_STATE_HOME=${root}/xdg/state",
+        "XDG_CACHE_HOME=${root}/xdg/cache",
+        "TMPDIR=${root}/tmp",
+        "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+        // The network stays blocked, as port/scripts/golden.sh blocks it.
+        "HTTPS_PROXY=http://127.0.0.1:9",
+        "HTTP_PROXY=http://127.0.0.1:9",
+        "ALL_PROXY=http://127.0.0.1:9",
+        "https_proxy=http://127.0.0.1:9",
+        "http_proxy=http://127.0.0.1:9",
+    ])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let success = std.sys.Exit.Code { code: 0 }
+    o.status == success
+}
+
+/// The files under `dir`, recursively, as paths relative to `dir`, in name order, without the
+/// database files.
+priv fn files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    files_into(dir, "", mut out)?
+    out
+}
+
+priv fn files_into(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if e.kind == .Dir {
+            files_into("${dir}/${e.name}", rel, mut out)?
+        } else if !e.name.starts_with("gest.db") {
+            out.push(rel)
+        }
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Every file of `want` (but the tombstones, which no export writes) has a byte-identical twin
+/// in `got`, and `got` has no other file.
+priv fn same_files(want_dir: str, got_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let want: Vec<str> = []
+    for f in files(want_dir)? {
+        if !read("${want_dir}/${f}")?.contains("deleted_at") {
+            want.push(f.clone())
+        }
+    }
+    let got = files(got_dir)?
+    if want != got {
+        dbg(want)
+        dbg(got)
+        return false
+    }
+    let ok = true
+    for f in want {
+        let w = read("${want_dir}/${f}")?
+        let g = read("${got_dir}/${f}")?
+        if w != g {
+            dbg(f.clone())
+            dbg(w)
+            dbg(g)
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn show(v: gest.store.sqlite.Val) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(i) => "I${i}",
+        .Real(r) => "R${r}",
+        .Text(s) => "T${s}",
+        .Blob(b) => "B${b.len()}",
+    }
+}
+
+/// The rows of `sql`, each as one line.
+priv fn dump(conn: gest.store.sqlite.Conn, sql: str) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let out: Vec<str> = []
+    for row in gest.store.sync.entities.testing.rows(conn, sql, [])? {
+        let line = ""
+        for v in row {
+            line.push(show(v))
+            line.push("|")
+        }
+        out.push(line)
+    }
+    out
+}
+
+priv fn snapshot(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for f in files(dir)? {
+        out.push("${f}\n${read("${dir}/${f}")?}")
+    }
+    out
+}
+
+test "extra::sync::oracle the port's export, tombstones and import match the oracle" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The helper that reads the oracle's tombstone times.
+        assert deleted_at("id: x\ndeleted_at: 2026-04-01T00:00:00Z\n")?.to_rfc3339() == "2026-04-01T00:00:00+00:00"
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-sync-oracle")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let project = gest.testing.make_dirs(root)?
+        let gest_dir = "${project}/.gest"
+        assert run(oracle, root, ["init", "--local"])?.is_some()
+
+        let t1 = run(oracle, root, ["task", "create", "Plain title", "-q"])? ?? ""
+        let t2 = run(oracle, root, [
+            "task", "create", "yes", "-d", "multi\nline\n  indented\n", "-p", "high",
+            "-m", "a=1", "-m", "b.c=true", "-m", "n=null", "-m", "f=1.50", "-m", "s=  padded ",
+            "--metadata-json", "{\"x\":[1,2.5,\"s\",null,\"\"],\"e\":{},\"l\":[],\"big\":12345678901234567890,\"neg\":-3,\"u\":\"é\\n\"}",
+            "--tag", "alpha,beta", "-q",
+        ])? ?? ""
+        let t3 = run(oracle, root, ["task", "create", " leading space: colon #hash", "-d", "trailing   ", "-s", "done", "-q"])? ?? ""
+        let t4 = run(oracle, root, ["task", "create", "ünïcödé — ✓ 'quote' \"dq\"", "-d", "~", "-s", "cancelled", "--tag", "beta", "-p", "0", "-q"])? ?? ""
+        let t6 = run(oracle, root, ["task", "create", "null", "-d", "line one\n\n  \ttab and trailing  \nlast", "-q"])? ?? ""
+        let t7 = run(oracle, root, ["task", "create", "123", "--description=- dash\n: colon\n", "-s", "in-progress", "-q"])? ?? ""
+        let t8 = run(oracle, root, ["task", "create", "-d", "\nstarts with newline", "-p", "4", "-q", "--", "-leading dash"])? ?? ""
+        let t5 = run(oracle, root, ["task", "create", "to delete", "--tag", "gone", "-q"])? ?? ""
+        assert t1.len() == 8 && t2.len() == 8 && t3.len() == 8 && t4.len() == 8 && t5.len() == 8
+        assert t6.len() == 8 && t7.len() == 8 && t8.len() == 8
+        assert run(oracle, root, ["task", "note", "add", t1.clone(), "--body", "note line1\nline2\n", "--agent", "bot", "-q"])?.is_some()
+        assert run(oracle, root, ["task", "note", "add", t1.clone(), "--body", "yes", "--agent", "Alice Example", "-q"])?.is_some()
+        assert run(oracle, root, ["task", "claim", t2.clone(), "--as", "Alice Example", "-q"])?.is_some()
+        assert run(oracle, root, ["task", "link", t1.clone(), t2.clone(), "--rel", "blocks", "-q"])?.is_some()
+        assert run(oracle, root, ["task", "link", t7.clone(), t1.clone(), "-q"])?.is_some()
+        let a1 = run(oracle, root, ["artifact", "create", "Spec: 'x'", "-b", "# Heading\n\nbody with --- inside\n---\n", "-t", "design", "-m", "k=v", "-q"])? ?? ""
+        let a2 = run(oracle, root, ["artifact", "create", "Archived one", "-b", "x", "-q"])? ?? ""
+        let a3 = run(oracle, root, ["artifact", "create", "Doomed", "-b", "no newline at end", "-t", "design", "-q"])? ?? ""
+        assert a1.len() == 8 && a2.len() == 8 && a3.len() == 8
+        assert run(oracle, root, ["artifact", "archive", a2.clone(), "-q"])?.is_some()
+        assert run(oracle, root, ["artifact", "note", "add", a1.clone(), "--body", "artifact note", "--agent", "bot", "-q"])?.is_some()
+        let i1 = run(oracle, root, ["iteration", "create", "Sprint 1", "-d", "goal", "-t", "sprint", "-m", "w=2", "-q"])? ?? ""
+        let i2 = run(oracle, root, ["iteration", "create", "Done sprint", "-s", "completed", "-q"])? ?? ""
+        assert i1.len() == 8 && i2.len() == 8
+        assert run(oracle, root, ["iteration", "add", i1.clone(), t1.clone(), "-p", "1", "-q"])?.is_some()
+        assert run(oracle, root, ["iteration", "add", i1.clone(), t2.clone(), "-p", "3", "-q"])?.is_some()
+        assert run(oracle, root, ["iteration", "add", i1.clone(), t3.clone(), "-q"])?.is_some()
+        assert run(oracle, root, ["iteration", "add", i1.clone(), t6.clone(), "-p", "1", "-q"])?.is_some()
+        assert run(oracle, root, ["task", "link", t2.clone(), a1.clone(), "--artifact", "-q"])?.is_some()
+
+        // The files the oracle is about to tombstone, as they are now.
+        let ids = dump_ids(project)?
+        let t5_full = find_full(ids, t5)
+        let a3_full = find_full(ids, a3)
+        let t5_path = "${gest_dir}/task/${t5_full}.yaml"
+        let a3_path = "${gest_dir}/artifact/${a3_full}.md"
+        let t5_before = read(t5_path)?
+        let a3_before = read(a3_path)?
+        assert run_yes(oracle, root, ["task", "delete", t5.clone()])?
+        assert run_yes(oracle, root, ["artifact", "delete", a3.clone()])?
+        let t5_tomb = read(t5_path)?
+        let a3_tomb = read(a3_path)?
+        assert t5_tomb.contains("deleted_at") && a3_tomb.contains("deleted_at")
+
+        // Export: the oracle's rows, written by the port.
+        let copy = "${root}/copy.db"
+        std.sys.Fs.write(copy, std.sys.Fs.read("${gest_dir}/gest.db")?)?
+        let conn = gest.store.sqlite.Conn.open(copy)?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid_rows = gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects", [])?
+        assert pid_rows.len() == 1
+        let pid = gest.store.parse_id(gest.store.text_at(pid_rows[0], 0)?)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM sync_digests", [])?
+        let mine = "${root}/mine/.gest"
+        std.sys.Fs.make_dir_all(mine)?
+        export(conn, pid, mine)?
+        assert same_files(gest_dir, mine)?
+
+        // Tombstones: the port's tombstone of the file as it was gives the oracle's file.
+        let t5_id = gest.store.parse_id(t5_full)?
+        let a3_id = gest.store.parse_id(a3_full)?
+        let tomb_dir = "${root}/tomb/.gest"
+        std.sys.Fs.make_dir_all("${tomb_dir}/task")?
+        std.sys.Fs.make_dir_all("${tomb_dir}/artifact")?
+        std.sys.Fs.write("${tomb_dir}/task/${t5_full}.yaml", std.bytes.of_str(t5_before))?
+        std.sys.Fs.write("${tomb_dir}/artifact/${a3_full}.md", std.bytes.of_str(a3_before))?
+        gest.store.sync.tombstone.tombstone_task(.Some(tomb_dir.clone()), t5_id, deleted_at(t5_tomb)?)?
+        gest.store.sync.tombstone.tombstone_artifact(.Some(tomb_dir.clone()), a3_id, deleted_at(a3_tomb)?)?
+        assert read("${tomb_dir}/task/${t5_full}.yaml")? == t5_tomb
+        assert read("${tomb_dir}/artifact/${a3_full}.md")? == a3_tomb
+
+        // Import: the oracle's files, read by the port into a fresh database.
+        let before = snapshot(gest_dir)?
+        std.sys.Fs.make_dir_all("${root}/fresh")?
+        let fresh = gest.store.open_temp("${root}/fresh")?
+        let conn2 = fresh.connect()?
+        defer gest.store.sqlite.Conn.close(move conn2)
+        import(conn2, pid, gest_dir)?
+        assert snapshot(gest_dir)? == before
+        let tables: Vec<str> = [
+            "SELECT id, root, archived_at, created_at, updated_at FROM projects ORDER BY id",
+            "SELECT * FROM authors ORDER BY id",
+            "SELECT id, label FROM tags ORDER BY id",
+            "SELECT * FROM tasks ORDER BY id",
+            "SELECT * FROM artifacts ORDER BY id",
+            "SELECT * FROM iterations ORDER BY id",
+            "SELECT entity_id, entity_type, tag_id FROM entity_tags ORDER BY entity_type, entity_id, tag_id",
+            "SELECT * FROM notes ORDER BY id",
+            "SELECT id, rel_type, source_id, source_type, target_id, target_type FROM relationships ORDER BY id",
+            "SELECT iteration_id, task_id, phase FROM iteration_tasks ORDER BY iteration_id, task_id",
+            "SELECT id, event_type, row_id, table_name, semantic_type, old_value, new_value, created_at FROM transaction_events WHERE semantic_type IS NOT NULL ORDER BY id",
+        ]
+        for sql in tables {
+            let want = dump(conn, sql)?
+            let got = dump(conn2, sql)?
+            if want != got {
+                dbg(sql.clone())
+                dbg(want.clone())
+                dbg(got.clone())
+            }
+            assert want == got
+        }
+        assert dump(conn2, "SELECT id FROM tasks WHERE id = '${t5_full}'")?.is_empty()
+        assert dump(conn2, "SELECT command, undone_at = created_at FROM transactions")? == ["Tsync import|I1|"]
+        let back = "${root}/back/.gest"
+        std.sys.Fs.make_dir_all(back)?
+        export(conn2, pid, back)?
+        assert same_files(gest_dir, back)?
+    }
+}
+
+/// Every task and artifact id of the oracle's project, from its database.
+priv fn dump_ids(project: str) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let conn = match (try gest.store.sqlite.Conn.open("${project}/.gest/gest.db")) {
+        .Ok(c) => c,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let out: Vec<str> = []
+    for row in gest.store.sync.entities.testing.rows(conn, "SELECT id FROM tasks UNION ALL SELECT id FROM artifacts", [])? {
+        out.push(gest.store.text_at(row, 0)?)
+    }
+    out
+}
+
+priv fn find_full(ids: Vec<str>, short: str) -> str {
+    for id in ids {
+        if id.starts_with(short) {
+            return id.clone()
+        }
+    }
+    ""
+}
+
+/// The `deleted_at:` value of a tombstone.
+priv fn deleted_at(content: str) -> gest.chrono.DateTime fails { gest.chrono.ParseError } {
+    for line in content.split("\n") {
+        if line.starts_with("deleted_at: ") {
+            return gest.chrono.parse_from_rfc3339(line[12..].clone())?
+        }
+    }
+    gest.chrono.parse_from_rfc3339("")?
+}
+
+/// The names in `dir` that end in `ext`, in name order.
+priv fn names(dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(ext) {
+            out.push(e.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Review finding 1: a tombstone whose text holds YAML 1.1 line breaks (NEL, LS, PS) must survive
+/// an export as it does in Rust, and an orphan file that neither side can parse is pruned by both.
+/// The oracle deletes two tasks; a copy of its `.gest/` and database is exported by the port, and
+/// the oracle itself runs one more command (import, then export) on the original. The task files
+/// left on both sides must be the same, byte for byte.
+test "extra::sync::oracle tombstones with NEL, LS and PS survive export as in Rust" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // libyaml reads a quoted scalar across an LS break, so the tombstone field is found.
+        let quoted = gest.yaml_serde.from_str("title: 'a\u{2028}  b'\ndeleted_at: 2026-01-01T00:00:00Z\n")?
+        assert quoted.get("deleted_at") == .Some(gest.yaml_serde.Value.String { s: "2026-01-01T00:00:00Z" })
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-sync-tomb")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let project = gest.testing.make_dirs(root)?
+        let gest_dir = "${project}/.gest"
+        assert run(oracle, root, ["init", "--local"])?.is_some()
+        let keep = run(oracle, root, ["task", "create", "keep", "-q"])? ?? ""
+        let d1 = run(oracle, root, ["task", "create", "a\u{2028}  b", "-d", " \u{2028}second", "-q"])? ?? ""
+        let d2 = run(oracle, root, ["task", "create", "x\u{85}y\u{2029}z", "-d", "p\u{2029}\u{2029}q\n", "-q"])? ?? ""
+        assert keep.len() == 8 && d1.len() == 8 && d2.len() == 8
+        let ids = dump_ids(project)?
+        assert run_yes(oracle, root, ["task", "delete", d1.clone()])?
+        assert run_yes(oracle, root, ["task", "delete", d2.clone()])?
+        let d1_path = "${gest_dir}/task/${find_full(ids, d1)}.yaml"
+        let d2_path = "${gest_dir}/task/${find_full(ids, d2)}.yaml"
+        assert read(d1_path)?.contains("deleted_at") && read(d2_path)?.contains("deleted_at")
+        assert read(d2_path)?.contains("\u{2029}")
+        // Hand-edited tombstones of tasks this clone never had, which the old pkg/yaml reader
+        // could not parse (raw LS in a quoted scalar, a continuation line at column 0, NEL and CR
+        // in values, a BOM): Rust keeps them all.
+        let hand: Vec<(str, str)> = [
+            ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "id: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\ntitle: 'a\u{2028}  b'\ndeleted_at: 2026-01-01T00:00:00Z\n"),
+            ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "title: 'a\nb'\ndeleted_at: 2026-01-01T00:00:00Z\n"),
+            ("wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww", "title: \"x\u{85}y\"\ndescription: |\n  p\u{2029}q\r\ndeleted_at: 2026-01-01T00:00:00Z\n"),
+            ("uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "title: \"x\u{85}y\"\ndescription: |\n  p\u{2029}  q\r\ndeleted_at: 2026-01-01T00:00:00Z\n"),
+            ("vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv", "\u{feff}deleted_at: 2026-01-01T00:00:00Z\n"),
+        ]
+        for (id, text) in hand {
+            std.sys.Fs.write("${gest_dir}/task/${id}.yaml", std.bytes.of_str(text))?
+        }
+        // An orphan that libyaml cannot read: Rust treats it as no tombstone and prunes it.
+        std.sys.Fs.write("${gest_dir}/task/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml", std.bytes.of_str("deleted_at: [2026-01-01T00:00:00Z\n"))?
+
+        // The port's copy: the database and every task file, before the oracle runs again.
+        let mine = "${root}/mine/.gest"
+        std.sys.Fs.make_dir_all("${mine}/task")?
+        for f in names("${gest_dir}/task", ".yaml")? {
+            std.sys.Fs.write("${mine}/task/${f}", std.sys.Fs.read("${gest_dir}/task/${f}")?)?
+        }
+        let copy = "${root}/copy.db"
+        std.sys.Fs.write(copy, std.sys.Fs.read("${gest_dir}/gest.db")?)?
+        let conn = gest.store.sqlite.Conn.open(copy)?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid_rows = gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects", [])?
+        let pid = gest.store.parse_id(gest.store.text_at(pid_rows[0], 0)?)?
+        export(conn, pid, mine)?
+
+        assert run(oracle, root, ["task", "update", keep.clone(), "-p", "1", "-q"])?.is_some()
+        let want = names("${gest_dir}/task", ".yaml")?
+        let got = names("${mine}/task", ".yaml")?
+        assert got == want
+        assert !want.contains("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml")
+        assert want.contains("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.yaml") && want.contains("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.yaml")
+        // The PS ends the block scalar, so `q` at column 0 is a syntax error: pruned by both.
+        assert !want.contains("wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww.yaml")
+        assert want.contains("vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv.yaml")
+        assert want.contains("uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu.yaml") && want.len() == 7
+        for f in want {
+            if !f.starts_with(find_full(ids, keep)) {
+                assert read("${mine}/task/${f}")? == read("${gest_dir}/task/${f}")?
+            }
+        }
+    }
+}
+
+/// Review finding 8: the oracle runs with the network blocked through the proxy variables
+/// port/scripts/golden.sh sets. `/usr/bin/env` stands in for the oracle and prints what it got.
+test "extra::sync::oracle run_oracle blocks the network as golden.sh does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-sync-env")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let _ = gest.testing.make_dirs(root)?
+        let o = gest.testing.run_oracle("/usr/bin/env", root, [], [])?
+        for v in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy"] {
+            assert o.stdout.contains("\n${v}=http://127.0.0.1:9\n") || o.stdout.starts_with("${v}=http://127.0.0.1:9\n")
+        }
+    }
+}
+
+/// Copies every file with extension `ext` from `from` to `to`.
+priv fn copy_files(from: str, to: str, ext: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for f in names(from, ext)? {
+        std.sys.Fs.write("${to}/${f}", std.sys.Fs.read("${from}/${f}")?)?
+    }
+}
+
+/// Review WP03 finding 1: a document-level tag (`!t` on the first line) on a sidecar. yaml_serde's
+/// `as_mapping`, `as_mapping_mut`, `is_null` and `get` look through tags, so (a) a tagged
+/// tombstone is a tombstone, kept on disk, for a task and for an artifact's frontmatter; (b) a
+/// tombstone written over a tagged task file keeps the tag and every field; (c) an orphan whose
+/// `deleted_at` is a tagged null (`!x ~`) is no tombstone and is pruned. The oracle runs sync
+/// (import, then export) on its `.gest/`; the port runs `import` then `export` on a copy.
+test "extra::sync::oracle tagged sidecar documents are tombstones as in Rust" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        // The port's view of the three shapes, without the oracle.
+        let tagged = gest.yaml_serde.from_str("!t\ndeleted_at: 2026-02-02T00:00:00Z\n")?
+        assert tagged.is_mapping() && tagged.get("deleted_at") is .Some(_)
+        let tagged_null = gest.yaml_serde.from_str("deleted_at: !x ~\n")?.get("deleted_at") ?? gest.yaml_serde.Value.Bool { v: true }
+        assert tagged_null.is_null()
+        let stamp = gest.chrono.parse_from_rfc3339("2026-12-28T10:35:30.632235Z")?
+        let kept = gest.store.sync.tombstone.set_deleted_at(gest.yaml_serde.from_str("!t\nid: x\n")?, stamp)
+        assert kept.untag().get("id") is .Some(_) && kept is .Tagged { .. }
+
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-sync-tagged")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let project = gest.testing.make_dirs(root)?
+        let gest_dir = "${project}/.gest"
+        assert run(oracle, root, ["init", "--local"])?.is_some()
+        let keep = run(oracle, root, ["task", "create", "keep", "-q"])? ?? ""
+        let ta = run(oracle, root, ["task", "create", "tagged tombstone", "-q"])? ?? ""
+        let tb = run(oracle, root, ["task", "create", "tagged then deleted", "-d", "body", "-q"])? ?? ""
+        let aa = run(oracle, root, ["artifact", "create", "tagged artifact", "-b", "text", "-q"])? ?? ""
+        assert keep.len() == 8 && ta.len() == 8 && tb.len() == 8 && aa.len() == 8
+        let ids = dump_ids(project)?
+        let ta_path = "${gest_dir}/task/${find_full(ids, ta)}.yaml"
+        let tb_full = find_full(ids, tb)
+        let tb_path = "${gest_dir}/task/${tb_full}.yaml"
+        let aa_path = "${gest_dir}/artifact/${find_full(ids, aa)}.md"
+
+        // (b) The oracle deletes a task whose file carries a tag; the port tombstones the same file.
+        let tb_before = "!t\n${read(tb_path)?}"
+        std.sys.Fs.write(tb_path, std.bytes.of_str(tb_before))?
+        assert run_yes(oracle, root, ["task", "delete", tb.clone()])?
+        let tb_tomb = read(tb_path)?
+        assert tb_tomb.starts_with("!t\nid: ") && tb_tomb.contains("deleted_at: ")
+        let tomb_dir = "${root}/tomb/.gest"
+        std.sys.Fs.make_dir_all("${tomb_dir}/task")?
+        std.sys.Fs.write("${tomb_dir}/task/${tb_full}.yaml", std.bytes.of_str(tb_before))?
+        gest.store.sync.tombstone.tombstone_task(.Some(tomb_dir.clone()), gest.store.parse_id(tb_full)?, deleted_at(tb_tomb)?)?
+        assert read("${tomb_dir}/task/${tb_full}.yaml")? == tb_tomb
+
+        // (a) Tagged tombstones of a live task and a live artifact.
+        std.sys.Fs.write(ta_path, std.bytes.of_str("!t\ndeleted_at: 2026-02-02T00:00:00Z\n${read(ta_path)?}"))?
+        let aa_text = read(aa_path)?
+        std.sys.Fs.write(aa_path, std.bytes.of_str("---\n!t\ndeleted_at: 2026-02-02T00:00:00Z\n${aa_text[4..].clone()}"))?
+        // An orphan tombstone in a tagged mapping, kept by both.
+        let keep_full = find_full(ids, keep)
+        let orphan_text = read("${gest_dir}/task/${keep_full}.yaml")?.replace(keep_full, "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+        std.sys.Fs.write("${gest_dir}/task/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.yaml", std.bytes.of_str("!t\ndeleted_at: 2026-01-01T00:00:00Z\n${orphan_text}"))?
+
+        // The port's copy, before the oracle runs again.
+        let mine = "${root}/mine/.gest"
+        copy_files("${gest_dir}/task", "${mine}/task", ".yaml")?
+        copy_files("${gest_dir}/artifact", "${mine}/artifact", ".md")?
+        let copy = "${root}/copy.db"
+        std.sys.Fs.write(copy, std.sys.Fs.read("${gest_dir}/gest.db")?)?
+        let conn = gest.store.sqlite.Conn.open(copy)?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let pid_rows = gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects", [])?
+        let pid = gest.store.parse_id(gest.store.text_at(pid_rows[0], 0)?)?
+        import(conn, pid, mine)?
+        export(conn, pid, mine)?
+
+        assert run(oracle, root, ["task", "update", keep.clone(), "-p", "1", "-q"])?.is_some()
+        let want = names("${gest_dir}/task", ".yaml")?
+        assert names("${mine}/task", ".yaml")? == want
+        assert names("${mine}/artifact", ".md")? == names("${gest_dir}/artifact", ".md")?
+        assert want.contains("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy.yaml")
+        assert want.contains("${find_full(ids, ta)}.yaml") && want.len() == 4
+        assert read("${mine}/task/${find_full(ids, ta)}.yaml")? == read(ta_path)?
+        assert read("${mine}/artifact/${find_full(ids, aa)}.md")? == read(aa_path)?
+        let ta_rows = gest.store.sync.entities.testing.rows(conn, "SELECT id FROM tasks WHERE id = '${find_full(ids, ta)}'", [])?
+        assert ta_rows.is_empty()
+
+        // (c) An orphan whose `deleted_at` is a tagged null is no tombstone. Both imports stop on
+        // it with the same error (the oracle logs "sync import failed: ..." and goes on to
+        // export), and both exports prune it.
+        let orphan = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml"
+        std.sys.Fs.write("${gest_dir}/task/${orphan}", std.bytes.of_str("deleted_at: !x ~\n"))?
+        std.sys.Fs.write("${mine}/task/${orphan}", std.bytes.of_str("deleted_at: !x ~\n"))?
+        let failed = match (try import(conn, pid, mine)) {
+            .Ok(_) => "",
+            .Err(e) => "${e}",
+        }
+        assert failed == "Error.Yaml { msg: deleted_at: input contains invalid characters at line 1 column 13 }"
+        export(conn, pid, mine)?
+        assert run(oracle, root, ["task", "update", keep.clone(), "-p", "2", "-q"])?.is_some()
+        let want2 = names("${gest_dir}/task", ".yaml")?
+        assert !want2.contains(orphan) && want2.len() == 4
+        assert names("${mine}/task", ".yaml")? == want2
+    }
+}

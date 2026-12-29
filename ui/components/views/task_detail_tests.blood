@@ -1,0 +1,121 @@
+namespace gest.ui.components.views.task_detail
+
+// Port of the tests in src/ui/components/views/task_detail.rs, plus extra cases.
+
+priv fn render(detail: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { detail.to_string() }
+}
+
+test "gest::ui::components::views::task_detail::tests::it_aligns_labels" {
+    let detail = Component.new("nfkbqmrx", "openai adapter", "in-progress").priority(.Some(1)).assigned(.Some("claude-code")).tags(["core"])
+    let out = render(detail)
+    assert out.contains("title")
+    assert out.contains("status")
+    assert out.contains("priority")
+    assert out.contains("assigned")
+    assert out.contains("tags")
+    assert detail.label_width() == 8
+}
+
+test "gest::ui::components::views::task_detail::tests::it_includes_status_icon" {
+    assert render(Component.new("nfkbqmrx", "adapter", "in-progress")).contains("\u{25D0}")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_omits_description_when_none" {
+    assert !render(Component.new("nfkbqmrx", "adapter", "open")).contains("description")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_assigned" {
+    assert render(Component.new("nfkbqmrx", "adapter", "open").assigned(.Some("claude-code"))).contains("claude-code")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_description_section" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "open").body(.Some("## heading\n\nSome body text.")))
+    assert out.contains("description")
+    assert out.contains("heading")
+    assert out.contains("Some body text.")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_full_detail" {
+    let detail = Component.new("nfkbqmrx", "openai streaming adapter", "in-progress")
+        .priority(.Some(1))
+        .phase(.Some((2, .Some("core implementation"))))
+        .assigned(.Some("claude-code"))
+        .tags(["adapter", "core"])
+        .links([("blocked-by", "hpvrlbme")])
+        .body(.Some("## openai streaming adapter\n\nImplement the adapter."))
+    assert !render(detail).is_empty()
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_id_on_first_line" {
+    let out = render(Component.new("nfkbqmrx", "openai streaming adapter", "in-progress"))
+    let first_line = gest.ui.markdown.render.rust_lines(out)[0]
+    assert first_line.contains("nf") && first_line.contains("kbqmrx")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_links" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "open").links([("blocked-by", "hpvrlbme")]))
+    assert out.contains("blocked-by")
+    assert out.contains("hpvrlbme")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_multiple_links" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "open").links([("blocked-by", "hpvrlbme"), ("blocks", "abcd1234")]))
+    assert out.contains("blocked-by")
+    assert out.contains("hpvrlbme")
+    assert out.contains("blocks")
+    assert out.contains("abcd1234")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_phase_with_name" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "in-progress").phase(.Some((2, .Some("core implementation")))))
+    assert out.contains("2")
+    assert out.contains("core implementation")
+    assert out.contains("\u{00B7}")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_phase_without_name" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "open").phase(.Some((3, .None))))
+    assert out.contains("3")
+    assert !out.contains("\u{00B7}")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_priority" {
+    assert render(Component.new("nfkbqmrx", "adapter", "open").priority(.Some(1))).contains("P1")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_tags" {
+    let out = render(Component.new("nfkbqmrx", "adapter", "open").tags(["adapter", "core"]))
+    assert out.contains("#adapter")
+    assert out.contains("#core")
+}
+
+test "gest::ui::components::views::task_detail::tests::it_renders_title_and_status" {
+    let out = render(Component.new("nfkbqmrx", "openai streaming adapter", "in-progress"))
+    assert out.contains("openai streaming adapter")
+    assert out.contains("in progress")
+}
+
+test "extra::task_detail::exact_plain_layout" {
+    let detail = Component.new("nfkbqmrx", "t", "open")
+        .phase(.Some((2, .Some("core"))))
+        .links([("blocked-by", "hpvrlbme"), ("blocks", "abcd1234")])
+        .id_prefix_len(3)
+        .body(.Some("one two three four five"))
+    let out = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.Fixed(20, 10) } { detail.to_string() }
+    let want = "nfkbqmrx\n\n  title   t\n  status  ○ open\n  phase   2  ·  core\n  links   blocked-by hpvrlbme\n          blocks abcd1234\n\n  ─── description ────\n\n  one two three four\n  five\n\n  ────────────────────"
+    assert out == want
+}
+
+test "extra::task_detail::matches_oracle_task_show" {
+    // `gest task show` from the Rust oracle, piped (width 80), without its final newline.
+    let detail = Component.new("ysnnwrnqxxxxxxxxxxxxxxxxxxxxxxxx", "My task", "open")
+        .id_prefix_len(1)
+        .priority(.Some(2))
+        .tags(["core", "ui"])
+        .body(.Some("# H\n\n> [!TIP]\n> t [l](http://u) `c`"))
+    let plain = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { detail.to_string() }
+    let ansi = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On, gest.ui.Terminal.None } { detail.to_string() }
+    assert plain == "ysnnwrnq\n\n  title     My task\n  status    ○ open\n  priority  P2\n  tags      #core  #ui\n\n  ───────────────────────────────── description ──────────────────────────────────\n\n  # H\n  \n  \n  | t l c\n\n  ────────────────────────────────────────────────────────────────────────────────"
+    assert ansi == "\x1b[1;38;2;78;168;224my\x1b[0m\x1b[38;2;124;130;148msnnwrnq\x1b[0m\n\n  \x1b[38;2;124;130;148mtitle\x1b[0m     \x1b[38;2;196;200;212mMy task\x1b[0m\n  \x1b[38;2;124;130;148mstatus\x1b[0m    \x1b[38;2;196;200;212m○\x1b[0m \x1b[38;2;196;200;212mopen\x1b[0m\n  \x1b[38;2;124;130;148mpriority\x1b[0m  \x1b[38;2;196;200;212mP2\x1b[0m\n  \x1b[38;2;124;130;148mtags\x1b[0m      \x1b[3;38;2;78;168;224m#core\x1b[0m  \x1b[3;38;2;78;168;224m#ui\x1b[0m\n\n  \x1b[38;2;48;50;58m─────────────────────────────────\x1b[0m \x1b[38;2;48;50;58mdescription\x1b[0m \x1b[38;2;48;50;58m──────────────────────────────────\x1b[0m\n\n  \x1b[1;4;38;2;78;168;224m# H\x1b[0m\n  \n  \n  \x1b[38;2;54;190;120m| \x1b[0mt \x1b]8;;http://u\x07\x1b[4;38;2;78;168;224ml\x1b[0m\x1b]8;;\x07 \x1b[38;2;208;88;48mc\x1b[0m\n\n  \x1b[38;2;48;50;58m────────────────────────────────────────────────────────────────────────────────\x1b[0m"
+}

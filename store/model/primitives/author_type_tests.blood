@@ -1,0 +1,21 @@
+namespace gest.store.model.primitives.author_type
+
+// Port of the tests in src/store/model/primitives/author_type.rs.
+
+test "gest::store::model::primitives::author_type::tests::display::it_formats_agent" {
+    assert AuthorType.Agent.to_string() == "agent"
+}
+
+test "gest::store::model::primitives::author_type::tests::display::it_formats_human" {
+    assert AuthorType.Human.to_string() == "human"
+}
+
+test "gest::store::model::primitives::author_type::tests::from_str::it_parses_case_insensitively" {
+    assert AuthorType.parse("AGENT")? == AuthorType.Agent
+    assert AuthorType.parse("Human")? == AuthorType.Human
+}
+
+test "gest::store::model::primitives::author_type::tests::from_str::it_rejects_invalid" {
+    let r: Option<AuthorType> = try AuthorType.parse("robot")
+    assert r.is_none()
+}

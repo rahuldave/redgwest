@@ -1,0 +1,112 @@
+namespace gest.web.templates.dashboard_content
+
+/// Generated from templates/dashboard_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_dashboard_content(mut h: gest.web.templates.Html, ctx: gest.web.templates.dashboard_content.Ctx) needs { gest.web.nonce.Markers } {
+    h.raw(r#"<h1 class="section-heading">Dashboard</h1>
+<div class="dash-grid">
+  <a href="/tasks?status=open" class="dash-card" aria-label=""#)
+    h.text("${ctx.task_count}")
+    h.raw(r#" tasks">
+    <div class="dash-card-count">"#)
+    h.text("${ctx.task_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">tasks</div>
+  </a>
+  <a href="/artifacts" class="dash-card" aria-label=""#)
+    h.text("${ctx.artifact_count}")
+    h.raw(r#" artifacts">
+    <div class="dash-card-count">"#)
+    h.text("${ctx.artifact_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">artifacts</div>
+  </a>
+  <a href="/iterations?status=active" class="dash-card" aria-label=""#)
+    h.text("${ctx.iteration_count}")
+    h.raw(r#" iterations">
+    <div class="dash-card-count">"#)
+    h.text("${ctx.iteration_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">iterations</div>
+  </a>
+</div>
+
+<h2 class="section-heading">tasks by status</h2>
+<div class="dash-grid">
+  <a href="/tasks?status=open" class="dash-card" aria-label=""#)
+    h.text("${ctx.open_count}")
+    h.raw(r#" open tasks">
+    <div class="dash-card-count status-open">"#)
+    h.text("${ctx.open_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">open</div>
+  </a>
+  <a href="/tasks?status=in_progress" class="dash-card" aria-label=""#)
+    h.text("${ctx.in_progress_count}")
+    h.raw(r#" in progress tasks">
+    <div class="dash-card-count status-in-progress">"#)
+    h.text("${ctx.in_progress_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">in progress</div>
+  </a>
+  <a href="/tasks?status=done" class="dash-card" aria-label=""#)
+    h.text("${ctx.done_count}")
+    h.raw(r#" done tasks">
+    <div class="dash-card-count status-done">"#)
+    h.text("${ctx.done_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">done</div>
+  </a>
+  <a href="/tasks?status=cancelled" class="dash-card" aria-label=""#)
+    h.text("${ctx.cancelled_count}")
+    h.raw(r#" cancelled tasks">
+    <div class="dash-card-count status-cancelled">"#)
+    h.text("${ctx.cancelled_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">cancelled</div>
+  </a>
+</div>
+
+<h2 class="section-heading">iterations by status</h2>
+<div class="dash-grid">
+  <a href="/iterations?status=active" class="dash-card" aria-label=""#)
+    h.text("${ctx.active_iteration_count}")
+    h.raw(r#" active iterations">
+    <div class="dash-card-count status-open">"#)
+    h.text("${ctx.active_iteration_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">active</div>
+  </a>
+  <a href="/iterations?status=completed" class="dash-card"
+    aria-label=""#)
+    h.text("${ctx.completed_iteration_count}")
+    h.raw(r#" completed iterations">
+    <div class="dash-card-count status-done">"#)
+    h.text("${ctx.completed_iteration_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">completed</div>
+  </a>
+  <a href="/iterations?status=cancelled" class="dash-card" aria-label=""#)
+    h.text("${ctx.cancelled_iteration_count}")
+    h.raw(r#" cancelled iterations">
+    <div class="dash-card-count status-cancelled">"#)
+    h.text("${ctx.cancelled_iteration_count}")
+    h.raw(r#"</div>
+    <div class="dash-card-label">cancelled</div>
+  </a>
+</div>"#)
+}
+
+/// The context of dashboard_content.html (Rust: `DashboardFragmentTemplate`).
+@derive(Eq, Show)
+pub struct Ctx {
+    pub active_iteration_count: u64
+    pub artifact_count: u64
+    pub cancelled_count: u64
+    pub cancelled_iteration_count: u64
+    pub completed_iteration_count: u64
+    pub done_count: u64
+    pub in_progress_count: u64
+    pub iteration_count: u64
+    pub open_count: u64
+    pub task_count: u64
+}

@@ -1,0 +1,44 @@
+namespace gest.web.templates.error
+
+/// Generated from templates/error.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls gest.web.templates.base.render_base.
+pub fn render_error(mut h: gest.web.templates.Html, ctx: gest.web.templates.error.Ctx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_error_block_title(mut b_title, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_error_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .None, .None, .None, .None, .Some(b_content.out))
+}
+
+priv fn render_error_block_title(mut h: gest.web.templates.Html, ctx: gest.web.templates.error.Ctx) {
+    h.text("${ctx.status}")
+    h.raw(r#" — error · gest"#)
+}
+
+priv fn render_error_block_content(mut h: gest.web.templates.Html, ctx: gest.web.templates.error.Ctx) {
+    h.raw(r#"
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">"#)
+    h.text("${ctx.status}")
+    h.raw(r#"</span>
+  </div>
+  <div class="term-body" style="text-align: center; padding: 48px 20px;">
+    <p class="section-heading" style="font-size: 2rem; margin-bottom: 8px;">"#)
+    h.text("${ctx.status}")
+    h.raw(r#"</p>
+    <p class="c-pewter" style="margin-bottom: 24px;">"#)
+    h.text("${ctx.message}")
+    h.raw(r#"</p>
+    <a href="/" class="btn btn-primary">Back to dashboard</a>
+  </div>
+</div>
+"#)
+}
+
+/// The context of error.html (Rust: `ErrorTemplate`).
+@derive(Eq, Show)
+pub struct Ctx {
+    pub message: str
+    pub status: u16
+}

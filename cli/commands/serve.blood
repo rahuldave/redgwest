@@ -1,0 +1,231 @@
+namespace gest.cmdline.commands.serve
+
+// Port of src/cli/commands/serve.rs: `gest serve` prints the banner, opens the browser, resolves
+// the CSRF signing key (making and saving one when the config has none), then runs the web
+// server (`gest.web.server.serve_addr`) until the process is killed.
+//
+// Rust installs no signal handler: SIGINT and SIGTERM kill the process with the default action,
+// so the reload socket file stays behind, and the port does the same. The command only returns
+// when the server fails to start (exit 74, `Error::Io` with the web error's text).
+
+/// `Command::call`: start the embedded web dashboard on the resolved address and port.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("serve: entry")
+    let .Some(project_id) = context.project_id.clone() else {
+        fail gest.cmdline.Error.UninitializedProject
+    }
+    let serve_config = context.settings.serve.clone()
+    let args = m.leaf()
+    let bind_address = match args.one("bind_address") {
+        .Some(text) => gest.config.serve.IpAddr.parse(text) catch { gest.config.serve.AddrParseError { .. } => serve_config.bind_address.clone() },
+        .None => serve_config.bind_address.clone(),
+    }
+    let port: u16 = match args.number("port") {
+        .Some(n) => n.to_u16(),
+        .None => serve_config.port,
+    }
+    let debounce_ms = args.number("debounce_ms") ?? serve_config.debounce_ms
+    let open = !args.flag("no_open") && serve_config.open
+
+    // `log::set_max_level(level.into())`: the configured level wins over `-v` from here on.
+    let .Some(level) = serve_config.log_level else {
+        return run(context, project_id, bind_address, port, debounce_ms, open)?
+    }
+    let filter = gest.logging.LogLevelFilter.from(level)
+    gest.store.sqlite.set_trace(if gest.logging.Level.Trace.rank() <= filter.rank() { gest.logging.prefix(.Trace) } else { "" })
+    provide { gest.logging.Logger.Stderr(filter) } {
+        run(context, project_id, bind_address, port, debounce_ms, open)?
+    }
+}
+
+/// The rest of `Command::call`, under the logger the `[serve]` level chose.
+priv fn run(context: gest.AppContext, project_id: gest.store.model.primitives.id.Id, bind_address: gest.config.serve.IpAddr, port: u16, debounce_ms: u64, open: bool) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let addr_text = socket_addr_text(bind_address, port)
+    let url = "http://${addr_text}"
+    let msg = gest.ui.components.molecules.success_message.Component.new("starting gest dashboard").field("url", url)
+    gest.cmdline.println(msg.to_string())?
+
+    if open {
+        if open_url(url) is .Some(e) {
+            gest.logging.warn("failed to open browser: ${e}")
+        }
+    }
+
+    let data_dir = match (try context.settings.storage.data_dir()) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.Config { err: e },
+    }
+    let cache_dir = match (try context.settings.storage.cache_dir()) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.Config { err: e },
+    }
+    let socket_path = gest.web.reload_socket_path(context.gest_dir, data_dir)
+    let csrf_key = resolve_csrf_key(context.settings.serve.csrf_signing_key())
+
+    let addr = socket_addr(bind_address, port)
+    provide { gest.store.WebWriteLock.Mutex } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let served = try gest.web.server.serve_addr(context.store, project_id, addr, addr_text, context.gest_dir, .Some(socket_path), debounce_ms, csrf_key, cache_dir, .None)
+            if served is .Err(e) {
+                fail gest.cmdline.Error.Io { msg: e.message() }
+            }
+        }
+    }
+}
+
+/// `SocketAddr::from((ip, port))` as `Display` writes it: `1.2.3.4:80` or `[::1]:80`.
+pub fn socket_addr_text(ip: gest.config.serve.IpAddr, port: u16) -> str {
+    match ip {
+        .V4 { .. } => "${ip.to_string()}:${port}",
+        .V6 { .. } => "[${ip.to_string()}]:${port}",
+    }
+}
+
+/// The socket address to bind for `ip` and `port`.
+pub fn socket_addr(ip: gest.config.serve.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4 { octets } => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([octets[0], octets[1], octets[2], octets[3]]), port),
+        .V6 { segments } => {
+            let b: [u8; 16] = [0; 16]
+            for i in 0..8 {
+                b[2 * i] = (segments[i] >> 8).to_u8()
+                b[2 * i + 1] = (segments[i] & 0xff).to_u8()
+            }
+            std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(b), port)
+        },
+    }
+}
+
+/// `open::that(url)` (open 5.4.5): on macOS `/usr/bin/open -- <url>`, elsewhere the first desktop
+/// launcher that runs (`xdg-open`, `gio open`, ...), each with null stdio, waiting for it to
+/// exit. `None` on success, else the error text Rust logs.
+pub fn open_url(url: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let is_mac = (try std.sys.Fs.exists("/usr/bin/open")) is .Ok(true) && (try std.sys.Fs.exists("/System/Library")) is .Ok(true)
+    let launchers: Vec<(str, Vec<str>)> = if is_mac {
+        [("/usr/bin/open", ["--", url.clone()])]
+    } else {
+        let safe = if url.starts_with("-") { "./${url}" } else { url.clone() }
+        [
+            ("xdg-open", [safe.clone()]), ("gio", ["open", safe.clone()]), ("gnome-open", [safe.clone()]),
+            ("kde-open6", ["--", url.clone()]), ("kde-open5", ["--", url.clone()]), ("kde-open", ["--", url.clone()]),
+        ]
+    }
+    open_with(launchers, is_mac)
+}
+
+/// Try `launchers` in order as open 5.4.5 does: the first that exits 0 wins. On macOS (`single`)
+/// the one launcher's failure is the error; elsewhere the first launcher that ran and failed
+/// gives it, else the last spawn error. A failure reads `Launcher "<program>" "<arg>" ... failed
+/// with ExitStatus(unix_wait_status(<raw>))`, where `<raw>` is the raw wait status: the exit
+/// code times 256, or the signal number.
+pub fn open_with(launchers: Vec<(str, Vec<str>)>, single: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let first_exit_err: Option<str> = .None
+    let last_spawn_err: Option<str> = .None
+    for (program, args) in launchers {
+        match (try launch(program, args)) {
+            .Ok(status) => {
+                let raw: i64 = match status {
+                    .Code { code } => code.to_i64() * 256,
+                    .Signal { number } => number.to_i64(),
+                    .Unknown => -1,
+                }
+                if raw == 0 {
+                    return .None
+                }
+                let quoted: Vec<str> = [gest.rust_debug.debug_str(program)]
+                for a in args {
+                    quoted.push(gest.rust_debug.debug_str(a))
+                }
+                let err = "Launcher ${std.text.join(quoted, " ")} failed with ExitStatus(unix_wait_status(${raw}))"
+                if single {
+                    return .Some(err)
+                }
+                if first_exit_err.is_none() {
+                    first_exit_err = .Some(err)
+                }
+            },
+            .Err(e) => last_spawn_err = .Some(gest.io.io_error_message(e)),
+        }
+    }
+    .Some(first_exit_err ?? (last_spawn_err ?? "No such file or directory (os error 2)"))
+}
+
+/// Run one launcher as open's `Command::status` does: found through `PATH`, stdin, stdout and
+/// stderr all null, the environment inherited, `SIGPIPE` back to its default action.
+priv fn launch(program: str, args: Vec<str>) -> std.sys.Exit needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = [gest.io.bytes(gest.io.find_program(program))]
+    for a in args {
+        argv.push(gest.io.bytes(a))
+    }
+    let cmd = std.sys.RawCommand.new(argv.clone())
+    if (try gest.io.child_env()) is .Ok(env) {
+        cmd.env = .Some(env)
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    match (try std.sys.run_raw_inherit(cmd, opts)) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if !gest.io.shell_fallback(e) {
+                fail e
+            }
+            // macOS libc runs a file the kernel refuses with ENOEXEC through /bin/sh.
+            let sh = std.sys.RawCommand.new(gest.io.shell_argv(argv))
+            if (try gest.io.child_env()) is .Ok(env) {
+                sh.env = .Some(env)
+            }
+            std.sys.run_raw_inherit(sh, opts)?
+        },
+    }
+}
+
+/// `resolve_csrf_key`: the configured key when it parses, else a new one, saved to the global
+/// config file when its path resolves (a failure to save is only logged).
+pub fn resolve_csrf_key(configured: Option<str>) -> gest.web.csrf.CsrfKey needs { std.sys.Env, std.sys.Fs, std.sys.Random, gest.logging.Logger } {
+    if configured is .Some(hex) {
+        match (try gest.web.csrf.CsrfKey.from_hex(hex)) {
+            .Ok(key) => return key,
+            .Err(err) => gest.logging.warn("serve: invalid csrf_signing_key in config: ${err.msg}; regenerating"),
+        }
+    }
+    let key = gest.web.csrf.CsrfKey.generate()
+    match (try gest.cmdline.commands.config.set.resolve_global_config_path()) {
+        .Ok(path) => {
+            match (try persist_csrf_key(path, key.to_hex())) {
+                .Ok(_) => gest.logging.info("serve: generated and persisted csrf signing key at ${path}"),
+                .Err(err) => gest.logging.warn("serve: failed to persist csrf_signing_key to ${path}: ${err.message()}"),
+            }
+        },
+        .Err(err) => gest.logging.warn("serve: could not resolve global config path for csrf key: ${err.message()}"),
+    }
+    key
+}
+
+/// `persist_csrf_key`: set `[serve].csrf_signing_key` in the file at `path` (made with its parent
+/// directories when missing) and write the table back with `toml::to_string_pretty`.
+pub fn persist_csrf_key(path: str, hex: str) needs { std.sys.Fs } fails { gest.cmdline.Error } {
+    if gest.path_parent(path) is .Some(parent) {
+        match (try gest.rust_fs.create_dir_all(parent)) {
+            .Ok(_) => {},
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+    }
+    let root = if gest.config.loader.is_file(path) {
+        let content = match (try gest.rust_fs.read_to_string(path)) {
+            .Ok(.Some(text)) => text,
+            .Ok(.None) => fail gest.cmdline.Error.Io { msg: gest.io.INVALID_UTF8_MESSAGE },
+            .Err(e) => fail gest.cmdline.Error.from_io(e),
+        }
+        match (try gest.config.serde.parse(content)) {
+            .Ok(t) => t,
+            .Err(e) => fail gest.cmdline.Error.Config { err: gest.config.Error.Parse { msg: e.message } },
+        }
+    } else {
+        gest.config.serde.table()
+    }
+    root = gest.cmdline.commands.config.set.set_dot_path(move root, "serve.csrf_signing_key", gest.config.serde.string(hex))
+    let content = gest.config.serde.to_string_pretty(root)
+    match (try gest.rust_fs.write_str(path, content)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.cmdline.Error.from_io(e),
+    }
+}

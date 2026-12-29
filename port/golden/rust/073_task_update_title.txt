@@ -1,0 +1,8 @@
+cmd: gest task update <id2> -t Write\ the\ parser\ v2
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  updated task  <id2>
+
+  title  Write the parser v2
+--- stderr ---

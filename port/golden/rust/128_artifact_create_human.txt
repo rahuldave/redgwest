@@ -1,0 +1,8 @@
+cmd: gest artifact create Human\ artifact -b y
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  created artifact  <id28>
+
+  title  Human artifact
+--- stderr ---

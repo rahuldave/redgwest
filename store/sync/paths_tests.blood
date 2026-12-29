@@ -1,0 +1,123 @@
+namespace gest.store.sync.paths
+
+// Port of the tests in src/store/sync/paths.rs.
+
+priv fn gest_dir() -> str {
+    "/tmp/proj/.gest"
+}
+
+priv fn id(s: str) -> gest.store.model.primitives.id.Id {
+    gest.store.model.primitives.id.Id.from(s)
+}
+
+/// `Utc.with_ymd_and_hms(..)`.
+pub fn utc(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> gest.chrono.DateTime {
+    gest.chrono.DateTime { secs: gest.chrono.days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s, nanos: 0 }
+}
+
+test "gest::store::sync::paths::tests::artifact_note_path::it_nests_artifact_notes_under_artifact_notes_directory" {
+    let path = artifact_note_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"))
+    assert path == join(gest_dir(), "artifact/notes/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.yaml")
+}
+
+test "gest::store::sync::paths::tests::artifact_path::it_places_artifact_under_artifact_directory_with_md_extension" {
+    let path = artifact_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"))
+    assert path == join(gest_dir(), "artifact/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.md")
+}
+
+test "gest::store::sync::paths::tests::event_path::it_shards_events_by_month_subdirectory" {
+    let when = utc(2026, 4, 15, 12, 0, 0)
+    let path = event_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), when)
+    assert path == join(gest_dir(), "event/2026-04/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.yaml")
+}
+
+test "gest::store::sync::paths::tests::event_path::it_zero_pads_month_for_january" {
+    let when = utc(2026, 1, 1, 0, 0, 0)
+    let path = event_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), when)
+    assert path == join(gest_dir(), "event/2026-01/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.yaml")
+}
+
+test "gest::store::sync::paths::tests::relative::it_returns_none_for_paths_outside_the_gest_dir" {
+    let rel = relative(gest_dir(), "/etc/passwd")
+    assert rel.is_none()
+}
+
+test "gest::store::sync::paths::tests::relative::it_strips_the_gest_dir_prefix" {
+    let path = task_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"))
+    let rel = relative(gest_dir(), path)
+    assert rel == .Some("task/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.yaml")
+}
+
+test "gest::store::sync::paths::tests::relative::it_uses_forward_slashes_for_nested_paths" {
+    let when = utc(2026, 4, 15, 0, 0, 0)
+    let path = event_path(gest_dir(), id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), when)
+    let rel = relative(gest_dir(), path)
+    assert rel == .Some("event/2026-04/kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk.yaml")
+}
+
+test "extra::sync::paths::relative compares whole components" {
+    // `Path::strip_prefix` is component-wise: `/tmp/proj/.gestx` is not under `/tmp/proj/.gest`.
+    assert relative(gest_dir(), "/tmp/proj/.gestx/task/a.yaml").is_none()
+    assert relative(gest_dir(), "/tmp/proj/.gest//task/./a.yaml") == .Some("task/a.yaml")
+    assert relative(gest_dir(), gest_dir()) == .Some("")
+    assert relative("rel/.gest", "rel/.gest/tag/x.yaml") == .Some("tag/x.yaml")
+}
+
+test "extra::sync::paths::event_shard pads the year and handles times before 1970" {
+    assert event_shard(utc(999, 12, 31, 23, 59, 59)) == "0999-12"
+    assert event_shard(utc(1969, 12, 31, 23, 59, 59)) == "1969-12"
+    assert event_shard(gest.chrono.DateTime { secs: -1, nanos: 0 }) == "1969-12"
+    assert event_shard(utc(2026, 12, 31, 23, 59, 59)) == "2026-12"
+}
+
+test "extra::sync::paths::file name parts follow std::path" {
+    assert file_stem("/a/b/x.yaml") == .Some("x")
+    assert file_stem("/a/b/.yaml") == .Some(".yaml")
+    assert extension("/a/b/.yaml").is_none()
+    assert extension("/a/b/x.tar.yaml") == .Some("yaml")
+    assert file_stem("/a/b/x.tar.yaml") == .Some("x.tar")
+    assert extension("/a/b/x.") == .Some("")
+    assert parent("/a/b/x.yaml") == .Some("/a/b")
+    assert parent("x.yaml") == .Some("")
+    assert parent("/").is_none()
+}
+
+test "extra::sync::paths::compare_paths sorts component by component" {
+    // A plain string sort puts `a-b/x` before `a/b`; `PathBuf` puts `a` first.
+    assert compare_paths("/d/a/b", "/d/a-b/x") == .Less
+    assert compare_paths("/d/a", "/d/a/b") == .Less
+    assert compare_paths("/d/b", "/d/a/z") == .Greater
+}
+
+// WP06 review finding 4: `parent` slices the text as Rust's `Path::parent` does. The table is the
+// output of `Path::new(p).parent()` from a rustc 1.95.0 program on macOS.
+test "extra::sync::paths::parent_matches_rust_path_parent" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("//x//y", .Some("//x")),
+        ("//x//y/", .Some("//x")),
+        ("/x//y", .Some("/x")),
+        ("x//y", .Some("x")),
+        ("//x", .Some("/")),
+        ("//", .None),
+        ("/", .None),
+        ("", .None),
+        (".", .Some("")),
+        ("..", .Some("")),
+        ("a", .Some("")),
+        ("a/b/", .Some("a")),
+        ("./a", .Some(".")),
+        ("a/./b", .Some("a")),
+        ("a/.", .Some("")),
+        ("/a/b/.", .Some("/a")),
+        ("//x/./y//", .Some("//x")),
+        ("x/../y", .Some("x/..")),
+        ("///a///b///", .Some("///a")),
+        ("a//", .Some("")),
+        ("/a", .Some("/")),
+        ("./", .Some("")),
+        ("a/b/c/", .Some("a/b")),
+    ]
+    for (p, want) in cases {
+        assert parent(p) == want
+    }
+}

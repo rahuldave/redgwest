@@ -1,0 +1,56 @@
+namespace gest.ui.components.atoms.title
+
+// Port of src/ui/components/atoms/title.rs: a styled title with optional truncation and column
+// padding.
+
+/// A styled heading with optional truncation and padding.
+pub struct Component {
+    /// Display width above which the text is cut to `max_width - 1` characters plus `…`;
+    /// `.None` never cuts.
+    pub max_width: Option<u64> = .None
+    /// Minimum visible width, filled with trailing spaces; `.None` never pads.
+    pub pad_to: Option<u64> = .None
+    /// Style painted over the text.
+    pub style: gest.ui.yansi.Style
+    /// Title text.
+    pub text: str
+}
+
+/// Create a new title with the given text and style, with no truncation or padding.
+pub fn Component.new(text: str, style: gest.ui.yansi.Style) -> Component {
+    Component { max_width: .None, pad_to: .None, style, text: text.clone() }
+}
+
+/// Truncate the title to at most `width` visible characters, appending `…` if needed. Wide
+/// characters can still exceed it: the cut counts characters, not columns.
+pub fn Component.max_width(move c: Component, width: u64) -> Component {
+    Component { max_width: .Some(width), ..c }
+}
+
+/// Right-pad with spaces so the title occupies at least `width` visible columns.
+pub fn Component.pad_to(move c: Component, width: u64) -> Component {
+    Component { pad_to: .Some(width), ..c }
+}
+
+/// `Display`: the (maybe cut) text painted as one span, then spaces up to `pad_to` columns
+/// outside the span.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.yansi.Switch } {
+    let visible = gest.ui.components.molecules.row.display_width(c.text)
+    let output = c.text.clone()
+
+    if c.max_width is .Some(max) && visible > max {
+        // Truncate to max-1 chars and append ellipsis
+        let keep = gest.ui.components.molecules.row.sat_sub(max, 1)
+        output = "${gest.ui.components.atoms.id.take_chars(c.text, keep)}\u{2026}"
+    }
+
+    let out = gest.ui.yansi.paint(output, c.style)
+
+    if c.pad_to is .Some(pad) {
+        let current = gest.ui.components.molecules.row.display_width(output)
+        if current < pad {
+            out.push(" ".repeat(pad - current))
+        }
+    }
+    out
+}

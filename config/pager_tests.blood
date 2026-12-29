@@ -1,0 +1,61 @@
+namespace gest.config.pager
+
+// Port of the tests in src/config/pager.rs. `toml::from_str::<Settings>` is `from_toml` below.
+
+priv fn from_toml(text: str) -> Settings fails { gest.config.serde.SyntaxError, gest.config.serde.DeError } {
+    Settings.from_value(gest.config.serde.parse(text)?)?
+}
+
+test "gest::config::pager::tests::default::it_defaults_command_to_none" {
+    let settings = Settings.default()
+    assert settings.command() == .None
+}
+
+test "gest::config::pager::tests::default::it_defaults_enabled_to_true" {
+    let settings = Settings.default()
+    assert settings.enabled
+}
+
+test "gest::config::pager::tests::command::it_returns_none_for_an_empty_string" {
+    let settings = Settings { command: .Some(""), enabled: true }
+    assert settings.command() == .None
+}
+
+test "gest::config::pager::tests::command::it_returns_some_for_a_non_empty_value" {
+    let settings = Settings { command: .Some("less -FR"), enabled: true }
+    assert settings.command() == .Some("less -FR")
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_deserializes_command" {
+    let settings = from_toml("command = \"less -FR\"")?
+    assert settings.command() == .Some("less -FR")
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_deserializes_empty_command_as_disabled" {
+    let settings = from_toml("command = \"\"")?
+    assert settings.command() == .None
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_deserializes_enabled" {
+    let settings = from_toml("enabled = false")?
+    assert !settings.enabled
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_omits_none_command_on_serialize" {
+    let settings = Settings.default()
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    assert !serialized.contains("command")
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_round_trips_through_toml" {
+    let settings = Settings { command: .Some("less -FR"), enabled: false }
+    let serialized = gest.config.serde.to_string(settings.to_value())
+    let deserialized = from_toml(serialized)?
+    assert settings == deserialized
+}
+
+test "gest::config::pager::tests::toml_round_trip::it_uses_defaults_when_table_is_empty" {
+    let settings = from_toml("")?
+    assert settings.enabled
+    assert settings.command() == .None
+}

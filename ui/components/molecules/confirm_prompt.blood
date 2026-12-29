@@ -1,0 +1,475 @@
+namespace gest.ui.components.molecules.confirm_prompt
+
+// Port of src/ui/components/molecules/confirm_prompt.rs: an interactive Yes/No prompt.
+//
+// On a terminal it puts stdin in raw mode (crossterm's `enable_raw_mode`, here
+// `std.sys.Tty.raw_mode` on fd 0) and reads key events. The port decodes the key bytes the way
+// crossterm 0.29's Unix parser does for every key the prompt reacts to; see `decode_keys`. When
+// stdin is not a terminal it falls back to a `[y/N]` line prompt.
+
+/// The text of the `io::Error` that `confirm` returns, as Rust's `Display` writes it.
+@derive(Eq, Show)
+pub struct Error {
+    /// The error message, such as `Broken pipe (os error 32)`.
+    pub message: str
+}
+
+/// The user's selection in the confirm prompt.
+@derive(Copy, Eq, Show)
+pub enum Selection {
+    /// Decline; the default when the prompt opens.
+    No
+    /// Accept.
+    Yes
+}
+
+/// A key code, the subset of crossterm's `KeyCode` the prompt tells apart.
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    /// A character key, with its Unicode scalar value.
+    Char { c: u32 }
+    Enter
+    Esc
+    Left
+    Right
+    /// Any other key or terminal report: the prompt ignores it.
+    Other
+}
+
+/// crossterm's `KeyModifiers` bits.
+pub const SHIFT: u8 = 1
+pub const CONTROL: u8 = 2
+pub const ALT: u8 = 4
+pub const SUPER: u8 = 8
+pub const HYPER: u8 = 16
+pub const META: u8 = 32
+
+/// One key press.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub code: KeyCode
+    /// `KeyModifiers` bits; `0` is `KeyModifiers::NONE`.
+    pub modifiers: u8 = 0
+}
+
+/// What one key does to the prompt.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Nothing; keep waiting.
+    Ignore
+    /// Change the selection and redraw.
+    Select { selection: Selection }
+    /// Redraw with `selection`, then answer `answer` (the `y` and `n` shortcuts).
+    SelectAndAnswer { selection: Selection, answer: bool }
+    /// Answer at once without a redraw.
+    Answer { answer: bool }
+}
+
+/// The match in `run_loop`: what `key` does when `selection` is selected.
+pub fn step(selection: Selection, key: Key) -> Step {
+    let c: u32 = if key.code is .Char { c } { c } else { 0 }
+    let is_char = key.code is .Char { .. }
+    // Ctrl+C or Escape => decline
+    if (is_char && c == 'c' && key.modifiers == CONTROL) || key.code == .Esc {
+        return .Answer { answer: false }
+    }
+    // Enter => confirm current selection
+    if key.code == .Enter {
+        return .Answer { answer: selection == .Yes }
+    }
+    // Direct shortcuts
+    if is_char && c == 'y' && key.modifiers == 0 {
+        return .SelectAndAnswer { selection: .Yes, answer: true }
+    }
+    if is_char && c == 'n' && key.modifiers == 0 {
+        return .SelectAndAnswer { selection: .No, answer: false }
+    }
+    // Navigation: left/h/k => Yes, right/l/j => No
+    if key.code == .Left || (is_char && (c == 'h' || c == 'k')) {
+        return .Select { selection: .Yes }
+    }
+    if key.code == .Right || (is_char && (c == 'l' || c == 'j')) {
+        return .Select { selection: .No }
+    }
+    .Ignore
+}
+
+/// The outcome of parsing the bytes at the front of a buffer, crossterm's
+/// `io::Result<Option<InternalEvent>>`.
+@derive(Copy, Eq, Show)
+pub enum Parsed {
+    /// A whole event of `len` bytes; `key` is `.None` for a report that is not a key.
+    Event { key: Option<Key>, len: u64 }
+    /// The bytes so far may start an event; wait for more (`Ok(None)`).
+    Wait
+    /// The bytes cannot be an event; crossterm drops them (`Err`).
+    Bad
+}
+
+priv fn key(code: KeyCode, modifiers: u8) -> Option<Key> {
+    .Some(Key { code, modifiers })
+}
+
+/// crossterm's `parse_modifiers`: the CSI modifier parameter, less one, as bits.
+priv fn parse_modifiers(mask: u64) -> u8 {
+    let m = if mask > 0 { mask - 1 } else { 0 }
+    let out: u8 = 0
+    if (m & 1) != 0 { out = out | SHIFT }
+    if (m & 2) != 0 { out = out | ALT }
+    if (m & 4) != 0 { out = out | CONTROL }
+    if (m & 8) != 0 { out = out | SUPER }
+    if (m & 16) != 0 { out = out | HYPER }
+    if (m & 32) != 0 { out = out | META }
+    out
+}
+
+/// `parse_event(buffer, input_available)` from crossterm's Unix parser, for a buffer that holds
+/// the bytes read so far for one event.
+pub fn parse_event(buffer: [u8], input_available: bool) -> Parsed {
+    let n = buffer.len()
+    if n == 0 {
+        return .Wait
+    }
+    let b0 = buffer[0]
+    if b0 == 0x1B {
+        if n == 1 {
+            return if input_available { .Wait } else { .Event { key: key(.Esc, 0), len: 1 } }
+        }
+        let b1 = buffer[1]
+        if b1 == 'O' {
+            if n == 2 {
+                return .Wait
+            }
+            let b2 = buffer[2]
+            if b2 == 'D' { return .Event { key: key(.Left, 0), len: 3 } }
+            if b2 == 'C' { return .Event { key: key(.Right, 0), len: 3 } }
+            // Up, Down, Home, End, F1 to F4.
+            if b2 == 'A' || b2 == 'B' || b2 == 'H' || b2 == 'F' || (b2 >= 'P' && b2 <= 'S') {
+                return .Event { key: key(.Other, 0), len: 3 }
+            }
+            return .Bad
+        }
+        if b1 == '[' {
+            return parse_csi(buffer)
+        }
+        if b1 == 0x1B {
+            return .Event { key: key(.Esc, 0), len: 2 }
+        }
+        // ESC then a key: that key with Alt.
+        return match parse_event(buffer[1..n], input_available) {
+            .Event { key: .Some(k), len } => .Event { key: key(k.code, k.modifiers | ALT), len: len + 1 },
+            .Event { key: .None, len } => .Event { key: .None, len: len + 1 },
+            .Wait => .Wait,
+            .Bad => .Bad,
+        }
+    }
+    if b0 == '\r' {
+        return .Event { key: key(.Enter, 0), len: 1 }
+    }
+    // In raw mode `\n` is Ctrl+J, handled with the other control bytes below.
+    if b0 == '\t' || b0 == 0x7F {
+        return .Event { key: key(.Other, 0), len: 1 }
+    }
+    if b0 >= 0x01 && b0 <= 0x1A {
+        let c: u32 = (b0 - 0x01 + 'a').to_u32()
+        return .Event { key: key(.Char { c }, CONTROL), len: 1 }
+    }
+    if b0 >= 0x1C && b0 <= 0x1F {
+        let c: u32 = (b0 - 0x1C + '4').to_u32()
+        return .Event { key: key(.Char { c }, CONTROL), len: 1 }
+    }
+    if b0 == 0 {
+        return .Event { key: key(.Char { c: ' ' }, CONTROL), len: 1 }
+    }
+    parse_utf8_char(buffer)
+}
+
+/// crossterm's `parse_utf8_char`: one whole character (uppercase gets Shift), `Wait` for a
+/// truncated sequence, `Bad` for bytes that cannot start or continue one.
+priv fn parse_utf8_char(buffer: [u8]) -> Parsed {
+    let b0 = buffer[0]
+    let need: u64 = if b0 < 0x80 { 1 } else if b0 >= 0xC2 && b0 <= 0xDF { 2 } else if b0 >= 0xE0 && b0 <= 0xEF { 3 } else if b0 >= 0xF0 && b0 <= 0xF4 { 4 } else { 0 }
+    if need == 0 {
+        return .Bad
+    }
+    if buffer.len() < need {
+        for i in 1..buffer.len() {
+            if (buffer[i] & 0xC0) != 0x80 {
+                return .Bad
+            }
+        }
+        return .Wait
+    }
+    let text = std.text.from_utf8_slice(buffer[0..need]) catch { std.Malformed { .. } => { return .Bad } }
+    let d = std.text.decode_char(text, 0)
+    let c: u32 = d.c
+    let upper = is_uppercase(c)
+    .Event { key: key(.Char { c }, if upper { SHIFT } else { 0 }), len: need }
+}
+
+/// `char::is_uppercase`, with rustc 1.95.0's Unicode tables (`gest.rust_str`).
+priv fn is_uppercase(c: u32) -> bool {
+    gest.rust_str.is_uppercase(c)
+}
+
+/// crossterm's `parse_csi`, for `ESC [` sequences.
+priv fn parse_csi(buffer: [u8]) -> Parsed {
+    let n = buffer.len()
+    if n == 2 {
+        return .Wait
+    }
+    let b2 = buffer[2]
+    if b2 == '[' {
+        if n == 3 {
+            return .Wait
+        }
+        if buffer[3] >= 'A' && buffer[3] <= 'E' {
+            return .Event { key: key(.Other, 0), len: 4 }
+        }
+        return .Bad
+    }
+    if b2 == 'D' { return .Event { key: key(.Left, 0), len: 3 } }
+    if b2 == 'C' { return .Event { key: key(.Right, 0), len: 3 } }
+    if b2 == 'A' || b2 == 'B' || b2 == 'H' || b2 == 'F' || b2 == 'P' || b2 == 'Q' || b2 == 'S' {
+        return .Event { key: key(.Other, 0), len: 3 }
+    }
+    if b2 == 'Z' {
+        return .Event { key: key(.Other, SHIFT), len: 3 }
+    }
+    if b2 == 'I' || b2 == 'O' {
+        // Focus gained or lost: not a key.
+        return .Event { key: .None, len: 3 }
+    }
+    if b2 == 'M' || b2 == '<' || b2 == '?' || b2 == ';' || (b2 >= '0' && b2 <= '9') {
+        // Mouse reports, device reports and numbered sequences run to a final byte in 64..=126.
+        // gest turns on no mouse or keyboard protocol, so of these only the modifier forms of
+        // the arrow keys (`ESC [ 1 ; m D`) matter to the prompt.
+        if b2 == 'M' {
+            return if n < 6 { .Wait } else { .Event { key: .None, len: 6 } }
+        }
+        let last = buffer[n - 1]
+        if n == 3 || last < 64 || last > 126 {
+            return .Wait
+        }
+        if last == 'D' || last == 'C' {
+            let params = buffer[2..n - 1]
+            let mods = modifier_param(params)
+            let code: KeyCode = if last == 'D' { .Left } else { .Right }
+            return .Event { key: key(code, mods), len: n }
+        }
+        return .Event { key: key(.Other, 0), len: n }
+    }
+    .Bad
+}
+
+/// The modifier mask of `1;m` (the second parameter, before any `:`), as bits; `0` when absent.
+priv fn modifier_param(params: [u8]) -> u8 {
+    let i: u64 = 0
+    while i < params.len() && params[i] != ';' {
+        i += 1
+    }
+    if i >= params.len() {
+        return 0
+    }
+    i += 1
+    let mask: u64 = 0
+    while i < params.len() && params[i] >= '0' && params[i] <= '9' {
+        mask = mask * 10 + (params[i] - '0').to_u64()
+        i += 1
+    }
+    parse_modifiers(mask)
+}
+
+/// crossterm's `Parser::advance`: feed `bytes` one at a time into `pending`, and collect every
+/// whole key. `more` says whether the read that gave `bytes` filled its buffer, so more input
+/// may follow at once.
+pub fn decode_keys(mut pending: std.bytes.Bytes, bytes: [u8], more: bool) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for idx in 0..bytes.len() {
+        pending.push_byte(bytes[idx])
+        let input_available = idx + 1 < bytes.len() || more
+        match parse_event(pending.view_of(), input_available) {
+            .Event { key: .Some(k), .. } => {
+                keys.push(k)
+                pending.clear()
+            },
+            .Event { key: .None, .. } => pending.clear(),
+            .Wait => {},
+            .Bad => pending.clear(),
+        }
+    }
+    keys
+}
+
+/// Renders and drives an interactive Yes/No selector.
+///
+/// Left, `h` and `k` select Yes; right, `l` and `j` select No. `y`/`n` act as direct shortcuts.
+/// Escape and Ctrl+C decline. The default selection is No.
+@derive(Eq, Show)
+pub struct Component {
+    /// Question shown above the Yes/No selector, or before `[y/N]` when stdin is piped.
+    pub description: str
+}
+
+/// Create a confirm prompt with the given description text; nothing is shown until `confirm`.
+pub fn Component.new(description: str) -> Component {
+    Component { description: description.clone() }
+}
+
+priv fn io_err(e: std.sys.IoError) -> Error {
+    Error { message: gest.io.io_error_message(e) }
+}
+
+/// A write to stdout; `EBADF` counts as written, as on Rust's stdout (`gest.io.is_ebadf`).
+priv fn write(s: str) needs { std.sys.Stdio } fails { Error } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(s))) {
+        .Ok(_) => {},
+        .Err(e) => if !gest.io.is_ebadf(e) {
+            fail io_err(e)
+        },
+    }
+}
+
+/// Run the prompt: `true` for Yes and `false` for No. When stdin is not a terminal, falls back
+/// to a line-based `[y/N]` prompt.
+pub fn Component.confirm(c: Component) -> bool needs { gest.ui.style.Themes, gest.ui.yansi.Switch, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    if !std.sys.Stdio.is_tty(0) {
+        return c.confirm_piped()?
+    }
+    let fd = std.os.from_raw(0)
+    let mode = match (try std.sys.Tty.raw_mode(fd)) {
+        .Ok(m) => m,
+        .Err(e) => {
+            let _ = std.os.into_raw(move fd)
+            fail io_err(e)
+        },
+    }
+    let result: Result<bool, Error> = try c.run_loop()
+    let restored: Result<(), std.sys.IoError> = try std.sys.Tty.restore(fd, mode)
+    let _ = std.os.into_raw(move fd)
+    if restored is .Err(e) {
+        fail io_err(e)
+    }
+    // Move to a new line after the prompt
+    write("\n")?
+    match result {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Fallback for non-TTY stdin: print `  <description> [y/N] ` and read one line. `y` or `yes` in
+/// any case, after trimming, is Yes; anything else or end of input is No.
+pub fn Component.confirm_piped(c: Component) -> bool needs { std.sys.Stdio } fails { Error } {
+    write("  ${c.description} [y/N] ")?
+    // `read_line` keeps the bytes up to and including the first `\n`. One byte per read leaves
+    // the rest of stdin for later readers, as Rust's shared stdin buffer does.
+    let line = std.bytes.Bytes.new()
+    loop {
+        // A stdin open for writing only reads as `EBADF`, which Rust's stdin takes as the end.
+        let got: u64 = match (try std.sys.Stdio.read_in_max(mut line, 1)) {
+            .Ok(n) => n,
+            .Err(e) => if gest.io.is_ebadf(e) { 0 } else { fail io_err(e) },
+        }
+        if got == 0 || line.view_of()[line.len() - 1] == '\n' {
+            break
+        }
+    }
+    if line.len() == 0 {
+        return false
+    }
+    let text = std.text.from_utf8_slice(line.view_of()) catch {
+        std.Malformed { .. } => fail Error { message: gest.io.INVALID_UTF8_MESSAGE },
+    }
+    let answer = ascii_lowercase(rust_trim(text))
+    answer == "y" || answer == "yes"
+}
+
+/// `str::trim`: drop Unicode whitespace at both ends.
+priv fn rust_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !gest.store.search_query.is_rust_whitespace(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end = s.len()
+    while end > start {
+        let at = std.text.char_start_before(s, end)
+        let d = std.text.decode_char(s, at)
+        if !gest.store.search_query.is_rust_whitespace(d.c) {
+            break
+        }
+        end = at
+    }
+    s[start..end].clone()
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// The selector line for `selection`, and, on the first draw, the description line above it.
+pub fn render(description: str, selection: Selection, first: bool) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let out = ""
+    if first {
+        // Description on its own line
+        out.push("  ${gest.ui.yansi.paint(description, theme.confirm_description())}\n")
+    }
+    // Clear the button line and rewrite
+    out.push("\r\x1b[2K")
+    let yes_label = match selection {
+        .Yes => " \u{203A} ${gest.ui.yansi.paint("Yes", theme.confirm_selected())} ",
+        .No => "   ${gest.ui.yansi.paint("Yes", theme.confirm_unselected())}  ",
+    }
+    let no_label = match selection {
+        .Yes => "   ${gest.ui.yansi.paint("No", theme.confirm_unselected())}  ",
+        .No => " \u{203A} ${gest.ui.yansi.paint("No", theme.confirm_selected())} ",
+    }
+    out.push("  ${yes_label} ${no_label}")
+    out
+}
+
+/// Main event loop reading key events from raw stdin.
+priv fn Component.run_loop(c: Component) -> bool needs { gest.ui.style.Themes, gest.ui.yansi.Switch, std.sys.Stdio } fails { Error } {
+    let selection: Selection = .No
+    write(render(c.description, selection, true))?
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(1024)
+        // `EBADF` is the end of input, as on Rust's stdin.
+        let got: u64 = match (try std.sys.Stdio.read_in(mut chunk)) {
+            .Ok(n) => n,
+            .Err(e) => if gest.io.is_ebadf(e) { 0 } else { fail io_err(e) },
+        }
+        if got == 0 {
+            // crossterm keeps polling a terminal that reports end of input; a raw terminal does
+            // not, so treat it as a decline rather than spin.
+            return false
+        }
+        let keys = decode_keys(mut pending, chunk.view_of(), got >= 1024)
+        for k in keys {
+            match step(selection, k) {
+                .Ignore => {},
+                .Select { selection: s } => {
+                    selection = s
+                    write(render(c.description, selection, false))?
+                },
+                .SelectAndAnswer { selection: s, answer } => {
+                    selection = s
+                    write(render(c.description, selection, false))?
+                    return answer
+                },
+                .Answer { answer } => return answer,
+            }
+        }
+    }
+}

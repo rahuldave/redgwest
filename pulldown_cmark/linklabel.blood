@@ -1,0 +1,118 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/linklabel.rs.
+
+/// `ReferenceLabel`: a link label, or a footnote label (`[^...]`).
+@derive(Eq, Show)
+pub enum ReferenceLabel {
+    Link { label: str }
+    Footnote { label: str }
+}
+
+/// Trim `' '`, `\r`, `\n` and `\t` from both ends (`trim_matches` with those four chars).
+priv fn trim_label_ws(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_label_ws(s.byte(a)) {
+        a += 1
+    }
+    while b > a && is_label_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    s[a..b].clone()
+}
+
+priv fn is_label_ws(c: u8) -> bool {
+    c == ' ' || c == '\r' || c == '\n' || c == '\t'
+}
+
+/// `scan_link_label_rest`: scan a label after its `[`, up to and including `]`. Returns the
+/// bytes consumed and the normalized label. `handler` skips container prefixes after a line
+/// break, or fails the scan. `bytes` is a view that starts after the `[`; the scan copies only
+/// the label.
+pub fn scan_link_label_rest(bytes: [u8], handler: [u8] -> Option<u64>, is_in_table: bool) -> Option<(u64, str)> {
+    let ix: u64 = 0
+    let only_white_space = true
+    let codepoints: u64 = 0
+    let label = std.bytes.Bytes.new()
+    let mark: u64 = 0
+    loop {
+        if codepoints >= 1000 {
+            return .None
+        }
+        if ix >= bytes.len() {
+            return .None
+        }
+        let b = bytes[ix]
+        if b == '[' {
+            return .None
+        } else if b == ']' {
+            break
+        } else if b == '|' && is_in_table && ix != 0 && bytes[ix - 1] == '\\' {
+            label.push_bytes(bytes[mark..ix - 1])
+            label.push_byte('|')
+            ix += 1
+            only_white_space = false
+            mark = ix
+        } else if b == '\\' && is_in_table && byte_is(bytes, ix + 1, '|') {
+            label.push_bytes(bytes[mark..ix])
+            label.push_byte('|')
+            ix += 2
+            codepoints += 1
+            only_white_space = false
+            mark = ix
+        } else if b == '\\' && ix + 1 < bytes.len() && is_ascii_punctuation(bytes[ix + 1]) {
+            ix += 2
+            codepoints += 2
+            only_white_space = false
+        } else if b == '\\' && ix + 1 >= bytes.len() {
+            // `*bytes.get(ix + 1)?` fails the whole scan.
+            return .None
+        } else if is_ascii_whitespace(b) {
+            let whitespaces: u64 = 0
+            let linebreaks: u64 = 0
+            let whitespace_start = ix
+            while ix < bytes.len() && is_ascii_whitespace(bytes[ix]) {
+                if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+                    linebreaks += 1
+                    if linebreaks > 1 {
+                        return .None
+                    }
+                    ix += eol_bytes
+                    let .Some(skip) = handler(bytes[ix..]) else { return .None }
+                    ix += skip
+                    whitespaces += 2
+                } else {
+                    whitespaces += if bytes[ix] == ' ' { 1 } else { 2 }
+                    ix += 1
+                }
+            }
+            if whitespaces > 1 {
+                label.push_bytes(bytes[mark..whitespace_start])
+                label.push_byte(' ')
+                mark = ix
+                codepoints += ix - whitespace_start
+            } else {
+                codepoints += 1
+            }
+        } else {
+            only_white_space = false
+            ix += 1
+            if (b & 0x80) != 0 {
+                codepoints += 1
+            }
+        }
+    }
+    if only_white_space {
+        return .None
+    }
+    let cow = if mark == 0 {
+        // `bytes[ix]` is `]` and `bytes` starts at a char boundary, so the prefix is UTF-8.
+        trim_label_ws(std.text.from_utf8_slice(bytes[0..ix]) ?? "")
+    } else {
+        label.push_bytes(bytes[mark..ix])
+        let s = label.to_str() ?? ""
+        trim_label_ws(s)
+    }
+    .Some((ix + 1, cow))
+}

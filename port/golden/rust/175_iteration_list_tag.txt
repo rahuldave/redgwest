@@ -1,0 +1,8 @@
+cmd: gest iteration list -t sprint
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+iterations  1 iteration
+
+<id33>  Sprint one  4 phases · 4 tasks
+--- stderr ---

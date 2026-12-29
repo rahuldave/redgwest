@@ -1,0 +1,152 @@
+namespace gest.store.sync.tombstone
+
+// Port of src/store/sync/tombstone.rs: tombstone helpers for the `.gest/` sync mirror (ADR-0016
+// §3).
+//
+// When an entity is deleted, its on-disk file is not removed. It is instead rewritten in place
+// with a `deleted_at: <RFC 3339>` field so that other clones pulling the change see the deletion
+// on their next import. Every helper is a no-op when `gest_dir` is `None` (local-only mode) or
+// when the file does not exist yet.
+
+const FRONTMATTER_DELIM: str = "---\n"
+
+priv fn io_other(msg: str) -> gest.store.Error {
+    gest.store.sync.yaml_file.io_other(msg)
+}
+
+/// `Path::exists`: any error reads as `false`.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    st.is_some()
+}
+
+priv fn parse_value(text: str) -> gest.yaml_serde.Value fails { gest.store.Error } {
+    match (try gest.yaml_serde.from_str(text)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.store.sync.yaml_file.yaml_error(e),
+    }
+}
+
+/// `yaml_serde::to_string(&value)?`.
+priv fn to_yaml(value: gest.yaml_serde.Value) -> str fails { gest.store.Error } {
+    match (try value.to_yaml()) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.store.sync.yaml_file.yaml_error(e),
+    }
+}
+
+/// Tombstone an artifact by adding `deleted_at` to its frontmatter. The markdown body is
+/// preserved byte-for-byte.
+pub fn tombstone_artifact(gest_dir: Option<str>, id: gest.store.model.primitives.id.Id, deleted_at: gest.chrono.DateTime) needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(dir) = gest_dir else {
+        return
+    }
+    let path = gest.store.sync.paths.artifact_path(dir, id)
+    if !exists(path) {
+        return
+    }
+    let raw = gest.store.sync.yaml_file.read_to_string(path)?
+    let (front, body) = split_frontmatter(raw)?
+    let value = parse_value(front)?
+    let value2 = set_deleted_at(value, deleted_at)
+    let new_front = to_yaml(value2)?
+    let composed = compose_frontmatter(new_front, body)
+    gest.store.sync.yaml_file.write_file(path, composed)?
+}
+
+/// Tombstone an iteration by adding `deleted_at` to its YAML file.
+pub fn tombstone_iteration(gest_dir: Option<str>, id: gest.store.model.primitives.id.Id, deleted_at: gest.chrono.DateTime) needs { std.sys.Fs } fails { gest.store.Error } {
+    let path: Option<str> = match gest_dir {
+        .Some(d) => .Some(gest.store.sync.paths.iteration_path(d, id)),
+        .None => .None,
+    }
+    tombstone_yaml(path, deleted_at)?
+}
+
+/// Tombstone a project by adding `deleted_at` to `project.yaml`.
+pub fn tombstone_project(gest_dir: Option<str>, deleted_at: gest.chrono.DateTime) needs { std.sys.Fs } fails { gest.store.Error } {
+    let path: Option<str> = match gest_dir {
+        .Some(d) => .Some(gest.store.sync.paths.project_path(d)),
+        .None => .None,
+    }
+    tombstone_yaml(path, deleted_at)?
+}
+
+/// Tombstone a task by adding `deleted_at` to its YAML file.
+pub fn tombstone_task(gest_dir: Option<str>, id: gest.store.model.primitives.id.Id, deleted_at: gest.chrono.DateTime) needs { std.sys.Fs } fails { gest.store.Error } {
+    let path: Option<str> = match gest_dir {
+        .Some(d) => .Some(gest.store.sync.paths.task_path(d, id)),
+        .None => .None,
+    }
+    tombstone_yaml(path, deleted_at)?
+}
+
+/// Reassemble a markdown file from its frontmatter and body.
+pub fn compose_frontmatter(front: str, body: str) -> str {
+    let out = ""
+    out.push(FRONTMATTER_DELIM)
+    out.push(front)
+    if !front.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(FRONTMATTER_DELIM)
+    out.push(body)
+    if !body.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+/// Insert or overwrite the top-level `deleted_at` key. A value that is not a mapping under its
+/// tags is replaced by an empty mapping first (its tags go with it); a tagged mapping keeps its
+/// tags, as `as_mapping_mut` reaches through them.
+pub fn set_deleted_at(move value: gest.yaml_serde.Value, deleted_at: gest.chrono.DateTime) -> gest.yaml_serde.Value {
+    if !value.is_mapping() {
+        return set_deleted_at(gest.yaml_serde.Value.Mapping { entries: [] }, deleted_at)
+    }
+    match move value {
+        .Tagged { tag, value: inner } => gest.yaml_serde.Value.Tagged { tag, value: set_deleted_at(inner, deleted_at) },
+        .Mapping { entries } => {
+            gest.yaml_serde.insert_str_key(mut entries, "deleted_at", gest.yaml_serde.Value.String { s: deleted_at.to_rfc3339() })
+            gest.yaml_serde.Value.Mapping { entries }
+        }
+        other => other,
+    }
+}
+
+/// Split a markdown file into `(frontmatter, body)`.
+///
+/// The frontmatter returned excludes the surrounding `---` delimiters but keeps its trailing
+/// newline. The body has its leading newline stripped.
+pub fn split_frontmatter(raw: str) -> (str, str) fails { gest.store.Error } {
+    if !raw.starts_with(FRONTMATTER_DELIM) {
+        fail io_other("artifact file is missing the leading `---` frontmatter delimiter")
+    }
+    let trimmed: str = raw[FRONTMATTER_DELIM.len()..raw.len()].clone()
+    let found: Option<u64> = try trimmed.find("\n---")
+    let .Some(end) = found else {
+        fail io_other("artifact frontmatter is not closed with `---`")
+    }
+    let front: str = trimmed[0..end + 1].clone()
+    let after_delim: str = trimmed[end + 4..trimmed.len()].clone()
+    let body: str = if after_delim.starts_with("\n") { after_delim[1..after_delim.len()].clone() } else { after_delim }
+    (front, body)
+}
+
+/// Rewrite a plain YAML entity file with a `deleted_at` field.
+priv fn tombstone_yaml(path: Option<str>, deleted_at: gest.chrono.DateTime) needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(p) = path else {
+        return
+    }
+    if !exists(p) {
+        return
+    }
+    let raw = gest.store.sync.yaml_file.read_to_string(p)?
+    let value = parse_value(raw)?
+    let value2 = set_deleted_at(value, deleted_at)
+    let out = to_yaml(value2)?
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    gest.store.sync.yaml_file.write_file(p, out)?
+}

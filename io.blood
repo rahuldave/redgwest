@@ -1,0 +1,365 @@
+namespace gest.io
+
+// Port of src/io.rs. The Rust file only declares the submodules `editor`, `git` and `pager`
+// (`pager` is WP07). Blood has no module declarations, so this namespace holds the two pieces of
+// Rust `std` formatting that gest's messages depend on and that the rest of the port shares.
+
+/// The text Rust's `Display` gives a `std::io::Error` from a failed file operation, such as
+/// `No such file or directory (os error 2)`.
+pub fn io_error_message(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => if std.os.linux() { "Directory not empty (os error 39)" } else { "Directory not empty (os error 66)" },
+        .TimedOut => if std.os.linux() { "Connection timed out (os error 110)" } else { "Operation timed out (os error 60)" },
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "failed to fill whole buffer",
+        .WouldBlock => if std.os.linux() { "Resource temporarily unavailable (os error 11)" } else { "Resource temporarily unavailable (os error 35)" },
+        .Other { code } => "${os_error_message(code)} (os error ${code})",
+    }
+}
+
+/// macOS's `strerror` for errno 1..=106 (as Rust's std prints them, rustc 1.95 on macOS 15).
+priv const MACOS_ERRNO_MESSAGES: [str; 106] = [
+        "Operation not permitted",
+        "No such file or directory",
+        "No such process",
+        "Interrupted system call",
+        "Input/output error",
+        "Device not configured",
+        "Argument list too long",
+        "Exec format error",
+        "Bad file descriptor",
+        "No child processes",
+        "Resource deadlock avoided",
+        "Cannot allocate memory",
+        "Permission denied",
+        "Bad address",
+        "Block device required",
+        "Resource busy",
+        "File exists",
+        "Cross-device link",
+        "Operation not supported by device",
+        "Not a directory",
+        "Is a directory",
+        "Invalid argument",
+        "Too many open files in system",
+        "Too many open files",
+        "Inappropriate ioctl for device",
+        "Text file busy",
+        "File too large",
+        "No space left on device",
+        "Illegal seek",
+        "Read-only file system",
+        "Too many links",
+        "Broken pipe",
+        "Numerical argument out of domain",
+        "Result too large",
+        "Resource temporarily unavailable",
+        "Operation now in progress",
+        "Operation already in progress",
+        "Socket operation on non-socket",
+        "Destination address required",
+        "Message too long",
+        "Protocol wrong type for socket",
+        "Protocol not available",
+        "Protocol not supported",
+        "Socket type not supported",
+        "Operation not supported",
+        "Protocol family not supported",
+        "Address family not supported by protocol family",
+        "Address already in use",
+        "Can't assign requested address",
+        "Network is down",
+        "Network is unreachable",
+        "Network dropped connection on reset",
+        "Software caused connection abort",
+        "Connection reset by peer",
+        "No buffer space available",
+        "Socket is already connected",
+        "Socket is not connected",
+        "Can't send after socket shutdown",
+        "Too many references: can't splice",
+        "Operation timed out",
+        "Connection refused",
+        "Too many levels of symbolic links",
+        "File name too long",
+        "Host is down",
+        "No route to host",
+        "Directory not empty",
+        "Too many processes",
+        "Too many users",
+        "Disc quota exceeded",
+        "Stale NFS file handle",
+        "Too many levels of remote in path",
+        "RPC struct is bad",
+        "RPC version wrong",
+        "RPC prog. not avail",
+        "Program version wrong",
+        "Bad procedure for program",
+        "No locks available",
+        "Function not implemented",
+        "Inappropriate file type or format",
+        "Authentication error",
+        "Need authenticator",
+        "Device power is off",
+        "Device error",
+        "Value too large to be stored in data type",
+        "Bad executable (or shared library)",
+        "Bad CPU type in executable",
+        "Shared library version mismatch",
+        "Malformed Mach-o file",
+        "Operation canceled",
+        "Identifier removed",
+        "No message of desired type",
+        "Illegal byte sequence",
+        "Attribute not found",
+        "Bad message",
+        "EMULTIHOP (Reserved)",
+        "No message available on STREAM",
+        "ENOLINK (Reserved)",
+        "No STREAM resources",
+        "Not a STREAM",
+        "Protocol error",
+        "STREAM ioctl timeout",
+        "Operation not supported on socket",
+        "Policy not found",
+        "State not recoverable",
+        "Previous owner died",
+        "Interface output queue is full",
+]
+
+/// `strerror(code)`, the message Rust's `io::Error` prints for an OS error: on macOS from the
+/// table above, else (Linux, or a code beyond it) as `std.sys` words it.
+pub fn os_error_message(code: i32) -> str {
+    if !std.os.linux() && code >= 1 && code <= 106 {
+        return MACOS_ERRNO_MESSAGES[(code - 1).to_u64()].clone()
+    }
+    std.sys.IoKind.message(std.sys.IoKind.Other { code })
+}
+
+/// Rust's `decode_error_kind` (std 1.95, `sys/io/error/unix.rs`): the `io::ErrorKind` name for
+/// an errno, with this OS's numbers (macOS, or Linux).
+pub fn decode_error_kind(code: i32) -> str {
+    let linux = std.os.linux()
+    let named: Vec<(i32, str)> = [
+        (7, "ArgumentListTooLong"), (16, "ResourceBusy"), (17, "AlreadyExists"), (27, "FileTooLarge"),
+        (4, "Interrupted"), (22, "InvalidInput"), (21, "IsADirectory"), (2, "NotFound"), (12, "OutOfMemory"),
+        (28, "StorageFull"), (31, "TooManyLinks"), (20, "NotADirectory"), (32, "BrokenPipe"),
+        (30, "ReadOnlyFilesystem"), (29, "NotSeekable"), (26, "ExecutableFileBusy"), (18, "CrossesDevices"),
+        (13, "PermissionDenied"), (1, "PermissionDenied"),
+    ]
+    let by_os: Vec<(i32, i32, str)> = [
+        (48, 98, "AddrInUse"), (49, 99, "AddrNotAvailable"), (53, 103, "ConnectionAborted"),
+        (61, 111, "ConnectionRefused"), (54, 104, "ConnectionReset"), (11, 35, "Deadlock"), (69, 122, "QuotaExceeded"),
+        (65, 113, "HostUnreachable"), (62, 40, "FilesystemLoop"), (78, 38, "Unsupported"), (63, 36, "InvalidFilename"),
+        (50, 100, "NetworkDown"), (51, 101, "NetworkUnreachable"), (57, 107, "NotConnected"), (66, 39, "DirectoryNotEmpty"),
+        (70, 116, "StaleNetworkFileHandle"), (60, 110, "TimedOut"), (36, 115, "InProgress"), (102, 95, "Unsupported"),
+        (35, 11, "WouldBlock"),
+    ]
+    for (c, k) in named {
+        if c == code {
+            return k.clone()
+        }
+    }
+    for (mac, lin, k) in by_os {
+        if (if linux { lin } else { mac }) == code {
+            return k.clone()
+        }
+    }
+    "Uncategorized"
+}
+
+/// The errno an `IoKind` stands for on this OS (`Other` carries its own).
+pub fn io_kind_code(kind: std.sys.IoKind) -> i32 {
+    let linux = std.os.linux()
+    match kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .NotEmpty => if linux { 39 } else { 66 },
+        .TimedOut => if linux { 110 } else { 60 },
+        .BrokenPipe => 32,
+        .WouldBlock => if linux { 11 } else { 35 },
+        .UnexpectedEof => 0,
+        .Other { code } => code,
+    }
+}
+
+/// Rust's `Debug` of an `io::Error`: `Os { code, kind, message }` for an OS error (the kind from
+/// `decode_error_kind`, the message `strerror`'s), and the simple-message form of
+/// `read_exact`'s `UnexpectedEof`.
+pub fn io_error_debug(e: std.sys.IoError) -> str {
+    if e.kind == .UnexpectedEof {
+        return "Error { kind: UnexpectedEof, message: \"failed to fill whole buffer\" }"
+    }
+    let code = io_kind_code(e.kind)
+    let message = os_error_message(code)
+    "Os { code: ${code}, kind: ${decode_error_kind(code)}, message: ${debug_str(message)} }"
+}
+
+/// The text Rust's `Display` gives the `io::Error` that `fs::read_to_string` returns for a file
+/// that is not UTF-8.
+pub const INVALID_UTF8_MESSAGE: str = "stream did not contain valid UTF-8"
+
+/// `s` the way Rust's `{:?}` writes a `str` (`gest.rust_debug.debug_str`): in double quotes, with
+/// `"` and `\` escaped, `\t`, `\r`, `\n` and `\0` as escapes, and grapheme extenders and chars
+/// that are not printable as `\u{..}`.
+pub fn debug_str(s: str) -> str {
+    gest.rust_debug.debug_str(s)
+}
+
+/// The program a child started as `name` runs, as Rust's `Command::spawn` finds it through
+/// `posix_spawnp` (macOS libc and glibc search alike): `name` itself when it holds a `/` or is
+/// empty; else `<dir>/<name>` for the first directory of `$PATH` (`/usr/bin:/bin` when unset; an
+/// empty entry is the current directory, given as `./<name>`) where it is an executable regular
+/// file. A candidate that exists but is a directory or not executable gives `EACCES` and the
+/// search goes on, so a later good file still wins; when none is found, the first such candidate
+/// is returned, so starting it fails with `Permission denied (os error 13)` as Rust's spawn does.
+/// A candidate under a path that is not a directory, or that does not exist, is skipped; with no
+/// candidate left, `name` is returned unchanged and starting it fails with `No such file or
+/// directory (os error 2)`.
+///
+/// Rust's child searches the process's `PATH`; the port reads it from the Env service, which is
+/// the process environment outside tests. On macOS a found file that the kernel refuses with
+/// `ENOEXEC` runs through `/bin/sh`: see `shell_fallback`.
+pub fn find_program(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") || name.is_empty() {
+        return name.clone()
+    }
+    let path = lossy(std.sys.Env.var_bytes("PATH")) ?? "/usr/bin:/bin"
+    let denied: Option<str> = .None
+    for dir in path.split(":") {
+        let candidate = if dir.is_empty() { "./${name}" } else { "${dir}/${name}" }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))
+        if st is .Some(s) {
+            if s.kind == .File && (s.mode & 0o111) != 0 {
+                return candidate
+            }
+            if denied.is_none() {
+                denied = .Some(candidate)
+            }
+        }
+    }
+    denied ?? name.clone()
+}
+
+/// Whether a spawn that failed with `e` is retried through `/bin/sh`, as macOS libc's
+/// `posix_spawnp` retries a file the kernel refuses with `ENOEXEC` (an executable text file
+/// without `#!`). glibc's `posix_spawnp` does not, so on Linux Rust reports
+/// `Exec format error (os error 8)`.
+pub fn shell_fallback(e: std.sys.IoError) -> bool {
+    !std.os.linux() && e.kind == std.sys.IoKind.Other { code: 8 }
+}
+
+/// The argv that macOS libc runs for an `ENOEXEC` program: `/bin/sh` with the original argv after
+/// it (`argv[0]` being the program's path).
+pub fn shell_argv(argv: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = [bytes("/bin/sh")]
+    for a in argv {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// `s` as bytes.
+pub fn bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// The environment a child inherits, as the Env service shows it, with every key and value as the
+/// raw bytes it holds: Rust's `Command` passes the process environment on unchanged, bytes that
+/// are not UTF-8 included.
+pub fn child_env() -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes())?
+}
+
+/// The directory Rust's `std::env::temp_dir()` gives, which the `tempfile` crate uses: `$TMPDIR`
+/// when it is set, even when empty (non-UTF-8 bytes become U+FFFD); else on macOS
+/// `confstr(_CS_DARWIN_USER_TEMP_DIR)`, such as `/var/folders/xx/yyyy/T/`, which the
+/// `gest.config.dirs.PasswdEnv` layer answers; else `/tmp`. The result may be relative or empty;
+/// `tempfile` then joins it to the current directory.
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    if lossy(std.sys.Env.var_bytes("TMPDIR")) is .Some(t) {
+        return t
+    }
+    if !std.os.linux() {
+        if std.sys.Env.var(gest.config.dirs.DARWIN_USER_TEMP_DIR) is .Some(d) {
+            return d
+        }
+    }
+    "/tmp"
+}
+
+priv fn lossy(b: Option<std.bytes.Bytes>) -> Option<str> {
+    let .Some(v) = b else { return .None }
+    let t = std.text.Builder.new()
+    t.push_utf8_lossy(v.view_of())
+    .Some(t.to_str())
+}
+
+/// Whether `e` is `EBADF`: a write to a standard stream that is not open for writing, such as a
+/// stdout opened read-only (`gest 1</dev/null`). Rust's `stdout()` and `stderr()` count such a
+/// write as done (`handle_ebadf`), so `print!` and `eprintln!` neither fail nor panic on it.
+pub fn is_ebadf(e: std.sys.IoError) -> bool {
+    if e.kind is .Other { code } {
+        return code == 9
+    }
+    false
+}
+
+/// A Rust panic that gest's code path raises, such as `env::vars()` meeting a variable that is
+/// not UTF-8. `text` is what Rust's default panic hook writes to stderr; a root writes it there
+/// as it is and exits with status 101. It is not an error message: never print it after `ERROR`.
+@derive(Eq, Show)
+pub struct Panic {
+    pub text: str
+}
+
+/// The rustc 1.95.0 source path in the oracle's panic locations.
+pub const RUST_LIBRARY: str = "/rustc/59807616e1fa2540724bfbac14d7976d7e4a3860/library"
+
+/// The text Rust 1.95's default panic hook writes for a panic of the main thread at `location`
+/// (`file:line:col`) with message `payload`. The thread id comes from the `PasswdEnv` layer (`0`
+/// without it). With `RUST_BACKTRACE` set to anything but `0`, Rust prints a stack backtrace; the
+/// port prints its heading and closing note without frames.
+pub fn panic_text(location: str, payload: str) -> str needs { std.sys.Env } {
+    let tid = std.sys.Env.var(gest.config.dirs.THREAD_ID) ?? "0"
+    let out = "\nthread 'main' (${tid}) panicked at ${location}:\n${payload}\n"
+    let style = lossy(std.sys.Env.var_bytes("RUST_BACKTRACE"))
+    match style {
+        .None => out.push("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"),
+        .Some(v) => if v == "0" {
+            out.push("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+        } else if v == "full" {
+            out.push("stack backtrace:\n")
+        } else {
+            out.push("stack backtrace:\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n")
+        },
+    }
+    out
+}
+
+/// The panic of `std::env::vars()` (std/src/env.rs:162) on the first variable whose key (column
+/// 57) or value (column 83) is not UTF-8, in the order the Env service lists them; `None` when
+/// every variable is UTF-8.
+pub fn vars_panic() -> Option<Panic> needs { std.sys.Env } {
+    for e in std.sys.Env.vars_bytes() {
+        if !gest.rust_debug.is_utf8(e.key.view_of()) {
+            return .Some(Panic { text: panic_text("${RUST_LIBRARY}/std/src/env.rs:162:57", "called `Result::unwrap()` on an `Err` value: ${gest.rust_debug.debug_os_bytes(e.key.view_of())}") })
+        }
+        if !gest.rust_debug.is_utf8(e.value.view_of()) {
+            return .Some(Panic { text: panic_text("${RUST_LIBRARY}/std/src/env.rs:162:83", "called `Result::unwrap()` on an `Err` value: ${gest.rust_debug.debug_os_bytes(e.value.view_of())}") })
+        }
+    }
+    .None
+}

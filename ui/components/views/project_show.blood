@@ -1,0 +1,19 @@
+namespace gest.ui.components.views.project_show
+
+// Port of src/ui/components/views/project_show.rs: a project's id and root as a field list.
+
+pub struct Component {
+    pub id: str
+    pub root: str
+}
+
+pub fn Component.new(id: str, root: str) -> Component {
+    Component { id: id.clone(), root: root.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let id = gest.ui.components.atoms.id.Component.new(c.id).to_string()
+    let root = gest.ui.yansi.paint(c.root, theme.project_show_value())
+    gest.ui.components.molecules.field_list.Component.new().styled_field("id", id).styled_field("root", root).to_string()
+}

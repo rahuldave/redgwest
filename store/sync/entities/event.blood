@@ -1,0 +1,202 @@
+namespace gest.store.sync.entities.event
+
+// Port of src/store/sync/entities/event.rs: the event sync adapter, which writes
+// `.gest/event/<yyyy-mm>/<id>.yaml`.
+//
+// Events are audit-log entries. They are append-only and sharded by month so that no single
+// directory grows unboundedly. Only events with a non-NULL `semantic_type` are synced; raw undo
+// events are local-only.
+
+const INSERT_TRANSACTION_EVENT_SQL: str = "INSERT INTO transaction_events (id, transaction_id, before_data, created_at, event_type, row_id, table_name, semantic_type, old_value, new_value) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING"
+
+const SELECT_TRANSACTION_EVENTS_SQL: str = "SELECT te.id, te.table_name, te.row_id, te.event_type, te.semantic_type, te.old_value, te.new_value, te.created_at FROM transaction_events te JOIN transactions t ON t.id = te.transaction_id WHERE t.project_id = ?1 AND te.semantic_type IS NOT NULL ORDER BY te.created_at, te.id"
+
+/// The on-disk shape of an event file (`EventFile`).
+@derive(Eq, Show)
+pub struct EventFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub table_name: str
+    pub row_id: str
+    pub event_type: str
+    pub semantic_type: str
+    pub old_value: Option<str>
+    pub new_value: Option<str>
+    pub created_at: gest.chrono.DateTime
+}
+
+/// `Serialize` for `EventFile`.
+pub fn EventFile.to_node(f: EventFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("table_name", gest.yaml_serde.str_node(f.table_name)))
+    fields.push(gest.yaml_serde.field("row_id", gest.yaml_serde.str_node(f.row_id)))
+    fields.push(gest.yaml_serde.field("event_type", gest.yaml_serde.str_node(f.event_type)))
+    fields.push(gest.yaml_serde.field("semantic_type", gest.yaml_serde.str_node(f.semantic_type)))
+    gest.store.sync.entities.push_opt_str(mut fields, "old_value", f.old_value)
+    gest.store.sync.entities.push_opt_str(mut fields, "new_value", f.new_value)
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `EventFile`.
+pub fn EventFile.from_de(mut de: gest.yaml_serde.De) -> EventFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct EventFile")?
+    let r: Result<EventFile, gest.yaml_serde.Error> = try EventFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<EventFile>` on a loaded document.
+pub fn EventFile.decode(mut de: gest.yaml_serde.De) -> EventFile fails { gest.yaml_serde.Error } {
+    let f = EventFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `EventFile`.
+priv fn EventFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> EventFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "table_name", "row_id", "event_type", "semantic_type", "old_value", "new_value", "created_at"]
+    let seen: Vec<str> = []
+    let f = EventFile { deleted_at: .None, id: gest.store.sync.entities.zero_id(), table_name: "", row_id: "", event_type: "", semantic_type: "", old_value: .None, new_value: .None, created_at: gest.store.sync.entities.zero_time() }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "table_name" {
+            f.table_name = de.de_string()?
+        } else if k == "row_id" {
+            f.row_id = de.de_string()?
+        } else if k == "event_type" {
+            f.event_type = de.de_string()?
+        } else if k == "semantic_type" {
+            f.semantic_type = de.de_string()?
+        } else if k == "old_value" {
+            f.old_value = de.de_opt_string()?
+        } else if k == "new_value" {
+            f.new_value = de.de_opt_string()?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        }
+        de.leave(saved)
+    }
+    for name in ["id", "table_name", "row_id", "event_type", "semantic_type", "created_at"] {
+        gest.store.sync.entities.require(seen, name)?
+    }
+    f
+}
+
+/// `yaml::read::<EventFile>`.
+pub fn read_file(path: str) -> Option<EventFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try EventFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every event file under `.gest/event/` into SQLite.
+///
+/// Events reference a `transaction_id` that does not exist on the importing machine. A synthetic
+/// transaction row is created for all imported events, marked already undone so it never shows
+/// up as undoable; it is removed again when no event was imported. Tombstoned files hard-delete
+/// the row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, std.sys.Clock, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.EVENT_DIR)
+    let files = gest.store.sync.yaml_file.walk_files(dir, "yaml")?
+    if files.is_empty() {
+        return
+    }
+    // Create one synthetic transaction to anchor all imported events. Mark it already-undone so it
+    // does not appear in the "latest undoable transaction" query — collaborators' synced events
+    // are not part of the local user's undo history.
+    let synthetic_tx = gest.store.model.primitives.id.Id.new()
+    let now = gest.chrono.DateTime.now().to_rfc3339()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO transactions (id, project_id, command, created_at, undone_at) VALUES (?1, ?2, 'sync import', ?3, ?3)",
+        [gest.store.sync.entities.text(synthetic_tx.to_string()), gest.store.sync.entities.text(project_id.to_string()), gest.store.sync.entities.text(now)],
+    )?
+    let imported: u64 = 0
+    for path in files {
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for event ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM transaction_events WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        gest.store.sync.entities.execute(
+            conn,
+            INSERT_TRANSACTION_EVENT_SQL,
+            [
+                gest.store.sync.entities.text(file.id.to_string()),
+                gest.store.sync.entities.text(synthetic_tx.to_string()),
+                gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+                gest.store.sync.entities.text(file.event_type),
+                gest.store.sync.entities.text(file.row_id),
+                gest.store.sync.entities.text(file.table_name),
+                gest.store.sync.entities.text(file.semantic_type),
+                gest.store.sync.entities.opt_text(file.old_value),
+                gest.store.sync.entities.opt_text(file.new_value),
+            ],
+        )?
+        imported += 1
+    }
+    // If no events were actually imported, drop the synthetic transaction so it doesn't pollute
+    // the local undo history.
+    if imported == 0 {
+        gest.store.sync.entities.execute(conn, "DELETE FROM transactions WHERE id = ?1", [gest.store.sync.entities.text(synthetic_tx.to_string())])?
+    }
+}
+
+/// Export every semantic event for `project_id` to `.gest/event/<yyyy-mm>/<id>.yaml`.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(conn, SELECT_TRANSACTION_EVENTS_SQL, [gest.store.sync.entities.text(project_id.to_string())])?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let table_name = gest.store.text_at(row, 1)?
+        let row_id = gest.store.text_at(row, 2)?
+        let event_type = gest.store.text_at(row, 3)?
+        let semantic_type = gest.store.text_at(row, 4)?
+        let old_value = gest.store.opt_text_at(row, 5)
+        let new_value = gest.store.opt_text_at(row, 6)
+        let created_at_str = gest.store.text_at(row, 7)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let created_at = gest.store.sync.entities.parse_dt(created_at_str)?
+        let file = EventFile { deleted_at: .None, id: id.clone(), table_name, row_id, event_type, semantic_type, old_value, new_value, created_at }
+        let path = gest.store.sync.paths.event_path(gest_dir, id, created_at)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive.push(id.to_string())
+    }
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.EVENT_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, dir, "yaml", alive)?
+}

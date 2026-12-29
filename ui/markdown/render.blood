@@ -1,0 +1,273 @@
+namespace gest.ui.markdown.render
+
+// Port of src/ui/markdown/render.rs: the block IR to styled terminal text.
+
+/// Render `blocks`, one newline between blocks; `width` 0 turns wrapping off.
+///
+/// Rust recurses once per block quote and list level and so overflows its 8 MiB stack near
+/// 16,700 nested quotes. The port keeps the pending calls on a heap stack (`Call`) instead, so
+/// it renders every input the oracle renders, and deeper ones too.
+pub fn render(move blocks: Vec<gest.ui.markdown.block.Block>, width: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    blocks.reverse()
+    let stack: Vec<Call> = [Call { rest: blocks, first: true, width, out: "", then: .Done }]
+    loop {
+        let top = stack.len() - 1
+        let w = stack[top].width
+        let .Some(block) = stack[top].rest.try_pop() else {
+            let .Some(call) = stack.try_pop() else { return "" }
+            match move call.then {
+                .Done => return call.out,
+                .Quote { border } => {
+                    let text = ""
+                    for line in rust_lines(call.out) {
+                        text.push(border)
+                        text.push(line)
+                        text.push("\n")
+                    }
+                    add_block(mut stack, text)
+                },
+                .Item { marker, indent, items, index, ordered, list_width, acc } => {
+                    let first = true
+                    for line in rust_lines(call.out) {
+                        if first {
+                            acc.push(marker)
+                            first = false
+                        } else {
+                            acc.push(indent)
+                        }
+                        acc.push(line)
+                        acc.push("\n")
+                    }
+                    if items.try_pop() is .Some(next) {
+                        push_item(mut stack, next, items, index + 1, ordered, list_width, acc)
+                    } else {
+                        add_block(mut stack, acc)
+                    }
+                },
+            }
+            continue
+        }
+        match move block {
+            .BlockQuote { blocks: quoted, kind } => {
+                let border = gest.ui.yansi.paint("| ", quote_border_style(kind))
+                let inner_width = if w > 2 { w - 2 } else { 0 }
+                quoted.reverse()
+                stack.push(Call { rest: quoted, first: true, width: inner_width, out: "", then: .Quote { border } })
+            },
+            .List { items, ordered } => {
+                items.reverse()
+                if items.try_pop() is .Some(first) {
+                    push_item(mut stack, first, items, 0, ordered, w, "")
+                } else {
+                    add_block(mut stack, "")
+                }
+            },
+            .CodeBlock { content, .. } => add_block(mut stack, render_code_block(content)),
+            .Heading { inlines, level } => add_block(mut stack, render_heading(inlines, level)),
+            .Paragraph { inlines } => add_block(mut stack, render_paragraph(inlines, w)),
+            .Rule => add_block(mut stack, render_rule(w)),
+        }
+    }
+}
+
+/// A pending `render(blocks, width)` call: the blocks left, last first; whether none has been
+/// rendered yet; the text so far; and what its caller does with the text.
+priv struct Call {
+    pub rest: Vec<gest.ui.markdown.block.Block>
+    pub first: bool
+    pub width: u64
+    pub out: str
+    pub then: Then
+}
+
+priv enum Then {
+    /// The outermost call: its text is the result.
+    Done
+    /// A block quote's body (`render_block_quote`): `border` before every line.
+    Quote { border: str }
+    /// List item `index`'s body (`render_list`): `marker` before its first line and `indent`
+    /// before the others, added to `acc`; `items` holds the items after it, last first.
+    Item { marker: str, indent: str, items: Vec<Vec<gest.ui.markdown.block.Block>>, index: u64, ordered: bool, list_width: u64, acc: str }
+}
+
+/// Add one rendered block to the innermost pending call, a newline before all but the first.
+priv fn add_block(mut stack: Vec<Call>, text: str) {
+    let top = stack.len() - 1
+    if !stack[top].first {
+        stack[top].out.push("\n")
+    }
+    stack[top].first = false
+    stack[top].out.push(text)
+}
+
+/// Start the call that renders list item `index`, `body`, as `render_list` does.
+priv fn push_item(mut stack: Vec<Call>, move body: Vec<gest.ui.markdown.block.Block>, move items: Vec<Vec<gest.ui.markdown.block.Block>>, index: u64, ordered: bool, list_width: u64, move acc: str) {
+    let marker = if ordered { "${index + 1}. " } else { "\u{2022} " }
+    let mw = gest.unicode_width.str_width(marker)
+    let indent = " ".repeat(mw)
+    let inner_width = if list_width > mw { list_width - mw } else { 0 }
+    body.reverse()
+    stack.push(Call { rest: body, first: true, width: inner_width, out: "", then: .Item { marker, indent, items, index, ordered, list_width, acc } })
+}
+
+/// A block quote's border style, picked by the alert kind.
+priv fn quote_border_style(kind: Option<gest.pulldown_cmark.BlockQuoteKind>) -> gest.ui.yansi.Style needs { gest.ui.style.Themes } {
+    let theme = gest.ui.style.global()
+    match kind {
+        .None => theme.markdown_blockquote_border(),
+        .Some(.Note) => theme.markdown_alert_note_border(),
+        .Some(.Tip) => theme.markdown_alert_tip_border(),
+        .Some(.Important) => theme.markdown_alert_important_border(),
+        .Some(.Warning) => theme.markdown_alert_warning_border(),
+        .Some(.Caution) => theme.markdown_alert_caution_border(),
+    }
+}
+
+/// Rust's `str::lines`: split at `\n`, drop one `\r` before it, no final empty line. A last
+/// line without `\n` keeps a trailing `\r`.
+pub fn rust_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// A code block: a left border, lines verbatim, no wrapping.
+priv fn render_code_block(content: str) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let border = gest.ui.yansi.paint("| ", theme.markdown_code_border())
+    let body_style = theme.markdown_code_block()
+    let out = ""
+    for line in rust_lines(content) {
+        out.push(border)
+        out.push(gest.ui.yansi.paint(line, body_style))
+        out.push("\n")
+    }
+    out
+}
+
+/// A heading: `#` times the level, the text, all in one styled span, then a blank line.
+priv fn render_heading(move inlines: Vec<gest.ui.markdown.block.Inline>, level: u8) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let prefix = "#".repeat(level.to_u64())
+    let text = "${prefix} ${render_inlines(inlines)}"
+    "${gest.ui.yansi.paint(text, theme.markdown_heading())}\n\n"
+}
+
+/// Render `inlines` to styled text. Rust recurses once per emphasis, strong or link level; the
+/// port keeps the pending calls on a heap stack (`InlineCall`), as `render` does for blocks.
+priv fn render_inlines(move inlines: Vec<gest.ui.markdown.block.Inline>) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    inlines.reverse()
+    let stack: Vec<InlineCall> = [InlineCall { rest: inlines, out: "", then: .Done }]
+    loop {
+        let top = stack.len() - 1
+        let .Some(inline) = stack[top].rest.try_pop() else {
+            let .Some(call) = stack.try_pop() else { return "" }
+            let text = match move call.then {
+                .Done => return call.out,
+                .Paint { style } => gest.ui.yansi.paint(call.out, style),
+                .Link { url, style } => link_text(call.out, url, style),
+            }
+            let parent = stack.len() - 1
+            stack[parent].out.push(text)
+            continue
+        }
+        let theme = gest.ui.style.global()
+        match move inline {
+            .Code { text } => stack[top].out.push(gest.ui.yansi.paint(text, theme.markdown_code_inline())),
+            .Emphasis { children } => push_inline_call(mut stack, children, .Paint { style: theme.markdown_emphasis() }),
+            .Link { text, url } => push_inline_call(mut stack, text, .Link { url, style: theme.markdown_link() }),
+            .Strong { children } => push_inline_call(mut stack, children, .Paint { style: theme.markdown_strong() }),
+            .Text { text } => stack[top].out.push(text),
+        }
+    }
+}
+
+/// A pending `render_inlines` call: the inlines left, last first; the text so far; and what its
+/// caller does with the text.
+priv struct InlineCall {
+    pub rest: Vec<gest.ui.markdown.block.Inline>
+    pub out: str
+    pub then: InlineThen
+}
+
+priv enum InlineThen {
+    /// The outermost call: its text is the result.
+    Done
+    /// Emphasis or strong: the text painted with `style`.
+    Paint { style: gest.ui.yansi.Style }
+    /// A link's text (`render_link`).
+    Link { url: str, style: gest.ui.yansi.Style }
+}
+
+priv fn push_inline_call(mut stack: Vec<InlineCall>, move children: Vec<gest.ui.markdown.block.Inline>, move then: InlineThen) {
+    children.reverse()
+    stack.push(InlineCall { rest: children, out: "", then })
+}
+
+/// A link: the styled text inside an OSC 8 hyperlink, the escape only when color is on.
+priv fn link_text(label: str, url: str, link_style: gest.ui.yansi.Style) -> str needs { gest.ui.yansi.Switch } {
+    let styled = gest.ui.yansi.paint(label, link_style)
+    if gest.ui.yansi.Switch.enabled() {
+        "\x1b]8;;${url}\x07${styled}\x1b]8;;\x07"
+    } else {
+        styled
+    }
+}
+
+priv fn render_paragraph(move inlines: Vec<gest.ui.markdown.block.Inline>, width: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let text = render_inlines(inlines)
+    let out = word_wrap(text, width)
+    out.push("\n")
+    out
+}
+
+/// A rule: `─` across `width` columns.
+priv fn render_rule(width: u64) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let line = "─".repeat(width)
+    "${gest.ui.yansi.paint(line, theme.markdown_rule())}\n"
+}
+
+/// Wrap `text` to `width` columns at whitespace; `0` turns wrapping off. Widths count escape
+/// bytes too (as in Rust), and a word wider than `width` stays whole on its own line.
+pub fn word_wrap(text: str, width: u64) -> str {
+    if width == 0 {
+        return text.clone()
+    }
+    let result = ""
+    let i: u64 = 0
+    for paragraph in text.split("\n") {
+        if i > 0 {
+            result.push("\n")
+        }
+        i += 1
+        let line_width: u64 = 0
+        let first_word = true
+        for word in gest.store.search_query.split_whitespace(paragraph) {
+            let word_width = gest.unicode_width.str_width(word)
+            if !first_word && line_width + 1 + word_width > width {
+                result.push("\n")
+                line_width = 0
+                first_word = true
+            }
+            if !first_word {
+                result.push(" ")
+                line_width += 1
+            }
+            result.push(word)
+            line_width += word_width
+            first_word = false
+        }
+    }
+    result
+}

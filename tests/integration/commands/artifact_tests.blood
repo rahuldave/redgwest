@@ -1,0 +1,877 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/artifact/*.rs (WP09). Commands of other packages run
+// through `run_ported` (wp09_support.blood).
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_creating::it_creates_an_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["artifact", "create", "My spec", "--body", "The body."])?
+        assert r.code == 0
+        assert r.stdout.contains("created artifact")
+        assert r.stdout.contains("My spec")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_creating::it_infers_title_from_first_heading_when_piping_stdin" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create"], "# Piped artifact title\n\nbody goes here.\n")?
+        assert r.code == 0
+        assert r.stdout.contains("created artifact")
+        assert r.stdout.contains("Piped artifact title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_creating::it_reads_body_from_source_file_with_explicit_title" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source_path = "${g.temp_dir_path()}/doc.md"
+        std.sys.Fs.write(source_path, std.bytes.of_str("# Heading in source\n\nsome content\n"))?
+        let r = g.run(["artifact", "create", "Explicit title", "--source", source_path.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Explicit title")
+        assert !r.stdout.contains("Heading in source")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_creating::it_errors_when_stdin_has_no_heading_and_no_title_arg" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create"], "no heading here\njust body text\n")?
+        assert r.code != 0
+        assert r.stderr.contains("heading") || r.stderr.contains("title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_batch_creating::it_emits_themed_count_in_default_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create", "--batch"], "{\"title\":\"first batch artifact\"}\n{\"title\":\"second batch artifact\"}\n")?
+        assert r.code == 0
+        assert r.stdout.contains("batch created artifacts")
+        assert r.stdout.contains("count")
+        assert r.stdout.contains("2")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_batch_creating::it_emits_one_short_id_per_line_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create", "--batch", "-q"], "{\"title\":\"quiet artifact one\"}\n{\"title\":\"quiet artifact two\"}\n")?
+        assert r.code == 0
+        let lines: Vec<str> = []
+        for l in rust_lines(r.stdout) {
+            if !l.is_empty() {
+                lines.push(l.clone())
+            }
+        }
+        assert lines.len() == 2
+        for line in lines {
+            let alnum = true
+            for k in 0..line.len() {
+                let c = line.byte(k)
+                if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                    alnum = false
+                }
+            }
+            assert alnum
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_batch_creating::it_emits_envelope_array_in_json_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create", "--batch", "--json"], "{\"title\":\"json artifact one\"}\n{\"title\":\"json artifact two\"}\n")?
+        assert r.code == 0
+        let arr = w9_elements(r.stdout)?
+        assert arr.len() == 2
+        assert w9_get_str(arr[0], "title")? == .Some("json artifact one")
+        assert w9_get_str(arr[1], "title")? == .Some("json artifact two")
+        assert w9_get(arr[0], "tags")?.is_some()
+        assert w9_get(arr[0], "relationships")?.is_some()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_batch_creating::it_prefers_json_when_quiet_and_json_are_combined" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create", "--batch", "-q", "-j"], "{\"title\":\"both flags artifact\"}\n")?
+        assert r.code == 0
+        let arr = w9_elements(r.stdout)?
+        assert arr.len() == 1
+        assert w9_get_str(arr[0], "title")? == .Some("both flags artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_batch_creating::it_rolls_back_entire_batch_on_invalid_input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run_stdin(["artifact", "create", "--batch", "-q"], "{\"title\":\"valid artifact before failure\"}\n{not valid json}\n")?
+        assert r.code != 0
+        let list = g.run(["artifact", "list", "--json"])?
+        assert list.code == 0
+        assert !list.stdout.contains("valid artifact before failure")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_adds_a_note_via_body_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Notable artifact", "body")?
+        let r = g.run(["artifact", "note", "add", id.clone(), "-b", "first note body"])?
+        assert r.code == 0
+        assert r.stdout.contains("added note")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_rejects_a_positional_note_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Notable artifact", "body")?
+        let r = g.run(["artifact", "note", "add", id.clone(), "positional body"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_shows_a_note_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Notable artifact", "body")?
+        let note_id = w9_add_note(g, artifact_id, "showable body")?
+        let r = g.run(["artifact", "note", "show", note_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("showable body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_shows_a_note_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Notable artifact", "body")?
+        let note_id = w9_add_note(g, artifact_id, "json body")?
+        let r = g.run(["artifact", "note", "show", note_id.clone(), "--json"])?
+        assert r.code == 0
+        assert w9_get_str(r.stdout, "body")? == .Some("json body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_updates_a_note_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Notable artifact", "body")?
+        let note_id = w9_add_note(g, artifact_id, "original body")?
+        let r = g.run(["artifact", "note", "update", note_id.clone(), "-b", "updated body"])?
+        assert r.code == 0
+        assert r.stdout.contains("updated note")
+        let show = g.run(["artifact", "note", "show", note_id.clone()])?
+        assert show.stdout.contains("updated body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_adding_notes::it_updates_a_note_body_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Notable artifact", "body")?
+        let note_id = w9_add_note(g, artifact_id, "original body")?
+        let r = g.run(["artifact", "note", "update", note_id.clone(), "-b", "updated via json", "--json"])?
+        assert r.code == 0
+        assert w9_get_str(r.stdout, "body")? == .Some("updated via json")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting::it_deletes_an_artifact_with_dependents_and_writes_a_tombstone_file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Doomed spec", "body")?
+        g.attach_tag("artifact", artifact_id, "design")?
+        let task_id = g.w9_create_task("relates")?
+        let link = g.run_ported(["task", "link", task_id.clone(), artifact_id.clone(), "--artifact", "--rel", "relates-to"])?
+        assert link.code == 0
+        let note = g.run(["artifact", "note", "add", artifact_id.clone(), "--body", "keep it"])?
+        assert note.code == 0
+        let r = g.run(["artifact", "delete", artifact_id.clone(), "--yes"])?
+        assert r.code == 0
+        assert r.stdout.contains("deleted artifact")
+        let show = g.run(["artifact", "show", artifact_id.clone()])?
+        assert show.code != 0
+        let tombstone = w9_find_file("${g.temp_dir_path()}/.gest/artifact", artifact_id, ".md")?
+        assert tombstone.is_some()
+        let raw = std.sys.Fs.read_text(tombstone ?? "")?
+        assert raw.contains("deleted_at:")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting::it_is_undoable_and_restores_dependents" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Restorable", "body")?
+        g.attach_tag("artifact", artifact_id, "keep")?
+        let del = g.run(["artifact", "delete", artifact_id.clone(), "--yes"])?
+        assert del.code == 0
+        let undo = g.run_ported(["undo"])?
+        assert undo.code == 0
+        let show = g.run(["artifact", "show", artifact_id.clone()])?
+        assert show.code == 0
+        assert show.stdout.contains("Restorable")
+        assert show.stdout.contains("keep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting::it_prints_the_id_on_quiet_delete" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Doomed", "body")?
+        let r = g.run(["artifact", "delete", id.clone(), "--yes", "-q"])?
+        assert r.code == 0
+        let printed = trim_ws(r.stdout)
+        assert !printed.is_empty() && id.starts_with(printed)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting::it_does_not_claim_quiet_prints_nothing_on_delete" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let help = g.run(["artifact", "delete", "--help"])?
+        assert help.stdout.contains("print at most a bare ID, label or value")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting_notes::it_deletes_note_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Deletable notes", "body")?
+        let note_id = w9_add_note(g, artifact_id, "doomed note")?
+        let r = g.run(["artifact", "note", "delete", note_id.clone(), "--yes"])?
+        assert r.code == 0
+        let show = g.run(["artifact", "note", "show", note_id.clone()])?
+        assert show.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_deleting_notes::it_errors_on_missing_note" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["artifact", "note", "delete", "zzzzzzzz", "--yes"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_envelope_json::it_emits_relationships_tags_and_notes_on_artifact_show_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Envelope test", "body")?
+        g.attach_tag("artifact", artifact_id, "important")?
+        let note = g.run(["artifact", "note", "add", artifact_id.clone(), "--body", "This is a note"])?
+        assert note.code == 0
+        let task_id = g.w9_create_task("linker")?
+        g.w9_link_task(task_id, artifact_id, "artifact", "relates-to")?
+        let r = g.run(["artifact", "show", artifact_id.clone(), "--json"])?
+        assert r.code == 0
+        assert w9_get(r.stdout, "relationships")?.is_some()
+        assert w9_get(r.stdout, "tags")?.is_some()
+        assert w9_get(r.stdout, "notes")?.is_some()
+        let tags = w9_elements(w9_get(r.stdout, "tags")? ?? "")?
+        assert tags.contains("\"important\"")
+        let notes = w9_elements(w9_get(r.stdout, "notes")? ?? "")?
+        assert !notes.is_empty()
+        assert w9_get_str(notes[0], "body")? == .Some("This is a note")
+        let rels = w9_elements(w9_get(r.stdout, "relationships")? ?? "")?
+        assert !rels.is_empty()
+        for rel in rels {
+            assert w9_get(rel, "source_type")?.is_none()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_envelope_json::it_omits_notes_from_artifact_list_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Listed envelope", "body")?
+        g.attach_tag("artifact", id, "listed-tag")?
+        let note = g.run(["artifact", "note", "add", id.clone(), "--body", "should not appear"])?
+        assert note.code == 0
+        let r = g.run(["artifact", "list", "--json"])?
+        assert r.code == 0
+        let arr = w9_elements(r.stdout)?
+        assert !arr.is_empty()
+        for elem in arr {
+            assert w9_get(elem, "relationships")?.is_some()
+            assert w9_get(elem, "tags")?.is_some()
+            assert w9_get(elem, "notes")?.is_none()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_envelope_json::it_serializes_empty_sidecars_as_arrays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Bare artifact", "no sidecars")?
+        let r = g.run(["artifact", "show", id.clone(), "--json"])?
+        assert r.code == 0
+        assert w9_kind(w9_get(r.stdout, "relationships")? ?? "")? == .Array
+        assert w9_elements(w9_get(r.stdout, "relationships")? ?? "")?.is_empty()
+        assert w9_kind(w9_get(r.stdout, "tags")? ?? "")? == .Array
+        assert w9_elements(w9_get(r.stdout, "tags")? ?? "")?.is_empty()
+        assert w9_elements(w9_get(r.stdout, "notes")? ?? "")?.is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_envelope_json::it_preserves_human_output_for_artifact_show" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Human readable", "some body")?
+        let r = g.run(["artifact", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Human readable")
+        assert !r.stdout.contains("\"relationships\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_limiting::it_caps_json_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        for i in 0..4 {
+            let _ = g.create_artifact("JSON artifact ${i}", "body")?
+        }
+        let r = g.run(["artifact", "list", "--limit", "1", "--json"])?
+        assert r.code == 0
+        assert w9_elements(r.stdout)?.len() == 1
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_limiting::it_caps_table_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        for i in 0..4 {
+            let _ = g.create_artifact("Artifact ${i}", "body")?
+        }
+        let r = g.run(["artifact", "list", "--limit", "2"])?
+        assert r.code == 0
+        let n: u64 = 0
+        for l in rust_lines(r.stdout) {
+            if l.contains("Artifact ") {
+                n += 1
+            }
+        }
+        assert n == 2
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_listing::it_lists_artifacts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_artifact("Listable artifact", "body")?
+        let r = g.run(["artifact", "list"])?
+        assert r.stdout.contains("Listable artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_listing_notes::it_lists_notes_in_order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Listable notes", "body")?
+        let _ = w9_add_note(g, artifact_id, "first note")?
+        let _ = w9_add_note(g, artifact_id, "second note")?
+        let r = g.run(["artifact", "note", "list", artifact_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("first note")
+        assert r.stdout.contains("second note")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_listing_notes::it_shows_empty_when_no_notes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("No notes yet", "body")?
+        let r = g.run(["artifact", "note", "list", artifact_id.clone()])?
+        assert r.code == 0
+        assert w9_lower(r.stdout).contains("no notes") || trim_ws(r.stdout).is_empty() || r.stdout.contains("0 notes")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_listing_notes::it_lists_notes_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("json notable", "body")?
+        let _ = w9_add_note(g, artifact_id, "json body")?
+        let r = g.run(["artifact", "note", "list", artifact_id.clone(), "--json"])?
+        assert r.code == 0
+        assert !w9_elements(r.stdout)?.is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_listing_notes::it_lists_notes_as_quiet_short_ids" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("quiet notable", "body")?
+        let first = w9_add_note(g, artifact_id, "first note")?
+        let second = w9_add_note(g, artifact_id, "second note")?
+        let r = g.run(["artifact", "note", "list", artifact_id.clone(), "--quiet"])?
+        assert r.code == 0
+        let lines = rust_lines(r.stdout)
+        assert lines.len() == 2
+        assert lines.contains(first)
+        assert lines.contains(second)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_note_delete_prompt::it_prompts_and_aborts_when_user_declines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Spec", "body")?
+        let note_id = w9_add_note(g, artifact_id, "keep me")?
+        let r = g.run_stdin(["artifact", "note", "delete", note_id.clone()], "n\n")?
+        assert r.code == 0
+        let show = g.run(["artifact", "note", "show", note_id.clone()])?
+        assert show.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_note_delete_prompt::it_skips_prompt_and_deletes_when_yes_is_passed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("yes spec", "body")?
+        let note_id = w9_add_note(g, artifact_id, "zap")?
+        let r = g.run(["artifact", "note", "delete", note_id.clone(), "--yes"])?
+        assert r.code == 0
+        let show = g.run(["artifact", "note", "show", note_id.clone()])?
+        assert show.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_showing::it_respects_no_pager" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Pager-bypassed artifact", "body")?
+        let r = g.run(["--no-pager", "artifact", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Pager-bypassed artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_showing::it_shows_an_artifact_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Showable artifact", "detailed body text")?
+        let r = g.run(["artifact", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Showable artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_untagging::it_handles_missing_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("No tags", "body")?
+        let _ = g.run(["artifact", "untag", artifact_id.clone(), "never-set"])?
+        let show = g.run(["artifact", "show", artifact_id.clone()])?
+        assert show.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_untagging::it_removes_tag_from_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Tagged artifact", "body")?
+        g.attach_tag("artifact", artifact_id, "keep")?
+        g.attach_tag("artifact", artifact_id, "drop")?
+        let r = g.run(["artifact", "untag", artifact_id.clone(), "drop"])?
+        assert r.code == 0
+        let list = g.run_ported(["tag", "list", "--artifact"])?
+        assert list.stdout.contains("keep")
+        assert !list.stdout.contains("drop")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_updating::it_updates_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("Titled", "original body")?
+        let _ = g.ok(["artifact", "update", artifact_id.clone(), "--body", "rewritten body"])?
+        let show = g.run(["artifact", "show", artifact_id.clone()])?
+        assert show.stdout.contains("rewritten body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_updating::it_updates_title" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let artifact_id = g.create_artifact("original title", "body")?
+        let _ = g.ok(["artifact", "update", artifact_id.clone(), "--title", "renamed artifact"])?
+        let show = g.run(["artifact", "show", artifact_id.clone()])?
+        assert show.stdout.contains("renamed artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_sets_and_gets_a_nested_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta nested artifact", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "outer.inner"])?
+        assert r.code == 0
+        assert r.stdout.contains("deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_infers_scalar_types" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta scalar inference", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "count", "42"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "count", "--json"])?
+        assert r.stdout.contains("42")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_parses_value_as_json_with_as_json_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta as-json", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "tags", "[\"a\",\"b\"]", "--as-json"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "tags", "--json"])?
+        assert r.stdout.contains("\"a\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_unsets_an_existing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta unset", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "k", "v"])?
+        let _ = g.ok(["artifact", "meta", "unset", id.clone(), "k"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "k"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_errors_on_unset_missing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta unset missing", "body")?
+        let r = g.run(["artifact", "meta", "unset", id.clone(), "missing"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_supports_delete_alias" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta delete alias", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "k", "v"])?
+        let deleted = g.ok(["artifact", "meta", "delete", id.clone(), "k"])?
+        assert deleted.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_dumps_flat_pairs_with_raw_on_bare" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta raw bare", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["artifact", "meta", id.clone(), "--raw"])?
+        assert r.code == 0
+        assert r.stdout.contains("outer.inner=deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_prints_bare_scalar_with_raw_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta raw get", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "k", "hello"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "k", "--raw"])?
+        assert r.code == 0
+        assert trim_ws(r.stdout) == "hello"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_prints_wrapped_json_shape_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Meta wrapped json", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["artifact", "meta", "get", id.clone(), "outer.inner", "--json"])?
+        assert r.code == 0
+        assert w9_get(r.stdout, "outer.inner")? == .Some("\"deep\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_creates_artifact_with_scalar_pairs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["artifact", "create", "Title", "--body", "body", "-m", "count=42", "-m", "name=alice"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "artifact", id, "count")? == "42"
+        assert w9_read_meta(g, "artifact", id, "name")? == "alice"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_creates_artifact_with_dot_path_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["artifact", "create", "Title", "--body", "body", "--metadata", "outer.inner=deep"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "artifact", id, "outer.inner")? == "deep"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_creates_artifact_with_metadata_json_merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["artifact", "create", "Title", "--body", "body", "-m", "k=1", "--metadata-json", "{\"k\":2,\"extra\":true}"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "artifact", id, "k")? == "2"
+        assert w9_read_meta(g, "artifact", id, "extra")? == "true"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_managing_metadata::it_updates_artifact_preserving_unrelated_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_artifact("Title", "body")?
+        let _ = g.ok(["artifact", "meta", "set", id.clone(), "keep", "yes"])?
+        let _ = g.ok(["artifact", "update", id.clone(), "-m", "added=new"])?
+        assert w9_read_meta(g, "artifact", id, "keep")? == "yes"
+        assert w9_read_meta(g, "artifact", id, "added")? == "new"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_prefix_highlighting::it_highlights_active_pool_prefix_in_list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id_a = g.create_artifact("Active artifact A", "body")?
+        let id_b = g.create_artifact("Active artifact B", "body")?
+        let id_c = g.create_artifact("Active artifact C", "body")?
+        let r = g.run(["artifact", "list"])?
+        assert r.code == 0
+        for id in [id_a.clone(), id_b.clone(), id_c.clone()] {
+            assert r.stdout.contains(id[0..2])
+        }
+        assert r.stdout.contains("Active artifact A")
+        assert r.stdout.contains("Active artifact B")
+        assert r.stdout.contains("Active artifact C")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_prefix_highlighting::it_highlights_all_pool_prefix_with_all_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let active_id = g.create_artifact("Active artifact", "body")?
+        let archived_id = g.create_artifact("To be archived", "body")?
+        let archive = g.run(["artifact", "archive", archived_id.clone()])?
+        assert archive.code == 0
+        let r = g.run(["artifact", "list", "--all"])?
+        assert r.code == 0
+        assert r.stdout.contains("Active artifact")
+        assert r.stdout.contains("To be archived")
+        assert r.stdout.contains("[archived]")
+        assert r.stdout.contains(active_id[0..2])
+        assert r.stdout.contains(archived_id[0..2])
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_prefix_highlighting::it_resolves_active_match_over_archived" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let active_id = g.create_artifact("Active winner", "body")?
+        let archived_id = g.create_artifact("Archived loser", "body")?
+        let archive = g.run(["artifact", "archive", archived_id.clone()])?
+        assert archive.code == 0
+        let r = g.run(["artifact", "show", active_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Active winner")
+        assert !r.stdout.contains("Archived loser")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::artifact::when_prefix_highlighting::it_falls_back_to_archived_when_no_active_match" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let archived_id = g.create_artifact("Archived only", "body")?
+        let archive = g.run(["artifact", "archive", archived_id.clone()])?
+        assert archive.code == 0
+        let r = g.run(["artifact", "show", archived_id[0..4].clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Archived only")
+    }
+}

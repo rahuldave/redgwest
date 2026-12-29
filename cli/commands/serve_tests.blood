@@ -1,0 +1,70 @@
+namespace gest.cmdline.commands.serve
+
+// Unit tests of `gest serve`'s own steps (web review round 2, findings 5 and 6). The command as a
+// whole is compared with the oracle by port/scripts/web_serve_diff.py.
+
+test "extra::serve::socket_addr_text_writes_v4_plainly_and_v6_in_brackets" {
+    let v4 = gest.config.serve.IpAddr.parse("127.0.0.1")?
+    let v6 = gest.config.serve.IpAddr.parse("::1")?
+    assert socket_addr_text(v4, 2300) == "127.0.0.1:2300"
+    assert socket_addr_text(v6, 80) == "[::1]:80"
+}
+
+// A configured key that parses is used as it is, and the config file is left alone.
+test "extra::serve::resolve_csrf_key_uses_a_configured_key_and_writes_nothing" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env_with_gest(tmp.path())?) } {
+            let hex = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF"
+            let key = resolve_csrf_key(.Some(hex))
+            assert key.to_hex() == "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            assert !std.sys.Fs.exists("${tmp.path()}/gest-config.toml")?
+        }
+    }
+}
+
+// A configured key that does not parse is replaced by a new one, saved to the global config.
+test "extra::serve::resolve_csrf_key_replaces_a_bad_key_and_saves_the_new_one" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env_with_gest(tmp.path())?) } {
+            let path = "${tmp.path()}/gest-config.toml"
+            std.sys.Fs.write(path, std.bytes.of_str("[serve]\ncsrf_signing_key = \"zz\"\nport = 1\n"))?
+            let key = resolve_csrf_key(.Some("zz"))
+            let saved = std.sys.Fs.read_text(path)?
+            assert saved.contains("csrf_signing_key = \"${key.to_hex()}\"")
+            assert saved.contains("port = 1")
+            assert key.to_hex().len() == 64
+        }
+    }
+}
+
+// Finding 6: open's error names the raw wait status, as Rust's `ExitStatus` debug text does: the
+// exit code times 256, or the number of the signal that killed the launcher.
+test "extra::serve::open_with_reports_the_raw_wait_status_of_a_failed_launcher" {
+    provide { std.sys.Host } {
+        let killed = open_with([("/bin/sh", ["-c", "kill -9 $$$$"])], true)
+        assert killed == .Some("Launcher \"/bin/sh\" \"-c\" \"kill -9 $$$$\" failed with ExitStatus(unix_wait_status(9))")
+        let exited = open_with([("/bin/sh", ["-c", "exit 3"])], true)
+        assert exited == .Some("Launcher \"/bin/sh\" \"-c\" \"exit 3\" failed with ExitStatus(unix_wait_status(768))")
+        assert open_with([("/bin/sh", ["-c", "exit 0"])], true) == .None
+        // Elsewhere the first launcher that ran and failed names the error; one that cannot start
+        // is skipped, and a later one that works wins.
+        let none_ran = open_with([("/nonexistent/launcher", [])], false)
+        assert none_ran == .Some("No such file or directory (os error 2)")
+        let first_fail = open_with([("/nonexistent/launcher", []), ("/bin/sh", ["-c", "exit 1"]), ("/bin/sh", ["-c", "exit 2"])], false)
+        assert first_fail == .Some("Launcher \"/bin/sh\" \"-c\" \"exit 1\" failed with ExitStatus(unix_wait_status(256))")
+        assert open_with([("/bin/sh", ["-c", "exit 1"]), ("/bin/sh", ["-c", "exit 0"])], false) == .None
+    }
+}
+
+// Finding 6: open 5.4.5 gives the launcher a null stdin, as it does stdout and stderr.
+test "extra::serve::open_with_gives_the_launcher_null_stdio" {
+    provide { std.sys.Host } {
+        // Each of fds 0, 1 and 2 must be the null device (the same device numbers as /dev/null).
+        let script = "exec 3<&0 4>&1 5>&2; n=$$(/usr/bin/stat -L -f %Hr:%Lr /dev/null); for f in 3 4 5; do [ \"$$(/usr/bin/stat -L -f %Hr:%Lr /dev/fd/$$f)\" = \"$$n\" ] || exit 1; done"
+        assert open_with([("/bin/sh", ["-c", script])], true) == .None
+    }
+}

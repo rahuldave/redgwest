@@ -1,0 +1,706 @@
+namespace gest.cmdline.commands.self_update
+
+// Port of the tests in src/cli/commands/self_update.rs.
+
+// Rust checks at compile time that self_update is built with its `progress-bar` feature, so that
+// `show_download_progress(true)` draws a bar. The port has no such feature switch; the intent is
+// that a download with a known size on a terminal shows a progress bar, as indicatif draws it.
+test "gest::cli::commands::self_update::tests::progress_bar::it_builds_self_update_with_the_download_progress_bar" {
+    assert shows_progress(true, 1024)
+    assert !shows_progress(false, 1024)
+    assert !shows_progress(true, 0)
+    assert human_bytes(1536) == "1.50 KiB"
+    assert human_bytes(3 * 1048576 + 104858) == "3.10 MiB"
+    assert human_bytes(512) == "512 B"
+}
+
+test "gest::cli::commands::self_update::tests::changelog_anchor::it_prefixes_v_and_keeps_the_dots" {
+    assert changelog_anchor("0.5.1") == "v0.5.1"
+    assert changelog_anchor("1.0.0") == "v1.0.0"
+}
+
+test "extra::self_update the download asks for the asset as an octet stream" {
+    let args = download_args("https://u/x")
+    assert args.contains("Accept: application/octet-stream")
+    assert args[args.len() - 1] == "https://u/x"
+    assert args[args.len() - 2] == "--"
+    assert args.contains("=http,https")
+    assert !args.contains("-L")
+    assert !args.contains("-f")
+    assert !args.contains("-o")
+}
+
+test "extra::self_update asset_for prefers the full target, then arch and OS, then the identifier" {
+    let r = Release { version: "0.6.1", assets: [("gest.tar.gz", "u0"), ("gest-aarch64-linux.tar.gz", "u1"), ("gest-aarch64-apple-darwin.tar.gz", "u2")] }
+    assert asset_for(r, "aarch64-apple-darwin", ".tar.gz") == .Some(("gest-aarch64-apple-darwin.tar.gz", "u2"))
+    assert asset_for(r, "aarch64-unknown-linux-gnu", ".tar.gz") == .Some(("gest-aarch64-linux.tar.gz", "u1"))
+    assert asset_for(r, "x86_64-pc-windows-msvc", ".tar.gz") == .Some(("gest.tar.gz", "u0"))
+    assert asset_for(r, "x86_64-pc-windows-msvc", ".zip") == .None
+}
+
+test "extra::self_update failure_text names each HTTP failure as self_update does" {
+    assert failure_text("status 404", "U") == "NotFoundError: no resource found at U (HTTP 404)"
+    assert failure_text("status 401", "U") == "UnauthorizedError: request to U was not authorized (HTTP 401)"
+    assert failure_text("status 500", "U") == "HttpStatusError: request to U failed with status 500"
+    assert failure_text("connect", "U") == "TransportError: error sending request for url (U)"
+}
+
+test "extra::self_update parse_release strips every leading v of the tag" {
+    let r = parse_release(std.bytes.of_str("{\"tag_name\":\"vv0.7.0\",\"created_at\":\"x\",\"assets\":[{\"name\":\"a\",\"url\":\"b\"}]}"))?
+    assert r.version == "0.7.0"
+    assert r.assets == [("a", "b")]
+}
+
+// ---- review fixes, round 2: self_update 1.3.3 and self-replace 1.5.1 read from their source ----
+
+test "extra::self_update::is_safe_asset_name_takes_one_normal_component_only" {
+    for ok in ["gest-aarch64-apple-darwin.tar.gz", "a/", "a//", "a/.", "..a", "a..b", "\u{A0}x"] {
+        assert is_safe_asset_name(ok)
+    }
+    for bad in ["", ".", "..", "./a", "../x.tar.gz", "../../esc/x.tar.gz", "a/b", "/a", "a/..", "a\\b", "C:x.tar.gz", "a\nb", "\u{1B}[2Jx", "a\u{85}b", "a\u{7F}"] {
+        assert !is_safe_asset_name(bad)
+    }
+}
+
+test "extra::self_update::the_tag_is_percent_encoded_as_urlencoding_does" {
+    assert url_encode("v0.6.1") == "v0.6.1"
+    assert url_encode("v../x") == "v..%2Fx"
+    assert url_encode("v0.6.1 x") == "v0.6.1%20x"
+    assert url_encode("~_-.AZaz09") == "~_-.AZaz09"
+    assert url_encode("é?#%+") == "%C3%A9%3F%23%25%2B"
+    assert tag_url("v1") == "https://api.github.com/repos/rahuldave/gest/releases/tags/v1"
+}
+
+test "extra::self_update::only_the_entry_gest_or_dot_slash_gest_is_extracted" {
+    for ok in ["gest", "./gest", ".//gest", "gest/", "././gest", "gest/."] {
+        assert entry_is_gest(std.bytes.of_str(ok).view_of())
+    }
+    for bad in ["dir/gest", "/gest", "gest2", "../gest", "", ".", "gest/x", "gesu", "gest\u{0}"] {
+        assert !entry_is_gest(std.bytes.of_str(bad).view_of())
+    }
+}
+
+test "extra::self_update::detect_archive_reads_the_extension_as_rust_does" {
+    assert detect_archive("gest-aarch64-apple-darwin.tar.gz") == .TarGz
+    assert detect_archive("gest.tgz") == .TarGz
+    assert detect_archive("gest.tar") == .Tar
+    assert detect_archive("gest-tar.gz") == .PlainGz
+    assert detect_archive("gest.tar.gz.sig") == .Plain
+    assert detect_archive(".gz") == .Plain
+    assert detect_archive("x.tar.gz.zip") == .Refused { msg: "ArchiveNotEnabledError: archive extension 'zip' not supported; enable the 'archive-zip' feature" }
+    assert detect_archive("x.tar.gz.xz") == detect_archive("x.tar.xz")
+    assert detect_archive("x.tar.gz.txz") is .Refused { .. }
+}
+
+test "extra::self_update::status_errors_are_classified_as_self_update_does" {
+    let u = "https://h/x?X-Amz-Signature=sig&a=1"
+    let r = "https://h/x?X-Amz-Signature=REDACTED&a=1"
+    assert status_text(404, u, [], 0) == "NotFoundError: no resource found at ${r} (HTTP 404)"
+    assert status_text(403, "U", [], 0) == "UnauthorizedError: request to U was not authorized (HTTP 403)"
+    assert status_text(429, "U", [], 0) == "RateLimitedError: request to U was rate limited (HTTP 429); set an auth token to raise the limit, or check less often"
+    assert status_text(403, "U", ["x-ratelimit-remaining: 0", "x-ratelimit-reset: 1060"], 1000) == "RateLimitedError: request to U was rate limited (HTTP 403); quota resets in 60s; set an auth token to raise the limit, or check less often"
+    assert status_text(403, "U", ["Retry-After: 30"], 0) == "RateLimitedError: request to U was rate limited (HTTP 403); retry in 30s; set an auth token to raise the limit, or check less often"
+    assert status_text(403, "U", ["retry-after: 0"], 0) == "UnauthorizedError: request to U was not authorized (HTTP 403)"
+    assert status_text(301, "U", [], 0) == "HttpStatusError: request to U failed with status 301"
+    assert failure_text("status 429", "U").starts_with("RateLimitedError: ")
+    assert redact_url("https://h/x?X-Amz-Credential=c%2F1&X-Amz-Signature=s") == "https://h/x?X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED"
+}
+
+test "extra::self_update::semver_errors_read_as_the_semver_crate_words_them" {
+    assert semver_message("") == "empty string, expected a semver version"
+    assert semver_message("nightly") == "unexpected character 'n' while parsing major version number"
+    assert semver_message("1") == "unexpected end of input while parsing major version number"
+    assert semver_message("1.2") == "unexpected end of input while parsing minor version number"
+    assert semver_message("1.2.") == "unexpected end of input while parsing patch version number"
+    assert semver_message("01.0.0") == "invalid leading zero in major version number"
+    assert semver_message("1.x.0") == "unexpected character 'x' while parsing minor version number"
+    assert semver_message("1-2.0") == "unexpected character '-' after major version number"
+    assert semver_message("1.2.3x") == "unexpected character 'x' after patch version number"
+    assert semver_message("99999999999999999999.0.0") == "value of major version number exceeds u64::MAX"
+}
+
+test "extra::self_update::bump_is_compatible_follows_the_crate_table" {
+    for (c, o) in [("1.2.0", "2.3.1"), ("0.2.0", "2.3.1"), ("1.2.3", "3.3.0"), ("1.2.3", "0.2.0"), ("0.2.0", "0.3.0"), ("0.3.0", "0.2.0"), ("1.2.3", "1.1.0"), ("2.0.0", "2.0.0-alpha.1"), ("1.2.3", "2.0.0-alpha.1"), ("2.0.0-alpha.1", "3.0.0"), ("2.0.5-alpha.0", "2.0.3"), ("2.0.5-alpha.0", "2.0.5-alpha.0"), ("0.6.0", "0.6.1-rc.1"), ("0.6.0", "0.6.0")] {
+        assert !is_compatible(c, o)
+    }
+    for (c, o) in [("1.2.0", "1.2.3"), ("0.2.0", "0.2.3"), ("1.2.0", "1.3.3"), ("2.0.0-alpha.0", "2.0.0-alpha.1"), ("2.0.0-alpha.0", "2.0.0"), ("2.0.0-alpha.0", "2.0.1"), ("2.0.0-alpha.0", "2.1.0"), ("2.0.5-alpha.0", "2.0.5"), ("2.0.5-alpha.0", "2.0.6"), ("0.6.0", "0.6.1")] {
+        assert is_compatible(c, o)
+    }
+}
+
+priv fn release_error(json: str) -> str {
+    match (try parse_release(std.bytes.of_str(json))) {
+        .Ok(r) => "OK ${r.version}",
+        .Err(e) => e.msg,
+    }
+}
+
+test "extra::self_update::a_single_release_is_read_as_serde_reads_release_dto" {
+    let a = "\"assets\":[{\"name\":\"n\",\"url\":\"u\"}]"
+    assert release_error("{\"tag_name\":\"v1.0.0\",\"created_at\":\"x\",${a},\"extra\":{\"deep\":[1,2]}}") == "OK 1.0.0"
+    assert release_error("[\"v1.0.0\",\"x\",null,null,null,[[\"n\",\"u\",null]]]") == "OK 1.0.0"
+    assert release_error("{\"tag_name\":\"v1.0.0\",${a}}") == "ReleaseError: release/asset payload missing `created_at`"
+    assert release_error("{\"created_at\":\"x\",${a}}") == "ReleaseError: release/asset payload missing `tag_name`"
+    assert release_error("{\"tag_name\":\"v1.0.0\",\"created_at\":\"x\"}") == "ReleaseError: release/asset payload missing `assets`"
+    assert release_error("{\"tag_name\":\"v1.0.0\",\"created_at\":\"x\",\"assets\":[{\"name\":\"n\"}]}") == "ReleaseError: release/asset payload missing `url`"
+    assert release_error("{\"tag_name\":\"vnightly\",\"created_at\":\"x\",${a}}") == "SemVerError: release tag `vnightly` is not a semver version: unexpected character 'n' while parsing major version number"
+    assert release_error("") == "ReleaseError: invalid response: EOF while parsing a value at line 1 column 0"
+    assert release_error("{\"tag_name\":\"v1.0.0\",\"tag_name\":\"v2.0.0\"}").starts_with("ReleaseError: invalid response: duplicate field `tag_name`")
+    assert release_error("{\"tag_name\":1}").starts_with("ReleaseError: invalid response: invalid type: integer `1`, expected a string")
+    assert release_error("{\"tag_name\":\"v1.0.0\",\"created_at\":\"x\",${a}} x").starts_with("ReleaseError: invalid response: trailing characters")
+}
+
+test "extra::self_update::parent_and_stem_follow_rusts_path" {
+    assert parent_and_stem("/usr/local/bin/gest") == ("/usr/local/bin", .Some("gest"))
+    assert parent_and_stem("/a/gest.exe") == ("/a", .Some("gest"))
+    assert parent_and_stem("/gest") == ("/", .Some("gest"))
+    assert parent_and_stem("gest") == ("", .Some("gest"))
+    assert parent_and_stem("/a/.gest") == ("/a", .Some(".gest"))
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode.to_u32() & 0o7777
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn temps_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.contains(".__temp__") {
+            n += 1
+        }
+    }
+    n
+}
+
+test "extra::self_update::self_replace_keeps_the_old_mode_and_leaves_no_temp_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/bin"
+        std.sys.Fs.make_dir_all(dir)?
+        gest.rust_fs.write_str("${dir}/gest", "old")?
+        chmod("750", "${dir}/gest")?
+        gest.rust_fs.write_str("${t.path()}/new", "new")?
+        chmod("644", "${t.path()}/new")?
+        self_replace("${t.path()}/new", "${dir}/gest")?
+        assert std.sys.Fs.read_text("${dir}/gest")? == "new"
+        assert mode_of("${dir}/gest")? == 0o750
+        assert temps_in(dir)? == 0
+    }
+}
+
+test "extra::self_update::a_failed_self_replace_keeps_the_old_binary" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/bin"
+        let exe = "${dir}/gest"
+        std.sys.Fs.make_dir_all(dir)?
+        gest.rust_fs.write_str(exe, "old")?
+        std.sys.Fs.make_dir_all("${t.path()}/adir")?
+        let missing: Result<(), InstallError> = try self_replace("${t.path()}/missing", exe)
+        assert missing.err() == .Some(InstallError { code: 2, text: "No such file or directory (os error 2)" })
+        let a_dir: Result<(), InstallError> = try self_replace("${t.path()}/adir", exe)
+        assert map_install_error(a_dir.err() ?? InstallError { code: 0, text: "" }, exe).msg == "IoError: installing to ${exe}: the source path is neither a regular file nor a symlink to a regular file"
+        assert std.sys.Fs.read_text(exe)? == "old"
+        assert temps_in(dir)? == 0
+        gest.rust_fs.write_str("${t.path()}/new", "new")?
+        chmod("555", dir)?
+        let denied: Result<(), InstallError> = try self_replace("${t.path()}/new", exe)
+        chmod("755", dir)?
+        assert map_install_error(denied.err() ?? InstallError { code: 0, text: "" }, exe).msg == "InstallPathNotWritableError: cannot write to install path ${exe}: run with elevated privileges or configure a user-writable install path"
+        assert std.sys.Fs.read_text(exe)? == "old"
+        assert temps_in(dir)? == 0
+    }
+}
+
+test "extra::self_update::a_symlinked_exe_replaces_the_link_target" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let real = "${t.path()}/real"
+        std.sys.Fs.make_dir_all(real)?
+        gest.rust_fs.write_str("${real}/gest", "old")?
+        std.sys.Fs.symlink("${real}/gest", "${t.path()}/link")?
+        gest.rust_fs.write_str("${t.path()}/new", "new")?
+        self_replace("${t.path()}/new", "${t.path()}/link")?
+        assert std.sys.Fs.read_text("${real}/gest")? == "new"
+        assert std.sys.Fs.stat("${t.path()}/link")?.kind == .Symlink
+    }
+}
+
+// ---- WP10 review round 2: the extraction as flate2 1.1.11 (miniz_oxide 0.9.1) and tar 0.4.46 --
+//
+// The expected results are those of self_update's `Extract::extract_file` in a Rust harness
+// built from gest's Cargo.lock (self_update 1.3.3, tar 0.4.46, flate2 1.1.11), on the same bytes.
+
+/// A tar header of `kind` for `name`, with `size` and `mode`, in the ustar format (`gnu` false)
+/// or the GNU one, and its checksum.
+priv fn tar_hdr(name: str, size: u64, kind: u8, mode: u64, gnu: bool) -> Vec<u8> {
+    let h = Vec.zeroed_u8(512)
+    put_field(mut h, 0, name)
+    put_field(mut h, 100, tar_oct(mode, 8))
+    put_field(mut h, 108, tar_oct(0, 8))
+    put_field(mut h, 116, tar_oct(0, 8))
+    put_field(mut h, 124, tar_oct(size, 12))
+    put_field(mut h, 136, tar_oct(0, 12))
+    h[156] = kind
+    put_field(mut h, 257, if gnu { "ustar  " } else { "ustar" })
+    if !gnu {
+        h[263] = '0'
+        h[264] = '0'
+    }
+    tar_checksum(mut h)
+    h
+}
+
+priv fn tar_checksum(mut h: Vec<u8>) {
+    for i in 148..156 {
+        h[i] = ' '
+    }
+    let sum: u64 = 0
+    for b in h {
+        sum += b.to_u64()
+    }
+    put_field(mut h, 148, tar_oct(sum, 7))
+}
+
+priv fn put_field(mut h: Vec<u8>, at: u64, text: str) {
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() {
+        h[at + i] = b[i]
+    }
+}
+
+/// `n` in octal on `width - 1` digits.
+priv fn tar_oct(n: u64, width: u64) -> str {
+    let digits = ""
+    let v = n
+    for _ in 0..width - 1 {
+        digits = "${v % 8}${digits}"
+        v = v / 8
+    }
+    digits
+}
+
+/// A header and its data, padded to a whole block.
+priv fn tar_entry(h: Vec<u8>, data: [u8]) -> Vec<u8> {
+    let out = h.clone()
+    for b in data {
+        out.push(b)
+    }
+    while out.len() % 512 != 0 {
+        out.push(0)
+    }
+    out
+}
+
+priv fn concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts {
+        for b in p {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// `extract_file` of the archive `bytes`, named `name`, into a fresh directory: the error text,
+/// or `""`, and what it left as `gest` (`None` when nothing is there).
+priv fn extract_bytes(bytes: Vec<u8>, name: str) -> (str, Option<std.sys.Stat>, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("gest-extract")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let archive = "${t.path()}/${name}"
+    std.sys.Fs.write_atomic(archive, bytes.view_of())?
+    let into = "${t.path()}/out"
+    std.sys.Fs.make_dir_all(into)?
+    let r: Result<(), UpdateFailed> = try extract_file(archive, name, into)
+    let msg = match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg.replace(into, "<INTO>"),
+    }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${into}/gest")
+    let body: str = ""
+    if st is .Some(s) {
+        if s.kind == .File {
+            let read: Option<Vec<u8>> = try std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/gest"))
+            body = std.sys.decode_utf8_lossy(read ?? [])
+        }
+    }
+    (msg, st, body)
+}
+
+priv fn ending(move entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let all = entries
+    all.push(Vec.zeroed_u8(1024))
+    concat(all)
+}
+
+priv const NEW_GEST: str = "#!/bin/sh\necho new gest\n"
+
+test "extra::self_update::a_device_or_fifo_entry_named_gest_unpacks_as_an_empty_regular_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let kinds: Vec<u8> = ['3', '4', '6', 'V', '7', 'Z']
+        for kind in kinds {
+            let (msg, st, body) = extract_bytes(ending([tar_hdr("gest", 0, kind, 0o750, false)]), "gest-x.tar")?
+            assert msg == ""
+            let s = st ?? std.sys.Fs.lstat("/")?
+            assert s.kind == .File
+            assert (s.mode.to_u32() & 0o7777) == 0o750
+            assert body == ""
+        }
+    }
+}
+
+test "extra::self_update::the_first_entry_named_gest_is_unpacked_whatever_comes_before" {
+    provide { std.sys.Host, std.os.Libc } {
+        let child = tar_entry(tar_hdr("gest/x", 1, '0', 0o644, false), std.bytes.of_str("c").view_of())
+        let file = tar_entry(tar_hdr("gest", NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
+        let (msg, st, body) = extract_bytes(ending([child, file]), "gest-x.tar")?
+        assert msg == ""
+        assert body == NEW_GEST
+        assert (st ?? std.sys.Fs.lstat("/")?).kind == .File
+    }
+}
+
+test "extra::self_update::truncated_entry_data_fails_to_unpack" {
+    provide { std.sys.Host, std.os.Libc } {
+        let h = tar_hdr("gest", 1000, '0', 0o755, false)
+        let short = concat([h, Vec.filled(100, 'a')])
+        let (msg, _, _) = extract_bytes(short, "gest-x.tar")?
+        assert msg == "IoError: failed to unpack `<INTO>/gest`"
+    }
+}
+
+test "extra::self_update::gnu_long_names_and_pax_paths_name_the_next_entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let long = tar_entry(tar_hdr("././@LongLink", 5, 'L', 0o644, true), b"gest\0")
+        let named = tar_entry(tar_hdr("zzz", NEW_GEST.len(), '0', 0o755, true), std.bytes.of_str(NEW_GEST).view_of())
+        let (msg, _, body) = extract_bytes(ending([long, named.clone()]), "gest-x.tar")?
+        assert msg == ""
+        assert body == NEW_GEST
+        // A long name in a header that is neither GNU nor ustar is an entry of its own.
+        let plain_long = tar_entry(tar_hdr("././@LongLink", 5, 'L', 0o644, false), b"gest\0")
+        let h = tar_hdr("././@LongLink", 5, 'L', 0o644, false)
+        h[257] = 0
+        h[263] = 0
+        h[264] = 0
+        tar_checksum(mut h)
+        let (msg2, _, _) = extract_bytes(ending([tar_entry(h, b"gest\0"), named.clone()]), "gest-x.tar")?
+        assert msg2 == "InternalError: Could not find the required path in the archive: \"gest\""
+        assert plain_long.len() == 1024
+        let pax = tar_entry(tar_hdr("PaxHeaders/zzz", 13, 'x', 0o644, false), std.bytes.of_str("13 path=gest\n").view_of())
+        let (msg3, _, body3) = extract_bytes(ending([pax, named]), "gest-x.tar")?
+        assert msg3 == ""
+        assert body3 == NEW_GEST
+    }
+}
+
+test "extra::self_update::a_bad_checksum_or_a_link_ends_the_walk_as_tar_does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let file = tar_entry(tar_hdr("gest", NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
+        let bad = tar_hdr("a", 0, '0', 0o644, false)
+        bad[148] = '1'
+        let (msg, _, _) = extract_bytes(ending([bad, file]), "gest-x.tar")?
+        assert msg == "InternalError: Could not find the required path in the archive: \"gest\""
+        let hard = tar_hdr("gest", 0, '1', 0o755, false)
+        put_field(mut hard, 157, "other")
+        tar_checksum(mut hard)
+        let (msg2, _, _) = extract_bytes(ending([hard]), "gest-x.tar")?
+        assert msg2 == "IoError: failed to unpack `<INTO>/gest`"
+        let empty_link = tar_hdr("gest", 0, '2', 0o777, false)
+        let (msg3, _, _) = extract_bytes(ending([empty_link]), "gest-x.tar")?
+        assert msg3 == "IoError: failed to unpack `<INTO>/gest`"
+        let sym = tar_hdr("gest", 0, '2', 0o777, false)
+        put_field(mut sym, 157, "nothere")
+        tar_checksum(mut sym)
+        let (msg4, st4, _) = extract_bytes(ending([sym]), "gest-x.tar")?
+        assert msg4 == ""
+        assert (st4 ?? std.sys.Fs.lstat("/")?).kind == .Symlink
+        // A global pax header named gest unpacks to nothing.
+        let global = tar_entry(tar_hdr("gest", 13, 'g', 0o644, false), std.bytes.of_str("13 path=gest\n").view_of())
+        let (msg5, st5, _) = extract_bytes(ending([global]), "gest-x.tar")?
+        assert msg5 == ""
+        assert st5.is_none()
+    }
+}
+
+/// A GNU sparse entry for `gest`: 512 bytes of `A`, a hole up to `hole_end`, 512 bytes of `B`.
+priv fn sparse_tar(hole_end: u64) -> Vec<u8> {
+    let h = tar_hdr("gest", 1024, 'S', 0o755, true)
+    put_field(mut h, 386, tar_oct(0, 12))
+    put_field(mut h, 398, tar_oct(512, 12))
+    put_field(mut h, 410, tar_oct(hole_end, 12))
+    put_field(mut h, 422, tar_oct(512, 12))
+    put_field(mut h, 483, tar_oct(hole_end + 512, 12))
+    tar_checksum(mut h)
+    let a: u8 = 'A'
+    let data = Vec.filled(512, a)
+    for _ in 0..512 {
+        data.push('B')
+    }
+    ending([tar_entry(h, data.view_of())])
+}
+
+test "extra::self_update::a_sparse_entry_keeps_its_hole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-sparse")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let archive = "${t.path()}/gest-x.tar"
+        std.sys.Fs.write_atomic(archive, sparse_tar(1048576).view_of())?
+        let into = "${t.path()}/out"
+        std.sys.Fs.make_dir_all(into)?
+        extract_file(archive, "gest-x.tar", into)?
+        let got = std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/gest"))?
+        assert got.len() == 1048576 + 512
+        assert got[0] == 'A' && got[511] == 'A'
+        assert got[512] == 0 && got[1048575] == 0
+        assert got[1048576] == 'B' && got[got.len() - 1] == 'B'
+    }
+}
+
+/// tar's `unpack` writes a sparse entry's holes with a seek, so a 4 GiB hole costs no more than
+/// a small file. (Writing it out, as bsdtar did here, took tens of seconds.) Best of three, as a
+/// ratio to a 16 MiB entry.
+@timeout(secs: 300)
+test "extra::self_update::a_four_gib_hole_unpacks_as_fast_as_a_small_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-sparse")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sparse = "${t.path()}/sparse.tar"
+        std.sys.Fs.write_atomic(sparse, sparse_tar(4294967296).view_of())?
+        let dense = "${t.path()}/dense.tar"
+        let body = Vec.filled(16777216, 'x')
+        std.sys.Fs.write_atomic(dense, ending([tar_entry(tar_hdr("gest", body.len(), '0', 0o755, false), body.view_of())]).view_of())?
+        let best_sparse: u64 = std.u64.MAX
+        let best_dense: u64 = std.u64.MAX
+        for i in 0..3 {
+            let a = "${t.path()}/s${i}"
+            std.sys.Fs.make_dir_all(a)?
+            let t0 = std.sys.Clock.now()
+            extract_file(sparse, "gest-x.tar", a)?
+            best_sparse = std.num.min(best_sparse, std.sys.Clock.now() - t0)
+            let _ = try std.sys.Fs.remove_tree(a)
+            let b = "${t.path()}/d${i}"
+            std.sys.Fs.make_dir_all(b)?
+            let t1 = std.sys.Clock.now()
+            extract_file(dense, "gest-x.tar", b)?
+            best_dense = std.num.min(best_dense, std.sys.Clock.now() - t1)
+            let _ = try std.sys.Fs.remove_tree(b)
+        }
+        assert best_sparse < best_dense * 4
+    }
+}
+
+/// A gzip file of `deflate` (a raw stream) for `out`, with its trailer.
+priv fn gz_of(deflate: [u8], out: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF]
+    for b in deflate {
+        v.push(b)
+    }
+    let crc = std.hash.crc32(out).to_u64()
+    for k in 0..4 {
+        v.push(((crc >> (8 * k)) & 0xFF).to_u8())
+    }
+    let n = out.len()
+    for k in 0..4 {
+        v.push(((n >> (8 * k)) & 0xFF).to_u8())
+    }
+    v
+}
+
+/// A fixed-code block: `A`, a match of 3 bytes from 4 back (before the first byte), `B`.
+priv const FAR_DEFLATE: [u8; 5] = [0x73, 0x04, 0x62, 0x27, 0x00]
+
+test "extra::self_update::a_match_before_the_first_byte_copies_zeros_as_miniz_oxide_does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let want: Vec<u8> = ['A', 0, 0, 0, 'B']
+        let (msg, _, body) = extract_bytes(gz_of(FAR_DEFLATE, want.view_of()), "gest-x.gz")?
+        assert msg == ""
+        assert body == "A\u{0}\u{0}\u{0}B"
+        // Only the first member is read; what follows it is ignored.
+        let two = gz_of(FAR_DEFLATE, want.view_of())
+        for b in gz_of(FAR_DEFLATE, want.view_of()) {
+            two.push(b)
+        }
+        let (msg2, _, body2) = extract_bytes(two, "gest-x.gz")?
+        assert msg2 == ""
+        assert body2 == "A\u{0}\u{0}\u{0}B"
+    }
+}
+
+test "extra::self_update::a_plain_gz_fails_with_flate2s_error_texts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let want: Vec<u8> = ['A', 0, 0, 0, 'B']
+        let good = gz_of(FAR_DEFLATE, want.view_of())
+        let cases: Vec<(Vec<u8>, str)> = []
+        cases.push((good.slice(0, 13), "IoError: incomplete deflate stream"))
+        cases.push((good.slice(0, good.len() - 3), "IoError: unexpected end of file"))
+        let bad_crc = good.clone()
+        bad_crc[good.len() - 8] = bad_crc[good.len() - 8] ^ 1
+        cases.push((bad_crc, "IoError: corrupt gzip stream does not have a matching checksum"))
+        let type3 = good.slice(0, 10)
+        type3.push(0x07)
+        cases.push((type3, "IoError: corrupt deflate stream"))
+        let stored_bad = good.slice(0, 10)
+        for b in [0x01u8, 0x05, 0x00, 0x00, 0x00] {
+            stored_bad.push(b)
+        }
+        cases.push((stored_bad, "IoError: corrupt deflate stream"))
+        let method7 = good.clone()
+        method7[2] = 7
+        cases.push((method7, "IoError: invalid gzip header"))
+        let reserved = good.clone()
+        reserved[3] = 0x20
+        cases.push((reserved, "IoError: invalid gzip header"))
+        cases.push((good.slice(0, 9), "IoError: unexpected end of file"))
+        assert cases.len() == 8
+        for (bytes, text) in cases {
+            let (msg, _, _) = extract_bytes(bytes, "gest-x.gz")?
+            std.r#test.expect(msg, text)
+        }
+    }
+}
+
+test "extra::self_update::the_gzip_header_is_read_as_gz_header_parser_does" {
+    let h: Vec<u8> = [0x1F, 0x8B, 8, 0x1C, 0, 0, 0, 0, 0, 0xFF, 2, 0, 'x', 'y', 'n', 0, 'c', 0]
+    assert gzip_header_end(h.view_of())? == 18
+    let with_crc = h.clone()
+    with_crc[3] = 0x1E
+    let crc2 = std.hash.crc32(with_crc.view_of()) & 0xFFFF
+    with_crc.push((crc2 & 0xFF).to_u8())
+    with_crc.push((crc2 >> 8).to_u8())
+    assert gzip_header_end(with_crc.view_of())? == 20
+    let wrong = with_crc.clone()
+    wrong[18] = wrong[18] ^ 1
+    let r: Result<u64, GzipBad> = try gzip_header_end(wrong.view_of())
+    assert r.err() == .Some(GzipBad { msg: "corrupt gzip stream does not have a matching checksum" })
+    let long: Vec<u8> = [0x1F, 0x8B, 8, 8, 0, 0, 0, 0, 0, 0xFF]
+    for _ in 0..65536 {
+        long.push('n')
+    }
+    long.push(0)
+    let r2: Result<u64, GzipBad> = try gzip_header_end(long.view_of())
+    assert r2.err() == .Some(GzipBad { msg: "gzip header field too long" })
+}
+
+// ---- WP10 review round 2, finding 10: the mutants that survived ------------------------------
+
+test "extra::self_update::a_retry_after_counts_up_to_a_day" {
+    assert status_text(403, "U", ["Retry-After: 86400"], 0) == "RateLimitedError: request to U was rate limited (HTTP 403); retry in 86400s; set an auth token to raise the limit, or check less often"
+    assert status_text(403, "U", ["Retry-After: 86401"], 0) == "UnauthorizedError: request to U was not authorized (HTTP 403)"
+}
+
+test "extra::self_update::eperm_and_eacces_are_not_writable" {
+    for code in [1i32, 13] {
+        assert map_install_error(InstallError { code, text: "x" }, "E").msg == "InstallPathNotWritableError: cannot write to install path E: run with elevated privileges or configure a user-writable install path"
+    }
+    assert map_install_error(InstallError { code: 30, text: "Read-only file system (os error 30)" }, "E").msg == "IoError: installing to E: Read-only file system (os error 30)"
+}
+
+test "extra::self_update::the_temp_dir_is_private" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-tmpdir")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/tmp")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            let dir = make_temp_dir()?
+            assert dir.starts_with("${t.path()}/tmp/.tmp")
+            assert mode_of(dir)? == 0o700
+        }
+    }
+}
+
+test "extra::self_update::the_temp_file_is_named_as_self_replace_names_it" {
+    assert temp_prefix(.Some("gest")) == ".gest.__temp__"
+    assert temp_prefix(.None) == ".__temp__"
+}
+
+test "extra::self_update::setuid_and_sticky_bits_of_the_old_binary_are_kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let exe = "${t.path()}/gest"
+        gest.rust_fs.write_str(exe, "old")?
+        chmod("4755", exe)?
+        gest.rust_fs.write_str("${t.path()}/new", "new")?
+        self_replace("${t.path()}/new", exe)?
+        assert mode_of(exe)? == 0o4755
+    }
+}
+
+test "extra::self_update::a_failed_rename_removes_the_temp_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let exe = "${t.path()}/bin/gest"
+        std.sys.Fs.make_dir_all(exe)?
+        gest.rust_fs.write_str("${exe}/inside", "x")?
+        gest.rust_fs.write_str("${t.path()}/new", "new")?
+        let r: Result<(), InstallError> = try self_replace("${t.path()}/new", exe)
+        assert r.is_err()
+        assert temps_in("${t.path()}/bin")? == 0
+    }
+}
+
+test "extra::self_update::the_download_allows_only_http_and_https" {
+    let args = download_args("https://u/x")
+    let at: Option<u64> = .None
+    for i in 0..args.len() {
+        if args[i] == "--proto" {
+            at = .Some(i)
+        }
+    }
+    let i = at ?? 0
+    assert args[i] == "--proto"
+    assert args[i + 1] == "=http,https"
+}
+
+test "extra::self_update::the_arch_and_os_fallback_needs_both" {
+    let r = Release { version: "0.6.1", assets: [("gest-aarch64-freebsd.tar.gz", "u0"), ("gest-x86_64-linux.tar.gz", "u1"), ("gest-aarch64-linux.tar.gz", "u2"), ("gest.tar.gz", "u3")] }
+    assert asset_for(r, "aarch64-unknown-linux-gnu", ".tar.gz") == .Some(("gest-aarch64-linux.tar.gz", "u2"))
+    assert asset_for(r, "riscv64gc-unknown-linux-gnu", ".tar.gz") == .Some(("gest-aarch64-freebsd.tar.gz", "u0"))
+}
+
+// ---- WP10 review round 2, findings 1 and 6 ----------------------------------------------------
+
+test "extra::self_update::a_task_panic_reads_as_tokio_reports_it" {
+    let hook = "\nthread 'main' (123) panicked at /rustc/x/library/std/src/io/stdio.rs:1165:9:\nfailed printing to stdout: Broken pipe (os error 32)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    assert worker_panic(hook) == "\nthread 'tokio-rt-worker' (123) panicked at /rustc/x/library/std/src/io/stdio.rs:1165:9:\nfailed printing to stdout: Broken pipe (os error 32)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    assert join_error_text(hook) == "task 9 panicked with message \"failed printing to stdout: Broken pipe (os error 32)\""
+}
+
+/// `parse_release` of `before`, the bytes `bad`, then `after`: the error text, or `""`.
+priv fn release_error_with(before: str, bad: Vec<u8>, after: str) -> str {
+    let body = std.bytes.of_str(before)
+    for b in bad {
+        body.push(b)
+    }
+    for b in std.bytes.of_str(after) {
+        body.push(b)
+    }
+    match (try parse_release(body)) {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+/// serde_json 1.0.154 in the Rust harness: a duplicate field is reported after the white space
+/// that follows its key (`end_map` runs before the position is fixed), and a byte that is not
+/// UTF-8 at its own column, counted in raw bytes.
+test "extra::self_update::release_json_errors_point_where_serde_json_does" {
+    let p = "ReleaseError: invalid response: "
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"tag_name\":\"v0.6.2\",\"created_at\":\"x\",\"assets\":[]}", [], ""), "${p}duplicate field `tag_name` at line 1 column 31")
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\" , \"tag_name\"  \n :\"v1\"}", [], ""), "${p}duplicate field `tag_name` at line 2 column 1")
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"name\":\"a\", \"name\" :\"b\"}]}", [], ""), "${p}duplicate field `name` at line 1 column 68")
+    let asset = "gest-aarch64-apple-darwin.tar.gz"
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"name\":\"", [0xFF], "${asset}\",\"url\":\"https://api.github.com/dl/a\"}]}"), "${p}invalid unicode code point at line 1 column 58")
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"name\":\"\\u00e9\\n\\ud83d\\ude00ab", [0xFF, 0xFE], "cd\",\"url\":\"https://api.github.com/dl/a\"}]}"), "${p}invalid unicode code point at line 1 column 80")
+    std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"na", [0xFF], "me\":\"y\",\"url\":\"https://api.github.com/dl/a\"}]}"), "${p}invalid unicode code point at line 1 column 53")
+}

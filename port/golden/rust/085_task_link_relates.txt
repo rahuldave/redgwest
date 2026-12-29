@@ -1,0 +1,9 @@
+cmd: gest task link <id5> <id10>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  linked task  <id5>
+
+  rel     relates-to
+  target  <id10>
+--- stderr ---

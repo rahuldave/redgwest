@@ -1,0 +1,212 @@
+namespace gest.store.meta
+
+// Port of the tests in src/store/meta.rs. `json!(..)` becomes `json(..)`, which parses the same
+// JSON text; serde_json gives both the same `Value`.
+
+priv fn json(text: str) -> gest.serde_json.Value {
+    match (try gest.serde_json.from_str(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            // A test's own JSON literal is malformed: stop here, as `json!` would not compile.
+            assert false
+            gest.serde_json.Value.Null
+        }
+    }
+}
+
+test "gest::store::meta::tests::flatten_dot_paths::it_flattens_nested_objects" {
+    let value = json("{\"a\": 1, \"b\": {\"c\": \"x\", \"d\": {\"e\": true}}}")
+
+    let pairs = flatten_dot_paths(value)
+    pairs.sort_by { a, b => gest.serde_json.cmp_keys(a.0, b.0) }
+
+    let want: Vec<(str, str)> = [("a", "1"), ("b.c", "x"), ("b.d.e", "true")]
+    assert pairs == want
+}
+
+test "gest::store::meta::tests::flatten_dot_paths::it_round_trips_with_set_path" {
+    let value = json("{\"outer\": {\"inner\": \"deep\"}, \"flat\": 7}")
+
+    let pairs = flatten_dot_paths(value)
+    let rebuilt = gest.serde_json.Value.object()
+    for p in pairs {
+        assert set_path(mut rebuilt, p.0, parse_scalar(p.1))
+    }
+
+    assert rebuilt == value
+}
+
+test "gest::store::meta::tests::format_meta_value::it_formats_objects_as_pretty_json" {
+    let value = json("{\"k\": 1}")
+    let formatted = format_meta_value(value)
+
+    assert formatted.starts_with("{")
+    assert formatted.contains("\"k\"")
+    assert formatted == "{\n  \"k\": 1\n}"
+}
+
+test "gest::store::meta::tests::format_meta_value::it_formats_other_scalars_as_json" {
+    assert format_meta_value(json("42")) == "42"
+    assert format_meta_value(json("true")) == "true"
+}
+
+test "gest::store::meta::tests::format_meta_value::it_formats_strings_unquoted" {
+    assert format_meta_value(gest.serde_json.Value.String { s: "hello" }) == "hello"
+}
+
+test "gest::store::meta::tests::parse_scalar::it_falls_back_to_string" {
+    assert parse_scalar("hello") == gest.serde_json.Value.String { s: "hello" }
+}
+
+test "gest::store::meta::tests::parse_scalar::it_parses_booleans" {
+    assert parse_scalar("true") == gest.serde_json.Value.Bool { v: true }
+    assert parse_scalar("false") == gest.serde_json.Value.Bool { v: false }
+}
+
+test "gest::store::meta::tests::parse_scalar::it_parses_floats" {
+    assert parse_scalar("2.5") == json("2.5")
+}
+
+test "gest::store::meta::tests::parse_scalar::it_parses_integers" {
+    assert parse_scalar("42") == json("42")
+}
+
+test "gest::store::meta::tests::resolve_path::it_resolves_nested_key" {
+    let value = json("{\"outer\": {\"nested\": \"deep\"}}")
+
+    assert resolve_path(value, "outer.nested") == .Some(json("\"deep\""))
+}
+
+test "gest::store::meta::tests::resolve_path::it_resolves_top_level_key" {
+    let value = json("{\"key\": \"value\"}")
+
+    assert resolve_path(value, "key") == .Some(json("\"value\""))
+}
+
+test "gest::store::meta::tests::resolve_path::it_returns_none_for_missing_key" {
+    let value = json("{}")
+
+    assert resolve_path(value, "missing") == .None
+}
+
+test "gest::store::meta::tests::resolve_path::it_returns_none_when_path_descends_into_scalar" {
+    let value = json("{\"leaf\": \"x\"}")
+
+    assert resolve_path(value, "leaf.deeper") == .None
+}
+
+test "gest::store::meta::tests::set_path::it_creates_intermediate_objects" {
+    let value = json("{}")
+
+    assert set_path(mut value, "a.b.c", json("1"))
+
+    assert value == json("{\"a\": {\"b\": {\"c\": 1}}}")
+}
+
+test "gest::store::meta::tests::set_path::it_overwrites_existing_scalar_with_object" {
+    let value = json("{\"a\": \"scalar\"}")
+
+    assert set_path(mut value, "a.b", json("2"))
+
+    assert value == json("{\"a\": {\"b\": 2}}")
+}
+
+test "gest::store::meta::tests::set_path::it_rejects_non_object_root" {
+    let value = json("\"scalar\"")
+
+    assert !set_path(mut value, "a", json("1"))
+}
+
+test "gest::store::meta::tests::set_path::it_rejects_paths_exceeding_max_depth" {
+    let value = json("{}")
+    let parts: Vec<str> = []
+    for i in 0..MAX_DEPTH + 1 {
+        parts.push("k${i}")
+    }
+    let path = std.text.join(parts, ".")
+
+    assert !set_path(mut value, path, json("1"))
+}
+
+test "gest::store::meta::tests::set_path::it_sets_top_level_key" {
+    let value = json("{}")
+
+    assert set_path(mut value, "k", json("\"v\""))
+
+    assert value == json("{\"k\": \"v\"}")
+}
+
+test "gest::store::meta::tests::unset_path::it_removes_nested_key" {
+    let value = json("{\"a\": {\"b\": {\"c\": 1}, \"d\": 2}}")
+
+    assert unset_path(mut value, "a.b.c")
+
+    assert value == json("{\"a\": {\"b\": {}, \"d\": 2}}")
+}
+
+test "gest::store::meta::tests::unset_path::it_removes_top_level_key" {
+    let value = json("{\"a\": 1, \"b\": 2}")
+
+    assert unset_path(mut value, "a")
+
+    assert value == json("{\"b\": 2}")
+}
+
+test "gest::store::meta::tests::unset_path::it_returns_false_when_intermediate_missing" {
+    let value = json("{\"a\": 1}")
+
+    assert !unset_path(mut value, "b.c")
+}
+
+test "gest::store::meta::tests::unset_path::it_returns_false_when_key_missing" {
+    let value = json("{}")
+
+    assert !unset_path(mut value, "missing")
+}
+
+// Beyond the Rust suite: Rust's `str::parse` rules for the numbers parse_scalar accepts.
+test "parse_scalar follows Rust's integer and float grammar" {
+    assert parse_scalar("+5") == json("5")
+    assert parse_scalar("-0") == json("0")
+    assert parse_scalar("007") == json("7")
+    assert parse_scalar("9223372036854775808") == json("9223372036854775808.0")
+    assert parse_scalar("-9223372036854775808") == json("-9223372036854775808")
+    assert parse_scalar("1.") == json("1.0")
+    assert parse_scalar(".5") == json("0.5")
+    assert parse_scalar("1e3") == json("1000.0")
+    assert parse_scalar("1e-99999999999") == json("0.0")
+    assert parse_scalar("1e400") == gest.serde_json.Value.String { s: "1e400" }
+    assert parse_scalar("inf") == gest.serde_json.Value.String { s: "inf" }
+    assert parse_scalar("NaN") == gest.serde_json.Value.String { s: "NaN" }
+    assert parse_scalar(" 1") == gest.serde_json.Value.String { s: " 1" }
+    assert parse_scalar("1_000") == gest.serde_json.Value.String { s: "1_000" }
+    assert parse_scalar(".") == gest.serde_json.Value.String { s: "." }
+    assert parse_scalar("True") == gest.serde_json.Value.String { s: "True" }
+    assert parse_scalar("") == gest.serde_json.Value.String { s: "" }
+}
+
+// Beyond the Rust suite: an empty path is one empty key, as `"".split('.')` gives one piece.
+test "set_path and flatten treat empty segments as keys" {
+    let value = json("{}")
+    assert set_path(mut value, "", json("1"))
+    assert set_path(mut value, "a..b", json("2"))
+    assert value == json("{\"\": 1, \"a\": {\"\": {\"b\": 2}}}")
+    let pairs = flatten_dot_paths(value)
+    let want: Vec<(str, str)> = [("", "1"), ("a..b", "2")]
+    assert pairs == want
+    let scalar_root: Vec<(str, str)> = [("", "x")]
+    assert flatten_dot_paths(json("\"x\"")) == scalar_root
+    assert flatten_dot_paths(json("{\"e\": {}}")).is_empty()
+}
+
+test "extra::meta::set_path_takes_exactly_max_depth_segments" {
+    let segs: Vec<str> = []
+    for i in 0..MAX_DEPTH {
+        segs.push("k${i}")
+    }
+    let path = std.text.join(segs, ".")
+    let root = gest.serde_json.Value.object()
+    assert set_path(mut root, path, gest.serde_json.Value.from_i64(1))
+    let root2 = gest.serde_json.Value.object()
+    assert !set_path(mut root2, "${path}.extra", gest.serde_json.Value.from_i64(1))
+}

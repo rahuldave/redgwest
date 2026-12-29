@@ -1,0 +1,12 @@
+id: soznsrqrwqvtolrmmylnmxsutooskuyx
+title: 'WP11: web core (same URLs as the Rust server)'
+status: done
+description: 'Layer 4. Spec: port/web.md. Spec: port/modules.md. Done when its Rust tests in port/tests.tsv are ported and pass, and an adversarial review is clean.'
+tags:
+- port
+metadata:
+  github:
+    issue: 13
+created_at: 2026-12-28T04:23:20.842859Z
+updated_at: 2026-12-29T01:15:27.173677Z
+resolved_at: 2026-12-29T01:15:27.173677Z

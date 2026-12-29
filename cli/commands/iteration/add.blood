@@ -1,0 +1,323 @@
+namespace gest.cmdline.commands.iteration.add
+
+// Port of src/cli/commands/iteration/add.rs: `gest iteration add <iteration> <task> [-p PHASE]`
+// and `gest iteration add <iteration> --batch` (NDJSON `{"task": .., "phase": ..}` lines on
+// stdin). Each add is recorded in one transaction; the batch is not wrapped in an SQL
+// transaction, so the lines before a failing one stay added, as in Rust.
+
+/// One line of the NDJSON batch (`BatchRecord`).
+@derive(Eq, Show)
+pub struct BatchRecord {
+    /// The phase to put the task in; the next free phase when absent or `null`.
+    pub phase: Option<u32> = .None
+    /// The task ID or prefix.
+    pub task: str = ""
+}
+
+/// Add a task to an iteration, at `--phase` or the phase after the current highest.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration add: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let iteration_ref = args.one("iteration") ?? ""
+    if args.flag("batch") {
+        call_batch(context, iteration_ref, output)?
+        return
+    }
+
+    let .Some(task_ref) = args.one("task") else {
+        fail gest.cmdline.Error.Argument { msg: "task argument is required when --batch is not used" }
+    }
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let explicit: Option<u32> = match args.number("phase") {
+        .Some(p) => .Some(p.to_u32()),
+        .None => .None,
+    }
+    let (iteration_id, task_id, phase) = match (try store_part(conn, project_id, iteration_ref, task_ref, explicit)) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = task_id.short().clone()
+    let result = gest.store.json_object([
+        gest.store.json_entry("task_id", gest.store.json_str(task_id.to_string())),
+        gest.store.json_entry("iteration_id", gest.store.json_str(iteration_id.to_string())),
+        gest.store.json_entry("phase", gest.serde_json.Value.from_u64(phase.to_u64())),
+    ])
+    output.print_entity(result, short_id, { =>
+        gest.logging.info("added task to iteration")
+        gest.ui.components.molecules.success_message.Component.new("added task to iteration")
+            .field("task", task_id.short().clone())
+            .field("iteration", iteration_id.short().clone())
+            .field("phase", "${phase}")
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    iteration_ref: str,
+    task_ref: str,
+    explicit: Option<u32>,
+) -> (gest.store.model.primitives.id.Id, gest.store.model.primitives.id.Id, u32) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let iteration_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, iteration_ref)?
+    let task_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, task_ref)?
+    let phase: u32 = match explicit {
+        .Some(p) => p,
+        .None => next_phase(conn, iteration_id)?,
+    }
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration add")?
+    gest.store.repo.iteration.add_task_recorded(conn, tx.id, iteration_id, task_id, phase)?
+    (iteration_id, task_id, phase)
+}
+
+/// `max_phase(..).map(|m| m + 1).unwrap_or(1)`. Rust's `m + 1` on a `u32` wraps in a release
+/// build, so a stored phase of 4294967295 gives 0.
+priv fn next_phase(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> u32 needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    match gest.store.repo.iteration.max_phase(conn, iteration_id)? {
+        .Some(m) => if m == 4294967295 { 0 } else { m + 1 },
+        .None => 1,
+    }
+}
+
+/// Add one task per NDJSON line on stdin. A record without a phase takes the next free phase,
+/// counting up from the phase after the iteration's highest at the start.
+priv fn call_batch(context: gest.AppContext, iteration_ref: str, output: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let iteration_id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, iteration_ref))?
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "iteration batch add"))?
+    let next = st(try next_phase(conn, iteration_id))?
+
+    // `stdin.lines()`: each line is read, decoded and added before the next is read.
+    let lines = StdinLines { buf: std.bytes.Bytes.new(), pos: 0, scan: 0, eof: false }
+    let count: u32 = 0
+    loop {
+        let raw = match (try next_line(mut lines)) {
+            .Ok(.Some(b)) => b,
+            .Ok(.None) => break,
+            .Err(e) => fail gest.cmdline.Error.Io { msg: gest.io.io_error_message(e) },
+        }
+        let text: Option<str> = try std.text.from_utf8(raw)
+        let .Some(line) = text else {
+            fail gest.cmdline.Error.Io { msg: gest.io.INVALID_UTF8_MESSAGE }
+        }
+        let trimmed = gest.cmdline.style.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+
+        let record = match (try decode_batch_record(trimmed)) {
+            .Ok(r) => r,
+            .Err(e) => fail gest.cmdline.Error.Argument { msg: "invalid NDJSON: ${e.message()}" },
+        }
+
+        let task_id = st(try gest.store.repo.resolve.resolve_id(conn, .Tasks, record.task))?
+        let phase: u32 = match record.phase {
+            .Some(p) => p,
+            .None => {
+                let p = next
+                next = if next == 4294967295 { 0 } else { next + 1 }
+                p
+            },
+        }
+        st(try gest.store.repo.iteration.add_task_recorded(conn, tx.id, iteration_id, task_id, phase))?
+        count += 1
+    }
+
+    gest.logging.info("batch added ${count} tasks to iteration")
+    let short_id = iteration_id.short().clone()
+    let result = gest.store.json_object([
+        gest.store.json_entry("iteration_id", gest.store.json_str(iteration_id.to_string())),
+        gest.store.json_entry("count", gest.serde_json.Value.from_u64(count.to_u64())),
+    ])
+    output.print_entity(result, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("batch added tasks to iteration")
+            .field("count", "${count}")
+            .to_string()
+    })?
+}
+
+/// The state of `BufRead::lines` over stdin: the bytes read but not yet handed out, from `pos`;
+/// no `\n` sits in `pos..scan`.
+priv struct StdinLines {
+    buf: std.bytes.Bytes
+    pos: u64
+    scan: u64
+    eof: bool
+}
+
+/// `Lines::next` on `StdinLock`: the next line without its `\n` or `\r\n`, reading stdin only
+/// until that line is complete; `.None` at the end of input, which a last line without `\n`
+/// comes before. A failed read fails, except `EINTR`, which is read again, and `EBADF` (a stdin
+/// that is not open for reading), which Rust's stdin counts as the end (`handle_ebadf`).
+priv fn next_line(mut r: StdinLines) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let v = r.buf.view_of()
+        let n = v.len()
+        let i = r.scan
+        while i < n {
+            if v[i] == '\n' {
+                let start = r.pos
+                let end = if i > start && v[i - 1] == '\r' { i - 1 } else { i }
+                let line: Vec<u8> = []
+                for k in start..end {
+                    line.push(v[k])
+                }
+                r.pos = i + 1
+                r.scan = i + 1
+                return .Some(line)
+            }
+            i += 1
+        }
+        if r.eof {
+            if r.pos < n {
+                let line: Vec<u8> = []
+                for k in r.pos..n {
+                    line.push(v[k])
+                }
+                r.pos = n
+                r.scan = n
+                return .Some(line)
+            }
+            return .None
+        }
+        // Keep only the bytes not yet handed out, then read once more.
+        if r.pos > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(v[r.pos..n])
+            r.buf = rest
+            r.scan = n - r.pos
+            r.pos = 0
+        } else {
+            r.scan = n
+        }
+        let got = match (try std.sys.Stdio.read_in(mut r.buf)) {
+            .Ok(k) => k,
+            .Err(e) => {
+                if e.kind is .Other { code } {
+                    if code == 4 {
+                        continue
+                    }
+                }
+                if gest.io.is_ebadf(e) {
+                    0
+                } else {
+                    fail e
+                }
+            },
+        }
+        if got == 0 {
+            r.eof = true
+        }
+    }
+    .None
+}
+
+/// `BufRead::lines` over bytes: split at `\n`, each line without its `\n` or `\r\n`, no empty
+/// last line. A line is checked for UTF-8 only when it is read, as Rust does.
+pub fn byte_lines(input: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..input.len() {
+        if input[i] == '\n' {
+            let end = if i > start && input[i - 1] == '\r' { i - 1 } else { i }
+            out.push(input.slice(start, end))
+            start = i + 1
+        }
+    }
+    if start < input.len() {
+        out.push(input.slice(start, input.len()))
+    }
+    out
+}
+
+/// `serde_json::from_str::<BatchRecord>(line)`: the record as serde_derive's visitor builds it
+/// from an object (by key) or an array (by position), with serde_json's error on failure.
+pub fn decode_batch_record(line: str) -> BatchRecord fails { gest.serde_json.Error } {
+    let d = gest.serde_json_de.De.new(line)
+    let kind = d.struct_begin("struct BatchRecord")?
+    let r: Result<BatchRecord, gest.serde_json.Error> = if kind == '{' { try visit_map(mut d) } else { try visit_seq(mut d) }
+    let visited: Option<gest.serde_json.Error> = match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+    d.struct_end(kind, visited)?
+    d.end()?
+    match r {
+        .Ok(rec) => rec,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn opt_u32(mut d: gest.serde_json_de.De) -> Option<u32> fails { gest.serde_json.Error } {
+    if d.null()? {
+        return .None
+    }
+    .Some(d.u32()?)
+}
+
+/// serde_derive's `visit_map`: each known key once (a repeat is `duplicate field`), unknown keys
+/// skipped; a missing `phase` is `None` (an `Option` field), a missing `task` an error.
+priv fn visit_map(mut d: gest.serde_json_de.De) -> BatchRecord fails { gest.serde_json.Error } {
+    let phase: Option<Option<u32>> = .None
+    let task: Option<str> = .None
+    let first = true
+    loop {
+        let .Some(key) = d.next_key(mut first)? else {
+            break
+        }
+        match key {
+            "phase" => {
+                if phase.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `phase`")
+                }
+                d.colon()?
+                phase = .Some(opt_u32(mut d)?)
+            },
+            "task" => {
+                if task.is_some() {
+                    fail gest.serde_json_de.custom("duplicate field `task`")
+                }
+                d.colon()?
+                task = .Some(d.string()?)
+            },
+            _ => {
+                d.colon()?
+                d.ignore()?
+            },
+        }
+    }
+    let .Some(t) = task else {
+        fail gest.serde_json_de.custom("missing field `task`")
+    }
+    BatchRecord { phase: phase ?? .None, task: t }
+}
+
+/// serde_derive's `visit_seq`: neither field has a default, so a short array is `invalid length`.
+priv fn visit_seq(mut d: gest.serde_json_de.De) -> BatchRecord fails { gest.serde_json.Error } {
+    let first = true
+    if !d.next_element(mut first)? {
+        fail gest.serde_json_de.custom("invalid length 0, expected struct BatchRecord with 2 elements")
+    }
+    let phase = opt_u32(mut d)?
+    if !d.next_element(mut first)? {
+        fail gest.serde_json_de.custom("invalid length 1, expected struct BatchRecord with 2 elements")
+    }
+    let task = d.string()?
+    BatchRecord { phase, task }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

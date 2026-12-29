@@ -1,0 +1,70 @@
+namespace gest.web.templates.artifacts.create
+
+/// Generated from templates/artifacts/create.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls render_base.
+pub fn render_create(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactCreateCtx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_create_block_title(mut b_title, ctx)
+    let b_nav_artifacts = gest.web.templates.Html {}
+    render_create_block_nav_artifacts(mut b_nav_artifacts, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_create_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .Some(b_nav_artifacts.out), .None, .None, .None, .Some(b_content.out))
+}
+
+priv fn render_create_block_title(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactCreateCtx) {
+    h.raw(r#"New Artifact - gest"#)
+}
+
+priv fn render_create_block_nav_artifacts(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactCreateCtx) {
+    h.raw(r#"class="active""#)
+}
+
+priv fn render_create_block_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactCreateCtx) needs { gest.web.nonce.Markers } {
+    h.raw(r#"
+<h1 class="section-heading">New Artifact</h1>
+<div class="term">
+  <div class="term-bar"><span class="term-title">create artifact</span></div>
+  <div class="term-body">
+    "#)
+    if ctx.error is .Some(err) {
+        h.raw(r#"
+    <div class="form-error" style="margin-bottom: 12px;">"#)
+        h.text("${err}")
+        h.raw(r#"</div>
+    "#)
+    }
+    h.raw(r#"
+    <form method="post" action="/artifacts">
+      <input type="hidden" name="_csrf" value=""#)
+    h.text("${gest.web.csrf.csrf_token_placeholder()}")
+    h.raw(r#"">
+      <div class="form-group">
+        <label for="title">Title</label>
+        <input class="form-input" type="text" id="title" name="title" required autofocus placeholder="Artifact title..." value=""#)
+    h.text("${ctx.title}")
+    h.raw(r#"">
+      </div>
+      <div class="form-group md-preview-container">
+        <label for="body">Body</label>
+        <button type="button" class="btn md-preview-btn md-preview-toggle" data-target="body">Preview</button>
+        <textarea class="form-textarea" id="body" name="body" placeholder="Markdown supported...">"#)
+    h.text("${ctx.body}")
+    h.raw(r#"</textarea>
+        <div id="body-preview" class="md-preview md-content"></div>
+      </div>
+      <div class="form-group">
+        <label for="tags">Tags (comma-separated)</label>
+        <input class="form-input" type="text" id="tags" name="tags" placeholder="e.g. design, api, docs" value=""#)
+    h.text("${ctx.tags}")
+    h.raw(r#"">
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">Create Artifact</button>
+        <a class="btn" href="/artifacts">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+"#)
+}

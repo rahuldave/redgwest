@@ -1,0 +1,29 @@
+namespace gest.ui.components.atoms.tag
+
+// Port of src/ui/components/atoms/tag.rs: a tag list atom rendering `#`-prefixed labels.
+
+/// A collection of tag labels rendered with `#` prefix and double-space separation.
+pub struct Component {
+    /// Tag names without the `#`, shown in the given order.
+    pub labels: Vec<str>
+    /// Style painted over each `#label`, but not the spaces between them.
+    pub style: gest.ui.yansi.Style
+}
+
+/// Create a tag display from a list of labels with the given style; it shows nothing when
+/// `labels` is empty.
+pub fn Component.new(labels: Vec<str>, style: gest.ui.yansi.Style) -> Component {
+    Component { labels: labels.clone(), style }
+}
+
+/// `Display`: each `#label` painted on its own, joined by two unpainted spaces.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.yansi.Switch } {
+    let out = ""
+    for i in 0..c.labels.len() {
+        if i > 0 {
+            out.push("  ")
+        }
+        out.push(gest.ui.yansi.paint("#${c.labels[i]}", c.style))
+    }
+    out
+}

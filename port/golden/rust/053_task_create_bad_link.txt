@@ -1,0 +1,6 @@
+cmd: gest task create Bad -l nope:<id2>
+cwd: <ROOT>/proj
+exit: 64
+--- stdout ---
+--- stderr ---
+ERROR invalid relationship type: nope

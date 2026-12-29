@@ -1,0 +1,27 @@
+namespace gest.store.model.primitives.iteration_status
+
+// Port of the tests in src/store/model/primitives/iteration_status.rs.
+
+test "gest::store::model::primitives::iteration_status::tests::display::it_formats_active" {
+    assert IterationStatus.Active.to_string() == "active"
+}
+
+test "gest::store::model::primitives::iteration_status::tests::display::it_formats_cancelled" {
+    assert IterationStatus.Cancelled.to_string() == "cancelled"
+}
+
+test "gest::store::model::primitives::iteration_status::tests::display::it_formats_completed" {
+    assert IterationStatus.Completed.to_string() == "completed"
+}
+
+test "gest::store::model::primitives::iteration_status::tests::is_terminal::it_returns_false_for_active" {
+    assert !IterationStatus.Active.is_terminal()
+}
+
+test "gest::store::model::primitives::iteration_status::tests::is_terminal::it_returns_true_for_cancelled" {
+    assert IterationStatus.Cancelled.is_terminal()
+}
+
+test "gest::store::model::primitives::iteration_status::tests::is_terminal::it_returns_true_for_completed" {
+    assert IterationStatus.Completed.is_terminal()
+}

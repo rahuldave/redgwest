@@ -1,0 +1,108 @@
+namespace gest.ui.components.molecules.confirm_prompt
+
+// The Rust file has no tests. These pin the piped prompt, the key decoding and the key actions.
+
+priv fn piped(input: str) -> (bool, str) fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let answer = Component.new("delete it?").confirm_piped() catch { Error { .. } => false }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        (answer, out)
+    }
+}
+
+test "extra::confirm_prompt::piped_answers" {
+    let (a, out) = piped("y\n")?
+    assert a
+    assert out == "  delete it? [y/N] "
+    assert piped("  YES \n")?.0
+    assert piped("Yes")?.0
+    assert !piped("yep\n")?.0
+    assert !piped("\n")?.0
+    assert !piped("")?.0
+    assert !piped("n\ny\n")?.0
+    // Only the first line is read.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("y\nrest\n")
+        let a2 = Component.new("q").confirm_piped() catch { Error { .. } => false }
+        assert a2
+        assert std.sys.Stdio.Capture.stdin_left() == 5
+    }
+}
+
+test "extra::confirm_prompt::decode_keys_like_crossterm" {
+    let pending = std.bytes.Bytes.new()
+    let keys = decode_keys(mut pending, std.bytes.of_str("\x1b[D\x1b[C\x1bOD\x1bOC\r"), false)
+    let want: Vec<Key> = [
+        Key { code: .Left, modifiers: 0 },
+        Key { code: .Right, modifiers: 0 },
+        Key { code: .Left, modifiers: 0 },
+        Key { code: .Right, modifiers: 0 },
+        Key { code: .Enter, modifiers: 0 },
+    ]
+    assert keys == want
+    // A lone ESC at the end of a read is Escape; ESC then a letter is Alt+letter.
+    let esc = decode_keys(mut pending, std.bytes.of_str("\x1b"), false)
+    assert esc == [Key { code: .Esc, modifiers: 0 }]
+    let alt = decode_keys(mut pending, std.bytes.of_str("\x1by"), false)
+    assert alt == [Key { code: .Char { c: 'y' }, modifiers: ALT }]
+    // `\n` in raw mode is Ctrl+J; 0x03 is Ctrl+C; uppercase gets Shift.
+    let ctl = decode_keys(mut pending, std.bytes.of_str("\n\x03Y"), false)
+    assert ctl == [Key { code: .Char { c: 'j' }, modifiers: CONTROL }, Key { code: .Char { c: 'c' }, modifiers: CONTROL }, Key { code: .Char { c: 'Y' }, modifiers: SHIFT }]
+    // Modified arrows: ESC [ 1 ; 5 D is Ctrl+Left.
+    let mods = decode_keys(mut pending, std.bytes.of_str("\x1b[1;5D"), false)
+    assert mods == [Key { code: .Left, modifiers: CONTROL }]
+    // A sequence split across reads waits for the rest.
+    let first = decode_keys(mut pending, std.bytes.of_str("\x1b["), true)
+    assert first.is_empty()
+    let rest = decode_keys(mut pending, std.bytes.of_str("C"), false)
+    assert rest == [Key { code: .Right, modifiers: 0 }]
+    // Multi-byte characters decode whole.
+    let u = decode_keys(mut pending, std.bytes.of_str("\u{E9}"), false)
+    assert u == [Key { code: .Char { c: 0xE9 }, modifiers: 0 }]
+}
+
+test "extra::confirm_prompt::key_actions" {
+    let none: u8 = 0
+    assert step(.No, Key { code: .Enter, modifiers: none }) == Step.Answer { answer: false }
+    assert step(.Yes, Key { code: .Enter, modifiers: none }) == Step.Answer { answer: true }
+    assert step(.Yes, Key { code: .Esc, modifiers: none }) == Step.Answer { answer: false }
+    assert step(.Yes, Key { code: .Char { c: 'c' }, modifiers: CONTROL }) == Step.Answer { answer: false }
+    assert step(.No, Key { code: .Char { c: 'y' }, modifiers: none }) == Step.SelectAndAnswer { selection: .Yes, answer: true }
+    assert step(.Yes, Key { code: .Char { c: 'n' }, modifiers: none }) == Step.SelectAndAnswer { selection: .No, answer: false }
+    // Shift+Y is not the shortcut; Alt+y falls through to nothing.
+    assert step(.No, Key { code: .Char { c: 'Y' }, modifiers: SHIFT }) == Step.Ignore
+    assert step(.No, Key { code: .Char { c: 'y' }, modifiers: ALT }) == Step.Ignore
+    // Navigation keys ignore modifiers, so Ctrl+J (raw `\n`) selects No.
+    assert step(.Yes, Key { code: .Char { c: 'j' }, modifiers: CONTROL }) == Step.Select { selection: .No }
+    assert step(.No, Key { code: .Char { c: 'h' }, modifiers: none }) == Step.Select { selection: .Yes }
+    assert step(.No, Key { code: .Char { c: 'k' }, modifiers: none }) == Step.Select { selection: .Yes }
+    assert step(.Yes, Key { code: .Char { c: 'l' }, modifiers: none }) == Step.Select { selection: .No }
+    assert step(.No, Key { code: .Left, modifiers: CONTROL }) == Step.Select { selection: .Yes }
+    assert step(.Yes, Key { code: .Right, modifiers: none }) == Step.Select { selection: .No }
+    assert step(.Yes, Key { code: .Char { c: 'x' }, modifiers: none }) == Step.Ignore
+    // Ctrl+C with Shift too is not a decline.
+    assert step(.Yes, Key { code: .Char { c: 'c' }, modifiers: CONTROL | SHIFT }) == Step.Ignore
+}
+
+test "extra::confirm_prompt::render_bytes" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        assert render("Sure?", .No, true) == "  Sure?\n\r\x1b[2K     Yes    \u{203A} No "
+        assert render("Sure?", .Yes, false) == "\r\x1b[2K   \u{203A} Yes     No  "
+    }
+}
+
+// crossterm gives Shift to a char for which Rust's `char::is_uppercase` holds, in any script:
+// Greek, Cyrillic and Roman numerals too, but not a titlecase letter or a CJK one.
+test "extra::confirm_prompt::uppercase_beyond_latin_1_gets_shift" {
+    let pending = std.bytes.Bytes.new()
+    let keys = decode_keys(mut pending, std.bytes.of_str("ΩЖⅠǅ日é"), false)
+    assert keys == [
+        Key { code: .Char { c: 0x3A9 }, modifiers: SHIFT },
+        Key { code: .Char { c: 0x416 }, modifiers: SHIFT },
+        Key { code: .Char { c: 0x2160 }, modifiers: SHIFT },
+        Key { code: .Char { c: 0x1C5 }, modifiers: 0 },
+        Key { code: .Char { c: 0x65E5 }, modifiers: 0 },
+        Key { code: .Char { c: 0xE9 }, modifiers: 0 },
+    ]
+}

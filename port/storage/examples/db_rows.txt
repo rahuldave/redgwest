@@ -1,0 +1,136 @@
+== projects
+id | root | created_at | updated_at | archived_at
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | <tmp>/proj | 2026-12-28T04:02:37.721240+00:00 | 2026-12-28T04:02:37.721240+00:00 | 
+
+== authors
+id | author_type | name | email | created_at | updated_at
+oquvlrlqkmvzspyowzmqkupnyvrnvput | human | Example Human | human@example.com | 2026-12-28T04:02:38.238563+00:00 | 2026-12-28T04:02:38.238563+00:00
+lvtkwozovzwyoyxkzoupkrorktrwsptw | agent | claude |  | 2026-12-28T04:02:38.268908+00:00 | 2026-12-28T04:02:38.268908+00:00
+
+== tags
+id | label | created_at | updated_at
+mksulxnkssqysvwvuumntslswrrrxwow | backend | 2026-12-28T04:02:37.862114+00:00 | 2026-12-28T04:02:37.862114+00:00
+upntkkxvmssprwyqovqxwysquqozmtqq | api | 2026-12-28T04:02:37.863006+00:00 | 2026-12-28T04:02:37.863006+00:00
+nlovwyyqoqxxykntrsrpxrvtxutmwrvo | spec | 2026-12-28T04:02:38.366384+00:00 | 2026-12-28T04:02:38.366384+00:00
+lvymzyzykzntvumnuwpxprmwylnqykzs | sprint | 2026-12-28T04:02:38.843790+00:00 | 2026-12-28T04:02:38.843790+00:00
+
+== entity_tags
+entity_id | entity_type | tag_id | created_at
+wmtlqypqmtrkuwqttxplokoutkrrporx | task | mksulxnkssqysvwvuumntslswrrrxwow | 2026-12-28T04:02:39.342Z
+wqlqrxusykvltoqlmspwkyprxknuprws | task | upntkkxvmssprwyqovqxwysquqozmtqq | 2026-12-28T04:02:39.343Z
+wqlqrxusykvltoqlmspwkyprxknuprws | task | mksulxnkssqysvwvuumntslswrrrxwow | 2026-12-28T04:02:39.343Z
+mzpnovwupnsqxoyvrqkkvonkzlnslnvt | artifact | nlovwyyqoqxxykntrsrpxrvtxutmwrvo | 2026-12-28T04:02:39.344Z
+plsmmvxnulyomqmsuswtmvsqmmtnruym | iteration | lvymzyzykzntvumnuwpxprmwylnqykzs | 2026-12-28T04:02:39.352Z
+
+== tasks
+id | project_id | title | priority | status | description | assigned_to | metadata | resolved_at | created_at | updated_at
+wqlqrxusykvltoqlmspwkyprxknuprws | nmtkpyqsnvvzwrkywlvyxuupvlqosmry | First task | 1 | in-progress | Do the first thing | oquvlrlqkmvzspyowzmqkupnyvrnvput | {"owner":"alice","review":{"done":true},"size":3} |  | 2026-12-28T04:02:37.860955+00:00 | 2026-12-28T04:02:39.237850+00:00
+wmtlqypqmtrkuwqttxplokoutkrrporx | nmtkpyqsnvvzwrkywlvyxuupvlqosmry | Second task | 3 | open | Depends on the first |  | {} |  | 2026-12-28T04:02:37.943792+00:00 | 2026-12-28T04:02:37.943792+00:00
+
+== notes
+id | entity_id | entity_type | author_id | body | created_at | updated_at
+lvrwwvvpxktupuopmsrvzppsvqzwrlvo | wqlqrxusykvltoqlmspwkyprxknuprws | task | oquvlrlqkmvzspyowzmqkupnyvrnvput | A note by the human. | 2026-12-28T04:02:38.239180+00:00 | 2026-12-28T04:02:38.239180+00:00
+xtltlovxoymwqwsussvouzvoumtnotuk | wqlqrxusykvltoqlmspwkyprxknuprws | task | lvtkwozovzwyoyxkzoupkrorktrwsptw | A note by an agent. | 2026-12-28T04:02:38.269409+00:00 | 2026-12-28T04:02:38.269409+00:00
+xyzwxpxpyxtmznotuvlpxlmzuptnztrx | mzpnovwupnsqxoyvrqkkvonkzlnslnvt | artifact | oquvlrlqkmvzspyowzmqkupnyvrnvput | Artifact note. | 2026-12-28T04:02:38.458469+00:00 | 2026-12-28T04:02:38.458469+00:00
+
+== artifacts
+id | project_id | title | body | metadata | archived_at | created_at | updated_at
+mzpnovwupnsqxoyvrqkkvonkzlnslnvt | nmtkpyqsnvvzwrkywlvyxuupvlqosmry | Design spec | # Design spec
+
+Body of the spec.
+ | {"kind":"adr"} |  | 2026-12-28T04:02:38.365997+00:00 | 2026-12-28T04:02:38.365997+00:00
+
+== iterations
+id | project_id | title | status | description | metadata | completed_at | created_at | updated_at
+plsmmvxnulyomqmsuswtmvsqmmtnruym | nmtkpyqsnvvzwrkywlvyxuupvlqosmry | Sprint 1 | active | First sprint | {"goal":"ship"} |  | 2026-12-28T04:02:38.843024+00:00 | 2026-12-28T04:02:38.843024+00:00
+
+== iteration_tasks
+iteration_id | task_id | phase | created_at
+plsmmvxnulyomqmsuswtmvsqmmtnruym | wqlqrxusykvltoqlmspwkyprxknuprws | 1 | 2026-12-28T04:02:39.353Z
+plsmmvxnulyomqmsuswtmvsqmmtnruym | wmtlqypqmtrkuwqttxplokoutkrrporx | 2 | 2026-12-28T04:02:39.353Z
+
+== relationships
+id | rel_type | source_id | source_type | target_id | target_type | created_at | updated_at
+yosouqmtsnxxrqzxykoknstryrqzqyxo | blocks | wqlqrxusykvltoqlmspwkyprxknuprws | task | wmtlqypqmtrkuwqttxplokoutkrrporx | task | 2026-12-28T04:02:38.333535+00:00 | 2026-12-28T04:02:38.333535+00:00
+skwkvppktpmnunqpxmptruoyxtqlznwv | relates-to | wmtlqypqmtrkuwqttxplokoutkrrporx | task | mzpnovwupnsqxoyvrqkkvonkzlnslnvt | artifact | 2026-12-28T04:02:38.665640+00:00 | 2026-12-28T04:02:38.665640+00:00
+
+== transactions
+id | project_id | author_id | command | undone_at | created_at
+xqsomtnqptollsszlssszlyzsqytymmt | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task create |  | 2026-12-28T04:02:37.860302+00:00
+wrrnoonpsrrmzkvsppwupzvyoxmrvluw | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:37.933373+00:00 | 2026-12-28T04:02:37.933373+00:00
+mrkpoxokuoyxqxwqssswuxtopvmzwqpm | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task create |  | 2026-12-28T04:02:37.943258+00:00
+pslrtyprplonmqosvkvwuqvolvmromvq | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.009196+00:00 | 2026-12-28T04:02:38.009196+00:00
+rmnxykvnpxwllkqulsnltxqntspysysq | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task create |  | 2026-12-28T04:02:38.013334+00:00
+vmkkrsorkynltyywvmlsmzmmqxkxlqwm | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.074473+00:00 | 2026-12-28T04:02:38.074473+00:00
+kwpowxokvzvxtkxwsnpuqwwvrukrymvo | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task note add |  | 2026-12-28T04:02:38.238975+00:00
+nmtqwzpzyvqupowxzuyvtuywxlvlwxqu | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.266227+00:00 | 2026-12-28T04:02:38.266227+00:00
+xyvypqlupottppmrtrqzrmwsxlnypwys | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task note add |  | 2026-12-28T04:02:38.269223+00:00
+osqtryvvyvusxmosvunznwowuwqopqym | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.299746+00:00 | 2026-12-28T04:02:38.299746+00:00
+mpoltrzwnkmunprspnpllllmtzynptsl | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task meta set |  | 2026-12-28T04:02:38.302438+00:00
+yruspusqkwsyrsyomrplxwqsvknyxnnr | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.330380+00:00 | 2026-12-28T04:02:38.330380+00:00
+xluwyzmtytrpprpkwlvnkksvmrrnxyvu | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task block |  | 2026-12-28T04:02:38.333139+00:00
+zsyqltxkkowmuoroqwnyzutxzoouyxpn | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.362879+00:00 | 2026-12-28T04:02:38.362879+00:00
+qztmvttvsvpqssswutuzowqouooxvqok | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | artifact create |  | 2026-12-28T04:02:38.365621+00:00
+nzvmmuovnyymypsxuxwmqpwoyxtlluos | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.398162+00:00 | 2026-12-28T04:02:38.398162+00:00
+wluttnuvrtwkzlsvnmpksmsmoovnzrnx | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | artifact note add |  | 2026-12-28T04:02:38.456179+00:00
+skutsrouvykqmvrmxvxxsuqzyzplmrkp | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.635137+00:00 | 2026-12-28T04:02:38.635137+00:00
+kvzzpwrkmlwoltsoymztsnltwkzrxvuy | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task link |  | 2026-12-28T04:02:38.664937+00:00
+nzssylxxpsszkuqomxpkouzwwkzpvxyl | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.836919+00:00 | 2026-12-28T04:02:38.836919+00:00
+zssrmutqytysnopvxoqmrvqwzyuvkzsu | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | iteration create |  | 2026-12-28T04:02:38.842445+00:00
+rlpnsuvuonmwyprzvxoxmrtlutsmltqn | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.943052+00:00 | 2026-12-28T04:02:38.943052+00:00
+xqkxrvpnvooltsloklslquuooussvxsl | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | iteration add |  | 2026-12-28T04:02:38.947796+00:00
+qvvykuzvzmyptzsylzmnsxoozpuotwnv | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:38.996064+00:00 | 2026-12-28T04:02:38.996064+00:00
+mqosoyuqwloomzmmoxmsrqokvnqssmsw | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | iteration add |  | 2026-12-28T04:02:39.001032+00:00
+wtusvuotlstvlktxolryyvltxopmynvp | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:39.143038+00:00 | 2026-12-28T04:02:39.143038+00:00
+wypnnyrzvorqmprolurmqmokoxmuqsql | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task claim |  | 2026-12-28T04:02:39.236790+00:00
+potqsnknpslwnuvkxuvlkwxkqxtxtqxl | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | sync import | 2026-12-28T04:02:39.354565+00:00 | 2026-12-28T04:02:39.354565+00:00
+nmyxsmzpryvutmspmvpvwnlmrotwposz | nmtkpyqsnvvzwrkywlvyxuupvlqosmry |  | task delete |  | 2026-12-28T04:02:39.358459+00:00
+
+== transaction_events
+id | transaction_id | before_data | event_type | row_id | table_name | semantic_type | old_value | new_value | created_at
+lxrtlkpqvzzlqxmvqklrzpoltrxwryvw | xqsomtnqptollsszlssszlyzsqytymmt |  | created | wqlqrxusykvltoqlmspwkyprxknuprws | tasks | created |  |  | 2026-12-28T04:02:37.861782+00:00
+uxmypwvrxnomklxwsltqtnottskyxyxp | xqsomtnqptollsszlssszlyzsqytymmt | {"entity_id":"wqlqrxusykvltoqlmspwkyprxknuprws","entity_type":"task","tag_id":"mksulxnkssqysvwvuumntslswrrrxwow"} | created | mksulxnkssqysvwvuumntslswrrrxwow | entity_tags |  |  |  | 2026-12-28T04:02:37.862707+00:00
+xrsnrvlqztkszowvloyqnvzsloypmvuk | xqsomtnqptollsszlssszlyzsqytymmt | {"entity_id":"wqlqrxusykvltoqlmspwkyprxknuprws","entity_type":"task","tag_id":"upntkkxvmssprwyqovqxwysquqozmtqq"} | created | upntkkxvmssprwyqovqxwysquqozmtqq | entity_tags |  |  |  | 2026-12-28T04:02:37.863525+00:00
+qyskwxqrwosnslrtqqyoyospqymxxupz | mrkpoxokuoyxqxwqssswuxtopvmzwqpm |  | created | wmtlqypqmtrkuwqttxplokoutkrrporx | tasks | created |  |  | 2026-12-28T04:02:37.944106+00:00
+kxrsyltqnmppnrlxwlyytxnkqkwulqxz | mrkpoxokuoyxqxwqssswuxtopvmzwqpm | {"entity_id":"wmtlqypqmtrkuwqttxplokoutkrrporx","entity_type":"task","tag_id":"mksulxnkssqysvwvuumntslswrrrxwow"} | created | mksulxnkssqysvwvuumntslswrrrxwow | entity_tags |  |  |  | 2026-12-28T04:02:37.944592+00:00
+osvopumvtomlkourzquxksootxyssplw | rmnxykvnpxwllkqulsnltxqntspysysq |  | created | luoslxlzlzvvqwsxtovwzqwozkqosvsl | tasks | created |  |  | 2026-12-28T04:02:38.014421+00:00
+pqsspmmomsnpkvxloswsvzsnoxxwonum | kwpowxokvzvxtkxwsnpuqwwvrukrymvo |  | created | lvrwwvvpxktupuopmsrvzppsvqzwrlvo | notes |  |  |  | 2026-12-28T04:02:38.239399+00:00
+mvwoyrmsmummukpnzwttvwpwzstqqkpy | xyvypqlupottppmrtrqzrmwsxlnypwys |  | created | xtltlovxoymwqwsussvouzvoumtnotuk | notes |  |  |  | 2026-12-28T04:02:38.269582+00:00
+urvlotuuuwoukyxwosykotsutpwrnyop | mpoltrzwnkmunprspnpllllmtzynptsl | {"assigned_to":null,"created_at":"2026-12-28T04:02:37.860955Z","description":"Do the first thing","id":"wqlqrxusykvltoqlmspwkyprxknuprws","metadata":{"owner":"alice","size":3},"priority":1,"project_id":"nmtkpyqsnvvzwrkywlvyxuupvlqosmry","resolved_at":null,"status":"open","title":"First task","updated_at":"2026-12-28T04:02:37.860955Z"} | modified | wqlqrxusykvltoqlmspwkyprxknuprws | tasks |  |  |  | 2026-12-28T04:02:38.302981+00:00
+vzrtsvwpmwrvyqlvqyqozqrwspolozzy | xluwyzmtytrpprpkwlvnkksvmrrnxyvu |  | created | yosouqmtsnxxrqzxykoknstryrqzqyxo | relationships |  |  |  | 2026-12-28T04:02:38.333770+00:00
+ulpnlwwquyxoypuzwuwzkvwwqnvxpkxr | qztmvttvsvpqssswutuzowqouooxvqok |  | created | mzpnovwupnsqxoyvrqkkvonkzlnslnvt | artifacts | created |  |  | 2026-12-28T04:02:38.366207+00:00
+tourmnnlnklmkkntuyllxlmtpkplxpnx | qztmvttvsvpqssswutuzowqouooxvqok | {"entity_id":"mzpnovwupnsqxoyvrqkkvonkzlnslnvt","entity_type":"artifact","tag_id":"nlovwyyqoqxxykntrsrpxrvtxutmwrvo"} | created | nlovwyyqoqxxykntrsrpxrvtxutmwrvo | entity_tags |  |  |  | 2026-12-28T04:02:38.366779+00:00
+poluslzznztvnpnvzskuwtkmxprvkutw | wluttnuvrtwkzlsvnmpksmsmoovnzrnx |  | created | xyzwxpxpyxtmznotuvlpxlmzuptnztrx | notes |  |  |  | 2026-12-28T04:02:38.458906+00:00
+koqzvxwnlzrszxzrtmmprymvrtqpkoot | kvzzpwrkmlwoltsoymztsnltwkzrxvuy |  | created | skwkvppktpmnunqpxmptruoyxtqlznwv | relationships |  |  |  | 2026-12-28T04:02:38.666114+00:00
+plzpnvxsxoyuxwuyrloymtpztptzwzxq | zssrmutqytysnopvxoqmrvqwzyuvkzsu |  | created | plsmmvxnulyomqmsuswtmvsqmmtnruym | iterations | created |  |  | 2026-12-28T04:02:38.843464+00:00
+vkkxolqynzllopoqzmwmxtotskpttqlz | zssrmutqytysnopvxoqmrvqwzyuvkzsu | {"entity_id":"plsmmvxnulyomqmsuswtmvsqmmtnruym","entity_type":"iteration","tag_id":"lvymzyzykzntvumnuwpxprmwylnqykzs"} | created | lvymzyzykzntvumnuwpxprmwylnqykzs | entity_tags |  |  |  | 2026-12-28T04:02:38.844314+00:00
+wpvoplwtmsxutssvzozukpnnsvlmkxru | xqkxrvpnvooltsloklslquuooussvxsl | {"iteration_id":"plsmmvxnulyomqmsuswtmvsqmmtnruym","task_id":"wqlqrxusykvltoqlmspwkyprxknuprws"} | created | wqlqrxusykvltoqlmspwkyprxknuprws | iteration_tasks |  |  |  | 2026-12-28T04:02:38.948512+00:00
+umnzvrprvlvqtszxrzuwosopysslzryw | mqosoyuqwloomzmmoxmsrqokvnqssmsw | {"iteration_id":"plsmmvxnulyomqmsuswtmvsqmmtnruym","task_id":"wmtlqypqmtrkuwqttxplokoutkrrporx"} | created | wmtlqypqmtrkuwqttxplokoutkrrporx | iteration_tasks |  |  |  | 2026-12-28T04:02:39.001707+00:00
+sovlounyzmqktyvnqtrymsyuploqkmsv | wypnnyrzvorqmprolurmqmokoxmuqsql | {"assigned_to":null,"created_at":"2026-12-28T04:02:37.860955Z","description":"Do the first thing","id":"wqlqrxusykvltoqlmspwkyprxknuprws","metadata":{"owner":"alice","review":{"done":true},"size":3},"priority":1,"project_id":"nmtkpyqsnvvzwrkywlvyxuupvlqosmry","resolved_at":null,"status":"open","title":"First task","updated_at":"2026-12-28T04:02:38.302804Z"} | modified | wqlqrxusykvltoqlmspwkyprxknuprws | tasks | status-change | open | in-progress | 2026-12-28T04:02:39.238314+00:00
+xpuxtxyprpkvklkxwyoplwnuvoxvqqns | nmyxsmzpryvutmspmvpvwnlmrotwposz | {"assigned_to":null,"created_at":"2026-12-28T04:02:38.014025+00:00","description":"","id":"luoslxlzlzvvqwsxtovwzqwozkqosvsl","metadata":"{}","priority":null,"project_id":"nmtkpyqsnvvzwrkywlvyxuupvlqosmry","resolved_at":null,"status":"open","title":"Doomed task","updated_at":"2026-12-28T04:02:38.014025+00:00"} | deleted | luoslxlzlzvvqwsxtovwzqwozkqosvsl | tasks |  |  |  | 2026-12-28T04:02:39.358947+00:00
+
+== sync_digests
+project_id | relative_path | digest | created_at | synced_at
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | project.yaml | c12a644dfa7564a4337f28b2e8ccdf7b9b8d38620dda962fd22fe4167571b3d1 | 2026-12-28T04:02:37.872Z | 2026-12-28T04:02:37.872563+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | tag/mksulxnkssqysvwvuumntslswrrrxwow.yaml | 970476c4f95c7ca0f53022663622741d680916651c41b5d7e83b91e80db9d357 | 2026-12-28T04:02:37.874Z | 2026-12-28T04:02:37.874+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | tag/upntkkxvmssprwyqovqxwysquqozmtqq.yaml | 2a4108c41e0bee1a0f901e69e3b5d84f5580c65c72cf7fb1609aad95ab2a32f0 | 2026-12-28T04:02:37.875Z | 2026-12-28T04:02:37.875329+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | task/wqlqrxusykvltoqlmspwkyprxknuprws.yaml | f36e79a44660cd07ec153d078a577bceda578bb57200c3671b1f58fd1c103ef1 | 2026-12-28T04:02:37.876Z | 2026-12-28T04:02:39.292766+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/lxrtlkpqvzzlqxmvqklrzpoltrxwryvw.yaml | 737af7281ae52cd7be229fe2e31ed8f62f2c4891dd345955b1dca6a27bf1b4d8 | 2026-12-28T04:02:37.879Z | 2026-12-28T04:02:37.879746+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | task/wmtlqypqmtrkuwqttxplokoutkrrporx.yaml | f055e8caa5e022bf047efd046db7e606494b5f2f16897ea602e520fdb0a0383f | 2026-12-28T04:02:37.948Z | 2026-12-28T04:02:37.948643+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/qyskwxqrwosnslrtqqyoyospqymxxupz.yaml | 2ed89f30974ffdedaec0af2dc7e9aba8e59664ab4a1ea883cdb179b5954b88b5 | 2026-12-28T04:02:37.950Z | 2026-12-28T04:02:37.950747+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/osvopumvtomlkourzquxksootxyssplw.yaml | 83c2cf621a2a36d99ee106899f45169b406db0f611bbea8a1d0ca908282e6333 | 2026-12-28T04:02:38.022Z | 2026-12-28T04:02:38.022460+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | author/oquvlrlqkmvzspyowzmqkupnyvrnvput.yaml | 20c5f5705edf79196df0b73dc68fa76da2436f43bd87bb6fede5f419c905ddb8 | 2026-12-28T04:02:38.242Z | 2026-12-28T04:02:38.242200+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | task/notes/lvrwwvvpxktupuopmsrvzppsvqzwrlvo.yaml | 48b6f77c951af030cf55d178b560fd38e353a98afeec49e961435c304e41380d | 2026-12-28T04:02:38.243Z | 2026-12-28T04:02:38.243157+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | author/lvtkwozovzwyoyxkzoupkrorktrwsptw.yaml | 2fbf8d9bb11d96443f5ea9db75e4de8b429b131aed933909fca5c6c2a9da5388 | 2026-12-28T04:02:38.272Z | 2026-12-28T04:02:38.272725+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | task/notes/xtltlovxoymwqwsussvouzvoumtnotuk.yaml | 7ff1b7042d81bf560c731cdfb92c272d7541fa3117a31bcd28f94040188fca74 | 2026-12-28T04:02:38.273Z | 2026-12-28T04:02:38.273736+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | relationship/yosouqmtsnxxrqzxykoknstryrqzqyxo.yaml | 138c0a00e4da32cffca4bb51f1fe2cdf1cf6be698417f382de9b2058547d705c | 2026-12-28T04:02:38.337Z | 2026-12-28T04:02:38.337940+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | tag/nlovwyyqoqxxykntrsrpxrvtxutmwrvo.yaml | 42c357adb1040d2484ea0ebc46af685f84e11d65da685b98e21ef77d43c06bd1 | 2026-12-28T04:02:38.369Z | 2026-12-28T04:02:38.369923+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | artifact/mzpnovwupnsqxoyvrqkkvonkzlnslnvt.md | d87f56c041176ae1d648459d94a6eb10575eebd92f974c243d286275a56f6d1d | 2026-12-28T04:02:38.371Z | 2026-12-28T04:02:38.370991+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/ulpnlwwquyxoypuzwuwzkvwwqnvxpkxr.yaml | 265b22e1b91f991450eff777ba283f7a125145cf8b43d6a2cb5d1135e94ad8bc | 2026-12-28T04:02:38.371Z | 2026-12-28T04:02:38.371861+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | artifact/notes/xyzwxpxpyxtmznotuvlpxlmzuptnztrx.yaml | 8655ed0af859b4773ea04442cac6ae6bc0bf3b638af769d2d65730d5435bcd84 | 2026-12-28T04:02:38.478Z | 2026-12-28T04:02:38.478349+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | relationship/skwkvppktpmnunqpxmptruoyxtqlznwv.yaml | 572c6be93cd264b324839d1da901099c047defccaac5937009b426063b2ec222 | 2026-12-28T04:02:38.700Z | 2026-12-28T04:02:38.689830+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | tag/lvymzyzykzntvumnuwpxprmwylnqykzs.yaml | c5365d6168cc515520e5669200ae41dade55353deb00361457f4d9b350736c13 | 2026-12-28T04:02:38.853Z | 2026-12-28T04:02:38.853400+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | iteration/plsmmvxnulyomqmsuswtmvsqmmtnruym.yaml | 85da061adfbb20832a21a1b756cecce24aca71a9115b5adc866f640d10ce8d4d | 2026-12-28T04:02:38.856Z | 2026-12-28T04:02:39.009630+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/plzpnvxsxoyuxwuyrloymtpztptzwzxq.yaml | 4737d9b7755244f5f9c76ef4f046d7e5bed2bf43d0b0465bdbc953be110ee364 | 2026-12-28T04:02:38.857Z | 2026-12-28T04:02:38.857649+00:00
+nmtkpyqsnvvzwrkywlvyxuupvlqosmry | event/2026-12/sovlounyzmqktyvnqtrymsyuploqkmsv.yaml | 465d605a2d9b1cf7f288a0f8a56620d0c603ff8039b2e12ffc59a4961e5cca20 | 2026-12-28T04:02:39.295Z | 2026-12-28T04:02:39.295530+00:00
+

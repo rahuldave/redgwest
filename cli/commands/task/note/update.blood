@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.note.update
+
+// Port of src/cli/commands/task/note/update.rs: `gest task note update <note-id> [--body <text>]`.
+
+/// Update the note's body (the editor opens without `--body`).
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task note update: entry")
+    let args = m.leaf()
+    gest.actions.note.update(context, args.one("id") ?? "", args.one("body"), "task", gest.ui.json_output.Flags.from_level(args))?
+}

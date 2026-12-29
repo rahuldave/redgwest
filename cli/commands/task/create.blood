@@ -1,0 +1,1045 @@
+namespace gest.cmdline.commands.task.create
+
+// Port of src/cli/commands/task/create.rs: `gest task create` (alias `new`) creates a task, or a
+// batch of tasks from NDJSON on stdin. The arguments are declared in cli/app.blood
+// (`cmd_task_create`); this file reads them from the parse result.
+//
+// When stdin is piped, the first markdown heading (`# …`) is used as the title and the full input
+// becomes the description. A title can also be given as a positional argument, in which case
+// stdin (if piped) is used as the description only.
+//
+// The single create runs without an SQL transaction, as in Rust: a failure after the insert (an
+// unknown `--link` relationship, a target that does not resolve) leaves the task, its tags and its
+// transaction row in the database, and the command still exits with the error. The batch create
+// runs in one SQL transaction and rolls the whole batch back on any error.
+
+/// A single task record in NDJSON batch mode (`BatchRecord`). Every field but `title` defaults
+/// to `None` when absent (`#[serde(default)]`); unknown fields are ignored.
+@derive(Eq, Show)
+pub struct BatchRecord {
+    /// Author name to assign to the task; resolved via `find_or_create`.
+    pub assigned_to: Option<str> = .None
+    /// Task description body.
+    pub description: Option<str> = .None
+    /// Iteration ID or prefix to attach the task to.
+    pub iteration: Option<str> = .None
+    /// Link specs in the form `rel:target_id` (or just `target_id` for relates-to).
+    pub links: Option<Vec<str>> = .None
+    /// Free-form metadata to merge into the task row.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// Phase override for the iteration link (auto-increments from max when absent).
+    pub phase: Option<u32> = .None
+    /// Priority score; lower numbers rank first.
+    pub priority: Option<u8> = .None
+    /// Initial lifecycle status.
+    pub status: Option<gest.store.model.primitives.task_status.TaskStatus> = .None
+    /// Tag labels to attach to the task.
+    pub tags: Option<Vec<str>> = .None
+    /// Short human-readable title.
+    pub title: str = ""
+}
+
+/// Insert a new task (or a batch from NDJSON stdin), attaching tags, links, and iteration
+/// membership.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task create: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    if args.flag("batch") {
+        batch_create(output, project_id, conn)?
+        return
+    }
+
+    let assigned_to: Option<gest.store.model.primitives.id.Id> = .None
+    if args.one("assign") is .Some(name) {
+        let author = lift(try gest.store.repo.author.find_or_create(conn, name, .None, .Human))?
+        assigned_to = .Some(author.id.clone())
+    }
+
+    let (title, description) = resolve_title_and_description(args.one("title"), args.one("description"))?
+    let metadata = gest.cmdline.meta_args.build_metadata(.None, args.many("metadata"), args.many("metadata_json"))?
+
+    let priority: Option<u8> = match args.number("priority") {
+        .Some(p) => .Some(p.to_u8()),
+        .None => .None,
+    }
+    let status: Option<gest.store.model.primitives.task_status.TaskStatus> = match args.one("status") {
+        .Some(s) => .Some(parse_status(s)),
+        .None => .None,
+    }
+    let new = gest.store.model.task.New { assigned_to, description, metadata, priority, status, title }
+
+    let tx = lift(try gest.store.repo.transaction.begin(conn, project_id, "task create"))?
+    let task = lift(try gest.store.repo.task.create(conn, project_id, new))?
+    lift(try gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "created", .None, .Some("created"), .None, .None))?
+
+    // Apply tags
+    for label in gest.cmdline.tag_arg.normalize_tags(args.many("tag")) {
+        let _ = lift(try gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, task.id, label))?
+    }
+
+    // Apply links
+    for link_spec in args.many("link") {
+        let (rel_type, target_id) = parse_link_spec(link_spec)?
+        lift(try create_link(conn, tx.id, task.id, rel_type, target_id))?
+    }
+
+    // Add to iteration
+    if args.one("iteration") is .Some(iter_ref) {
+        let phase: Option<u32> = match args.number("phase") {
+            .Some(p) => .Some(p.to_u32()),
+            .None => .None,
+        }
+        lift(try add_to_iteration(conn, tx.id, task.id, iter_ref, phase))?
+    }
+
+    let envelope = lift(try gest.ui.envelope.load_one(conn, .Task, task.id, task.to_json(), true))?
+    let prefix_map = lift(try gest.store.repo.task.per_id_prefix_lengths(conn, project_id))?
+    let prefix_len = prefix_map.lookup(task.id.to_string()) ?? 1
+
+    let short_id = task.id.short().clone()
+    gest.logging.info("created task ${short_id}")
+    let title_text = task.title.clone()
+    output.print_envelope(envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("created task")
+            .id(short_id.clone())
+            .prefix_len(prefix_len)
+            .field("title", title_text.clone())
+            .to_string()
+    })?
+}
+
+/// A clap-parsed `--status` value (the `Display` name) as the status it names.
+priv fn parse_status(s: str) -> gest.store.model.primitives.task_status.TaskStatus {
+    let r: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(s)
+    r ?? .Open
+}
+
+/// A store failure as the CLI error (`?` on a `store::Error` in a command body).
+pub fn lift<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}
+
+/// Resolve the link target `target_id` (tasks, then artifacts, then iterations), create the
+/// relationship from `task_id` and record it in the transaction `tx_id`.
+priv fn create_link(
+    conn: gest.store.sqlite.Conn,
+    tx_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+    rel_type: gest.store.model.primitives.relationship_type.RelationshipType,
+    target_id: str,
+) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let target_table = resolve_entity_table(conn, target_id)
+    let target = gest.store.repo.resolve.resolve_id(conn, target_table, target_id)?
+    let target_type = table_to_entity_type(target_table)
+    let rel = gest.store.repo.relationship.create(conn, rel_type, .Task, task_id, target_type, target)?
+    gest.store.repo.transaction.record_event(conn, tx_id, "relationships", rel.id.to_string(), "created", .None)?
+}
+
+/// Add `task_id` to the iteration `iter_ref` names, at `phase` or one past the iteration's
+/// highest phase (1 for an empty iteration).
+priv fn add_to_iteration(
+    conn: gest.store.sqlite.Conn,
+    tx_id: gest.store.model.primitives.id.Id,
+    task_id: gest.store.model.primitives.id.Id,
+    iter_ref: str,
+    phase: Option<u32>,
+) needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let iter_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, iter_ref)?
+    let p: u32 = match phase {
+        .Some(p) => p,
+        .None => {
+            let max = gest.store.repo.iteration.max_phase(conn, iter_id)?
+            match max {
+                .Some(m) => wrapping_add_one(m),
+                .None => 1,
+            }
+        },
+    }
+    gest.store.repo.iteration.add_task_recorded(conn, tx_id, iter_id, task_id, p)?
+}
+
+/// `m + 1` for a `u32`, wrapping at the top as the release build of Rust does.
+priv fn wrapping_add_one(m: u32) -> u32 {
+    if m == std.u32.MAX { 0 } else { m + 1 }
+}
+
+/// Create one task for each NDJSON line on stdin, all in one SQL transaction, then print them.
+priv fn batch_create(
+    output: gest.ui.json_output.Flags,
+    project_id: gest.store.model.primitives.id.Id,
+    conn: gest.store.sqlite.Conn,
+) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let input = read_stdin()
+
+    lift(try gest.store.begin_write(conn))?
+    let created: Result<Vec<gest.store.model.task.Model>, gest.cmdline.Error> = try create_batch_records(project_id, conn, input)
+    let tasks = match created {
+        .Ok(t) => {
+            lift(try gest.store.repo.execute(conn, "COMMIT", []))?
+            t
+        },
+        .Err(e) => {
+            let _ = try gest.store.repo.execute(conn, "ROLLBACK", [])
+            fail e
+        },
+    }
+
+    let count = tasks.len()
+    gest.logging.info("batch created ${count} tasks")
+
+    let pairs: Vec<(gest.store.model.primitives.id.Id, gest.serde_json.Value)> = []
+    let short_ids: Vec<str> = []
+    for t in tasks {
+        pairs.push((t.id.clone(), t.to_json()))
+        short_ids.push(t.id.short().clone())
+    }
+    let envelopes = lift(try gest.ui.envelope.load_many(conn, .Task, pairs, true))?
+
+    output.print_envelopes_with_short_ids(envelopes, { => short_ids.clone() }, { =>
+        gest.ui.components.molecules.success_message.Component.new("batch created")
+            .field("count", "${count}")
+            .to_string()
+    })?
+}
+
+/// Create every task described in the NDJSON `input`, applying tags, links, and iteration
+/// membership; runs inside the caller's SQL transaction. Returns the created tasks in input
+/// order, or `Error::Argument` for a line that is not a valid record.
+pub fn create_batch_records(
+    project_id: gest.store.model.primitives.id.Id,
+    conn: gest.store.sqlite.Conn,
+    input: str,
+) -> Vec<gest.store.model.task.Model> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.cmdline.Error } {
+    let tx = lift(try gest.store.repo.transaction.begin(conn, project_id, "task batch create"))?
+    let tasks: Vec<gest.store.model.task.Model> = []
+
+    for raw in gest.ui.markdown.render.rust_lines(input) {
+        let line = gest.cmdline.style.trim(raw)
+        if line.is_empty() {
+            continue
+        }
+
+        let record = match (try parse_batch_record(line)) {
+            .Ok(r) => r,
+            .Err(e) => fail gest.cmdline.Error.Argument { msg: "invalid NDJSON: ${e.message()}" },
+        }
+
+        let assigned_to: Option<gest.store.model.primitives.id.Id> = .None
+        if record.assigned_to is .Some(name) {
+            let author = lift(try gest.store.repo.author.find_or_create(conn, name, .None, .Human))?
+            assigned_to = .Some(author.id.clone())
+        }
+
+        let new = gest.store.model.task.New {
+            assigned_to,
+            description: record.description ?? "",
+            metadata: record.metadata.clone(),
+            priority: record.priority,
+            status: record.status,
+            title: record.title.clone(),
+        }
+
+        let task = lift(try gest.store.repo.task.create(conn, project_id, new))?
+        lift(try gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "created", .None, .Some("created"), .None, .None))?
+
+        if record.tags is .Some(tags) {
+            for label in gest.cmdline.tag_arg.normalize_tags(tags) {
+                let _ = lift(try gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, task.id, label))?
+            }
+        }
+
+        if record.links is .Some(links) {
+            for link_spec in links {
+                let (rel_type, target_id) = parse_link_spec(link_spec)?
+                lift(try create_link(conn, tx.id, task.id, rel_type, target_id))?
+            }
+        }
+
+        if record.iteration is .Some(iter_ref) {
+            lift(try add_to_iteration(conn, tx.id, task.id, iter_ref, record.phase))?
+        }
+
+        tasks.push(task)
+    }
+
+    tasks
+}
+
+/// Find the title and description from the arguments, `$EDITOR` or piped stdin.
+///
+/// With a title argument, the description comes from `--description`, then `$EDITOR` when
+/// stdin is a terminal, then stdin. With no title and piped stdin, the first `# heading` is the
+/// title and the whole input is the description (`--description` is then ignored, as in Rust).
+/// Fails with `Error::Argument` when there is no title, or `Error::Editor` when the editor fails.
+pub fn resolve_title_and_description(title: Option<str>, description: Option<str>) -> (str, str) needs { std.sys.Host, gest.logging.Logger } fails { gest.cmdline.Error } {
+    if title is .Some(t) {
+        // Title given explicitly — description from --description, stdin, or editor
+        let desc = if description is .Some(d) {
+            d.clone()
+        } else if std.sys.Stdio.is_tty(0) {
+            match (try gest.io.editor.edit_text_with_suffix("", ".md")) {
+                .Ok(s) => s,
+                .Err(e) => fail gest.cmdline.Error.Editor { msg: e.message() },
+            }
+        } else {
+            read_stdin()
+        }
+        return (t.clone(), desc)
+    }
+    if !std.sys.Stdio.is_tty(0) {
+        // No title arg, stdin is piped — parse title from first heading
+        let input = read_stdin()
+        let .Some(heading) = gest.cmdline.commands.helpers.extract_heading(input) else {
+            fail gest.cmdline.Error.Argument { msg: "no title provided and no # heading found in stdin" }
+        }
+        return (heading, input)
+    }
+    fail gest.cmdline.Error.Argument { msg: "task title is required" }
+}
+
+/// `std::io::read_to_string(std::io::stdin()).unwrap_or_default()`: all of stdin as text, or
+/// `""` when the read fails or the bytes are not UTF-8.
+pub fn read_stdin() -> str needs { std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        match got {
+            .Some(n) if n > 0 => all.push_bytes(chunk.view_of()),
+            .Some(_) => break,
+            .None => return "",
+        }
+    }
+    let text: Option<str> = try all.to_str()
+    text ?? ""
+}
+
+/// Parse a link spec in the format `rel:target` or just `target` (defaults to relates-to).
+/// Fails with `Error::Argument` for an unknown relationship type.
+pub fn parse_link_spec(spec: str) -> (gest.store.model.primitives.relationship_type.RelationshipType, str) fails { gest.cmdline.Error } {
+    let at: Option<u64> = try spec.find(":")
+    let .Some(i) = at else {
+        return (.RelatesTo, spec.clone())
+    }
+    let rel_str = spec[0..i].clone()
+    let target = spec[i + 1..spec.len()].clone()
+    let rel_type = match (try gest.store.model.primitives.relationship_type.RelationshipType.parse(rel_str)) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.cmdline.Error.Argument { msg: e.msg },
+    }
+    (rel_type, target)
+}
+
+/// Try to resolve the table for a target entity ID by checking tasks, then artifacts, then
+/// iterations; tasks when none resolves.
+pub fn resolve_entity_table(conn: gest.store.sqlite.Conn, id: str) -> gest.store.repo.resolve.Table needs { gest.store.sqlite.Lite, gest.logging.Logger } {
+    // Try tasks first, then artifacts, then iterations
+    let tables: Vec<gest.store.repo.resolve.Table> = [.Tasks, .Artifacts, .Iterations]
+    for table in tables {
+        let r: Option<gest.store.model.primitives.id.Id> = try gest.store.repo.resolve.resolve_id(conn, table, id)
+        if r.is_some() {
+            return table
+        }
+    }
+    .Tasks
+}
+
+/// Map a table that `resolve_entity_table` returned to its entity type; `Notes` maps to `Task`.
+/// The other tables are not entities: Rust's `unreachable!` panics there, and the port traps.
+pub fn table_to_entity_type(table: gest.store.repo.resolve.Table) -> gest.store.model.primitives.entity_type.EntityType {
+    match table {
+        .Artifacts => .Artifact,
+        .Iterations => .Iteration,
+        .Notes | .Tasks => .Task,
+        _ => {
+            // unreachable!("projects are not entities") / ("audit-only tables are not ...")
+            assert false
+            .Task
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `serde_json::from_str::<BatchRecord>(line)`: serde_json 1.0.154's `Deserializer` and the
+// `#[derive(Deserialize)]` visitor of `BatchRecord`, with serde's error texts and serde_json's
+// positions. A semantic error (an invalid type or value, an unknown variant, a missing or
+// duplicate field) has no position when it is raised; serde_json gives it the reader's position
+// when it passes a `deserialize_*` frame (`fix_position`), which `fix` does here.
+
+/// The 10 fields of `BatchRecord` in declaration order, as `visit_seq` reads them.
+priv const FIELDS: [str; 10] = ["assigned_to", "description", "iteration", "links", "metadata", "phase", "priority", "status", "tags", "title"]
+
+/// The serde names of `TaskStatus` (`rename_all = "lowercase"`).
+priv const STATUS_VARIANTS: [str; 4] = ["cancelled", "done", "inprogress", "open"]
+
+/// `serde_json::from_str::<BatchRecord>(s)`: the record, or the error serde_json gives.
+pub fn parse_batch_record(s: str) -> BatchRecord fails { gest.serde_json.Error } {
+    let p = gest.serde_json.Parser { src: s.clone(), i: 0, remaining_depth: 128 }
+    let r = deserialize_struct(mut p)?
+    if gest.serde_json.skip_ws(mut p) is .Some(_) {
+        fail gest.serde_json.error_peek(p, "trailing characters")
+    }
+    r
+}
+
+/// An error without a position (serde's `de::Error::custom` and friends).
+priv fn custom(msg: str) -> gest.serde_json.Error {
+    gest.serde_json.Error { code: msg.clone(), line: 0, column: 0 }
+}
+
+/// `Error::fix_position`: a positionless error takes the reader's position.
+priv fn fix(p: gest.serde_json.Parser, e: gest.serde_json.Error) -> gest.serde_json.Error {
+    if e.line == 0 {
+        return gest.serde_json.error_here(p, e.code)
+    }
+    e.clone()
+}
+
+/// `de::Error::invalid_type(unexp, exp)`.
+priv fn invalid_type(unexp: str, exp: str) -> gest.serde_json.Error {
+    custom("invalid type: ${unexp}, expected ${exp}")
+}
+
+/// `de::Error::invalid_value(unexp, exp)`.
+priv fn invalid_value(unexp: str, exp: str) -> gest.serde_json.Error {
+    custom("invalid value: ${unexp}, expected ${exp}")
+}
+
+/// serde_json's `JsonUnexpected::Float` text (error.rs): the float as serde_json's own writer
+/// (zmij) writes it, such as `1e+16` or `0.5`, not Rust's `{}`.
+pub fn unexpected_float(v: f64) -> str {
+    "floating point `${gest.serde_json.format_f64(v)}`"
+}
+
+/// The `Unexpected` text of a parsed number (`ParserNumber::invalid_type`).
+priv fn unexpected_number(n: gest.serde_json.Value) -> str {
+    match n {
+        .Number { n: num } => match num {
+            .PosInt { v } => "integer `${v}`",
+            .NegInt { v } => "integer `${v}`",
+            .Float { v } => unexpected_float(v),
+        },
+        _ => "",
+    }
+}
+
+/// `Deserializer::peek_invalid_type`: consume the scalar at the cursor (or peek at a container)
+/// and give the "invalid type" error for `exp`, positioned. A malformed scalar gives its own
+/// syntax error instead.
+priv fn peek_invalid_type(mut p: gest.serde_json.Parser, exp: str) -> gest.serde_json.Error {
+    let c = gest.serde_json.peek_or_null(p)
+    let err = if c == 'n' {
+        p.i += 1
+        if (try gest.serde_json.parse_ident(mut p, "ull")) is .Err(e) {
+            return e
+        }
+        invalid_type("null", exp)
+    } else if c == 't' {
+        p.i += 1
+        if (try gest.serde_json.parse_ident(mut p, "rue")) is .Err(e) {
+            return e
+        }
+        invalid_type("boolean `true`", exp)
+    } else if c == 'f' {
+        p.i += 1
+        if (try gest.serde_json.parse_ident(mut p, "alse")) is .Err(e) {
+            return e
+        }
+        invalid_type("boolean `false`", exp)
+    } else if c == '-' || (c >= '0' && c <= '9') {
+        let positive = c != '-'
+        if !positive {
+            p.i += 1
+        }
+        match (try gest.serde_json.parse_number(mut p, positive)) {
+            .Ok(n) => invalid_type(unexpected_number(n), exp),
+            .Err(e) => return e,
+        }
+    } else if c == '"' {
+        p.i += 1
+        match (try gest.serde_json.parse_string(mut p)) {
+            .Ok(s) => invalid_type("string ${gest.rust_debug.debug_str(s)}", exp),
+            .Err(e) => return e,
+        }
+    } else if c == '[' {
+        invalid_type("sequence", exp)
+    } else if c == '{' {
+        invalid_type("map", exp)
+    } else {
+        return gest.serde_json.error_peek(p, "expected value")
+    }
+    fix(p, err)
+}
+
+/// The next non-whitespace byte, or serde_json's "EOF while parsing a value" error.
+priv fn peek_value(mut p: gest.serde_json.Parser) -> u8 fails { gest.serde_json.Error } {
+    match gest.serde_json.skip_ws(mut p) {
+        .Some(c) => c,
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing a value"),
+    }
+}
+
+/// `deserialize_struct` for `BatchRecord`: a map, or a sequence of the fields in order.
+priv fn deserialize_struct(mut p: gest.serde_json.Parser) -> BatchRecord fails { gest.serde_json.Error } {
+    let c = peek_value(mut p)?
+    if c == '[' {
+        p.remaining_depth -= 1
+        if p.remaining_depth == 0 {
+            fail gest.serde_json.error_peek(p, "recursion limit exceeded")
+        }
+        p.i += 1
+        let ret: Result<BatchRecord, gest.serde_json.Error> = try visit_seq(mut p)
+        let end: Result<(), gest.serde_json.Error> = try end_seq(mut p)
+        p.remaining_depth += 1
+        return match ret {
+            .Ok(r) => match end {
+                .Ok(_) => r,
+                .Err(e) => fail fix(p, e),
+            },
+            .Err(e) => fail fix(p, e),
+        }
+    }
+    if c == '{' {
+        p.remaining_depth -= 1
+        if p.remaining_depth == 0 {
+            fail gest.serde_json.error_peek(p, "recursion limit exceeded")
+        }
+        p.i += 1
+        let ret: Result<BatchRecord, gest.serde_json.Error> = try visit_map(mut p)
+        let end: Result<(), gest.serde_json.Error> = try end_map(mut p)
+        p.remaining_depth += 1
+        return match ret {
+            .Ok(r) => match end {
+                .Ok(_) => r,
+                .Err(e) => fail fix(p, e),
+            },
+            .Err(e) => fail fix(p, e),
+        }
+    }
+    fail peek_invalid_type(mut p, "struct BatchRecord")
+}
+
+/// `SeqAccess::has_next_element`: whether another element follows, consuming its comma.
+priv fn has_next_element(mut p: gest.serde_json.Parser, mut first: bool) -> bool fails { gest.serde_json.Error } {
+    let .Some(c) = gest.serde_json.skip_ws(mut p) else {
+        fail gest.serde_json.error_peek(p, "EOF while parsing a list")
+    }
+    if c == ']' {
+        return false
+    }
+    if first {
+        first = false
+        return true
+    }
+    if c == ',' {
+        p.i += 1
+        match gest.serde_json.skip_ws(mut p) {
+            .Some(d) if d == ']' => fail gest.serde_json.error_peek(p, "trailing comma"),
+            .Some(_) => return true,
+            .None => fail gest.serde_json.error_peek(p, "EOF while parsing a value"),
+        }
+    }
+    fail gest.serde_json.error_peek(p, "expected `,` or `]`")
+}
+
+/// `Deserializer::end_seq`.
+priv fn end_seq(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    match gest.serde_json.skip_ws(mut p) {
+        .Some(c) if c == ']' => p.i += 1,
+        .Some(c) if c == ',' => {
+            p.i += 1
+            match gest.serde_json.skip_ws(mut p) {
+                .Some(d) if d == ']' => fail gest.serde_json.error_peek(p, "trailing comma"),
+                _ => fail gest.serde_json.error_peek(p, "trailing characters"),
+            }
+        },
+        .Some(_) => fail gest.serde_json.error_peek(p, "trailing characters"),
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing a list"),
+    }
+}
+
+/// `Deserializer::end_map`.
+priv fn end_map(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    match gest.serde_json.skip_ws(mut p) {
+        .Some(c) if c == '}' => p.i += 1,
+        .Some(c) if c == ',' => fail gest.serde_json.error_peek(p, "trailing comma"),
+        .Some(_) => fail gest.serde_json.error_peek(p, "trailing characters"),
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing an object"),
+    }
+}
+
+/// The derived `visit_seq`: the fields in declaration order; a missing element takes the
+/// field's default, except `title`, which fails with "invalid length 9".
+priv fn visit_seq(mut p: gest.serde_json.Parser) -> BatchRecord fails { gest.serde_json.Error } {
+    let r = BatchRecord {}
+    let first = true
+    for k in 0..FIELDS.len() {
+        if !has_next_element(mut p, mut first)? {
+            if k == 9 {
+                fail custom("invalid length 9, expected struct BatchRecord with 10 elements")
+            }
+            continue
+        }
+        set_field(mut p, mut r, k)?
+    }
+    r
+}
+
+/// Deserialize the value of field number `k` (in `FIELDS`) into `r`.
+priv fn set_field(mut p: gest.serde_json.Parser, mut r: BatchRecord, k: u64) fails { gest.serde_json.Error } {
+    match k {
+        0 => r.assigned_to = de_opt_string(mut p)?,
+        1 => r.description = de_opt_string(mut p)?,
+        2 => r.iteration = de_opt_string(mut p)?,
+        3 => r.links = de_opt_string_vec(mut p)?,
+        4 => r.metadata = de_opt_value(mut p)?,
+        5 => {
+            let v = de_opt_unsigned(mut p, "u32", 4294967295)?
+            r.phase = match v {
+                .Some(n) => .Some(n.to_u32()),
+                .None => .None,
+            }
+        },
+        6 => {
+            let v = de_opt_unsigned(mut p, "u8", 255)?
+            r.priority = match v {
+                .Some(n) => .Some(n.to_u8()),
+                .None => .None,
+            }
+        },
+        7 => r.status = de_opt_status(mut p)?,
+        8 => r.tags = de_opt_string_vec(mut p)?,
+        _ => r.title = de_string(mut p)?,
+    }
+}
+
+/// The derived `visit_map`: each key once (a repeated known key fails with "duplicate field"
+/// before its value is read), unknown keys skipped, `title` required.
+priv fn visit_map(mut p: gest.serde_json.Parser) -> BatchRecord fails { gest.serde_json.Error } {
+    let r = BatchRecord {}
+    let seen: Vec<bool> = [false, false, false, false, false, false, false, false, false, false]
+    let first = true
+    loop {
+        let .Some(key) = next_key(mut p, mut first)? else {
+            break
+        }
+        let field: Option<u64> = .None
+        for k in 0..FIELDS.len() {
+            if FIELDS[k] == key {
+                field = .Some(k)
+            }
+        }
+        let .Some(k) = field else {
+            parse_object_colon(mut p)?
+            ignore_value(mut p)?
+            continue
+        }
+        if seen[k] {
+            fail custom("duplicate field `${FIELDS[k]}`")
+        }
+        seen[k] = true
+        parse_object_colon(mut p)?
+        set_field(mut p, mut r, k)?
+    }
+    if !seen[9] {
+        fail custom("missing field `title`")
+    }
+    r
+}
+
+/// `MapAccess::next_key_seed`: the next key's text, or `None` at the closing brace (not
+/// consumed).
+priv fn next_key(mut p: gest.serde_json.Parser, mut first: bool) -> Option<str> fails { gest.serde_json.Error } {
+    let peeked: Option<u8> = match gest.serde_json.skip_ws(mut p) {
+        .Some(c) if c == '}' => return .None,
+        .Some(c) if c == ',' && !first => {
+            p.i += 1
+            gest.serde_json.skip_ws(mut p)
+        },
+        .Some(c) => {
+            if first {
+                first = false
+                .Some(c)
+            } else {
+                fail gest.serde_json.error_peek(p, "expected `,` or `}`")
+            }
+        },
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing an object"),
+    }
+    match peeked {
+        .Some(c) if c == '"' => {
+            p.i += 1
+            .Some(gest.serde_json.parse_string(mut p)?)
+        },
+        .Some(c) if c == '}' => fail gest.serde_json.error_peek(p, "trailing comma"),
+        .Some(_) => fail gest.serde_json.error_peek(p, "key must be a string"),
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing a value"),
+    }
+}
+
+/// `Deserializer::parse_object_colon`.
+priv fn parse_object_colon(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    match gest.serde_json.skip_ws(mut p) {
+        .Some(c) if c == ':' => p.i += 1,
+        .Some(_) => fail gest.serde_json.error_peek(p, "expected `:`"),
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing an object"),
+    }
+}
+
+/// `deserialize_option`: `null` is `None`, anything else is read by the inner type.
+priv fn is_null(mut p: gest.serde_json.Parser) -> bool fails { gest.serde_json.Error } {
+    if gest.serde_json.skip_ws(mut p) is .Some(c) {
+        if c == 'n' {
+            p.i += 1
+            gest.serde_json.parse_ident(mut p, "ull")?
+            return true
+        }
+    }
+    false
+}
+
+/// `String::deserialize` (`deserialize_string`, expecting "a string").
+priv fn de_string(mut p: gest.serde_json.Parser) -> str fails { gest.serde_json.Error } {
+    let c = peek_value(mut p)?
+    if c == '"' {
+        p.i += 1
+        return gest.serde_json.parse_string(mut p)?
+    }
+    fail peek_invalid_type(mut p, "a string")
+}
+
+priv fn de_opt_string(mut p: gest.serde_json.Parser) -> Option<str> fails { gest.serde_json.Error } {
+    if is_null(mut p)? {
+        return .None
+    }
+    .Some(de_string(mut p)?)
+}
+
+/// `Vec<String>::deserialize` (`deserialize_seq`, expecting "a sequence").
+priv fn de_string_vec(mut p: gest.serde_json.Parser) -> Vec<str> fails { gest.serde_json.Error } {
+    let c = peek_value(mut p)?
+    if c != '[' {
+        fail peek_invalid_type(mut p, "a sequence")
+    }
+    p.remaining_depth -= 1
+    if p.remaining_depth == 0 {
+        fail gest.serde_json.error_peek(p, "recursion limit exceeded")
+    }
+    p.i += 1
+    let ret: Result<Vec<str>, gest.serde_json.Error> = try string_elements(mut p)
+    let end: Result<(), gest.serde_json.Error> = try end_seq(mut p)
+    p.remaining_depth += 1
+    match ret {
+        .Ok(v) => match end {
+            .Ok(_) => v,
+            .Err(e) => fail fix(p, e),
+        },
+        .Err(e) => fail fix(p, e),
+    }
+}
+
+/// The `VecVisitor` loop: every element as a string, up to the closing bracket.
+priv fn string_elements(mut p: gest.serde_json.Parser) -> Vec<str> fails { gest.serde_json.Error } {
+    let out: Vec<str> = []
+    let first = true
+    while has_next_element(mut p, mut first)? {
+        out.push(de_string(mut p)?)
+    }
+    out
+}
+
+priv fn de_opt_string_vec(mut p: gest.serde_json.Parser) -> Option<Vec<str>> fails { gest.serde_json.Error } {
+    if is_null(mut p)? {
+        return .None
+    }
+    .Some(de_string_vec(mut p)?)
+}
+
+/// `Value::deserialize` (`deserialize_any`) under `Option`.
+priv fn de_opt_value(mut p: gest.serde_json.Parser) -> Option<gest.serde_json.Value> fails { gest.serde_json.Error } {
+    if is_null(mut p)? {
+        return .None
+    }
+    .Some(gest.serde_json.parse_value(mut p)?)
+}
+
+/// An unsigned primitive (`u8`, `u32`) under `Option`: `deserialize_prim_number` and the
+/// primitive visitor's range check.
+priv fn de_opt_unsigned(mut p: gest.serde_json.Parser, ty: str, max: u64) -> Option<u64> fails { gest.serde_json.Error } {
+    if is_null(mut p)? {
+        return .None
+    }
+    let c = peek_value(mut p)?
+    let positive = c != '-'
+    if c == '-' {
+        p.i += 1
+    } else if c < '0' || c > '9' {
+        fail peek_invalid_type(mut p, ty)
+    }
+    let n = gest.serde_json.parse_number(mut p, positive)?
+    let .Number { n: num } = n else {
+        fail fix(p, custom("invalid number"))
+    }
+    match num {
+        .PosInt { v } => {
+            if v <= max {
+                return .Some(v)
+            }
+            fail fix(p, invalid_value("integer `${v}`", ty))
+        },
+        .NegInt { v } => fail fix(p, invalid_value("integer `${v}`", ty)),
+        .Float { v } => fail fix(p, invalid_type(unexpected_float(v), ty)),
+    }
+}
+
+/// `TaskStatus::deserialize` (`deserialize_enum`) under `Option`: a variant name string, or a
+/// one-key map `{"<variant>": null}` (serde's externally tagged unit variant).
+priv fn de_opt_status(mut p: gest.serde_json.Parser) -> Option<gest.store.model.primitives.task_status.TaskStatus> fails { gest.serde_json.Error } {
+    if is_null(mut p)? {
+        return .None
+    }
+    match gest.serde_json.skip_ws(mut p) {
+        .Some(c) if c == '{' => {
+            p.remaining_depth -= 1
+            if p.remaining_depth == 0 {
+                fail gest.serde_json.error_peek(p, "recursion limit exceeded")
+            }
+            p.i += 1
+            let status = de_variant(mut p)?
+            parse_object_colon(mut p)?
+            de_unit(mut p)?
+            p.remaining_depth += 1
+            match gest.serde_json.skip_ws(mut p) {
+                .Some(d) if d == '}' => {
+                    p.i += 1
+                    .Some(status)
+                },
+                .Some(_) => fail gest.serde_json.error_here(p, "expected value"),
+                .None => fail gest.serde_json.error_here(p, "EOF while parsing an object"),
+            }
+        },
+        .Some(c) if c == '"' => .Some(de_variant(mut p)?),
+        .Some(_) => fail gest.serde_json.error_peek(p, "expected value"),
+        .None => fail gest.serde_json.error_peek(p, "EOF while parsing a value"),
+    }
+}
+
+/// The variant identifier (`deserialize_identifier`, through `deserialize_str`).
+priv fn de_variant(mut p: gest.serde_json.Parser) -> gest.store.model.primitives.task_status.TaskStatus fails { gest.serde_json.Error } {
+    let c = peek_value(mut p)?
+    if c != '"' {
+        fail peek_invalid_type(mut p, "variant identifier")
+    }
+    p.i += 1
+    let name = gest.serde_json.parse_string(mut p)?
+    match name {
+        "cancelled" => .Cancelled,
+        "done" => .Done,
+        "inprogress" => .InProgress,
+        "open" => .Open,
+        other => {
+            let names = std.text.join([("`${v}`") for v in STATUS_VARIANTS], ", ")
+            fail fix(p, custom("unknown variant `${other}`, expected one of ${names}"))
+        },
+    }
+}
+
+/// `<()>::deserialize` (`deserialize_unit`): `null` only.
+priv fn de_unit(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    let c = peek_value(mut p)?
+    if c == 'n' {
+        p.i += 1
+        gest.serde_json.parse_ident(mut p, "ull")?
+        return
+    }
+    fail peek_invalid_type(mut p, "unit")
+}
+
+/// `Deserializer::ignore_value`: skip one value of an unknown field. Unlike a parse into a
+/// `Value`, it has no depth limit, accepts any `\u` escape, and checks numbers only for shape.
+priv fn ignore_value(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    // The open containers, innermost last (serde_json's `scratch` plus `enclosing`).
+    let frames: Vec<u8> = []
+    loop {
+        let .Some(c) = gest.serde_json.skip_ws(mut p) else {
+            fail gest.serde_json.error_peek(p, "EOF while parsing a value")
+        }
+        let opened = false
+        if c == 'n' {
+            p.i += 1
+            gest.serde_json.parse_ident(mut p, "ull")?
+        } else if c == 't' {
+            p.i += 1
+            gest.serde_json.parse_ident(mut p, "rue")?
+        } else if c == 'f' {
+            p.i += 1
+            gest.serde_json.parse_ident(mut p, "alse")?
+        } else if c == '-' {
+            p.i += 1
+            ignore_integer(mut p)?
+        } else if c >= '0' && c <= '9' {
+            ignore_integer(mut p)?
+        } else if c == '"' {
+            p.i += 1
+            ignore_str(mut p)?
+        } else if c == '[' || c == '{' {
+            p.i += 1
+            frames.push(c)
+            opened = true
+        } else {
+            fail gest.serde_json.error_peek(p, "expected value")
+        }
+
+        if frames.is_empty() {
+            return
+        }
+        let accept_comma = !opened
+        // Close every container that ends here.
+        loop {
+            let frame = frames[frames.len() - 1]
+            match gest.serde_json.skip_ws(mut p) {
+                .Some(d) if d == ',' && accept_comma => {
+                    p.i += 1
+                    break
+                },
+                .Some(d) if d == ']' && frame == '[' => {},
+                .Some(d) if d == '}' && frame == '{' => {},
+                .Some(_) => {
+                    if accept_comma {
+                        fail gest.serde_json.error_peek(p, if frame == '[' { "expected `,` or `]`" } else { "expected `,` or `}`" })
+                    }
+                    break
+                },
+                .None => fail gest.serde_json.error_peek(p, if frame == '[' { "EOF while parsing a list" } else { "EOF while parsing an object" }),
+            }
+            p.i += 1
+            let _ = frames.pop() ?? 0
+            if frames.is_empty() {
+                return
+            }
+            accept_comma = true
+        }
+
+        if frames[frames.len() - 1] == '{' {
+            match gest.serde_json.skip_ws(mut p) {
+                .Some(d) if d == '"' => p.i += 1,
+                .Some(_) => fail gest.serde_json.error_peek(p, "key must be a string"),
+                .None => fail gest.serde_json.error_peek(p, "EOF while parsing an object"),
+            }
+            ignore_str(mut p)?
+            match gest.serde_json.skip_ws(mut p) {
+                .Some(d) if d == ':' => p.i += 1,
+                .Some(_) => fail gest.serde_json.error_peek(p, "expected `:`"),
+                .None => fail gest.serde_json.error_peek(p, "EOF while parsing an object"),
+            }
+        }
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// `Deserializer::ignore_integer` and its decimal and exponent parts.
+priv fn ignore_integer(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    let c = gest.serde_json.peek_or_null(p)
+    if p.i < p.src.len() {
+        p.i += 1
+    }
+    if c == '0' {
+        // There can be only one leading '0'.
+        if is_digit(gest.serde_json.peek_or_null(p)) {
+            fail gest.serde_json.error_peek(p, "invalid number")
+        }
+    } else if c >= '1' && c <= '9' {
+        while is_digit(gest.serde_json.peek_or_null(p)) {
+            p.i += 1
+        }
+    } else {
+        fail gest.serde_json.error_here(p, "invalid number")
+    }
+    let d = gest.serde_json.peek_or_null(p)
+    if d == '.' {
+        p.i += 1
+        let any = false
+        while is_digit(gest.serde_json.peek_or_null(p)) {
+            p.i += 1
+            any = true
+        }
+        if !any {
+            fail gest.serde_json.error_peek(p, "invalid number")
+        }
+        let e = gest.serde_json.peek_or_null(p)
+        if e == 'e' || e == 'E' {
+            ignore_exponent(mut p)?
+        }
+    } else if d == 'e' || d == 'E' {
+        ignore_exponent(mut p)?
+    }
+}
+
+priv fn ignore_exponent(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    p.i += 1
+    let s = gest.serde_json.peek_or_null(p)
+    if s == '+' || s == '-' {
+        p.i += 1
+    }
+    // Make sure a digit follows the exponent place.
+    let c = gest.serde_json.peek_or_null(p)
+    if p.i < p.src.len() {
+        p.i += 1
+    }
+    if !is_digit(c) {
+        fail gest.serde_json.error_here(p, "invalid number")
+    }
+    while is_digit(gest.serde_json.peek_or_null(p)) {
+        p.i += 1
+    }
+}
+
+/// `SliceRead::ignore_str`: skip a string whose opening quote is consumed. Escapes are checked
+/// for shape only; a control character fails at its own position.
+priv fn ignore_str(mut p: gest.serde_json.Parser) fails { gest.serde_json.Error } {
+    let n = p.src.len()
+    loop {
+        while p.i < n {
+            let b = p.src.byte(p.i)
+            if b == '"' || b == '\\' || b < 0x20 {
+                break
+            }
+            p.i += 1
+        }
+        if p.i == n {
+            fail gest.serde_json.error_here(p, "EOF while parsing a string")
+        }
+        let b = p.src.byte(p.i)
+        if b == '"' {
+            p.i += 1
+            return
+        }
+        if b == '\\' {
+            p.i += 1
+            // ignore_escape
+            let .Some(e) = gest.serde_json.peek(p) else {
+                fail gest.serde_json.error_here(p, "EOF while parsing a string")
+            }
+            p.i += 1
+            if e == 'u' {
+                let _ = gest.serde_json.decode_hex_escape(mut p)?
+            } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+                fail gest.serde_json.error_here(p, "invalid escape")
+            }
+            continue
+        }
+        fail gest.serde_json.error_here(p, "control character (\\u0000-\\u001F) found while parsing a string")
+    }
+}

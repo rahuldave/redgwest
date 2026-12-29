@@ -1,0 +1,130 @@
+namespace gest.cmdline.commands.migrate.discover
+
+// Port of the tests in src/cli/commands/migrate/discover.rs. Rust reads the real environment for
+// the global data dir; these tests fix it inside the temp dir (gest.testing.env), so the third
+// lookup never reaches the user's data.
+
+test "gest::cli::commands::migrate::discover::tests::find_legacy_dir::it_finds_local_gest_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let gest_dir = "${tmp.path()}/.gest"
+            std.sys.Fs.make_dir_all("${gest_dir}/tasks")?
+            assert find_legacy_dir(tmp.path())? == gest_dir
+        }
+    }
+}
+
+test "gest::cli::commands::migrate::discover::tests::find_legacy_dir::it_ignores_gest_dir_without_legacy_subdirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            std.sys.Fs.make_dir_all("${tmp.path()}/.gest")?
+            let r: Result<str, NotFound> = try find_legacy_dir(tmp.path())
+            assert r.is_err()
+        }
+    }
+}
+
+test "gest::cli::commands::migrate::discover::tests::find_legacy_dir::it_returns_error_when_not_found" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let r: Result<str, NotFound> = try find_legacy_dir(tmp.path())
+            assert r.is_err()
+        }
+    }
+}
+
+test "gest::cli::commands::migrate::discover::tests::find_legacy_dir::it_walks_ancestors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let gest_dir = "${tmp.path()}/.gest"
+            std.sys.Fs.make_dir_all("${gest_dir}/artifacts")?
+            let child = "${tmp.path()}/sub/dir"
+            std.sys.Fs.make_dir_all(child)?
+            assert find_legacy_dir(child)? == gest_dir
+        }
+    }
+}
+
+test "gest::cli::commands::migrate::discover::tests::path_hash::it_is_deterministic" {
+    provide { std.sys.Host } {
+        let a = path_hash("/some/path")
+        let b = path_hash("/some/path")
+        assert a == b
+        assert a != path_hash("/some/other")
+    }
+}
+
+test "gest::cli::commands::migrate::discover::tests::path_hash::it_produces_16_char_hex_string" {
+    provide { std.sys.Host } {
+        let hash = path_hash("/tmp/test")
+        assert hash.len() == 16
+        for i in 0..hash.len() {
+            let c = hash.byte(i)
+            assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        }
+    }
+}
+
+// ---- extra: lookup order and the global hash dir ---------------------------------------------
+
+test "extra::migrate::discover the local dir wins over an ancestor's" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            std.sys.Fs.make_dir_all("${tmp.path()}/.gest/tasks")?
+            let child = "${tmp.path()}/sub"
+            std.sys.Fs.make_dir_all("${child}/.gest/iterations")?
+            assert find_legacy_dir(child)? == "${child}/.gest"
+        }
+    }
+}
+
+test "extra::migrate::discover a plain file named tasks does not mark a legacy dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            std.sys.Fs.make_dir_all("${tmp.path()}/.gest")?
+            gest.rust_fs.write_str("${tmp.path()}/.gest/tasks", "x")?
+            assert !is_legacy_dir("${tmp.path()}/.gest")
+        }
+    }
+}
+
+test "extra::migrate::discover the global data dir is keyed by the hash of the canonical path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-discover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let cwd = "${tmp.path()}/project"
+            std.sys.Fs.make_dir_all(cwd)?
+            let data_home = gest.config.dirs.data_home() ?? ""
+            let global = "${data_home}/gest/${path_hash(cwd)}"
+            std.sys.Fs.make_dir_all("${global}/iterations")?
+            assert find_legacy_dir(cwd)? == global
+            let r: Result<str, NotFound> = try find_legacy_dir("${tmp.path()}/home")
+            if r is .Err(e) {
+                assert e.msg == "no legacy .gest/ directory found from ${tmp.path()}/home (checked local, ancestors, and global data dir)"
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "extra::migrate::discover path_hash is the first 8 bytes of the sha256 in hex" {
+    provide { std.sys.Host } {
+        // printf '/nonexistent/x' | shasum -a 256 -> bad35ea1448a34df...; an uncanonicalizable path
+        // hashes as written.
+        assert path_hash("/nonexistent/x") == "bad35ea1448a34df"
+    }
+}

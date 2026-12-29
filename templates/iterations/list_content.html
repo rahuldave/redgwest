@@ -1,0 +1,62 @@
+<h1 class="section-heading">Iterations</h1>
+<div class="summary">
+  <a href="/iterations?status=all"{% if current_status == "all" %} style="color:var(--silver);font-weight:500"{% endif %}>All ({{ active_count + completed_count + cancelled_count }})</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=active"{% if current_status == "active" %} style="color:var(--silver);font-weight:500"{% endif %}>Active ({{ active_count }})</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=completed"{% if current_status == "completed" %} style="color:var(--silver);font-weight:500"{% endif %}>Completed ({{ completed_count }})</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations?status=cancelled"{% if current_status == "cancelled" %} style="color:var(--silver);font-weight:500"{% endif %}>Cancelled ({{ cancelled_count }})</a>
+</div>
+
+{% if rows.is_empty() %}
+<p class="empty">No iterations found.</p>
+{% else %}
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest iteration list</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:90px">ID</th>
+          <th style="width:auto">Title</th>
+          <th style="width:90px">Status</th>
+          <th style="width:70px">Tasks</th>
+          <th style="width:70px">Phases</th>
+          <th style="width:auto">Tags</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr{% if row.iteration.status().is_terminal() %} class="c-dim"{% endif %}>
+          <td>
+            <a href="/iterations/{{ row.iteration.id() }}">
+              <span class="id-prefix">{{ row.iteration.id().short() }}</span>
+            </a>
+          </td>
+          <td>{{ row.iteration.title() }}</td>
+          <td>
+            {% if row.iteration.status().to_string() == "active" %}
+              <span class="status-in-progress">active</span>
+            {% else if row.iteration.status().to_string() == "cancelled" %}
+              <span class="status-cancelled">cancelled</span>
+            {% else if row.iteration.status().to_string() == "completed" %}
+              <span class="status-done">completed</span>
+            {% endif %}
+          </td>
+          <td>{{ row.task_count }}</td>
+          <td>{{ row.phase_count }}</td>
+          <td>
+            {% for tag in row.tags %}
+              <a href="/search?q=tag:{{ tag }}" class="tag">#{{ tag }}</a>{{ " " }}
+            {% endfor %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}

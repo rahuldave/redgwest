@@ -1,0 +1,66 @@
+namespace gest.ui.style
+
+// Port of the tests in src/ui/style.rs.
+
+test "gest::ui::style::tests::all_tokens::it_has_120_token_keys" {
+    assert ALL_TOKENS.len() == 120
+}
+
+test "gest::ui::style::tests::all_tokens::it_has_a_palette_mapping_for_every_non_inline_token" {
+    let none_keys: Vec<str> = [
+        "banner.gradient.end",
+        "banner.gradient.start",
+        "banner.shadow",
+        "markdown.alert.important.border",
+        "markdown.emphasis",
+        "markdown.strong",
+    ]
+    assert ALL_TOKENS.len() > none_keys.len()
+    for key in ALL_TOKENS {
+        if none_keys.contains(key) {
+            assert palette_for_token(key) == .None
+        } else {
+            assert palette_for_token(key) is .Some(_)
+        }
+    }
+}
+
+test "gest::ui::style::tests::all_tokens::it_has_a_style_mut_entry_for_every_token" {
+    let theme = Theme.default()
+    assert ALL_TOKENS.len() > 0
+    for key in ALL_TOKENS {
+        assert theme.style_mut(key) is .Some(_)
+    }
+}
+
+test "gest::ui::style::tests::global_fn::it_returns_the_same_reference_on_subsequent_calls" {
+    // Rust compares the two `&'static Theme` pointers; the port has no references to a global,
+    // so it checks that two calls under one wiring give the same theme.
+    provide { Themes.Default } {
+        let first = global()
+        let second = global()
+        assert first == second
+    }
+}
+
+test "gest::ui::style::tests::theme_from_config::it_builds_without_panic_from_default_settings" {
+    provide { gest.logging.Logger.Off } {
+        let settings = gest.config.Settings.default()
+        let theme = Theme.from_config(settings)
+        assert theme == Theme.default()
+    }
+}
+
+// Not in the Rust suite: palette cascade and overrides, checked against the Rust resolution rules.
+test "extra::style::theme::palette_and_overrides_resolve_as_in_rust" {
+    provide { gest.logging.Logger.Off } {
+        let settings = gest.config.Settings.default()
+        settings.colors.palette.insert("primary", gest.ui.yansi.Color.Blue)
+        settings.colors.overrides.insert("md.code", gest.config.colors.ColorValue { fg: .Some(.Red), bold: true })
+        let theme = Theme.from_config(settings)
+        assert theme.config_heading() == gest.ui.yansi.Style.new().fg(.Blue).bold().underline()
+        assert theme.markdown_code_inline() == gest.ui.yansi.Style.new().fg(.Red).bold()
+        assert theme.banner_shadow() == Theme.default().banner_shadow()
+        assert theme.log_warn().prefix() == "\x1b[38;2;204;152;32m"
+    }
+}

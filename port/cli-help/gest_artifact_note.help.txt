@@ -1,0 +1,17 @@
+Manage notes on an artifact
+
+Usage: gest artifact note [OPTIONS] <COMMAND>
+
+Commands:
+  add     Add a note to an artifact
+  delete  Delete a note from an artifact
+  list    List notes on an artifact
+  show    Show a single note
+  update  Update a note's body
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

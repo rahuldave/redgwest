@@ -1,0 +1,1153 @@
+namespace gest.rust_url
+
+// The url crate 2.5.8 (src/parser.rs, src/host.rs) as reqwest 0.13.5 and tower-http 0.6.11 use
+// it for the update check: `Url::parse` of a request URL and `Url::join` of a redirect
+// `Location`, for the `http` and `https` schemes. The parse runs on the text's characters with
+// ASCII tab and newline skipped, as the crate's `Input` does; every position is a byte offset at
+// a character boundary, and the serialization is built byte by byte.
+//
+// Two parts are left out, because the check never needs them, or the port cannot do them:
+// - A scheme other than `http` and `https` (and a base of another scheme) fails here. reqwest
+//   refuses such a URL anyway (`URL scheme is not allowed`), so the outcome is the same.
+// - idna 1.1's UTS #46 processing needs Unicode tables that the port does not have. A host that
+//   is ASCII and has no `xn--` label is processed exactly (lowercased, the URL deny list); any
+//   other host fails with `unsupported`. See PORTING.md Addenda, WP07 round 3.
+// `Url` holds no fragment: `http::Uri` drops it. `fragment` gives it, for `Uri::try_from` of the
+// whole serialization, which can fail on it.
+
+/// A parsed URL: the serialization (without the fragment) and the crate's component offsets.
+@derive(Eq, Show)
+pub struct Url {
+    pub text: str
+    pub scheme_end: u64
+    pub username_end: u64
+    pub host_start: u64
+    pub host_end: u64
+    pub port: Option<u64>
+    pub path_start: u64
+    pub query_start: Option<u64>
+}
+
+/// The parse failed (`ParseError`), or (`unsupported`) it needs what the port leaves out.
+@derive(Copy, Eq, Show)
+pub struct UrlError {
+    pub unsupported: bool
+}
+
+/// `Url::scheme()`.
+pub fn Url.scheme(u: Url) -> str {
+    u.text[0..u.scheme_end].clone()
+}
+
+/// `Url::parse(input)`.
+pub fn parse(input: str) -> Url fails { UrlError } {
+    parse_with(input, .None)?
+}
+
+/// `base.join(input)`.
+pub fn join(base: Url, input: str) -> Url fails { UrlError } {
+    parse_with(input, .Some(base.clone()))?
+}
+
+/// `default_port` of a special scheme other than `file`; `None` for any other scheme.
+pub fn default_port(scheme: str) -> Option<u64> {
+    match scheme {
+        "http" => .Some(80),
+        "ws" => .Some(80),
+        "https" => .Some(443),
+        "wss" => .Some(443),
+        "ftp" => .Some(21),
+        _ => .None,
+    }
+}
+
+/// The fragment the crate serializes for `input`: what follows its first `#`, ASCII tab and
+/// newline dropped, in the fragment percent-encode set. `None` without a `#`.
+pub fn fragment(input: str) -> Option<str> {
+    let s = trim_c0(input)
+    let found: Option<u64> = try s.find("#")
+    let .Some(at) = found else {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for k in at + 1..s.len() {
+        let b = s.byte(k)
+        if b == '\t' || b == '\n' || b == '\r' {
+            continue
+        }
+        encode(mut out, b, FRAGMENT)
+    }
+    .Some(text_of(out, 0, out.len()))
+}
+
+priv fn bad() -> UrlError {
+    UrlError { unsupported: false }
+}
+
+/// One character of the input: its code point and byte range; `ok` is false at the end.
+@derive(Copy)
+priv struct Ch {
+    c: u32
+    at: u64
+    end: u64
+    ok: bool
+}
+
+/// `Input::next`: the character at or after `i`, ASCII tab and newline skipped.
+priv fn next_char(s: str, i: u64) -> Ch {
+    let j = i
+    while j < s.len() {
+        let b = s.byte(j)
+        if b == '\t' || b == '\n' || b == '\r' {
+            j += 1
+            continue
+        }
+        let d = std.text.decode_char(s, j)
+        return Ch { c: d.c, at: j, end: j + d.len, ok: true }
+    }
+    Ch { c: 0, at: s.len(), end: s.len(), ok: false }
+}
+
+/// The character at `i` itself (`chars.next()`, nothing skipped).
+priv fn raw_char(s: str, i: u64) -> Ch {
+    if i >= s.len() {
+        return Ch { c: 0, at: s.len(), end: s.len(), ok: false }
+    }
+    let d = std.text.decode_char(s, i)
+    Ch { c: d.c, at: i, end: i + d.len, ok: true }
+}
+
+priv fn is_char(ch: Ch, c: u8) -> bool {
+    ch.ok && ch.c == c.to_u32()
+}
+
+/// `Input::new_trim_c0_control_and_space`: the text without bytes up to U+0020 at either end.
+priv fn trim_c0(input: str) -> str {
+    let a: u64 = 0
+    let b = input.len()
+    while a < b && input.byte(a) <= 0x20 {
+        a += 1
+    }
+    while b > a && input.byte(b - 1) <= 0x20 {
+        b -= 1
+    }
+    input[a..b].clone()
+}
+
+priv fn push_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn truncate(mut out: Vec<u8>, n: u64) {
+    while out.len() > n {
+        let _ = out.pop() ?? 0
+    }
+}
+
+priv fn ends_with_slash(out: Vec<u8>) -> bool {
+    out.len() > 0 && out[out.len() - 1] == '/'
+}
+
+priv fn text_of(out: Vec<u8>, a: u64, b: u64) -> str {
+    let t = std.bytes.Bytes.new()
+    for i in a..b {
+        t.push_byte(out[i])
+    }
+    t.to_str() ?? ""
+}
+
+priv fn parse_with(input: str, base: Option<Url>) -> Url fails { UrlError } {
+    let s = trim_c0(input)
+    let out: Vec<u8> = []
+    if parse_scheme(s, mut out) is .Some(after) {
+        return with_scheme(s, after, mut out, base)?
+    }
+    let .Some(b) = base else {
+        // `RelativeUrlWithoutBase`.
+        fail bad()
+    }
+    if is_char(next_char(s, 0), '#') {
+        // `fragment_only`: the base itself once the fragment is dropped.
+        return b.clone()
+    }
+    if default_port(b.scheme()).is_none() {
+        fail UrlError { unsupported: true }
+    }
+    parse_relative(s, 0, mut out, b)?
+}
+
+/// `parse_scheme`: the lowercase scheme into `out` and the offset after its `:`; `None` (with
+/// `out` empty) when the text does not start with one.
+priv fn parse_scheme(s: str, mut out: Vec<u8>) -> Option<u64> {
+    let first = next_char(s, 0)
+    if !first.ok || !((first.c >= 'a' && first.c <= 'z') || (first.c >= 'A' && first.c <= 'Z')) {
+        return .None
+    }
+    let i: u64 = 0
+    loop {
+        let ch = next_char(s, i)
+        if !ch.ok {
+            out.clear()
+            return .None
+        }
+        let c = ch.c
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' {
+            out.push(c.to_u8())
+        } else if c >= 'A' && c <= 'Z' {
+            out.push(c.to_u8() + 32)
+        } else if c == ':' {
+            return .Some(ch.end)
+        } else {
+            out.clear()
+            return .None
+        }
+        i = ch.end
+    }
+}
+
+/// `count_matching(|c| c == '/' || c == '\\')`: how many slashes start the input at `i`, and the
+/// offset after them.
+priv fn count_slashes(s: str, i: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let j = i
+    loop {
+        let ch = next_char(s, j)
+        if is_char(ch, '/') || is_char(ch, '\\') {
+            n += 1
+            j = ch.end
+        } else {
+            return (n, j)
+        }
+    }
+}
+
+/// `parse_with_scheme` for `http` and `https`.
+priv fn with_scheme(s: str, i: u64, mut out: Vec<u8>, base: Option<Url>) -> Url fails { UrlError } {
+    let scheme_end = out.len()
+    let scheme = text_of(out, 0, scheme_end)
+    out.push(':')
+    if default_port(scheme).is_none() {
+        // `file` or a scheme that is not special: see `parse_other`.
+        return parse_other(s, i, mut out, scheme)?
+    }
+    let (count, rest) = count_slashes(s, i)
+    if base is .Some(b) {
+        if count < 2 && b.scheme() == scheme {
+            out.clear()
+            return parse_relative(s, i, mut out, b)?
+        }
+    }
+    after_double_slash(s, rest, mut out, scheme_end)?
+}
+
+/// `parse_relative` against a special (`http` or `https`) base.
+priv fn parse_relative(s: str, i: u64, mut out: Vec<u8>, base: Url) -> Url fails { UrlError } {
+    let first = next_char(s, i)
+    if !first.ok || is_char(first, '#') {
+        return base.clone()
+    }
+    if is_char(first, '?') {
+        push_str(mut out, base.text[0..(base.query_start ?? base.text.len())].clone())
+        let q = parse_query(s, i, mut out)
+        return Url { text: text_of(out, 0, out.len()), scheme_end: base.scheme_end, username_end: base.username_end, host_start: base.host_start, host_end: base.host_end, port: base.port, path_start: base.path_start, query_start: q }
+    }
+    if is_char(first, '/') || is_char(first, '\\') {
+        let (count, rest) = count_slashes(s, i)
+        if count >= 2 {
+            push_str(mut out, base.text[0..base.scheme_end + 1].clone())
+            let a = next_char(s, i)
+            let b = next_char(s, a.end)
+            if is_char(a, '/') && is_char(b, '/') {
+                return after_double_slash(s, b.end, mut out, base.scheme_end)?
+            }
+            return after_double_slash(s, rest, mut out, base.scheme_end)?
+        }
+        push_str(mut out, base.text[0..base.path_start].clone())
+        out.push('/')
+        let r = parse_path(s, first.end, mut out, base.path_start, true)
+        let q = parse_query(s, r, mut out)
+        return Url { text: text_of(out, 0, out.len()), scheme_end: base.scheme_end, username_end: base.username_end, host_start: base.host_start, host_end: base.host_end, port: base.port, path_start: base.path_start, query_start: q }
+    }
+    push_str(mut out, base.text[0..(base.query_start ?? base.text.len())].clone())
+    pop_path(mut out, base.path_start)
+    if out.len() == base.path_start {
+        out.push('/')
+    }
+    let r = if is_char(first, '/') { parse_path(s, first.end, mut out, base.path_start, true) } else { parse_path(s, i, mut out, base.path_start, true) }
+    let q = parse_query(s, r, mut out)
+    Url { text: text_of(out, 0, out.len()), scheme_end: base.scheme_end, username_end: base.username_end, host_start: base.host_start, host_end: base.host_end, port: base.port, path_start: base.path_start, query_start: q }
+}
+
+/// `after_double_slash`: `//`, the user part, the host and port, the path and the query.
+priv fn after_double_slash(s: str, i: u64, mut out: Vec<u8>, scheme_end: u64) -> Url fails { UrlError } {
+    out.push('/')
+    out.push('/')
+    let (username_end, r1) = parse_userinfo(s, i, mut out, true)?
+    let host_start = out.len()
+    let r2 = parse_host(s, r1, mut out)?
+    let host_end = out.len()
+    let port: Option<u64> = .None
+    let r3 = r2
+    let colon = next_char(s, r2)
+    if is_char(colon, ':') {
+        let default: u64 = default_port(text_of(out, 0, scheme_end)) ?? 0
+        let (p, r) = parse_port(s, colon.end, default)?
+        if p is .Some(v) {
+            push_str(mut out, ":${v}")
+        }
+        port = p
+        r3 = r
+    }
+    let path_start = out.len()
+    // `parse_path_start` for a special scheme.
+    let first = next_char(s, r3)
+    let r4 = r3
+    if !ends_with_slash(out) {
+        out.push('/')
+        if is_char(first, '/') || is_char(first, '\\') {
+            r4 = first.end
+        }
+    }
+    let r5 = parse_path(s, r4, mut out, path_start, true)
+    let q = parse_query(s, r5, mut out)
+    Url { text: text_of(out, 0, out.len()), scheme_end, username_end, host_start, host_end, port, path_start, query_start: q }
+}
+
+/// `parse_userinfo` for a special scheme: the user part up to the last `@`, percent-encoded,
+/// into `out`. The offset where the username ends and the offset after the user part.
+priv fn parse_userinfo(s: str, i: u64, mut out: Vec<u8>, special: bool) -> (u64, u64) fails { UrlError } {
+    let last_at: Option<(u64, u64)> = .None
+    let count: u64 = 0
+    let j = i
+    loop {
+        let ch = next_char(s, j)
+        if !ch.ok || is_char(ch, '/') || is_char(ch, '?') || is_char(ch, '#') || (special && is_char(ch, '\\')) {
+            break
+        }
+        if is_char(ch, '@') {
+            last_at = .Some((count, ch.end))
+        }
+        count += 1
+        j = ch.end
+    }
+    let .Some((n, rest)) = last_at else {
+        return (out.len(), i)
+    }
+    if n == 0 {
+        let c = next_char(s, rest)
+        if is_char(c, '/') || is_char(c, '?') || is_char(c, '#') || (special && is_char(c, '\\')) {
+            fail bad()
+        }
+        return (out.len(), rest)
+    }
+    let username_end: Option<u64> = .None
+    let has_password = false
+    let has_username = false
+    let left = n
+    let p = i
+    while left > 0 {
+        let ch = next_char(s, p)
+        left -= 1
+        if is_char(ch, ':') && username_end.is_none() {
+            username_end = .Some(out.len())
+            if left > 0 {
+                out.push(':')
+                has_password = true
+            }
+        } else {
+            if !has_password {
+                has_username = true
+            }
+            for k in ch.at..ch.end {
+                encode(mut out, s.byte(k), USERINFO)
+            }
+        }
+        p = ch.end
+    }
+    let ue = username_end ?? out.len()
+    if has_username || has_password {
+        out.push('@')
+    }
+    (ue, rest)
+}
+
+/// `Parser::parse_host` for a special scheme, then `Host::parse` and its `Display` into `out`.
+/// The offset where the host ends in the input.
+priv fn parse_host(s: str, i: u64, mut out: Vec<u8>) -> u64 fails { UrlError } {
+    let host: Vec<u8> = []
+    let inside = false
+    let j = i
+    loop {
+        let ch = raw_char(s, j)
+        if !ch.ok {
+            break
+        }
+        if (is_char(ch, ':') && !inside) || is_char(ch, '\\') || is_char(ch, '/') || is_char(ch, '?') || is_char(ch, '#') {
+            break
+        }
+        if !(is_char(ch, '\t') || is_char(ch, '\n') || is_char(ch, '\r')) {
+            if is_char(ch, '[') {
+                inside = true
+            } else if is_char(ch, ']') {
+                inside = false
+            }
+            for k in ch.at..ch.end {
+                host.push(s.byte(k))
+            }
+        }
+        j = ch.end
+    }
+    if host.is_empty() {
+        fail bad()
+    }
+    for b in host_parse(host)? {
+        out.push(b)
+    }
+    j
+}
+
+/// `Host::parse_cow` and `Display`: a bracketed IPv6 address, a domain, or an IPv4 address.
+pub fn host_parse(h: Vec<u8>) -> Vec<u8> fails { UrlError } {
+    if h[0] == '[' {
+        if h[h.len() - 1] != ']' || h.len() < 2 {
+            fail bad()
+        }
+        let pieces = parse_ipv6(h.slice(1, h.len() - 1))?
+        let out: Vec<u8> = ['[']
+        write_ipv6(mut out, pieces)
+        out.push(']')
+        return out
+    }
+    let domain = domain_to_ascii(percent_decode(h))?
+    if domain.is_empty() {
+        fail bad()
+    }
+    if ends_in_a_number(domain) {
+        let v = parse_ipv4(domain)?
+        let out: Vec<u8> = []
+        push_str(mut out, "${(v >> 24) & 255}.${(v >> 16) & 255}.${(v >> 8) & 255}.${v & 255}")
+        return out
+    }
+    domain
+}
+
+/// `percent_decode`: each `%` and two hex digits as the byte; anything else as it is.
+pub fn percent_decode(h: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < h.len() {
+        if h[i] == '%' && i + 2 < h.len() {
+            if hex_digit(h[i + 1]) is .Some(a) {
+                if hex_digit(h[i + 2]) is .Some(b) {
+                    out.push((a * 16 + b).to_u8())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(h[i])
+        i += 1
+    }
+    out
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u64() + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u64() + 10)
+    }
+    .None
+}
+
+/// idna 1.1's `domain_to_ascii_cow(domain, AsciiDenyList::URL)` for an ASCII domain without
+/// `xn--` labels: each upper-case letter lowercased; a byte up to U+0020, U+007F or one of
+/// `%#/:<>?@[\]^|` fails. Bytes that are not UTF-8 fail as idna fails them; other non-ASCII
+/// text, and `xn--` labels, are `unsupported` (a label that ends in `-` or is too long fails).
+pub fn domain_to_ascii(d: Vec<u8>) -> Vec<u8> fails { UrlError } {
+    for b in d {
+        if b >= 0x80 {
+            let t: Option<str> = try std.text.from_utf8(d)
+            fail UrlError { unsupported: t.is_some() }
+        }
+    }
+    let start: u64 = 0
+    for k in 0..d.len() + 1 {
+        if k == d.len() || d[k] == '.' {
+            let n = k - start
+            if n >= 4 && (d[start] | 0x20) == 'x' && (d[start + 1] | 0x20) == 'n' && d[start + 2] == '-' && d[start + 3] == '-' {
+                if d[k - 1] == '-' || n - 4 > 2000 {
+                    fail bad()
+                }
+                fail UrlError { unsupported: true }
+            }
+            start = k + 1
+        }
+    }
+    let out: Vec<u8> = []
+    for b in d {
+        if b <= 0x20 || b == 0x7F || b == '%' || b == '#' || b == '/' || b == ':' || b == '<' || b == '>' || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '|' {
+            fail bad()
+        }
+        out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out
+}
+
+/// `ends_in_a_number`: the last label (or the one before a final empty label) is all digits or
+/// an IPv4 number.
+priv fn ends_in_a_number(d: Vec<u8>) -> bool {
+    let labels = split_dots(d)
+    let last = labels[labels.len() - 1].clone()
+    if last.is_empty() {
+        if labels.len() < 2 {
+            return false
+        }
+        last = labels[labels.len() - 2].clone()
+    }
+    if !last.is_empty() {
+        let digits = true
+        for b in last {
+            if b < '0' || b > '9' {
+                digits = false
+            }
+        }
+        if digits {
+            return true
+        }
+    }
+    ipv4_number(last) != .Err
+}
+
+priv fn split_dots(d: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for b in d {
+        if b == '.' {
+            out.push(cur)
+            cur = []
+        } else {
+            cur.push(b)
+        }
+    }
+    out.push(cur)
+    out
+}
+
+/// What `parse_ipv4number` gives: a number, an overflow (`Ok(None)`), or not a number.
+@derive(Copy, Eq, Show)
+priv enum Num {
+    Value { v: u64 }
+    Overflow
+    Err
+}
+
+/// `parse_ipv4number`: decimal, `0x` hex or `0` octal.
+priv fn ipv4_number(s: Vec<u8>) -> Num {
+    if s.is_empty() {
+        return .Err
+    }
+    let r: u64 = 10
+    let a: u64 = 0
+    if s.len() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+        a = 2
+        r = 16
+    } else if s.len() >= 2 && s[0] == '0' {
+        a = 1
+        r = 8
+    }
+    if a == s.len() {
+        return .Value { v: 0 }
+    }
+    for k in a..s.len() {
+        let .Some(d) = hex_digit(s[k]) else { return .Err }
+        if d >= r {
+            return .Err
+        }
+    }
+    let v: u64 = 0
+    for k in a..s.len() {
+        v = v * r + (hex_digit(s[k]) ?? 0)
+        if v > 4294967295 {
+            return .Overflow
+        }
+    }
+    .Value { v }
+}
+
+/// `parse_ipv4addr`: up to four numbers, the last filling the remaining bytes.
+priv fn parse_ipv4(d: Vec<u8>) -> u64 fails { UrlError } {
+    let parts = split_dots(d)
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() {
+        let _ = parts.pop() ?? []
+    }
+    if parts.len() > 4 {
+        fail bad()
+    }
+    let numbers: Vec<u64> = []
+    for p in parts {
+        match ipv4_number(p) {
+            .Value { v } => numbers.push(v),
+            _ => fail bad(),
+        }
+    }
+    let last = numbers.pop() ?? 0
+    if last > (4294967295 >> (8 * numbers.len())) {
+        fail bad()
+    }
+    for n in numbers {
+        if n > 255 {
+            fail bad()
+        }
+    }
+    let v = last
+    for k in 0..numbers.len() {
+        v += numbers[k] << (8 * (3 - k))
+    }
+    v
+}
+
+/// `parse_ipv6addr`: the eight 16-bit pieces.
+priv fn parse_ipv6(input: Vec<u8>) -> Vec<u64> fails { UrlError } {
+    let len = input.len()
+    let pieces: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let pp: u64 = 0
+    let compress: Option<u64> = .None
+    let i: u64 = 0
+    let is_v4 = false
+    if len < 2 {
+        fail bad()
+    }
+    if input[0] == ':' {
+        if input[1] != ':' {
+            fail bad()
+        }
+        i = 2
+        pp = 1
+        compress = .Some(1)
+    }
+    while i < len {
+        if pp == 8 {
+            fail bad()
+        }
+        if input[i] == ':' {
+            if compress.is_some() {
+                fail bad()
+            }
+            i += 1
+            pp += 1
+            compress = .Some(pp)
+            continue
+        }
+        let start = i
+        let end = std.num.min(len, start + 4)
+        let value: u64 = 0
+        while i < end {
+            let .Some(d) = hex_digit(input[i]) else { break }
+            value = value * 16 + d
+            i += 1
+        }
+        if i < len {
+            if input[i] == '.' {
+                if i == start {
+                    fail bad()
+                }
+                i = start
+                if pp > 6 {
+                    fail bad()
+                }
+                is_v4 = true
+            } else if input[i] == ':' {
+                i += 1
+                if i == len {
+                    fail bad()
+                }
+            } else {
+                fail bad()
+            }
+        }
+        if is_v4 {
+            break
+        }
+        pieces[pp] = value
+        pp += 1
+    }
+    if is_v4 {
+        if pp > 6 {
+            fail bad()
+        }
+        let seen: u64 = 0
+        while i < len {
+            if seen > 0 {
+                if seen < 4 && input[i] == '.' {
+                    i += 1
+                } else {
+                    fail bad()
+                }
+            }
+            let piece: Option<u64> = .None
+            while i < len {
+                let b = input[i]
+                if b < '0' || b > '9' {
+                    break
+                }
+                let digit = (b - '0').to_u64()
+                match piece {
+                    .None => piece = .Some(digit),
+                    .Some(0) => fail bad(),
+                    .Some(v) => {
+                        if v * 10 + digit > 255 {
+                            fail bad()
+                        }
+                        piece = .Some(v * 10 + digit)
+                    },
+                }
+                i += 1
+            }
+            let .Some(v) = piece else { fail bad() }
+            pieces[pp] = pieces[pp] * 256 + v
+            seen += 1
+            if seen == 2 || seen == 4 {
+                pp += 1
+            }
+        }
+        if seen != 4 {
+            fail bad()
+        }
+    }
+    if i < len {
+        fail bad()
+    }
+    match compress {
+        .Some(c) => {
+            let swaps = pp - c
+            pp = 7
+            while swaps > 0 {
+                let a = pieces[pp]
+                pieces[pp] = pieces[c + swaps - 1]
+                pieces[c + swaps - 1] = a
+                swaps -= 1
+                pp -= 1
+            }
+        },
+        .None => if pp != 8 {
+            fail bad()
+        },
+    }
+    pieces
+}
+
+/// `write_ipv6`: lowercase hex pieces, the first longest run of two or more zero pieces as `::`.
+priv fn write_ipv6(mut out: Vec<u8>, pieces: Vec<u64>) {
+    let longest: i64 = -1
+    let longest_len: i64 = -1
+    let start: i64 = -1
+    for k in 0..9 {
+        let i = k.to_i64()
+        if k < 8 && pieces[k] == 0 {
+            if start < 0 {
+                start = i
+            }
+        } else {
+            if start >= 0 && i - start > longest_len {
+                longest = start
+                longest_len = i - start
+            }
+            start = -1
+        }
+    }
+    let cs: i64 = if longest_len < 2 { -1 } else { longest }
+    let ce: i64 = if longest_len < 2 { -2 } else { longest + longest_len }
+    let i: i64 = 0
+    while i < 8 {
+        if i == cs {
+            out.push(':')
+            if i == 0 {
+                out.push(':')
+            }
+            if ce < 8 {
+                i = ce
+            } else {
+                break
+            }
+        }
+        push_str(mut out, hex_lower(pieces[i.to_u64()]))
+        if i < 7 {
+            out.push(':')
+        }
+        i += 1
+    }
+}
+
+priv fn hex_lower(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    let rev: Vec<u8> = []
+    let n = v
+    while n > 0 {
+        rev.push(digits.byte(n % 16))
+        n /= 16
+    }
+    let out = std.bytes.Bytes.new()
+    let k = rev.len()
+    while k > 0 {
+        out.push_byte(rev[k - 1])
+        k -= 1
+    }
+    out.to_str() ?? ""
+}
+
+/// `parse_port`: digits up to 65535, ended by the input's end, `/`, `\`, `?` or `#`; the
+/// scheme's default port is no port.
+priv fn parse_port(s: str, i: u64, default: u64) -> (Option<u64>, u64) fails { UrlError } {
+    let port: u64 = 0
+    let any = false
+    let j = i
+    loop {
+        let ch = next_char(s, j)
+        if !ch.ok {
+            break
+        }
+        if ch.c >= '0' && ch.c <= '9' {
+            port = port * 10 + (ch.c - '0').to_u64()
+            if port > 65535 {
+                fail bad()
+            }
+            any = true
+        } else if !(is_char(ch, '/') || is_char(ch, '\\') || is_char(ch, '?') || is_char(ch, '#')) {
+            fail bad()
+        } else {
+            break
+        }
+        j = ch.end
+    }
+    if !any || port == default {
+        return (.None, j)
+    }
+    (.Some(port), j)
+}
+
+/// `parse_path` for a special scheme from `i` up to `?`, `#` or the end; the offset where it
+/// stopped.
+priv fn parse_path(s: str, i: u64, mut out: Vec<u8>, path_start: u64, special: bool) -> u64 {
+    let j = i
+    loop {
+        let segment_start = out.len()
+        let slash = false
+        loop {
+            let ch = raw_char(s, j)
+            if !ch.ok || is_char(ch, '?') || is_char(ch, '#') {
+                break
+            }
+            j = ch.end
+            if is_char(ch, '\t') || is_char(ch, '\n') || is_char(ch, '\r') {
+                continue
+            }
+            if is_char(ch, '/') || (special && is_char(ch, '\\')) {
+                out.push('/')
+                slash = true
+                break
+            }
+            for k in ch.at..ch.end {
+                encode(mut out, s.byte(k), PATH)
+            }
+        }
+        let seg = text_of(out, segment_start, if slash { out.len() - 1 } else { out.len() })
+        if seg == ".." || seg == "%2e%2e" || seg == "%2e%2E" || seg == "%2E%2e" || seg == "%2E%2E" || seg == "%2e." || seg == "%2E." || seg == ".%2e" || seg == ".%2E" {
+            truncate(mut out, segment_start)
+            if ends_with_slash(out) && last_slash_can_be_removed(out, path_start) {
+                let _ = out.pop() ?? 0
+            }
+            if out.len() != path_start {
+                pop_path(mut out, path_start)
+            }
+            if slash && !ends_with_slash(out) {
+                out.push('/')
+            }
+        } else if seg == "." || seg == "%2e" || seg == "%2E" {
+            truncate(mut out, segment_start)
+            if !ends_with_slash(out) {
+                out.push('/')
+            }
+        }
+        if !slash {
+            return j
+        }
+    }
+}
+
+/// `last_slash_can_be_removed`.
+priv fn last_slash_can_be_removed(out: Vec<u8>, path_start: u64) -> bool {
+    let k = out.len() - 1
+    while k > 0 {
+        k -= 1
+        if out[k] == '/' {
+            return k >= path_start && !path_starts_with_windows_drive_letter(out, k)
+        }
+    }
+    false
+}
+
+/// `path_starts_with_windows_drive_letter(&out[at..])`.
+priv fn path_starts_with_windows_drive_letter(out: Vec<u8>, at: u64) -> bool {
+    if at >= out.len() {
+        return false
+    }
+    let c = out[at]
+    if !(c == '/' || c == '\\' || c == '?' || c == '#') {
+        return false
+    }
+    let n = out.len() - (at + 1)
+    if n < 2 {
+        return false
+    }
+    let a = out[at + 1]
+    let b = out[at + 2]
+    let alpha = (a >= 'a' && a <= 'z') || (a >= 'A' && a <= 'Z')
+    if !alpha || !(b == ':' || b == '|') {
+        return false
+    }
+    if n == 2 {
+        return true
+    }
+    let d = out[at + 3]
+    d == '/' || d == '\\' || d == '?' || d == '#'
+}
+
+/// `pop_path`: drop the last segment of the path that starts at `path_start`.
+priv fn pop_path(mut out: Vec<u8>, path_start: u64) {
+    if out.len() <= path_start {
+        return
+    }
+    let k = out.len()
+    while k > path_start {
+        k -= 1
+        if out[k] == '/' {
+            truncate(mut out, k + 1)
+            return
+        }
+    }
+}
+
+/// `parse_query_and_fragment`: from a `?`, the query (special-query set) up to `#`; the offset
+/// where it starts in `out`.
+priv fn parse_query(s: str, i: u64, mut out: Vec<u8>) -> Option<u64> {
+    parse_query_in(s, i, mut out, SPECIAL_QUERY)
+}
+
+priv fn parse_query_in(s: str, i: u64, mut out: Vec<u8>, set: u8) -> Option<u64> {
+    let first = next_char(s, i)
+    if !is_char(first, '?') {
+        return .None
+    }
+    let q = out.len()
+    out.push('?')
+    let j = first.end
+    while j < s.len() {
+        let b = s.byte(j)
+        if b == '#' {
+            break
+        }
+        if b != '\t' && b != '\n' && b != '\r' {
+            encode(mut out, b, set)
+        }
+        j += 1
+    }
+    .Some(q)
+}
+
+/// The percent-encode sets of the url crate.
+priv const PATH: u8 = 1
+priv const USERINFO: u8 = 2
+priv const SPECIAL_QUERY: u8 = 3
+priv const QUERY: u8 = 4
+priv const CONTROLS: u8 = 5
+priv const FRAGMENT: u8 = 6
+
+/// `b` into `out`, as `%XX` when the set holds it (every byte from 0x80 up is in every set).
+priv fn encode(mut out: Vec<u8>, b: u8, set: u8) {
+    let controls = b < 0x20 || b == 0x7F || b >= 0x80
+    let hit = if set == CONTROLS {
+        controls
+    } else if set == FRAGMENT {
+        controls || b == ' ' || b == '"' || b == '<' || b == '>' || b == '`'
+    } else if set == SPECIAL_QUERY || set == QUERY {
+        controls || b == ' ' || b == '"' || b == '#' || b == '<' || b == '>' || (set == SPECIAL_QUERY && b == '\'')
+    } else {
+        let path = controls || b == ' ' || b == '"' || b == '<' || b == '>' || b == '`' || b == '#' || b == '?' || b == '{' || b == '}'
+        if set == PATH {
+            path
+        } else {
+            path || b == '/' || b == ':' || b == ';' || b == '=' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '|'
+        }
+    }
+    if !hit {
+        out.push(b)
+        return
+    }
+    let digits = "0123456789ABCDEF"
+    out.push('%')
+    out.push(digits.byte((b >> 4).to_u64()))
+    out.push(digits.byte((b & 15).to_u64()))
+}
+
+/// `file` and the schemes that are not special, far enough for reqwest's outcome: tower-http
+/// keeps the redirect when the URL is no `http::Uri`, and reqwest's policy refuses its scheme
+/// when it is one. A scheme that is not special is ported as the crate parses it; a `file` URL
+/// is serialized as `file://<host>/<path>` with its host and path parsed as for `http` (the
+/// crate's Windows drive letters and `localhost` aside, which do not change the outcome).
+priv fn parse_other(s: str, i: u64, mut out: Vec<u8>, scheme: str) -> Url fails { UrlError } {
+    let scheme_end = out.len() - 1
+    if scheme == "file" {
+        out.push('/')
+        out.push('/')
+        let (count, _) = count_slashes(s, i)
+        let host_start = out.len()
+        let r = i
+        if count >= 2 {
+            let host: Vec<u8> = []
+            let j = next_char(s, next_char(s, i).end).end
+            loop {
+                let ch = next_char(s, j)
+                if !ch.ok || is_char(ch, '/') || is_char(ch, '\\') || is_char(ch, '?') || is_char(ch, '#') {
+                    break
+                }
+                for k in ch.at..ch.end {
+                    host.push(s.byte(k))
+                }
+                j = ch.end
+            }
+            if !host.is_empty() {
+                let h = host_parse(host)?
+                if text_of(h, 0, h.len()) != "localhost" {
+                    for b in h {
+                        out.push(b)
+                    }
+                }
+            }
+            r = j
+        }
+        let host_end = out.len()
+        let path_start = out.len()
+        out.push('/')
+        let first = next_char(s, r)
+        let r2 = if is_char(first, '/') || is_char(first, '\\') { first.end } else { r }
+        let r3 = parse_path(s, r2, mut out, path_start, true)
+        let q = parse_query(s, r3, mut out)
+        return Url { text: text_of(out, 0, out.len()), scheme_end, username_end: host_start, host_start, host_end, port: .None, path_start, query_start: q }
+    }
+    let a = next_char(s, i)
+    let b = next_char(s, a.end)
+    if is_char(a, '/') && is_char(b, '/') {
+        // `after_double_slash` for a scheme that is not special.
+        out.push('/')
+        out.push('/')
+        let before = out.len()
+        let (username_end, r1) = parse_userinfo(s, b.end, mut out, false)?
+        let has_authority = out.len() != before
+        let host_start = out.len()
+        let host: Vec<u8> = []
+        let inside = false
+        let j = r1
+        loop {
+            let ch = raw_char(s, j)
+            if !ch.ok || (is_char(ch, ':') && !inside) || is_char(ch, '/') || is_char(ch, '?') || is_char(ch, '#') {
+                break
+            }
+            if !(is_char(ch, '\t') || is_char(ch, '\n') || is_char(ch, '\r')) {
+                if is_char(ch, '[') {
+                    inside = true
+                } else if is_char(ch, ']') {
+                    inside = false
+                }
+                for k in ch.at..ch.end {
+                    host.push(s.byte(k))
+                }
+            }
+            j = ch.end
+        }
+        let colon = next_char(s, j)
+        if host.is_empty() {
+            if is_char(colon, ':') || has_authority {
+                fail bad()
+            }
+        } else if host[0] == '[' {
+            if host[host.len() - 1] != ']' || host.len() < 2 {
+                fail bad()
+            }
+            let pieces = parse_ipv6(host.slice(1, host.len() - 1))?
+            out.push('[')
+            write_ipv6(mut out, pieces)
+            out.push(']')
+        } else {
+            // `parse_opaque_cow`.
+            for c in host {
+                if c == 0 || c == '\t' || c == '\n' || c == '\r' || c == ' ' || c == '#' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' {
+                    fail bad()
+                }
+            }
+            for c in host {
+                encode(mut out, c, CONTROLS)
+            }
+        }
+        let host_end = out.len()
+        let port: Option<u64> = .None
+        let r = j
+        if is_char(colon, ':') {
+            let (p, r2) = parse_port(s, colon.end, 1 << 20)?
+            if p is .Some(v) {
+                push_str(mut out, ":${v}")
+            }
+            port = p
+            r = r2
+        }
+        let path_start = out.len()
+        // `parse_path_start` for a scheme that is not special.
+        let first = next_char(s, r)
+        let r3 = r
+        if !(is_char(first, '?') || is_char(first, '#')) {
+            if first.ok && !is_char(first, '/') {
+                out.push('/')
+            }
+            r3 = parse_path(s, r, mut out, path_start, false)
+        }
+        let q = parse_query_in(s, r3, mut out, QUERY)
+        return Url { text: text_of(out, 0, out.len()), scheme_end, username_end, host_start, host_end, port, path_start, query_start: q }
+    }
+    // No authority: a path, or an opaque path.
+    let path_start = out.len()
+    let r = i
+    if is_char(a, '/') {
+        out.push('/')
+        r = parse_path(s, a.end, mut out, path_start, false)
+        if out.len() > path_start + 1 && out[path_start + 1] == '/' {
+            // `with_query_and_fragment`: `/.` keeps `//` from reading as an authority.
+            let rest = text_of(out, path_start, out.len())
+            truncate(mut out, path_start)
+            push_str(mut out, "/.${rest}")
+        }
+    } else {
+        let j = i
+        loop {
+            let ch = next_char(s, j)
+            if !ch.ok || is_char(ch, '?') || is_char(ch, '#') {
+                break
+            }
+            for k in ch.at..ch.end {
+                encode(mut out, s.byte(k), CONTROLS)
+            }
+            j = ch.end
+        }
+        r = j
+    }
+    let q = parse_query_in(s, r, mut out, QUERY)
+    Url { text: text_of(out, 0, out.len()), scheme_end, username_end: path_start, host_start: path_start, host_end: path_start, port: .None, path_start, query_start: q }
+}

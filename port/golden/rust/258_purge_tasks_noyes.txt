@@ -1,0 +1,9 @@
+cmd: gest purge --tasks
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+Purge summary:
+  tasks: 2 (1 done, 1 cancelled)
+  About to purge the items listed above. Continue? [y/N] 
+<no newline at end>
+--- stderr ---

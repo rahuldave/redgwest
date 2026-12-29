@@ -1,0 +1,230 @@
+namespace gest_itest
+
+// The batch commands' stdin, fed slowly through a FIFO, by the port and by the oracle on twin
+// projects (review findings WP09-1 and WP09-2, and the same check for `task create --batch` and
+// `artifact create --batch`).
+//
+// - `iteration add --batch` reads stdin with `BufRead::lines`: each line is added before the next
+//   one is read, a read error fails the command (exit 74), and a line that is not UTF-8 fails it
+//   after the lines before it were added.
+// - `task create --batch` and `artifact create --batch` read all of stdin first
+//   (`read_to_string(..).unwrap_or_default()`) and add every line in one SQL transaction.
+//
+// The shell script below prints the table's new rows at each stage, the exit status and the
+// output, so the two binaries' transcripts must be equal.
+
+/// `w9s_feed` as a shell script: `$1` mode, `$2` binary, `$3` project dir, `$4` database, `$5`
+/// table, `$6` the first line, `$7` the second line, `$8` how many 50 ms polls to wait for each
+/// row, then the gest arguments. The writer sends line 1, waits for the file `go`, then sends line
+/// 2 and stays open. Mode `killgest` sends SIGTERM to gest once the rows are there; `killwriter`
+/// sends line 2 without its newline and kills the writer; `badutf8` sends the byte 0xFF as line 2
+/// and closes.
+priv const W9S_SCRIPT: str = r#"MODE=$1; BIN=$2; DIR=$3; DB=$4; TABLE=$5; L1=$6; L2=$7; WAIT=$8; shift 8
+cd "$DIR" || exit 1
+rm -f fifo go end; mkfifo fifo || exit 1
+count() { sqlite3 "$DB" "SELECT count(*) FROM $TABLE" 2>/dev/null; }
+base=$(count)
+( printf '%s\n' "$L1"; while [ ! -e go ]; do sleep 0.05; done
+  case $MODE in
+    killwriter) printf '%s' "$L2" ;;
+    badutf8) printf '\377\n'; exit 0 ;;
+    *) printf '%s\n' "$L2" ;;
+  esac
+  while [ ! -e end ]; do sleep 0.05; done ) > fifo &
+W=$!
+"$BIN" "$@" < fifo > out.txt 2> err.txt &
+G=$!
+wait_for() { i=0; while [ "$(count)" != "$1" ] && [ $i -lt "$WAIT" ]; do sleep 0.05; i=$((i+1)); done; echo "rows=$(($(count)-base))"; }
+wait_for $((base+1))
+touch go
+case $MODE in
+  killwriter) sleep 1; kill $W; wait $W 2>/dev/null; wait $G; echo "exit=$?" ;;
+  badutf8) wait $G; echo "exit=$?"; touch end; wait $W ;;
+  *) wait_for $((base+2)); kill -TERM $G; wait $G 2>/dev/null; echo "exit=$?"; touch end; wait $W ;;
+esac
+echo "rows=$(($(count)-base))"
+echo "stdout:"; cat out.txt; echo "stderr:"; cat err.txt
+"#
+
+/// The environment of both binaries: the port's (`child_env`) plus XDG and TMPDIR inside the
+/// project dir, and the PATH the script needs (`sqlite3`, `mkfifo`).
+priv fn w9s_env(g: GestCmd) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for e in child_env(g) {
+        if !e.starts_with("PATH=") {
+            env.push(e.clone())
+        }
+    }
+    for v in [
+        "PATH=/usr/bin:/bin", "XDG_CONFIG_HOME=${g.dir}/.xdg/config", "XDG_DATA_HOME=${g.dir}/.xdg/data",
+        "XDG_STATE_HOME=${g.dir}/.xdg/state", "XDG_CACHE_HOME=${g.dir}/.xdg/cache", "TMPDIR=${g.dir}/.xdg/tmp",
+    ] {
+        env.push(v.clone())
+    }
+    env
+}
+
+/// A project in `dir` made by `bin` (`gest init`), with two tasks and an iteration made by `bin`.
+/// Returns the project and the short IDs of the tasks and of the iteration.
+priv fn w9s_project(dir: str, bin: str) -> (GestCmd, str, str, str) needs { std.sys.Host } fails { std.sys.IoError, NotIsolated, StepFailed } {
+    let g = GestCmd.uninit(dir, bin)?
+    std.sys.Fs.make_dir_all("${dir}/.xdg/tmp")?
+    let _ = g.step(["init"], "init")?
+    let t1 = g.step(["task", "create", "First", "-q"], "task create")?.stdout.trim()
+    let t2 = g.step(["task", "create", "Second", "-q"], "task create")?.stdout.trim()
+    let it = g.step(["iteration", "create", "Sprint", "-q"], "iteration create")?.stdout.trim()
+    (g, t1, t2, it)
+}
+
+/// Run the script for `g`: `lines` names the two lines (`{1}` and `{2}` stand for the task IDs),
+/// `args` the gest arguments (`{I}` stands for the iteration ID). The transcript, with the IDs
+/// as `{1}`, `{2}` and `{I}`.
+priv fn w9s_feed(g: GestCmd, ids: (str, str, str), mode: str, table: str, l1: str, l2: str, wait: u64, args: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let (t1, t2, it) = ids
+    let argv: Vec<str> = ["-c", W9S_SCRIPT, "sh", mode.clone(), g.bin.clone(), g.dir.clone(), g.db_path(), table.clone(), w9s_fill(l1, t1, t2, it), w9s_fill(l2, t1, t2, it), "${wait}"]
+    for a in args {
+        argv.push(w9s_fill(a, t1, t2, it))
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = argv
+    cmd.env = .Some(w9s_env(g))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?.stdout
+    out.replace(t1, "{1}").replace(t2, "{2}").replace(it, "{I}")
+}
+
+priv fn w9s_fill(s: str, t1: str, t2: str, it: str) -> str {
+    s.replace("{1}", t1).replace("{2}", t2).replace("{I}", it)
+}
+
+/// The transcripts of the port and of the oracle for the same scenario, on twin projects.
+priv fn w9s_both(mode: str, table: str, l1: str, l2: str, wait: u64, args: Vec<str>) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError, NotIsolated, StepFailed, ToolMissing } {
+    let t = std.r#test.TempDir.new_in("/tmp", "w9in")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let .Some(oracle) = require_oracle()? else {
+        return ("", "")
+    }
+    let (ours, a1, a2, ai) = w9s_project("${t.path()}/port", gest_bin()?)?
+    let (theirs, b1, b2, bi) = w9s_project("${t.path()}/oracle", oracle)?
+    let mine = w9s_feed(ours, (a1, a2, ai), mode, table, l1, l2, wait, args.clone())?
+    let rust = w9s_feed(theirs, (b1, b2, bi), mode, table, l1, l2, wait, args)?
+    (mine, rust)
+}
+
+@timeout(secs: 300)
+test "extra::wp09::iteration_add_batch_adds_each_line_before_it_reads_the_next" {
+    provide { std.sys.Host } {
+        let (mine, rust) = w9s_both("killgest", "iteration_tasks", r#"{"task":"{1}"}"#, r#"{"task":"{2}"}"#, 400, ["iteration", "add", "{I}", "--batch"])?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.starts_with("rows=1\nrows=2\nexit=143\nrows=2\n")
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "extra::wp09::iteration_add_batch_keeps_the_lines_before_a_line_the_writer_cut" {
+    provide { std.sys.Host } {
+        let (mine, rust) = w9s_both("killwriter", "iteration_tasks", r#"{"task":"{1}"}"#, r#"{"task":"{2}"#, 400, ["iteration", "add", "{I}", "--batch"])?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.starts_with("rows=1\nexit=64\nrows=1\n")
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "extra::wp09::iteration_add_batch_fails_on_a_slow_line_that_is_not_utf8" {
+    provide { std.sys.Host } {
+        let (mine, rust) = w9s_both("badutf8", "iteration_tasks", r#"{"task":"{1}"}"#, "", 400, ["iteration", "add", "{I}", "--batch"])?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.contains("rows=1\nexit=74\nrows=1\n")
+            assert rust.contains("ERROR stream did not contain valid UTF-8")
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "extra::wp08::task_create_batch_reads_all_of_stdin_before_it_adds_a_line" {
+    provide { std.sys.Host } {
+        let l1 = r#"{"title":"one"}"#
+        let l2 = r#"{"title":"two"}"#
+        let args: Vec<str> = ["task", "create", "--batch"]
+        let (mine, rust) = w9s_both("killgest", "tasks", l1, l2, 40, args.clone())?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.starts_with("rows=0\nrows=0\nexit=143\nrows=0\n")
+        }
+        let (cut_mine, cut_rust) = w9s_both("killwriter", "tasks", l1, r#"{"title":"tw"#, 40, args)?
+        std.r#test.expect(cut_mine, cut_rust)
+        if !cut_rust.is_empty() {
+            assert cut_rust.starts_with("rows=0\nexit=64\nrows=0\n")
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "extra::wp09::artifact_create_batch_reads_all_of_stdin_before_it_adds_a_line" {
+    provide { std.sys.Host } {
+        let l1 = r#"{"title":"one","body":"b"}"#
+        let args: Vec<str> = ["artifact", "create", "--batch"]
+        let (mine, rust) = w9s_both("killgest", "artifacts", l1, r#"{"title":"two"}"#, 40, args.clone())?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.starts_with("rows=0\nrows=0\nexit=143\nrows=0\n")
+        }
+        let (bad_mine, bad_rust) = w9s_both("badutf8", "artifacts", l1, "", 40, args)?
+        std.r#test.expect(bad_mine, bad_rust)
+        if !bad_rust.is_empty() {
+            assert bad_rust.contains("rows=0\nexit=0\nrows=0\n")
+        }
+    }
+}
+
+/// `args` run by the port and by the oracle in twin projects, with stdin opened on the project
+/// directory (a read fails with EISDIR); each side's exit status and output.
+priv fn w9s_dir_stdin(args: Vec<str>) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError, NotIsolated, StepFailed, ToolMissing } {
+    let t = std.r#test.TempDir.new_in("/tmp", "w9id")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let .Some(oracle) = require_oracle()? else {
+        return ("", "")
+    }
+    let out: Vec<str> = []
+    for (name, bin) in [("port", gest_bin()?), ("oracle", oracle)] {
+        let (g, _, _, it) = w9s_project("${t.path()}/${name}", bin)?
+        let argv: Vec<str> = ["-c", "b=$$1; shift; \"$$b\" \"$$@\" < .; echo \"exit=$$?\"", "sh", g.bin.clone()]
+        for a in args {
+            argv.push(a.replace("{I}", it))
+        }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = argv
+        cmd.cwd = g.dir.clone()
+        cmd.env = .Some(w9s_env(g))
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let o = std.sys.Process.run_status(cmd)?
+        out.push("${o.stdout}stderr:\n${o.stderr}".replace(it, "{I}"))
+    }
+    (out[0].clone(), out[1].clone())
+}
+
+@timeout(secs: 300)
+test "extra::wp09::batch_stdin_that_cannot_be_read_fails_or_reads_as_empty_like_the_oracle" {
+    provide { std.sys.Host } {
+        let (mine, rust) = w9s_dir_stdin(["iteration", "add", "{I}", "--batch"])?
+        std.r#test.expect(mine, rust)
+        if !rust.is_empty() {
+            assert rust.contains("exit=74")
+            assert rust.contains("ERROR Is a directory (os error 21)")
+        }
+        for entity in ["task", "artifact"] {
+            let (m, r) = w9s_dir_stdin([entity.clone(), "create", "--batch"])?
+            std.r#test.expect(m, r)
+            if !r.is_empty() {
+                assert r.contains("exit=0")
+            }
+        }
+    }
+}

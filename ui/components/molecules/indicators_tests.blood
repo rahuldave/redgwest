@@ -1,0 +1,28 @@
+namespace gest.ui.components.molecules.indicators
+
+// Port of the tests in src/ui/components/molecules/indicators.rs.
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "gest::ui::components::molecules::indicators::tests::it_renders_blocked_by" {
+    let out = render(Component.new().blocked_by(["hpvrlbme"]))
+    assert out.contains("blocked-by")
+    assert out.contains("hpvrlbme")
+}
+
+test "gest::ui::components::molecules::indicators::tests::it_renders_blocking_only" {
+    let out = render(Component.new().blocking(true))
+    assert out.contains("! blocking")
+}
+
+test "gest::ui::components::molecules::indicators::tests::it_renders_empty_for_no_indicators" {
+    assert render(Component.new()) == ""
+}
+
+// Not in the Rust suite: blocking comes first, parts join with two spaces, IDs cut to 8.
+test "extra::indicators::order_and_join" {
+    let out = render(Component.new().blocked_by(["aaaaaaaaaa", "bbbbbbbb"]).blocking(true))
+    assert out == "! blocking  blocked-by aaaaaaaa  blocked-by bbbbbbbb"
+}

@@ -1,0 +1,71 @@
+namespace gest.ui.components.molecules.field_list
+
+// Port of src/ui/components/molecules/field_list.rs: an aligned key-value field list composed
+// from Label and Value atoms.
+
+/// One row of a field list, kept until display so labels can be aligned.
+@derive(Eq, Show)
+pub struct Field {
+    /// Label text, padded to the longest label in the list.
+    pub label: str
+    /// Whether `value` is already styled and is printed as is, not in the `config.value` style.
+    pub styled: bool
+    /// Value text, or its rendered form for a pre-styled field.
+    pub value: str
+}
+
+/// Renders label-value pairs with labels right-padded for column alignment. Each row is
+/// indented by two spaces, with two spaces between label and value.
+@derive(Eq, Show)
+pub struct Component {
+    /// Rows in insertion order.
+    pub fields: Vec<Field> = []
+}
+
+/// Create an empty field list.
+pub fn Component.new() -> Component {
+    Component { fields: [] }
+}
+
+/// Append a label-value pair; the value is shown in the `config.value` style.
+pub fn Component.field(move c: Component, label: str, value: str) -> Component {
+    let fields = c.fields
+    fields.push(Field { label: label.clone(), styled: false, value: value.clone() })
+    Component { fields }
+}
+
+/// Append a pre-styled label-value pair that bypasses default value styling. The value is
+/// already rendered text (Rust renders `impl Display` here).
+pub fn Component.styled_field(move c: Component, label: str, value: str) -> Component {
+    let fields = c.fields
+    fields.push(Field { label: label.clone(), styled: true, value: value.clone() })
+    Component { fields }
+}
+
+/// `Display`: one line per field, joined by `\n` with no final newline; nothing when empty.
+/// Labels pad to the longest label's byte length.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    if c.fields.is_empty() {
+        return ""
+    }
+    let theme = gest.ui.style.global()
+    let max_label: u64 = 0
+    for f in c.fields {
+        max_label = std.num.max(max_label, f.label.len())
+    }
+    let out = ""
+    for i in 0..c.fields.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let field = c.fields[i].clone()
+        let label = gest.ui.components.atoms.label.Component.new(field.label, theme.muted()).pad_to(max_label)
+        if field.styled {
+            out.push("  ${label.to_string()}  ${field.value}")
+        } else {
+            let value = gest.ui.components.atoms.value.Component.new(field.value, theme.config_value())
+            out.push("  ${label.to_string()}  ${value.to_string()}")
+        }
+    }
+    out
+}

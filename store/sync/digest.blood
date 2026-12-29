@@ -1,0 +1,50 @@
+namespace gest.store.sync.digest
+
+// Port of src/store/sync/digest.rs: content digest computation and `sync_digests` cache helpers.
+//
+// `compute` is a thin wrapper over SHA-256 used by the per-entity adapters to decide whether an
+// on-disk file needs rewriting. `is_unchanged` and `record` are the read/write halves of the
+// `sync_digests` cache, keyed by `(project_id, repo-relative path)`.
+
+/// Compute the SHA-256 digest of `content`, returned as a lowercase hex string (64 characters).
+pub fn compute(content: [u8]) -> str {
+    let d = std.crypto.sha256(content)
+    let out: Vec<u8> = []
+    for b in d {
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Return `true` if the cached digest for `(project_id, relative_path)` matches `digest`.
+/// Returns `false` when no entry exists or when the entry is stale.
+pub fn is_unchanged(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, relative_path: str, digest: str) -> bool needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = match (try conn.query("SELECT digest FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2", [.Text(relative_path.clone()), .Text(project_id.to_string())])) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+    if rows.is_empty() {
+        return false
+    }
+    let cached = gest.store.text_at(rows[0], 0)?
+    cached == digest
+}
+
+/// Remove the cached digest for `relative_path` so that a follow-up `undo` + export cycle sees
+/// the cache as stale and rewrites the file. `Ok(())` whether or not a row existed.
+pub fn invalidate(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, relative_path: str) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try conn.execute("DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2", [.Text(relative_path.clone()), .Text(project_id.to_string())])) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// Insert or update the cached digest for `(project_id, relative_path)`. The row's `synced_at`
+/// is set to now.
+pub fn record(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, relative_path: str, digest: str) needs { gest.store.sqlite.Lite, std.sys.Clock } fails { gest.store.Error } {
+    let now = gest.chrono.DateTime.now().to_rfc3339()
+    match (try conn.execute("INSERT INTO sync_digests (project_id, relative_path, digest, synced_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(project_id, relative_path) DO UPDATE SET digest = ?3, synced_at = ?4", [.Text(project_id.to_string()), .Text(relative_path.clone()), .Text(digest.clone()), .Text(now)])) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}

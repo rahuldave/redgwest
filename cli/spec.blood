@@ -1,0 +1,471 @@
+namespace gest.cmdline.spec
+
+// The declarative model of gest's command line: what `#[derive(Parser)]` declares in
+// src/cli.rs and src/cli/**, as clap 4.6.7 sees it before `Command::_build_self`.
+//
+// `gest.cmdline.app.app()` declares every command with the builders below. The parser in
+// `gest.cmdline.parser` builds the tree the way clap does (help flag, help subcommand, global
+// arguments copied down, positional indexes, default actions and values), parses argv with
+// clap's algorithm and returns a `gest.cmdline.matches.Matches`.
+
+/// clap's `ArgAction`.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Set
+    Append
+    SetTrue
+    SetFalse
+    Count
+    Help
+    HelpShort
+    HelpLong
+    Version
+}
+
+/// The value parser of an argument: clap's parser for the Rust field type, or gest's
+/// `value_parser = fn`. `gest.cmdline.values.parse` runs it.
+@derive(Eq, Show)
+pub enum Kind {
+    /// `String`: any text.
+    Str
+    /// `bool` (the parser of `SetTrue` and `SetFalse`).
+    Bool
+    /// `u8` of `ArgAction::Count`.
+    Count
+    /// `PathBuf`: any text but the empty string.
+    PathBuf
+    /// `u16` or `u32`: clap's `RangedI64ValueParser` with the type's bounds.
+    Ranged { min: i64, max: i64 }
+    /// `u64`: clap's `RangedU64ValueParser`.
+    U64
+    /// `usize`: `usize::from_str`.
+    Usize
+    /// A `ValueEnum`: one of `values`.
+    Choice { values: Vec<str> }
+    /// `parse_priority` (src/cli/commands/task/priority.rs): `0`-`4` or a priority name.
+    Priority
+    /// `tag_arg::trim_tag`: the value, trimmed.
+    TrimTag
+    /// `TaskStatus::from_str`.
+    TaskStatus
+    /// `IterationStatus::from_str`.
+    IterationStatus
+    /// `RelationshipType::from_str`.
+    RelationshipType
+    /// `EntityType::from_str`.
+    EntityType
+    /// `std::net::IpAddr::from_str`.
+    IpAddr
+}
+
+/// A name and whether help lists it (`visible_alias` versus `alias`).
+@derive(Eq, Show)
+pub struct Alias {
+    pub name: str
+    pub visible: bool
+}
+
+/// clap's `ValueRange`: `min..=max` values; `max == std.u64.MAX` means unbounded.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub min: u64
+    pub max: u64
+}
+
+/// One argument (`#[arg(..)]` field).
+@derive(Eq, Show)
+pub struct Arg {
+    pub id: str
+    pub short: Option<str> = .None
+    pub long: Option<str> = .None
+    pub aliases: Vec<Alias> = []
+    pub short_aliases: Vec<Alias> = []
+    pub value_names: Vec<str> = []
+    /// `num_args`; `.None` takes the action's default (clap `Arg::_build`).
+    pub num: Option<Range> = .None
+    /// `.None` takes clap's default action (`Arg::_build`).
+    pub action: Option<Action> = .None
+    /// `.None` takes the action's default parser, or `Str`.
+    pub kind: Option<Kind> = .None
+    /// A positional argument (no `short` and no `long`); the build numbers it.
+    pub positional: bool = false
+    pub index: Option<u64> = .None
+    pub required: bool = false
+    pub global: bool = false
+    pub hide: bool = false
+    pub last: bool = false
+    pub trailing_var_arg: bool = false
+    pub allow_hyphen_values: bool = false
+    pub allow_negative_numbers: bool = false
+    pub require_equals: bool = false
+    pub exclusive: bool = false
+    pub ignore_case: bool = false
+    pub delimiter: Option<str> = .None
+    pub defaults: Vec<str> = []
+    pub default_missing: Vec<str> = []
+    pub terminator: Option<str> = .None
+    pub conflicts: Vec<str> = []
+    pub overrides: Vec<str> = []
+    pub needs_args: Vec<str> = []
+}
+
+/// An `ArgGroup`. The derive makes one per `#[derive(Args)]` struct, named after the struct.
+@derive(Eq, Show)
+pub struct Group {
+    pub id: str
+    pub args: Vec<str> = []
+    pub required: bool = false
+    pub multiple: bool = true
+    pub needs_args: Vec<str> = []
+    pub conflicts: Vec<str> = []
+}
+
+/// One command or subcommand.
+@derive(Eq, Show)
+pub struct Cmd {
+    pub name: str
+    pub aliases: Vec<Alias> = []
+    pub hide: bool = false
+    pub args: Vec<Arg> = []
+    pub groups: Vec<Group> = []
+    pub subs: Vec<Cmd> = []
+    pub subcommand_required: bool = false
+    pub arg_required_else_help: bool = false
+    pub disable_help_flag: bool = false
+    pub disable_version_flag: bool = false
+    pub disable_help_subcommand: bool = false
+    pub version: Option<str> = .None
+    /// clap's `long_help_exists`: `-h` and `--help` print different text (a `long_about`, or
+    /// an argument with a long help).
+    pub long_help: bool = false
+    /// Set by the build: `gest task create`.
+    pub bin_name: str = ""
+    /// Set by the build: the name the usage line starts with.
+    pub usage_name: str = ""
+    /// Set by the build: the command names from the root, `["gest", "task", "create"]`.
+    pub path: Vec<str> = []
+    /// Set by the build: this is the generated `help` subcommand.
+    pub is_help: bool = false
+}
+
+// ---- Builders: `cmd("create").alias("new").arg(opt("priority").short("p").long("priority"))`.
+
+/// A command named `name`.
+pub fn cmd(name: str) -> Cmd {
+    Cmd { name: name.clone() }
+}
+
+/// An option that takes one value (`Option<T>`, `ArgAction::Set`).
+pub fn opt(id: str) -> Arg {
+    Arg { id: id.clone(), action: .Some(.Set) }
+}
+
+/// A flag (`bool`, `ArgAction::SetTrue`).
+pub fn flag(id: str) -> Arg {
+    Arg { id: id.clone(), action: .Some(.SetTrue) }
+}
+
+/// A positional argument.
+pub fn pos(id: str) -> Arg {
+    Arg { id: id.clone(), positional: true, action: .Some(.Set) }
+}
+
+pub fn Cmd.alias(move c: Cmd, name: str) -> Cmd {
+    c.aliases.push(Alias { name: name.clone(), visible: false })
+    c
+}
+
+pub fn Cmd.visible_alias(move c: Cmd, name: str) -> Cmd {
+    c.aliases.push(Alias { name: name.clone(), visible: true })
+    c
+}
+
+pub fn Cmd.arg(move c: Cmd, move a: Arg) -> Cmd {
+    c.args.push(a)
+    c
+}
+
+pub fn Cmd.group(move c: Cmd, move g: Group) -> Cmd {
+    c.groups.push(g)
+    c
+}
+
+pub fn Cmd.sub(move c: Cmd, move s: Cmd) -> Cmd {
+    c.subs.push(s)
+    c
+}
+
+/// `#[command(subcommand)]` on a field that is not an `Option`: the derive sets
+/// `subcommand_required` and `arg_required_else_help`.
+pub fn Cmd.requires_subcommand(move c: Cmd) -> Cmd {
+    c.subcommand_required = true
+    c.arg_required_else_help = true
+    c
+}
+
+pub fn Cmd.no_version_flag(move c: Cmd) -> Cmd {
+    c.disable_version_flag = true
+    c
+}
+
+pub fn Cmd.long_help(move c: Cmd) -> Cmd {
+    c.long_help = true
+    c
+}
+
+/// A group named `id` over `args`, as the derive makes for a struct.
+pub fn group(id: str, args: Vec<str>) -> Group {
+    Group { id: id.clone(), args: args.clone() }
+}
+
+pub fn Arg.short(move a: Arg, s: str) -> Arg {
+    a.short = .Some(s.clone())
+    a
+}
+
+pub fn Arg.long(move a: Arg, l: str) -> Arg {
+    a.long = .Some(l.clone())
+    a
+}
+
+pub fn Arg.alias(move a: Arg, name: str) -> Arg {
+    a.aliases.push(Alias { name: name.clone(), visible: false })
+    a
+}
+
+pub fn Arg.visible_alias(move a: Arg, name: str) -> Arg {
+    a.aliases.push(Alias { name: name.clone(), visible: true })
+    a
+}
+
+pub fn Arg.value_name(move a: Arg, name: str) -> Arg {
+    a.value_names.push(name.clone())
+    a
+}
+
+pub fn Arg.num(move a: Arg, min: u64, max: u64) -> Arg {
+    a.num = .Some(Range { min, max })
+    a
+}
+
+pub fn Arg.action(move a: Arg, act: Action) -> Arg {
+    a.action = .Some(act)
+    a
+}
+
+/// `Vec<T>`: `ArgAction::Append`.
+pub fn Arg.append(move a: Arg) -> Arg {
+    a.action = .Some(.Append)
+    a
+}
+
+pub fn Arg.count(move a: Arg) -> Arg {
+    a.action = .Some(.Count)
+    a
+}
+
+pub fn Arg.kind(move a: Arg, move k: Kind) -> Arg {
+    a.kind = .Some(k)
+    a
+}
+
+pub fn Arg.required(move a: Arg) -> Arg {
+    a.required = true
+    a
+}
+
+pub fn Arg.global(move a: Arg) -> Arg {
+    a.global = true
+    a
+}
+
+pub fn Arg.hide(move a: Arg) -> Arg {
+    a.hide = true
+    a
+}
+
+pub fn Arg.delimiter(move a: Arg, d: str) -> Arg {
+    a.delimiter = .Some(d.clone())
+    a
+}
+
+pub fn Arg.default(move a: Arg, v: str) -> Arg {
+    a.defaults.push(v.clone())
+    a
+}
+
+pub fn Arg.conflicts_with(move a: Arg, id: str) -> Arg {
+    a.conflicts.push(id.clone())
+    a
+}
+
+pub fn Arg.needs_arg(move a: Arg, id: str) -> Arg {
+    a.needs_args.push(id.clone())
+    a
+}
+
+// ---- Queries used by the parser, usage and tests.
+
+/// The argument `id` of `c`.
+pub fn Cmd.find(c: Cmd, id: str) -> Option<Arg> {
+    for a in c.args {
+        if a.id == id {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn Cmd.has_arg(c: Cmd, id: str) -> bool {
+    for a in c.args {
+        if a.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The group `id` of `c`.
+pub fn Cmd.find_group(c: Cmd, id: str) -> Option<Group> {
+    for g in c.groups {
+        if g.id == id {
+            return .Some(g.clone())
+        }
+    }
+    .None
+}
+
+/// The index of the subcommand named `name`, by name or any alias (clap `find_subcommand`).
+pub fn Cmd.find_sub(c: Cmd, name: str) -> Option<u64> {
+    for i in 0..c.subs.len() {
+        if c.subs[i].name == name {
+            return .Some(i)
+        }
+        for al in c.subs[i].aliases {
+            if al.name == name {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Names and aliases of every subcommand, in order (clap `all_subcommand_names`).
+pub fn Cmd.all_sub_names(c: Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.subs {
+        out.push(s.name.clone())
+        for al in s.aliases {
+            out.push(al.name.clone())
+        }
+    }
+    out
+}
+
+pub fn Cmd.positionals(c: Cmd) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for a in c.args {
+        if a.positional {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// The positional with index `i`.
+pub fn Cmd.positional_at(c: Cmd, i: u64) -> Option<Arg> {
+    for a in c.args {
+        if a.positional && a.index == .Some(i) {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// The argument whose long name or alias is `name` (clap's key map).
+pub fn Cmd.find_long(c: Cmd, name: str) -> Option<Arg> {
+    for a in c.args {
+        if a.long == .Some(name.clone()) {
+            return .Some(a.clone())
+        }
+        for al in a.aliases {
+            if al.name == name {
+                return .Some(a.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The argument whose short name or short alias is `s`.
+pub fn Cmd.find_short(c: Cmd, s: str) -> Option<Arg> {
+    for a in c.args {
+        if a.short == .Some(s.clone()) {
+            return .Some(a.clone())
+        }
+        for al in a.short_aliases {
+            if al.name == s {
+                return .Some(a.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The groups that list `id` (clap `groups_for_arg`).
+pub fn Cmd.groups_for(c: Cmd, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in c.groups {
+        if g.args.contains(id) {
+            out.push(g.id.clone())
+        }
+    }
+    out
+}
+
+/// The command at `path` below `c` (names, not aliases), if any.
+pub fn Cmd.at_path(c: Cmd, path: Vec<str>) -> Option<Cmd> {
+    let cur = c.clone()
+    for name in path {
+        let .Some(i) = cur.find_sub(name) else {
+            return .None
+        }
+        let next = cur.subs[i].clone()
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn Arg.action_or_set(a: Arg) -> Action {
+    a.action ?? .Set
+}
+
+/// clap `Arg::get_num_args` after `_build`.
+pub fn Arg.range(a: Arg) -> Range {
+    a.num ?? Range { min: 1, max: 1 }
+}
+
+/// clap `is_takes_value_set`.
+pub fn Arg.takes_value(a: Arg) -> bool {
+    a.range().max != 0
+}
+
+/// clap `ValueRange::is_multiple`.
+pub fn Range.is_multiple(r: Range) -> bool {
+    r.min != r.max || 1 < r.min
+}
+
+/// clap `is_multiple_values_set`.
+pub fn Arg.multiple_values(a: Arg) -> bool {
+    a.range().is_multiple()
+}
+
+/// clap `Arg::is_multiple`: multiple values or `Append`.
+pub fn Arg.is_multiple(a: Arg) -> bool {
+    a.multiple_values() || a.action_or_set() == .Append
+}
+
+/// The help and version actions, which print and stop.
+pub fn Action.is_builtin(a: Action) -> bool {
+    a == .Help || a == .HelpShort || a == .HelpLong || a == .Version
+}

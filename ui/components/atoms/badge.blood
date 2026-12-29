@@ -1,0 +1,22 @@
+namespace gest.ui.components.atoms.badge
+
+// Port of src/ui/components/atoms/badge.rs: a short styled text fragment, typically used for
+// inline tags or status chips.
+
+/// A short styled text fragment.
+pub struct Component {
+    /// Style painted over the whole text.
+    pub style: gest.ui.yansi.Style
+    /// Text shown as is, with no padding or truncation.
+    pub text: str
+}
+
+/// Create a badge with the given text and style.
+pub fn Component.new(text: str, style: gest.ui.yansi.Style) -> Component {
+    Component { style, text: text.clone() }
+}
+
+/// `Display`: the text painted with the style.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.yansi.Switch } {
+    gest.ui.yansi.paint(c.text, c.style)
+}

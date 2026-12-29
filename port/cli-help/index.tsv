@@ -1,0 +1,94 @@
+command	aliases	about	-h differs from --help
+gest		(root)	y
+gest artifact		Manage artifacts	n
+gest artifact archive		Archive an artifact	n
+gest artifact create		Create a new artifact [alias: new]	n
+gest artifact delete		Delete an artifact and its dependent rows [alias: rm]	n
+gest artifact list		List artifacts [alias: ls]	n
+gest artifact meta		Get or set custom metadata	n
+gest artifact meta get		Get a metadata value by dot-delimited path	n
+gest artifact meta set		Set a metadata value at a dot-delimited path	n
+gest artifact meta unset		Remove a metadata value at a dot-delimited path	n
+gest artifact note		Manage notes on an artifact	n
+gest artifact note add		Add a note to an artifact	n
+gest artifact note delete		Delete a note from an artifact	n
+gest artifact note list		List notes on an artifact	n
+gest artifact note show		Show a single note	n
+gest artifact note update		Update a note's body	n
+gest artifact show		Show an artifact [alias: view]	n
+gest artifact tag		Add a tag to an artifact	n
+gest artifact untag		Remove a tag from an artifact	n
+gest artifact update		Update an artifact [alias: edit]	n
+gest config		View or modify configuration	n
+gest config get		Get a configuration value	n
+gest config set		Set a configuration value	n
+gest config show		Show the current configuration	n
+gest generate		Generate shell completions and man pages	n
+gest generate completions		Generate shell completions	n
+gest generate man-pages		Generate man pages	n
+gest init		Initialize gest for the current directory	n
+gest iteration		Manage iterations	n
+gest iteration add		Add a task to an iteration	n
+gest iteration advance		Validate active phase and advance to the next phase	n
+gest iteration cancel		Cancel an iteration	n
+gest iteration complete		Complete an iteration	n
+gest iteration create		Create a new iteration [alias: new]	n
+gest iteration delete		Delete an iteration and drop its task memberships	n
+gest iteration graph		Show phased task dependency graph	n
+gest iteration link		Link an iteration to another entity	n
+gest iteration list		List iterations [alias: ls]	n
+gest iteration meta		Get or set custom metadata	n
+gest iteration meta get		Get a metadata value by dot-delimited path	n
+gest iteration meta set		Set a metadata value at a dot-delimited path	n
+gest iteration meta unset		Remove a metadata value at a dot-delimited path	n
+gest iteration next		Return the next available task in an iteration	n
+gest iteration remove		Remove a task from an iteration [alias: rm]	n
+gest iteration reopen		Reopen a completed or cancelled iteration	n
+gest iteration show		Show an iteration [alias: view]	n
+gest iteration status		Show iteration progress summary	n
+gest iteration tag		Add a tag to an iteration	n
+gest iteration unlink		Remove a relationship between an iteration and another entity	n
+gest iteration untag		Remove a tag from an iteration	n
+gest iteration update		Update an iteration [alias: edit]	n
+gest migrate		Import v0.4.x flat-file data into the current project store	y
+gest project		Show or manage the current project [alias: p]	n
+gest project archive		Soft-archive a project, hiding it and its entities from default list views	n
+gest project attach		Attach the current directory to an existing project as a workspace	n
+gest project delete		Delete a project and all of its owned entities [alias: rm]	n
+gest project detach		Detach the current directory from its project	n
+gest project list		List all known projects [alias: ls]	n
+gest project unarchive		Restore an archived project to active status	n
+gest purge		Purge terminal, archived, and orphaned data from the store	n
+gest search		Search across all entity types	n
+gest self-update		Download and install the latest release from GitHub	n
+gest serve		Start the web dashboard server	n
+gest tag		List all tags	n
+gest tag add		Add tags to any entity (task, artifact, or iteration)	n
+gest tag list		List all tags	n
+gest tag remove		Remove tags from any entity (task, artifact, or iteration)	n
+gest task		Manage tasks	n
+gest task block		Mark a task as blocking another task	n
+gest task cancel		Cancel a task	n
+gest task claim		Claim a task (assign and mark in-progress)	n
+gest task complete		Mark a task as done	n
+gest task create		Create a new task [alias: new]	n
+gest task delete		Delete a task and its dependent rows [alias: rm]	n
+gest task link		Link a task to another entity	n
+gest task list		List tasks [alias: ls]	n
+gest task meta		Get or set custom metadata	n
+gest task meta get		Get a metadata value by dot-delimited path	n
+gest task meta set		Set a metadata value at a dot-delimited path	n
+gest task meta unset		Remove a metadata value at a dot-delimited path	n
+gest task note		Manage notes on a task	n
+gest task note add		Add a note to a task	n
+gest task note delete		Delete a note from a task	n
+gest task note list		List notes on a task	n
+gest task note show		Show a single note	n
+gest task note update		Update a note's body	n
+gest task show		Show a task [alias: view]	n
+gest task tag		Add a tag to a task	n
+gest task unlink		Remove a relationship from a task	n
+gest task untag		Remove a tag from a task	n
+gest task update		Update a task [alias: edit]	n
+gest undo		Undo the last command	n
+gest version		Print the current version, platform info, and check for available updates	n

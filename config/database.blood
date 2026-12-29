@@ -1,0 +1,119 @@
+namespace gest.config.database
+
+// Port of src/config/database.rs.
+
+/// Database connection settings from the `[database]` configuration table.
+///
+/// Connection details can be provided either as a complete URL or as individual components
+/// (scheme, host, port, username, password). When both a URL and individual components are
+/// present, the explicit URL takes precedence.
+@derive(Eq, Show)
+pub struct Settings {
+    /// Bearer or API token for database authentication.
+    pub auth_token: Option<str> = .None
+    /// Database server hostname or IP address.
+    pub host: Option<str> = .None
+    /// Password for username/password authentication.
+    pub password: Option<str> = .None
+    /// Port number the database server listens on.
+    pub port: Option<u16> = .None
+    /// Connection scheme (e.g. `sqlite`, `postgres`). Defaults to `sqlite` when building a URL
+    /// from components.
+    pub scheme: Option<str> = .None
+    /// Explicit connection URL. When set, component fields are ignored by `Settings.url`.
+    priv url: Option<str> = .None
+    /// Username for database authentication.
+    pub username: Option<str> = .None
+}
+
+/// The default settings: every field unset.
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// Returns the database connection URL.
+///
+/// If an explicit `url` was configured, it is returned as-is. Otherwise a URL is assembled from
+/// the individual component fields in the form `scheme://[user[:pass]@]host[:port]`. Returns
+/// `None` when no `url` or `host` is configured.
+pub fn Settings.url(s: Settings) -> Option<str> needs { gest.logging.Logger } {
+    if s.url is .Some(url) {
+        gest.logging.debug("database.url is set to: ${url}")
+        gest.logging.trace("using database.url")
+        return .Some(url.clone())
+    }
+    let .Some(host) = s.host else { return .None }
+    let scheme = s.scheme ?? "sqlite"
+    let url = "${scheme}://"
+    if s.username is .Some(username) {
+        url.push(username)
+        if s.password is .Some(password) {
+            url.push(":")
+            url.push(password)
+        }
+        url.push("@")
+    }
+    url.push(host)
+    if s.port is .Some(port) {
+        url.push(":${port}")
+    }
+    gest.logging.debug("database url resolves to ${url}")
+    gest.logging.trace("using ${url}")
+    .Some(url)
+}
+
+/// Deserialize the `[database]` table (`#[serde(default)]`: missing members keep their defaults,
+/// unknown members are ignored).
+pub fn Settings.from_value(v: toml.Value) -> Settings fails { gest.config.serde.DeError } {
+    let f = gest.config.serde.de_struct(v, "struct Settings", ["auth_token", "host", "password", "port", "scheme", "url", "username"])?
+    let s = Settings {}
+    for e in f.entries {
+        match e.key {
+            "auth_token" => s.auth_token = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            "host" => s.host = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            "password" => s.password = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            "port" => s.port = .Some(under_u16(f, e.key, try gest.config.serde.de_u16(e.value))?),
+            "scheme" => s.scheme = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            "url" => s.url = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            "username" => s.username = .Some(under(f, e.key, try gest.config.serde.de_string(e.value))?),
+            _ => {},
+        }
+    }
+    f.end()?
+    s
+}
+
+priv fn under(f: gest.config.serde.StructFields, key: str, move r: Result<str, gest.config.serde.DeError>) -> str fails { gest.config.serde.DeError } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail f.under(e, key),
+    }
+}
+
+priv fn under_u16(f: gest.config.serde.StructFields, key: str, move r: Result<u16, gest.config.serde.DeError>) -> u16 fails { gest.config.serde.DeError } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail f.under(e, key),
+    }
+}
+
+/// Serialize the `[database]` table: the fields that are set, in field order.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    push_str(mut entries, "auth_token", s.auth_token)
+    push_str(mut entries, "host", s.host)
+    push_str(mut entries, "password", s.password)
+    if s.port is .Some(p) {
+        entries.push(toml.Entry { key: "port", value: toml.Value.Int { v: p.to_i64() } })
+    }
+    push_str(mut entries, "scheme", s.scheme)
+    push_str(mut entries, "url", s.url)
+    push_str(mut entries, "username", s.username)
+    toml.Value.Table { entries }
+}
+
+priv fn push_str(mut entries: Vec<toml.Entry>, key: str, v: Option<str>) {
+    if v is .Some(x) {
+        entries.push(toml.Entry { key: key.clone(), value: gest.config.serde.string(x) })
+    }
+}

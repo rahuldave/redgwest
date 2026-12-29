@@ -1,0 +1,77 @@
+namespace gest.cmdline.commands.iteration.update
+
+// Port of src/cli/commands/iteration/update.rs: `gest iteration update <id> [-t TITLE]
+// [-d DESC] [-m K=V]... [--metadata-json J]...`.
+
+/// What the store part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    iteration: gest.store.model.iteration.Model
+    prefix_len: u64
+}
+
+/// Update the iteration's title, description or metadata within a recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration update: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let found = st(try gest.store.repo.iteration.find_by_id(conn, id))?
+    let .Some(before_iter) = found else {
+        fail gest.cmdline.Error.NotFound { msg: "iteration not found: ${raw_id}" }
+    }
+
+    let pairs = args.many("metadata")
+    let blobs = args.many("metadata_json")
+    let metadata: Option<gest.serde_json.Value> = if pairs.is_empty() && blobs.is_empty() {
+        .None
+    } else {
+        gest.cmdline.meta_args.build_metadata(.Some(before_iter.metadata.clone()), pairs, blobs)?
+    }
+
+    let before = before_iter.to_json()
+    let patch = gest.store.model.iteration.Patch {
+        description: args.one("description"),
+        metadata,
+        title: args.one("title"),
+    }
+    let done = st(try store_part(conn, project_id, id, before, patch))?
+
+    let short_id = done.iteration.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("updated iteration")
+        gest.ui.components.molecules.success_message.Component.new("updated iteration")
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("title", done.iteration.title)
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    id: gest.store.model.primitives.id.Id,
+    before: gest.serde_json.Value,
+    patch: gest.store.model.iteration.Patch,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration update")?
+    let iteration = gest.store.repo.iteration.update(conn, id, patch)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "iterations", id.to_string(), "modified", .Some(before.clone()))?
+    let prefix_len = gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string())?
+    let envelope = gest.ui.envelope.load_one(conn, .Iteration, id, iteration.to_json(), true)?
+    Done { envelope, iteration, prefix_len }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

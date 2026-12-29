@@ -1,0 +1,185 @@
+namespace gest.ui.envelope
+
+// Port of the tests in src/ui/envelope.rs. Rust's `Stub { name, status }` entity is its
+// serialized form here, a JSON object with those two members.
+
+priv fn stub_entity() -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("name", gest.store.json_str("test")),
+        gest.store.json_entry("status", gest.store.json_str("open")),
+    ])
+}
+
+priv fn bare_envelope() -> Envelope {
+    Envelope { entity: stub_entity(), notes: .None, relationships: [], tags: [] }
+}
+
+test "gest::ui::envelope::tests::envelope_serialization::it_flattens_entity_fields_to_top_level" {
+    let json = bare_envelope().to_value()
+    assert json.get("name") == .Some(gest.store.json_str("test"))
+    assert json.get("status") == .Some(gest.store.json_str("open"))
+}
+
+test "gest::ui::envelope::tests::envelope_serialization::it_omits_notes_key_when_none" {
+    let json = bare_envelope().to_value()
+    assert json.get("notes").is_none()
+}
+
+test "gest::ui::envelope::tests::envelope_serialization::it_serializes_empty_relationships_as_empty_array" {
+    let json = bare_envelope().to_value()
+    assert json.get("relationships") == .Some(gest.serde_json.Value.Array { items: [] })
+}
+
+test "gest::ui::envelope::tests::envelope_serialization::it_serializes_empty_tags_as_empty_array" {
+    let json = bare_envelope().to_value()
+    assert json.get("tags") == .Some(gest.serde_json.Value.Array { items: [] })
+}
+
+test "gest::ui::envelope::tests::envelope_serialization::it_serializes_notes_when_present" {
+    provide { std.sys.Host } {
+        let now = gest.chrono.DateTime.now()
+        let env = Envelope {
+            entity: stub_entity(),
+            notes: .Some([NoteView { body: "hello", created_at: now, id: gest.store.model.primitives.id.Id.new(), updated_at: now }]),
+            relationships: [],
+            tags: [],
+        }
+        let json = env.to_value()
+        let .Some(.Array { items: notes }) = json.get("notes") else {
+            assert false
+            return
+        }
+        assert notes.len() == 1
+        assert notes[0].get("body") == .Some(gest.store.json_str("hello"))
+    }
+}
+
+test "gest::ui::envelope::tests::note_view::it_serializes_all_fields" {
+    provide { std.sys.Host } {
+        let now = gest.chrono.DateTime.now()
+        let id = gest.store.model.primitives.id.Id.new()
+        let view = NoteView { body: "test body", created_at: now, id: id.clone(), updated_at: now }
+        let json = view.to_json()
+        assert json.get("body") == .Some(gest.store.json_str("test body"))
+        assert json.get("id") == .Some(gest.store.json_str(id.to_string()))
+        assert json.get("created_at").is_some()
+        assert json.get("updated_at").is_some()
+    }
+}
+
+test "gest::ui::envelope::tests::relationship_view::it_excludes_source_type_from_serialization" {
+    provide { std.sys.Host } {
+        let now = gest.chrono.DateTime.now()
+        let view = RelationshipView {
+            created_at: now,
+            id: gest.store.model.primitives.id.Id.new(),
+            rel_type: .Blocks,
+            source_id: gest.store.model.primitives.id.Id.new(),
+            target_id: gest.store.model.primitives.id.Id.new(),
+            target_type: .Task,
+            updated_at: now,
+        }
+        let json = view.to_json()
+        assert json.get("source_type").is_none()
+    }
+}
+
+test "gest::ui::envelope::tests::relationship_view::it_includes_all_expected_fields" {
+    provide { std.sys.Host } {
+        let now = gest.chrono.DateTime.now()
+        let view = RelationshipView {
+            created_at: now,
+            id: gest.store.model.primitives.id.Id.new(),
+            rel_type: .BlockedBy,
+            source_id: gest.store.model.primitives.id.Id.new(),
+            target_id: gest.store.model.primitives.id.Id.new(),
+            target_type: .Artifact,
+            updated_at: now,
+        }
+        let json = view.to_json()
+        for k in ["created_at", "id", "rel_type", "source_id", "target_id", "target_type", "updated_at"] {
+            assert json.get(k).is_some()
+        }
+    }
+}
+
+// Beyond the Rust suite: the member order `--json` prints, and the sidecars of a real store.
+
+test "extra::envelope::pretty_json_keeps_entity_fields_then_notes_relationships_tags" {
+    let env = Envelope {
+        entity: gest.store.json_object([
+            gest.store.json_entry("zeta", gest.store.json_str("z")),
+            gest.store.json_entry("alpha", gest.store.json_str("a")),
+        ]),
+        notes: .Some([]),
+        relationships: [],
+        tags: ["b", "a"],
+    }
+    std.r#test.expect(gest.serde_json.to_string_pretty(env.to_json()), "{\n  \"alpha\": \"a\",\n  \"zeta\": \"z\",\n  \"notes\": [],\n  \"relationships\": [],\n  \"tags\": [\n    \"b\",\n    \"a\"\n  ]\n}")
+    // `to_value` sorts every key, as a serde_json Map does.
+    std.r#test.expect(gest.serde_json.to_string(env.to_value()), "{\"alpha\":\"a\",\"notes\":[],\"relationships\":[],\"tags\":[\"b\",\"a\"],\"zeta\":\"z\"}")
+}
+
+test "extra::envelope::relationship_view_text_values" {
+    provide { std.sys.Host } {
+        let now = gest.chrono.DateTime.now()
+        let view = RelationshipView {
+            created_at: now,
+            id: gest.store.model.primitives.id.Id.new(),
+            rel_type: .BlockedBy,
+            source_id: gest.store.model.primitives.id.Id.new(),
+            target_id: gest.store.model.primitives.id.Id.new(),
+            target_type: .Iteration,
+            updated_at: now,
+        }
+        let json = view.to_json()
+        assert json.get("rel_type") == .Some(gest.store.json_str("blocked-by"))
+        assert json.get("target_type") == .Some(gest.store.json_str("iteration"))
+    }
+}
+
+test "extra::envelope::load_many_gives_each_entity_its_sidecars_and_a_repeat_none" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-envelope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, project_id) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = gest.store.repo.task.create(conn, project_id, gest.store.model.task.New { title: "A" })?
+        let b = gest.store.repo.task.create(conn, project_id, gest.store.model.task.New { title: "B" })?
+        let tx = gest.store.repo.transaction.begin(conn, project_id, "task tag")?
+        let _ = gest.store.repo.tag.attach_recorded(conn, tx.id, .Task, a.id, "red")?
+        let _ = gest.store.repo.note.create(conn, .Task, b.id, gest.store.model.note.New { author_id: .None, body: "n" })?
+        let envs = load_many(conn, .Task, [(a.id.clone(), a.to_json()), (b.id.clone(), b.to_json()), (a.id.clone(), a.to_json())], true)?
+        assert envs.len() == 3
+        assert envs[0].tags == ["red"]
+        assert envs[0].notes == .Some([])
+        assert envs[1].tags.is_empty()
+        let .Some(notes_b) = envs[1].notes else {
+            assert false
+            return
+        }
+        assert notes_b.len() == 1 && notes_b[0].body == "n"
+        // The batch maps are drained (`HashMap::remove`): the repeated ID gets nothing.
+        assert envs[2].tags.is_empty()
+        let without = load_one(conn, .Task, b.id, b.to_json(), false)?
+        assert without.notes.is_none()
+    }
+}
+
+test "extra::envelope::a_repeated_id_gets_no_relationships_or_notes_either" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-envelope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, project_id) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = gest.store.repo.task.create(conn, project_id, gest.store.model.task.New { title: "A" })?
+        let b = gest.store.repo.task.create(conn, project_id, gest.store.model.task.New { title: "B" })?
+        let _ = gest.store.repo.relationship.create(conn, .ChildOf, .Task, a.id, .Task, b.id)?
+        let _ = gest.store.repo.note.create(conn, .Task, a.id, gest.store.model.note.New { author_id: .None, body: "n" })?
+        let envs = load_many(conn, .Task, [(a.id.clone(), a.to_json()), (a.id.clone(), a.to_json())], true)?
+        assert envs[0].relationships.len() == 1
+        assert (envs[0].notes ?? []).len() == 1
+        assert envs[1].relationships.is_empty()
+        assert envs[1].notes == .Some([])
+    }
+}

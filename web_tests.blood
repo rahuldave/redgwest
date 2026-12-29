@@ -1,0 +1,860 @@
+namespace gest.web
+
+// Port of the tests in src/web.rs, and in-memory tests of the whole middleware stack. The
+// socket-level tests (the hyper wire, SSE, the reload socket, the oracle comparison) are in
+// web/server_tests.blood.
+
+priv fn count_of(hay: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let n: u64 = 0
+    let rest = hay.clone()
+    while (try rest.find(needle)) is .Ok(i) {
+        n += 1
+        rest = rest[i + needle.len()..].clone()
+    }
+    n
+}
+
+priv fn between(hay: str, start_marker: str, end_char: str) -> str {
+    let .Ok(a) = (try hay.find(start_marker)) else {
+        assert false
+        return ""
+    }
+    let start = a + start_marker.len()
+    let rest = hay[start..].clone()
+    let .Ok(b) = (try rest.find(end_char)) else {
+        assert false
+        return ""
+    }
+    rest[0..b].clone()
+}
+
+priv fn body_of(r: gest.web.axum.Response) -> str {
+    std.text.from_utf8_lossy(r.body_bytes().view_of())
+}
+
+// --- From conversions ------------------------------------------------------------------------
+
+test "gest::web::tests::from_askama_error::it_converts_a_render_error_into_an_internal_error" {
+    // askama::Error::Fmt displays as "formatter error".
+    let err = Error.from_askama("formatter error")
+    assert err is .Internal { .. }
+}
+
+test "gest::web::tests::from_serde_json_error::it_converts_a_json_error_into_an_internal_error" {
+    let parsed = try gest.serde_json.from_str("{not json}")
+    let .Err(json_err) = parsed else {
+        assert false
+        return
+    }
+    let err = Error.from_serde_json(json_err.message())
+    assert err is .Internal { .. }
+}
+
+test "gest::web::tests::from_store_error::it_maps_any_other_store_error_to_internal" {
+    let err = Error.from_store(gest.store.Error.InvalidPrefix { msg: "bad" })
+    assert err is .Internal { .. }
+}
+
+test "gest::web::tests::from_store_error::it_maps_store_not_found_to_not_found" {
+    let err = Error.from_store(gest.store.Error.NotFound { what: "task xyz" })
+    assert err == .NotFound
+}
+
+// --- IntoResponse ----------------------------------------------------------------------------
+
+test "gest::web::tests::into_response::it_hides_internal_details_in_the_rendered_body" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let secret = "db connection string leaked"
+            let r = Error.Internal { detail: secret.clone() }.into_response()
+            assert r.status == 500
+            let body = body_of(r)
+            assert !body.contains(secret)
+            assert body.contains("Something went wrong")
+        }
+    }
+}
+
+test "gest::web::tests::into_response::it_renders_bad_request_with_a_400_status" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let r = Error.BadRequest { msg: "invalid priority" }.into_response()
+            assert r.status == 400
+            let body = body_of(r)
+            assert body.contains("invalid priority")
+            assert body.contains("<html")
+        }
+    }
+}
+
+test "gest::web::tests::into_response::it_renders_internal_as_a_500_html_error_page" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let r = Error.Internal { detail: "boom" }.into_response()
+            assert r.status == 500
+            let body = body_of(r)
+            assert body.contains("<html")
+            assert body.contains("500")
+        }
+    }
+}
+
+test "gest::web::tests::into_response::it_renders_io_as_a_500_html_error_page" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let r = Error.Io { msg: "disk full" }.into_response()
+            assert r.status == 500
+            let body = body_of(r)
+            assert !body.contains("disk full")
+            assert body.contains("<html")
+            assert body.contains("500")
+        }
+    }
+}
+
+test "gest::web::tests::into_response::it_renders_not_found_with_a_404_status" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let r = Error.NotFound.into_response()
+            assert r.status == 404
+            let body = body_of(r)
+            assert body.contains("404")
+            assert body.contains("<html")
+        }
+    }
+}
+
+test "gest::web::tests::into_response::it_renders_notify_as_a_500_html_error_page" {
+    provide { std.sys.Random.Live, gest.logging.Logger.Off } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let r = Error.Notify { msg: "watcher exploded" }.into_response()
+            assert r.status == 500
+            let body = body_of(r)
+            assert !body.contains("watcher exploded")
+            assert body.contains("<html")
+            assert body.contains("500")
+        }
+    }
+}
+
+test "extra::web::into_response::it_logs_internal_io_and_notify_details_at_error_level" {
+    provide { std.sys.Random.Live, std.sys.Stdio.Capture, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        provide { gest.logging.Logger.Stderr(.Warn), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let _ = Error.Internal { detail: "a" }.into_response()
+            let _ = Error.Io { msg: "b" }.into_response()
+            let _ = Error.Notify { msg: "c" }.into_response()
+            let _ = Error.BadRequest { msg: "d" }.into_response()
+            let _ = Error.NotFound.into_response()
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "ERROR internal error: a\nERROR io error: b\nERROR notify error: c\n"
+    }
+}
+
+test "extra::web::render_error::the_page_titles_and_shows_status_and_escaped_message" {
+    provide { gest.web.nonce.Markers.Fixed("NONCE", "TOKEN") } {
+        let r = render_error(400, "bad <x> & \"y\"")
+        assert r.content_type() == .Some("text/html; charset=utf-8")
+        let body = body_of(r)
+        assert body.contains("<title>400 — error · gest</title>")
+        assert body.contains("<p class=\"c-pewter\" style=\"margin-bottom: 24px;\">bad &#60;x&#62; &#38; &#34;y&#34;</p>")
+        assert body.contains("<meta name=\"csrf-token\" content=\"TOKEN\">")
+        assert count_of(body, "nonce=\"NONCE\"") == 2
+        assert !body.ends_with("\n")
+    }
+}
+
+test "extra::web::reload_socket_path::it_prefers_the_gest_dir_and_joins_like_path_join" {
+    assert reload_socket_path(.Some("/p/.gest"), "/d") == "/p/.gest/web.sock"
+    assert reload_socket_path(.Some("/p/.gest/"), "/d") == "/p/.gest/web.sock"
+    assert reload_socket_path(.None, "/data/gest") == "/data/gest/web.sock"
+    assert reload_socket_path(.None, "") == "web.sock"
+}
+
+// --- middleware_chain: security headers and nonce around one page ------------------------------
+
+priv fn chain_page() -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    let placeholder = gest.web.nonce.nonce_placeholder()
+    gest.web.axum.Response.html(200, "<html><head><style nonce=\"${placeholder}\">x{}</style></head><body><script nonce=\"${placeholder}\">1;</script></body></html>")
+}
+
+/// Rust's `test_router()`: `/` with `add_security_headers` inside `attach_nonce`.
+priv fn chain_call(uri: str) -> gest.web.axum.Response needs { std.sys.Random, gest.web.nonce.Markers } {
+    let req = gest.web.axum.Request.new("GET", uri)
+    let nonce = gest.web.nonce.attach_nonce(mut req).as_str()
+    let csp = gest.web.security_headers.csp_for(req)
+    let r = chain_page()
+    gest.web.security_headers.apply(mut r, csp)
+    let out = gest.web.nonce.rewrite_html_body(move r, nonce)
+    gest.web.axum.finish_top_level(move out, "GET", .None)
+}
+
+test "gest::web::tests::middleware_chain::it_emits_a_csp_header_that_never_contains_unsafe_inline" {
+    provide { std.sys.Random.Live } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let response = chain_call("/")
+            let csp = response.headers.get_str("content-security-policy") ?? ""
+            assert csp.contains("default-src 'self'")
+            assert csp.contains("script-src 'self' 'nonce-")
+            assert csp.contains("style-src 'self' 'unsafe-inline'")
+            let script_src = ""
+            for d in csp.split(";") {
+                if script_src.is_empty() && gest.web.csrf.rust_trim(d).starts_with("script-src") {
+                    script_src = d.clone()
+                }
+            }
+            assert !script_src.is_empty()
+            assert !script_src.contains("'unsafe-inline'")
+        }
+    }
+}
+
+test "gest::web::tests::middleware_chain::it_sets_the_permissions_and_referrer_policy_headers" {
+    provide { std.sys.Random.Live } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let response = chain_call("/")
+            let referrer = response.headers.get_str("referrer-policy") ?? ""
+            let permissions = response.headers.get_str("permissions-policy") ?? ""
+            assert referrer == "no-referrer"
+            assert permissions.contains("camera=()")
+            assert permissions.contains("microphone=()")
+            assert permissions.contains("geolocation=()")
+        }
+    }
+}
+
+test "gest::web::tests::middleware_chain::it_stamps_the_same_nonce_in_the_csp_header_and_the_response_body" {
+    provide { std.sys.Random.Live } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let response = chain_call("/")
+            let csp = response.headers.get_str("content-security-policy") ?? ""
+            let body = body_of(response)
+            let nonce = between(csp, "'nonce-", "'")
+            assert !nonce.is_empty()
+            assert !body.contains(gest.web.nonce.nonce_placeholder())
+            assert count_of(body, "nonce=\"${nonce}\"") == 2
+        }
+    }
+}
+
+// --- preview_csrf_tests and web_export_tests ---------------------------------------------------
+
+test "gest::web::preview_csrf_tests::it_gives_user_text_on_the_edit_page_neither_the_token_nor_the_nonce" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let hostile = "__CSRF_TOKEN__ __CSP_NONCE__"
+            let task = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: hostile.clone(), description: hostile.clone() })?
+            let _ = gest.store.repo.tag.attach(conn, .Task, task.id, hostile)?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let response = get(app, "/tasks/${task.id.to_string()}/edit")
+            let csp = response.headers.get_str("content-security-policy") ?? ""
+            let nonce = between(csp, "'nonce-", "'")
+            let html = body_of(response)
+            let token = page_token(html)
+            // The meta tag and the hidden form field carry the token; the head style and the
+            // footer script carry the nonce.
+            assert count_of(html, token) == 2
+            assert count_of(html, nonce) == 2
+            assert html.contains("__CSRF_TOKEN__")
+        }
+    }
+}
+
+/// Rust's `synced`: a store synced with `<dir>/.gest`, and one task `Old title` that a CLI command
+/// created and exported. Returns the task id.
+priv fn synced(store: gest.store.Db, conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, gest_dir: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs }
+    fails { gest.store.Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(gest_dir)?
+    let task = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Old title" })?
+    gest.store.sync.export(conn, pid, gest_dir)?
+    let _ = store
+    task.id.clone()
+}
+
+/// The page's cookie and form token.
+priv fn csrf(app: App) -> (str, str)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    let page = get(app, "/")
+    (cookie_pair(page.headers.get_str("set-cookie") ?? ""), page_token(body_of(page)))
+}
+
+/// Every file under `dir` with its modification time in nanoseconds, sorted (Rust: `walk` and
+/// `metadata().modified()`).
+priv fn stamps(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/find")
+    cmd.args = [dir.clone(), "-type", "f", "-exec", "/usr/bin/stat", "-f", "%N %Fm", "{}", "+"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let lines = out.stdout.lines()
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let o = std.sys.Process.run_status(cmd)?
+    assert o.status == std.sys.Exit.Code { code: 0 }
+}
+
+priv fn status_is_redirection(status: u16) -> bool {
+    status >= 300 && status < 400
+}
+
+test "gest::web::web_export_tests::it_keeps_a_web_edit_through_the_next_cli_import" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let (cookie, token) = csrf(app)
+            let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=New+title&description=&status=open&priority=")
+            assert status_is_redirection(r.status)
+            gest.store.sync.import(conn, pid, gest_dir)?
+            let .Some(task) = gest.store.repo.task.find_by_id(conn, task_id)? else {
+                assert false
+                return
+            }
+            assert task.title == "New title"
+        }
+    }
+}
+
+test "gest::web::web_export_tests::it_exports_nothing_for_a_rejected_write" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let (cookie, token) = csrf(app)
+            let before = std.sys.Fs.list("${gest_dir}/task")?.len()
+            let stamped = stamps(gest_dir)?
+            assert stamped.contains("/task/")
+            let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=X&description=&status=bogus&priority=")
+            assert r.status == 400
+            assert stamps(gest_dir)? == stamped
+            assert std.sys.Fs.list("${gest_dir}/task")?.len() == before
+        }
+    }
+}
+
+test "gest::web::web_export_tests::adv_it_keeps_a_task_file_pulled_into_gest_dir_while_serve_runs" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let (cookie, token) = csrf(app)
+            let old = "${gest_dir}/task/${task_id.to_string()}.yaml"
+            let other_id = gest.store.model.primitives.id.Id.new()
+            let pulled = "${gest_dir}/task/${other_id.to_string()}.yaml"
+            let text = std.sys.Fs.read_text(old)?.replace(task_id.to_string(), other_id.to_string()).replace("Old title", "Pulled task")
+            std.sys.Fs.write(pulled, std.bytes.of_str(text))?
+            let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=New+title&description=&status=open&priority=")
+            assert status_is_redirection(r.status)
+            assert std.sys.Fs.exists(pulled)?
+        }
+    }
+}
+
+test "gest::web::web_export_tests::adv_it_keeps_a_partly_saved_web_write_through_the_next_cli_import" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let target = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Target" })?
+            gest.store.sync.export(conn, pid, gest_dir)?
+            // Stands in for any store error after the first statement, such as SQLITE_BUSY.
+            let _ = gest.store.repo.execute(conn, "CREATE TRIGGER adv_fail BEFORE INSERT ON relationships BEGIN SELECT RAISE(ABORT, 'boom'); END", [])?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let (cookie, token) = csrf(app)
+            let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=New+title&description=&status=open&priority=&link_rel%5B%5D=blocks&link_ref%5B%5D=tasks%2F${target.id.to_string()}")
+            assert r.status == 500
+            let .Some(shown) = gest.store.repo.task.find_by_id(conn, task_id)? else {
+                assert false
+                return
+            }
+            assert shown.title == "New title"
+            gest.store.sync.import(conn, pid, gest_dir)?
+            let .Some(task) = gest.store.repo.task.find_by_id(conn, task_id)? else {
+                assert false
+                return
+            }
+            assert task.title == "New title"
+        }
+    }
+}
+
+test "gest::web::web_export_tests::adv_it_does_not_report_success_when_the_export_fails" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let (cookie, token) = csrf(app)
+            let file = "${gest_dir}/task/${task_id.to_string()}.yaml"
+            chmod("444", file)?
+            let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=New+title&description=&status=open&priority=")
+            chmod("644", file)?
+            gest.store.sync.import(conn, pid, gest_dir)?
+            let .Some(task) = gest.store.repo.task.find_by_id(conn, task_id)? else {
+                assert false
+                return
+            }
+            assert !status_is_redirection(r.status) || task.title == "New title"
+            // The export fails, so the browser gets the 500 and no redirect.
+            assert r.status == 500
+            assert r.reload
+        }
+    }
+}
+
+// --- The whole stack in memory -----------------------------------------------------------------
+
+priv fn page_token(html: str) -> str {
+    between(html, "<meta name=\"csrf-token\" content=\"", "\"")
+}
+
+priv fn cookie_pair(set_cookie: str) -> str {
+    match (try set_cookie.find(";")) {
+        .Ok(i) => set_cookie[0..i].clone(),
+        .Err(_) => set_cookie.clone(),
+    }
+}
+
+priv fn get(app: App, uri: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    handle(app, gest.web.axum.Request.new("GET", uri))
+}
+
+priv fn post(app: App, uri: str, cookie: str, body: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock }
+{
+    let req = gest.web.axum.Request.new("POST", uri)
+    if !cookie.is_empty() {
+        req.headers.insert("cookie", cookie)
+    }
+    req.headers.insert("content-type", "application/x-www-form-urlencoded")
+    req.body = std.bytes.of_str(body)
+    handle(app, req)
+}
+
+priv fn header_names(r: gest.web.axum.Response) -> str {
+    let names: Vec<str> = []
+    for e in r.headers.entries {
+        names.push(e.name.clone())
+    }
+    std.text.join(names, ",")
+}
+
+test "extra::web::stack::a_page_gets_every_layer_in_rust_header_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let r = get(app, "/")
+            assert r.status == 200
+            assert header_names(r) == "content-type,content-security-policy,permissions-policy,referrer-policy,x-content-type-options,x-frame-options,set-cookie,content-length"
+            let body = body_of(r)
+            assert r.headers.get_str("content-length") == .Some("${body.len()}")
+            let csp = r.headers.get_str("content-security-policy") ?? ""
+            let nonce = between(csp, "'nonce-", "'")
+            assert nonce.len() == 22
+            assert count_of(body, nonce) == 2
+            let token = page_token(body)
+            assert token.len() == 43
+            let cookie = r.headers.get_str("set-cookie") ?? ""
+            assert cookie.starts_with("gest_csrf=${token}.")
+            assert !body.contains(gest.web.nonce.nonce_placeholder())
+            assert !body.contains(gest.web.csrf.csrf_token_placeholder())
+            assert body.contains("<div class=\"dash-card-count\">0</div>")
+            // The same cookie back: no new cookie, the same token on the page.
+            let req = gest.web.axum.Request.new("GET", "/_dashboard")
+            req.headers.insert("cookie", cookie_pair(cookie))
+            let again = handle(app, req)
+            assert again.headers.get_bytes("set-cookie").is_none()
+            assert body_of(again).starts_with("<h1 class=\"section-heading\">Dashboard</h1>")
+        }
+    }
+}
+
+test "extra::web::stack::fallbacks_405_head_and_csrf_answer_like_axum" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            // No route: the 404 page, through every layer.
+            let nf = get(app, "/tasks/")
+            assert nf.status == 404
+            assert body_of(nf).contains("<title>404 — not found · gest</title>")
+            assert nf.headers.contains("content-security-policy")
+            // Wrong method: an empty 405 with allow after set-cookie.
+            let na = get(app, "/api/render-markdown")
+            assert na.status == 405
+            assert header_names(na) == "content-security-policy,permissions-policy,referrer-policy,x-content-type-options,x-frame-options,set-cookie,allow,content-length"
+            assert na.headers.get_str("allow") == .Some("POST")
+            assert na.headers.get_str("content-length") == .Some("0")
+            let lower = handle(app, gest.web.axum.Request.new("get", "/"))
+            assert lower.status == 405
+            assert lower.headers.get_str("allow") == .Some("GET,HEAD")
+            // HEAD: the GET handler's headers, content-length of the full body, no body.
+            let head = handle(app, gest.web.axum.Request.new("HEAD", "/static/live.js"))
+            assert head.status == 200
+            assert head.headers.get_str("content-length") == .Some("${(gest.web.assets.asset("live.js") ?? "").len()}")
+            assert head.body_bytes().len() == 0
+            // A POST without a token: 403 from the outermost layer, so no security headers,
+            // but axum still adds allow for a path that does not answer POST.
+            let rejected = post(app, "/", "", "")
+            assert rejected.status == 403
+            assert header_names(rejected) == "content-type,allow,content-length"
+            assert body_of(rejected) == "csrf token missing or invalid"
+            let rejected2 = post(app, "/nowhere", "", "")
+            assert header_names(rejected2) == "content-type,content-length"
+        }
+    }
+}
+
+test "extra::web::stack::extractor_rejections_are_plain_text_through_the_layers" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let dup = get(app, "/api/search?q=a&q=b")
+            assert dup.status == 400
+            assert body_of(dup) == "Failed to deserialize query string: duplicate field `q`"
+            assert dup.content_type() == .Some("text/plain; charset=utf-8")
+            let empty = get(app, "/api/search?q=")
+            assert body_of(empty) == "[]"
+            assert empty.content_type() == .Some("application/json")
+            let bad_hash = get(app, "/avatars/..%2Fescape")
+            assert bad_hash.status == 400
+            assert body_of(bad_hash).contains("invalid avatar hash: &#34;../escape&#34;")
+            let bad_utf8 = get(app, "/avatars/%ff")
+            assert bad_utf8.status == 400
+            assert body_of(bad_utf8) == "Invalid URL: Invalid UTF-8 in `hash`"
+            let page = get(app, "/")
+            let token = page_token(body_of(page))
+            let cookie = cookie_pair(page.headers.get_str("set-cookie") ?? "")
+            // 415: the CSRF layer passes (it reads the body whatever its type), the Form extractor refuses.
+            let req = gest.web.axum.Request.new("POST", "/api/render-markdown")
+            req.headers.insert("cookie", cookie)
+            req.headers.insert("content-type", "text/plain")
+            req.body = std.bytes.of_str("_csrf=${token}")
+            let r415 = handle(app, req)
+            assert r415.status == 415
+            assert body_of(r415) == "Form requests must have `Content-Type: application/x-www-form-urlencoded`"
+            let r422 = post(app, "/api/render-markdown", cookie, "_csrf=${token}")
+            assert r422.status == 422
+            assert body_of(r422) == "Failed to deserialize form body: missing field `body`"
+            let r422b = post(app, "/api/render-markdown", cookie, "_csrf=${token}&body=a&body=b")
+            assert body_of(r422b) == "Failed to deserialize form body: duplicate field `body`"
+            let big = "_csrf=${token}&body="
+            while big.len() <= gest.web.axum.DEFAULT_BODY_LIMIT {
+                big.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            }
+            let r413 = post(app, "/api/render-markdown", cookie, big)
+            assert r413.status == 413
+            assert body_of(r413) == "Failed to buffer the request body: length limit exceeded"
+        }
+    }
+}
+
+test "gest::web::preview_csrf_tests::it_renders_a_preview_posted_with_the_token_from_the_page" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let page = get(app, "/")
+            let cookie = cookie_pair(page.headers.get_str("set-cookie") ?? "")
+            let token = page_token(body_of(page))
+            let response = post(app, "/api/render-markdown", cookie, "_csrf=${token}&body=%2A%2Ahi%2A%2A")
+            assert response.status == 200
+            assert body_of(response).contains("<strong>hi</strong>")
+        }
+    }
+}
+
+test "extra::web::preview_csrf::the_page_token_and_cookie_pass_the_csrf_layer_on_the_preview_route" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let page = get(app, "/")
+            let token = page_token(body_of(page))
+            let cookie = cookie_pair(page.headers.get_str("set-cookie") ?? "")
+            // Without the body field the request reaches the Form extractor (422), so the CSRF
+            // layer accepted the page's token and cookie; a wrong token stops at 403.
+            assert post(app, "/api/render-markdown", cookie, "_csrf=${token}").status == 422
+            assert post(app, "/api/render-markdown", cookie, "_csrf=x${token}").status == 403
+            assert post(app, "/api/render-markdown", "", "_csrf=${token}").status == 403
+        }
+    }
+}
+
+test "extra::web::sync_export::a_write_imports_then_exports_and_a_read_does_neither" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            std.sys.Fs.make_dir_all(gest_dir)?
+            store.configure_sync(pid, gest_dir)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            // A read exports nothing.
+            let _ = get(app, "/")
+            assert !std.sys.Fs.exists("${gest_dir}/project.yaml")?
+            // A task that a CLI command wrote straight to the database (no export).
+            let t = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "From CLI" })?
+            let page = get(app, "/")
+            let token = page_token(body_of(page))
+            let cookie = cookie_pair(page.headers.get_str("set-cookie") ?? "")
+            // A write to a route that 404s still runs the export, which writes the task file.
+            let r = post(app, "/nowhere", cookie, "_csrf=${token}")
+            assert r.status == 404
+            assert std.sys.Fs.exists("${gest_dir}/task/${t.id.to_string()}.yaml")?
+            // The preview route is not a write.
+            std.sys.Fs.remove_tree("${gest_dir}/task")?
+            let _ = post(app, "/api/render-markdown", cookie, "_csrf=${token}")
+            assert !std.sys.Fs.exists("${gest_dir}/task")?
+        }
+    }
+}
+
+test "extra::web::sync_export::a_failed_import_answers_500_with_the_read_message" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.store.WebWriteLock.Mutex, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Stdio.Capture } {
+        provide { gest.logging.Logger.Stderr(.Warn), std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            std.sys.Fs.make_dir_all("${gest_dir}/task")?
+            std.sys.Fs.write("${gest_dir}/task/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.yaml", std.bytes.of_str("id: [unclosed\n"))?
+            store.configure_sync(pid, gest_dir)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let page = get(app, "/")
+            let token = page_token(body_of(page))
+            let cookie = cookie_pair(page.headers.get_str("set-cookie") ?? "")
+            let r = post(app, "/nowhere", cookie, "_csrf=${token}")
+            assert r.status == 500
+            assert r.content_type() == .Some("text/plain; charset=utf-8")
+            let body = body_of(r)
+            assert body.starts_with("gest could not read the .gest/ directory: ")
+            assert body.ends_with(". The change may be lost on the next gest command.")
+            // The lock was released: a second write answers too instead of waiting for ever.
+            assert post(app, "/nowhere", cookie, "_csrf=${token}").status == 500
+        }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("WARN  sync import before web write failed: ")
+        }
+    }
+}
+
+// --- The URL table -----------------------------------------------------------------------------
+
+/// The rows of the route table in port/web.md: (method, path pattern, handler).
+priv fn web_md_routes() -> Vec<(str, str, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("port/web.md")?
+    let out: Vec<(str, str, str)> = []
+    for line in text.split("\n") {
+        if !line.starts_with("| ") {
+            continue
+        }
+        let cells: Vec<str> = []
+        for c in line.split("|") {
+            cells.push(gest.web.csrf.rust_trim(c).clone())
+        }
+        // ["", "#", "Method", "Path", "Handler", ...]
+        if cells.len() < 6 || (cells[2] != "GET" && cells[2] != "POST") || !cells[3].starts_with("`/") {
+            continue
+        }
+        let path = cells[3][1..cells[3].len() - 1].clone()
+        let handler = cells[4][1..cells[4].len() - 1].clone()
+        out.push((cells[2].clone(), path, handler))
+    }
+    out
+}
+
+/// A concrete path that matches `pattern`.
+priv fn sample_path(pattern: str) -> str {
+    let out = ""
+    for seg in pattern.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        out.push("/")
+        if seg.starts_with("{*") {
+            out.push("a/b.js")
+        } else if seg.starts_with("{") {
+            out.push("0123abcd")
+        } else {
+            out.push(seg)
+        }
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+test "extra::web::router::every_route_in_web_md_is_registered_with_its_method_and_handler" {
+    provide { std.sys.Host } {
+        let routes = web_md_routes()?
+        assert routes.len() == 38
+        let r = router()
+        let methods_by_path: Vec<(str, str)> = []
+        for (method, pattern, handler) in routes {
+            let path = sample_path(pattern)
+            match r.resolve(method, path) {
+                .Handler { handler: id, pattern: p, .. } => {
+                    assert p == pattern
+                    assert gest.web.handlers.name_of(id) == handler
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("not registered: ${method} ${pattern}")
+                    assert false
+                },
+            }
+            // GET routes answer HEAD with the same handler.
+            if method == "GET" {
+                assert r.resolve("HEAD", path) is .Handler { .. }
+            }
+            methods_by_path.push((pattern.clone(), method.clone()))
+        }
+        // No method beyond the table's: a route path answers 405 to the others, with the
+        // table's methods in axum's allow order.
+        for (pattern, _) in methods_by_path {
+            let path = sample_path(pattern)
+            let has_get = false
+            let has_post = false
+            for (p2, m2) in methods_by_path {
+                if p2 == pattern {
+                    if m2 == "GET" { has_get = true } else { has_post = true }
+                }
+            }
+            for m in ["PUT", "DELETE", "PATCH", "OPTIONS"] {
+                let want = if has_get && has_post { "GET,HEAD,POST" } else if has_get { "GET,HEAD" } else { "POST" }
+                match r.resolve(m, path) {
+                    .MethodNotAllowed { allow, .. } => assert allow == want,
+                    _ => assert false,
+                }
+            }
+            if !has_post {
+                assert r.resolve("POST", path) is .MethodNotAllowed { .. }
+            }
+            if !has_get {
+                assert r.resolve("GET", path) is .MethodNotAllowed { .. }
+            }
+        }
+        // Nothing else: an unknown path is the fallback.
+        assert r.resolve("GET", "/nope") is .Fallback
+        assert r.resolve("GET", "/tasks/a/b") is .Fallback
+        assert r.resolve("GET", "/static/") is .Fallback
+    }
+}
+
+test "extra::web::router::entity_routes_reach_their_handlers" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.store.WebWriteLock.Mutex } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+            let r = get(app, "/tasks")
+            assert r.status == 200
+            assert body_of(r).contains("<title>tasks -- gest</title>")
+            assert get(app, "/graphs/phases").status == 200
+            assert get(app, "/iterations/kkkkkkkk").status == 404
+        }
+    }
+}
+
+/// A web write lock that, when it is given back, copies the file `watched` (or "missing") to
+/// `out`: what the export had written by then.
+priv layer ReleaseProbe(watched: str, out: str): gest.store.WebWriteLock needs { std.sys.Fs } {
+    fn acquire() {}
+    fn release() {
+        let got: Option<str> = try std.sys.Fs.read_text(watched)
+        let text = got ?? "missing"
+        let _ = try std.sys.Fs.write(out, std.bytes.of_str(text))
+    }
+}
+
+// Web review round 2, finding 5: the guard must be held until the export after the write is
+// done (Rust drops it at the end of `export_after_write`), so no other write can import the old
+// `.gest/` in between. A guard released before `export_now` survived every test.
+test "extra::web::sync_export::the_write_lock_is_held_until_the_export_has_written" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = "${tmp.path()}/at_release"
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let gest_dir = "${tmp.path()}/.gest"
+            store.configure_sync(pid, gest_dir)
+            let task_id = synced(store, conn, pid, gest_dir)?
+            let watched = "${gest_dir}/task/${task_id.to_string()}.yaml"
+            assert std.sys.Fs.read_text(watched)?.contains("Old title")
+            provide { ReleaseProbe(watched, out) } {
+                let app = App.new(gest.web.state.AppState.new(store, pid), gest.web.csrf.CsrfKey.generate())
+                let (cookie, token) = csrf(app)
+                let r = post(app, "/tasks/${task_id.to_string()}", cookie, "_csrf=${token}&title=New+title&description=&status=open&priority=")
+                assert status_is_redirection(r.status)
+            }
+            assert std.sys.Fs.read_text(out)?.contains("New title")
+        }
+    }
+}

@@ -1,0 +1,41 @@
+namespace gest.web.assets
+
+// Static asset serving (src/web/assets.rs). rust-embed embeds `templates/*.css` and
+// `templates/*.js` (today `forms.js` and `live.js`) in the binary; the port embeds the same files
+// with tools/embed_assets.py into `gest.web.assets.embedded`. The response carries only a content
+// type: no ETag, Last-Modified or Cache-Control, and conditional requests are not answered with
+// 304, as in Rust.
+
+/// The embedded paths, in the order rust-embed lists them.
+pub fn names() -> Vec<str> {
+    ["forms.js", "live.js"]
+}
+
+/// The embedded file at `path`, if any.
+pub fn asset(path: str) -> Option<str> {
+    gest.web.assets.embedded.asset(path)
+}
+
+/// `GET /static/{*path}`: the embedded file with its content type, or an empty 404.
+/// `path` is the percent-decoded catch-all value.
+pub fn serve(path: str) -> gest.web.axum.Response {
+    match asset(path) {
+        .Some(text) => {
+            let r = gest.web.axum.Response { status: 200, body: .Full { bytes: std.bytes.of_str(text) } }
+            r.headers.insert("content-type", mime_for(path))
+            r
+        },
+        .None => gest.web.axum.Response.status_only(404),
+    }
+}
+
+/// Pick a MIME type from the file extension.
+pub fn mime_for(path: str) -> str {
+    if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}

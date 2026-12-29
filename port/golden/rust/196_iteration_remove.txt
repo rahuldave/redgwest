@@ -1,0 +1,9 @@
+cmd: gest iteration remove <id33> <id37>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  removed task from iteration
+
+  task       <id37>
+  iteration  <id33>
+--- stderr ---

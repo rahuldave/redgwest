@@ -1,0 +1,62 @@
+namespace gest.store.model.primitives.task_status
+
+// Port of src/store/model/primitives/task_status.rs: open, in progress, done or cancelled.
+
+/// The lifecycle status of a task.
+@derive(Copy, Eq, Hash, Show)
+pub enum TaskStatus {
+    /// Terminal: task was abandoned before completion.
+    Cancelled
+    /// Terminal: task was completed successfully.
+    Done
+    /// Actively being worked on.
+    InProgress
+    /// Ready to be picked up (the default).
+    Open
+}
+
+/// `TaskStatus::default()`.
+pub fn TaskStatus.default() -> TaskStatus {
+    .Open
+}
+
+/// Whether this status represents a terminal (final) state: `Done` or `Cancelled`.
+pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
+    s == .Cancelled || s == .Done
+}
+
+/// `Display`: `in-progress` for `InProgress`.
+pub fn TaskStatus.to_string(s: TaskStatus) -> str {
+    match s {
+        .Cancelled => "cancelled",
+        .Done => "done",
+        .InProgress => "in-progress",
+        .Open => "open",
+    }
+}
+
+/// The name serde writes (`rename_all = "lowercase"`): `inprogress` for `InProgress`, unlike
+/// `Display`.
+pub fn TaskStatus.serde_name(s: TaskStatus) -> str {
+    match s {
+        .Cancelled => "cancelled",
+        .Done => "done",
+        .InProgress => "inprogress",
+        .Open => "open",
+    }
+}
+
+/// `FromStr`: case-insensitive, and `in-progress`, `in_progress` and `inprogress` all name
+/// `InProgress`.
+pub fn TaskStatus.parse(s: str) -> TaskStatus fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "cancelled" => .Cancelled,
+        "done" => .Done,
+        "in-progress" => .InProgress,
+        "in_progress" => .InProgress,
+        "inprogress" => .InProgress,
+        "open" => .Open,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid task status: ${other}" },
+    }
+}

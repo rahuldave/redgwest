@@ -1,0 +1,101 @@
+namespace gest.store.model.artifact
+
+// Port of src/store/model/artifact.rs: the `artifacts` table, a project's documents such as specs
+// and ADRs. `Model` is one row. `New`, `Patch` and `Filter` carry the input of a create, an update
+// and a list.
+
+/// A persistent document (spec, ADR, design doc, etc.) within a project.
+@derive(Eq, Show)
+pub struct Model {
+    /// When the artifact was archived, or `None` if still active.
+    pub archived_at: Option<gest.chrono.DateTime>
+    /// Markdown body; skipped during serialization because it is stored and synced separately.
+    pub body: str
+    /// When the artifact was first inserted.
+    pub created_at: gest.chrono.DateTime
+    /// Stable identifier assigned at creation.
+    pub id: gest.store.model.primitives.id.Id
+    /// Free-form JSON object for user-defined metadata.
+    pub metadata: gest.serde_json.Value
+    /// Project this artifact belongs to.
+    pub project_id: gest.store.model.primitives.id.Id
+    /// Short human-readable title.
+    pub title: str
+    /// When the artifact was last modified.
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// Whether this artifact is archived (`archived_at` is set).
+pub fn Model.is_archived(m: Model) -> bool {
+    m.archived_at.is_some()
+}
+
+/// Converts a database row into a `Model`.
+///
+/// Expects columns in order: `id`, `project_id`, `title`, `body`, `metadata`, `archived_at`,
+/// `created_at`, `updated_at`.
+pub fn Model.try_from(row: Vec<gest.store.sqlite.Val>) -> Model fails { gest.store.Error } {
+    let id = gest.store.text_at(row, 0)?
+    let project_id = gest.store.text_at(row, 1)?
+    let title = gest.store.text_at(row, 2)?
+    let body = gest.store.text_at(row, 3)?
+    let metadata = gest.store.text_at(row, 4)?
+    let archived_at = gest.store.opt_text_at(row, 5)
+    let created_at = gest.store.text_at(row, 6)?
+    let updated_at = gest.store.text_at(row, 7)?
+
+    let archived_at = gest.store.parse_opt_time(archived_at)?
+    let created_at = gest.store.parse_time(created_at)?
+    let id = gest.store.parse_id(id)?
+    let metadata = gest.store.parse_json(metadata)?
+    let project_id = gest.store.parse_id(project_id)?
+    let updated_at = gest.store.parse_time(updated_at)?
+
+    Model { archived_at, body, created_at, id, metadata, project_id, title, updated_at }
+}
+
+/// `serde_json::to_value(&model)`: every field but `body`.
+pub fn Model.to_json(m: Model) -> gest.serde_json.Value {
+    gest.store.json_object([
+        gest.store.json_entry("archived_at", gest.store.json_opt_time(m.archived_at)),
+        gest.store.json_entry("created_at", gest.store.json_time(m.created_at)),
+        gest.store.json_entry("id", gest.store.json_str(m.id.to_string())),
+        gest.store.json_entry("metadata", m.metadata.clone()),
+        gest.store.json_entry("project_id", gest.store.json_str(m.project_id.to_string())),
+        gest.store.json_entry("title", gest.store.json_str(m.title)),
+        gest.store.json_entry("updated_at", gest.store.json_time(m.updated_at)),
+    ])
+}
+
+/// Parameters for creating a new artifact.
+@derive(Eq, Show)
+pub struct New {
+    /// Markdown body content.
+    pub body: str = ""
+    /// Optional user-defined metadata merged into the new row.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// Short human-readable title.
+    pub title: str = ""
+}
+
+/// Optional fields for updating an existing artifact.
+@derive(Eq, Show)
+pub struct Patch {
+    /// Replacement markdown body.
+    pub body: Option<str> = .None
+    /// Replacement metadata object; overwrites the stored value when set.
+    pub metadata: Option<gest.serde_json.Value> = .None
+    /// Replacement title.
+    pub title: Option<str> = .None
+}
+
+/// Criteria for filtering artifacts.
+@derive(Eq, Show)
+pub struct Filter {
+    /// Include archived artifacts alongside active ones.
+    pub all: bool = false
+    /// Restrict results to archived artifacts only.
+    pub only_archived: bool = false
+    /// Restrict to artifacts carrying this tag label.
+    pub tag: Option<str> = .None
+}

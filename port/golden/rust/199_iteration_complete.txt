@@ -1,0 +1,8 @@
+cmd: gest iteration complete <id35>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  completed iteration  <id35>
+
+  title  Sprint two
+--- stderr ---

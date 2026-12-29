@@ -1,0 +1,743 @@
+namespace gest.store.repo.entity.delete
+
+// Port of src/store/repo/entity/delete.rs: cascade delete for top-level entities (artifacts,
+// iterations, tasks).
+//
+// The helpers hard-delete an entity together with every dependent row (notes, entity_tags,
+// relationships, iteration_tasks), recording a `deleted` event for each row through the
+// transaction log so the operation can be undone.
+//
+// Children are recorded before the parent, so that the reverse-order undo replay re-inserts the
+// parent row first and every child row afterwards. The forward delete uses the same child-first
+// order, so foreign keys are never violated during the mutation itself.
+//
+// This namespace does not write tombstone files, prompt the user, or begin a transaction; those
+// belong to the caller. The SQL text, the parameter order and the event order are Rust's.
+
+/// Per-table counts of rows removed by a `delete_with_cascade` call.
+@derive(Eq, Show)
+pub struct DeleteReport {
+    /// Number of `iteration_tasks` join rows removed.
+    pub iteration_tasks: u64 = 0
+    /// Number of attached notes removed.
+    pub notes: u64 = 0
+    /// Number of relationships (in either direction) removed.
+    pub relationships: u64 = 0
+    /// Number of `entity_tags` attachments removed.
+    pub tags: u64 = 0
+}
+
+/// A typed snapshot of a dependent row captured before deletion. Each variant carries the exact
+/// columns needed to re-emit the row as an audit payload and to issue its `DELETE`. Private in
+/// Rust; public here so the sibling test file can build one.
+@derive(Eq, Show)
+pub enum CapturedChild {
+    /// An `entity_tags` row that attaches a tag to the deleted entity.
+    EntityTag { created_at: str, entity_id: str, entity_type: str, tag_id: str }
+    /// An `iteration_tasks` row that links the deleted task or iteration to its partner.
+    IterationTask { created_at: str, iteration_id: str, phase: i64, task_id: str }
+    /// A `notes` row attached to the deleted entity.
+    Note { author_id: Option<str>, body: str, created_at: str, entity_id: str, entity_type: str, id: str, updated_at: str }
+    /// A `relationships` row with the deleted entity as its source or its target.
+    Relationship { created_at: str, id: str, rel_type: str, source_id: str, source_type: str, target_id: str, target_type: str, updated_at: str }
+}
+
+/// Logical primary key used to identify this row in the audit log: `entity_type:entity_id:tag_id`
+/// for an entity tag, `iteration_id:task_id` for an iteration task, and the row's own `id` for a
+/// note or a relationship.
+pub fn CapturedChild.audit_row_id(c: CapturedChild) -> str {
+    match c {
+        .EntityTag { entity_id, entity_type, tag_id, .. } => "${entity_type}:${entity_id}:${tag_id}",
+        .IterationTask { iteration_id, task_id, .. } => "${iteration_id}:${task_id}",
+        .Note { id, .. } => id.clone(),
+        .Relationship { id, .. } => id.clone(),
+    }
+}
+
+/// Delete this captured row from its backing table.
+pub fn CapturedChild.delete(c: CapturedChild, conn: gest.store.sqlite.Conn)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    match c {
+        .EntityTag { entity_id, entity_type, tag_id, .. } => {
+            let _ = gest.store.repo.execute(
+                conn,
+                "DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2 AND tag_id = ?3",
+                [gest.store.repo.text(entity_type), gest.store.repo.text(entity_id), gest.store.repo.text(tag_id)],
+            )?
+        },
+        .IterationTask { iteration_id, task_id, .. } => {
+            let _ = gest.store.repo.execute(
+                conn,
+                "DELETE FROM iteration_tasks WHERE iteration_id = ?1 AND task_id = ?2",
+                [gest.store.repo.text(iteration_id), gest.store.repo.text(task_id)],
+            )?
+        },
+        .Note { id, .. } => {
+            let _ = gest.store.repo.execute(conn, "DELETE FROM notes WHERE id = ?1", [gest.store.repo.text(id)])?
+        },
+        .Relationship { id, .. } => {
+            let _ = gest.store.repo.execute(conn, "DELETE FROM relationships WHERE id = ?1", [gest.store.repo.text(id)])?
+        },
+    }
+}
+
+/// Name of the backing SQL table this row was captured from.
+pub fn CapturedChild.table(c: CapturedChild) -> str {
+    match c {
+        .EntityTag { .. } => "entity_tags",
+        .IterationTask { .. } => "iteration_tasks",
+        .Note { .. } => "notes",
+        .Relationship { .. } => "relationships",
+    }
+}
+
+/// Build the JSON payload stored in the audit log for this row: one key per column (sorted, as
+/// serde_json's `Map` keeps them). `undo` re-inserts the row with the object's key set as its
+/// column list. A note without an author has `author_id` set to `null`.
+pub fn CapturedChild.to_audit_payload(c: CapturedChild) -> gest.serde_json.Value {
+    match c {
+        .EntityTag { created_at, entity_id, entity_type, tag_id } => gest.store.json_object([
+            gest.store.json_entry("entity_id", gest.store.json_str(entity_id)),
+            gest.store.json_entry("entity_type", gest.store.json_str(entity_type)),
+            gest.store.json_entry("tag_id", gest.store.json_str(tag_id)),
+            gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+        ]),
+        .IterationTask { created_at, iteration_id, phase, task_id } => gest.store.json_object([
+            gest.store.json_entry("iteration_id", gest.store.json_str(iteration_id)),
+            gest.store.json_entry("task_id", gest.store.json_str(task_id)),
+            gest.store.json_entry("phase", gest.serde_json.Value.from_i64(phase)),
+            gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+        ]),
+        .Note { author_id, body, created_at, entity_id, entity_type, id, updated_at } => gest.store.json_object([
+            gest.store.json_entry("id", gest.store.json_str(id)),
+            gest.store.json_entry("entity_id", gest.store.json_str(entity_id)),
+            gest.store.json_entry("entity_type", gest.store.json_str(entity_type)),
+            gest.store.json_entry("author_id", gest.store.json_opt_str(author_id)),
+            gest.store.json_entry("body", gest.store.json_str(body)),
+            gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+            gest.store.json_entry("updated_at", gest.store.json_str(updated_at)),
+        ]),
+        .Relationship { created_at, id, rel_type, source_id, source_type, target_id, target_type, updated_at } => gest.store.json_object([
+            gest.store.json_entry("id", gest.store.json_str(id)),
+            gest.store.json_entry("rel_type", gest.store.json_str(rel_type)),
+            gest.store.json_entry("source_id", gest.store.json_str(source_id)),
+            gest.store.json_entry("source_type", gest.store.json_str(source_type)),
+            gest.store.json_entry("target_id", gest.store.json_str(target_id)),
+            gest.store.json_entry("target_type", gest.store.json_str(target_type)),
+            gest.store.json_entry("created_at", gest.store.json_str(created_at)),
+            gest.store.json_entry("updated_at", gest.store.json_str(updated_at)),
+        ]),
+    }
+}
+
+/// Delete an entity and all rows that depend on it, recording a `deleted` event for each removed
+/// row so the operation can be undone.
+///
+/// The caller has begun a transaction and passes its id; `entity_id` is the fully-resolved id.
+/// Returns the number of rows removed from each dependent table. Fails `Error.NotFound`
+/// (`<type> <full id>`) when no entity has that id, before anything is recorded or deleted.
+pub fn delete_with_cascade(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_id: gest.store.model.primitives.id.Id,
+) -> DeleteReport
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::entity::delete::delete_with_cascade")
+    let entity_type_str = entity_type.to_string()
+    let id_str = entity_id.to_string()
+
+    // Capture children in the order undo must restore them: notes, entity_tags, relationships,
+    // iteration_tasks.
+    let notes = capture_notes(conn, entity_type_str, id_str)?
+    let entity_tags = capture_entity_tags(conn, entity_type_str, id_str)?
+    let relationships = capture_relationships(conn, entity_type_str, id_str)?
+    let iteration_tasks: Vec<CapturedChild> = match entity_type {
+        .Task => capture_iteration_tasks_for_task(conn, id_str)?,
+        .Iteration => capture_iteration_tasks_for_iteration(conn, id_str)?,
+        .Artifact => [],
+    }
+    let parent = capture_parent(conn, entity_type, id_str)?
+
+    let report = DeleteReport {
+        iteration_tasks: iteration_tasks.len(),
+        notes: notes.len(),
+        relationships: relationships.len(),
+        tags: entity_tags.len(),
+    }
+
+    // Record + delete children first, parent last.
+    for child in notes {
+        record_and_delete_child(conn, transaction_id, child)?
+    }
+    for child in entity_tags {
+        record_and_delete_child(conn, transaction_id, child)?
+    }
+    for child in relationships {
+        record_and_delete_child(conn, transaction_id, child)?
+    }
+    for child in iteration_tasks {
+        record_and_delete_child(conn, transaction_id, child)?
+    }
+
+    record_and_delete_parent(conn, transaction_id, entity_type, parent, id_str)?
+
+    report
+}
+
+/// Batched equivalent of `delete_with_cascade` for many ids of one type.
+///
+/// Captures every dependent row for the whole id set with one `IN (...)` query per child table,
+/// records one audit event per captured row, then issues one batched `DELETE` per table. Children
+/// go first and parents last, as in `delete_with_cascade`. An empty `entity_ids` returns a zero
+/// report without issuing any query. Fails `Error.NotFound` when any id has no entity.
+pub fn delete_many_with_cascade(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    entity_ids: Vec<gest.store.model.primitives.id.Id>,
+) -> DeleteReport
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.logging.debug("repo::entity::delete::delete_many_with_cascade")
+    if entity_ids.is_empty() {
+        return DeleteReport {}
+    }
+
+    let entity_type_str = entity_type.to_string()
+    let id_strs: Vec<str> = [id.to_string() for id in entity_ids]
+
+    let notes = capture_notes_many(conn, entity_type_str, id_strs)?
+    let entity_tags = capture_entity_tags_many(conn, entity_type_str, id_strs)?
+    let relationships = capture_relationships_many(conn, entity_type_str, id_strs)?
+    let iteration_tasks: Vec<CapturedChild> = match entity_type {
+        .Task => capture_iteration_tasks_for_tasks(conn, id_strs)?,
+        .Iteration => capture_iteration_tasks_for_iterations(conn, id_strs)?,
+        .Artifact => [],
+    }
+    let parents = capture_parents_many(conn, entity_type, id_strs)?
+
+    let report = DeleteReport {
+        iteration_tasks: iteration_tasks.len(),
+        notes: notes.len(),
+        relationships: relationships.len(),
+        tags: entity_tags.len(),
+    }
+
+    // Record every child event first, so the audit log order matches the child-first mutation.
+    for child in notes {
+        record_child(conn, transaction_id, child)?
+    }
+    for child in entity_tags {
+        record_child(conn, transaction_id, child)?
+    }
+    for child in relationships {
+        record_child(conn, transaction_id, child)?
+    }
+    for child in iteration_tasks {
+        record_child(conn, transaction_id, child)?
+    }
+
+    // Delete all captured children in one query per table.
+    delete_notes_many(conn, entity_type_str, id_strs, !notes.is_empty())?
+    delete_entity_tags_many(conn, entity_type_str, id_strs, !entity_tags.is_empty())?
+    delete_relationships_many(conn, entity_type_str, id_strs, !relationships.is_empty())?
+    if !iteration_tasks.is_empty() {
+        match entity_type {
+            .Task => delete_iteration_tasks_for_tasks(conn, id_strs)?,
+            .Iteration => delete_iteration_tasks_for_iterations(conn, id_strs)?,
+            .Artifact => {},
+        }
+    }
+
+    // Record + delete parents.
+    for p in parents {
+        let (table, _) = parent_table_and_sql(entity_type)
+        gest.store.repo.transaction.record_event(conn, transaction_id, table, p.0, "deleted", .Some(p.1.clone()))?
+    }
+    delete_parents_many(conn, entity_type, id_strs)?
+
+    report
+}
+
+/// One `deleted` event for a captured child, with its audit payload.
+priv fn record_child(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id, child: CapturedChild)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let payload = child.to_audit_payload()
+    gest.store.repo.transaction.record_event(conn, transaction_id, child.table(), child.audit_row_id(), "deleted", .Some(payload))?
+}
+
+/// The two text values `entity_type, entity_id` for the single-entity capture queries.
+priv fn type_and_id(entity_type: str, entity_id: str) -> Vec<gest.store.sqlite.Val> {
+    [gest.store.repo.text(entity_type), gest.store.repo.text(entity_id)]
+}
+
+priv fn entity_tag_rows(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<CapturedChild> fails { gest.store.Error } {
+    let captured: Vec<CapturedChild> = []
+    for row in rows {
+        captured.push(CapturedChild.EntityTag {
+            entity_id: gest.store.text_at(row, 0)?,
+            entity_type: gest.store.text_at(row, 1)?,
+            tag_id: gest.store.text_at(row, 2)?,
+            created_at: gest.store.text_at(row, 3)?,
+        })
+    }
+    captured
+}
+
+priv fn note_rows(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<CapturedChild> fails { gest.store.Error } {
+    let captured: Vec<CapturedChild> = []
+    for row in rows {
+        captured.push(CapturedChild.Note {
+            id: gest.store.text_at(row, 0)?,
+            entity_id: gest.store.text_at(row, 1)?,
+            entity_type: gest.store.text_at(row, 2)?,
+            author_id: gest.store.opt_text_at(row, 3),
+            body: gest.store.text_at(row, 4)?,
+            created_at: gest.store.text_at(row, 5)?,
+            updated_at: gest.store.text_at(row, 6)?,
+        })
+    }
+    captured
+}
+
+priv fn relationship_rows(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<CapturedChild> fails { gest.store.Error } {
+    let captured: Vec<CapturedChild> = []
+    for row in rows {
+        captured.push(CapturedChild.Relationship {
+            id: gest.store.text_at(row, 0)?,
+            rel_type: gest.store.text_at(row, 1)?,
+            source_id: gest.store.text_at(row, 2)?,
+            source_type: gest.store.text_at(row, 3)?,
+            target_id: gest.store.text_at(row, 4)?,
+            target_type: gest.store.text_at(row, 5)?,
+            created_at: gest.store.text_at(row, 6)?,
+            updated_at: gest.store.text_at(row, 7)?,
+        })
+    }
+    captured
+}
+
+/// Turn rows of `iteration_id, task_id, phase, created_at` into captured children.
+priv fn collect_iteration_task_rows(rows: Vec<Vec<gest.store.sqlite.Val>>) -> Vec<CapturedChild> fails { gest.store.Error } {
+    let captured: Vec<CapturedChild> = []
+    for row in rows {
+        captured.push(CapturedChild.IterationTask {
+            iteration_id: gest.store.text_at(row, 0)?,
+            task_id: gest.store.text_at(row, 1)?,
+            phase: gest.store.i64_at(row, 2)?,
+            created_at: gest.store.text_at(row, 3)?,
+        })
+    }
+    captured
+}
+
+/// Read the `entity_tags` rows of one entity, before they are deleted.
+priv fn capture_entity_tags(conn: gest.store.sqlite.Conn, entity_type: str, entity_id: str) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let params = type_and_id(entity_type, entity_id)
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT entity_id, entity_type, tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id = ?2",
+        params.view_of(),
+    )?
+    entity_tag_rows(rows)?
+}
+
+/// Read the `iteration_tasks` rows that put tasks in one iteration, before they are deleted.
+priv fn capture_iteration_tasks_for_iteration(conn: gest.store.sqlite.Conn, iteration_id: str) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE iteration_id = ?1",
+        [gest.store.repo.text(iteration_id)],
+    )?
+    collect_iteration_task_rows(rows)?
+}
+
+/// Read the `iteration_tasks` rows that put one task in iterations, before they are deleted.
+priv fn capture_iteration_tasks_for_task(conn: gest.store.sqlite.Conn, task_id: str) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE task_id = ?1",
+        [gest.store.repo.text(task_id)],
+    )?
+    collect_iteration_task_rows(rows)?
+}
+
+/// Read the notes attached to one entity, before they are deleted.
+priv fn capture_notes(conn: gest.store.sqlite.Conn, entity_type: str, entity_id: str) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let params = type_and_id(entity_type, entity_id)
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id, entity_id, entity_type, author_id, body, created_at, updated_at FROM notes WHERE entity_type = ?1 AND entity_id = ?2",
+        params.view_of(),
+    )?
+    note_rows(rows)?
+}
+
+/// The table and its `SELECT_COLUMNS` for an entity type.
+priv fn parent_table_and_columns(entity_type: gest.store.model.primitives.entity_type.EntityType) -> (str, str) {
+    match entity_type {
+        .Artifact => ("artifacts", gest.store.repo.artifact.SELECT_COLUMNS),
+        .Iteration => ("iterations", gest.store.repo.iteration.SELECT_COLUMNS),
+        .Task => ("tasks", gest.store.repo.task.SELECT_COLUMNS),
+    }
+}
+
+/// `select_columns.split(',').map(str::trim)`.
+priv fn column_names(select_columns: str) -> Vec<str> {
+    [c.trim() for c in select_columns.split(",")]
+}
+
+/// A row read with `SELECT_COLUMNS`, as a JSON object keyed by column name.
+priv fn row_object(columns: Vec<str>, row: Vec<gest.store.sqlite.Val>) -> gest.serde_json.Value {
+    let entries: Vec<gest.serde_json.Entry> = []
+    for idx in 0..columns.len() {
+        let _ = gest.serde_json.map_insert(mut entries, columns[idx], libsql_value_to_json(row[idx]))
+    }
+    gest.serde_json.Value.Object { entries }
+}
+
+/// Read the entity's own row as a JSON object, for its `deleted` audit event. Fails
+/// `Error.NotFound` (`<type> <full id>`) when no row has the id.
+priv fn capture_parent(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, id: str) -> gest.serde_json.Value
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let (table, select_columns) = parent_table_and_columns(entity_type)
+    let columns = column_names(select_columns)
+    let sql = "SELECT ${select_columns} FROM ${table} WHERE id = ?1"
+
+    let rows = gest.store.repo.query(conn, sql, [gest.store.repo.text(id)])?
+    if rows.is_empty() {
+        fail gest.store.Error.NotFound { what: "${entity_type.to_string()} ${id}" }
+    }
+    row_object(columns, rows[0])
+}
+
+/// Read the relationships with the entity as source or target, before they are deleted.
+priv fn capture_relationships(conn: gest.store.sqlite.Conn, entity_type: str, entity_id: str) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let params = type_and_id(entity_type, entity_id)
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = ?1 AND source_id = ?2) OR (target_type = ?1 AND target_id = ?2)",
+        params.view_of(),
+    )?
+    relationship_rows(rows)?
+}
+
+/// Convert one column value to JSON for an audit payload. A real that JSON cannot hold, such as
+/// NaN, becomes `null`. A blob becomes the text `<blob N bytes>`, so its bytes are not kept.
+pub fn libsql_value_to_json(value: gest.store.sqlite.Val) -> gest.serde_json.Value {
+    match value {
+        .Null => gest.serde_json.Value.Null,
+        .Int(i) => gest.serde_json.Value.from_i64(i),
+        .Real(f) => gest.serde_json.Value.from_f64(f),
+        .Text(s) => gest.store.json_str(s),
+        .Blob(b) => gest.store.json_str("<blob ${b.len()} bytes>"),
+    }
+}
+
+/// Record a `deleted` event for one captured child, then delete its row.
+priv fn record_and_delete_child(conn: gest.store.sqlite.Conn, transaction_id: gest.store.model.primitives.id.Id, child: CapturedChild)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    record_child(conn, transaction_id, child)?
+    child.delete(conn)?
+}
+
+/// Record a `deleted` event for the entity's own row, then delete it.
+priv fn record_and_delete_parent(
+    conn: gest.store.sqlite.Conn,
+    transaction_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    before: gest.serde_json.Value,
+    id: str,
+)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let (table, sql) = parent_table_and_sql(entity_type)
+    gest.store.repo.transaction.record_event(conn, transaction_id, table, id, "deleted", .Some(before.clone()))?
+    let _ = gest.store.repo.execute(conn, sql, [gest.store.repo.text(id)])?
+}
+
+/// The `(table_name, single-row DELETE sql)` for an entity-parent table.
+pub fn parent_table_and_sql(entity_type: gest.store.model.primitives.entity_type.EntityType) -> (str, str) {
+    match entity_type {
+        .Artifact => ("artifacts", "DELETE FROM artifacts WHERE id = ?1"),
+        .Iteration => ("iterations", "DELETE FROM iterations WHERE id = ?1"),
+        .Task => ("tasks", "DELETE FROM tasks WHERE id = ?1"),
+    }
+}
+
+/// The `?N, ?N+1, ...` placeholder list starting at the given 1-based index; empty when `count`
+/// is 0.
+pub fn placeholders(start: u64, count: u64) -> str {
+    let marks: Vec<str> = []
+    for i in start..start + count {
+        marks.push("?${i}")
+    }
+    std.text.join(marks, ", ")
+}
+
+/// `entity_type` then every id, as text values.
+priv fn type_then_ids(entity_type: str, entity_ids: Vec<str>) -> Vec<gest.store.sqlite.Val> {
+    let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text(entity_type)]
+    for id in entity_ids {
+        params.push(gest.store.repo.text(id))
+    }
+    params
+}
+
+/// `entity_type`, every id, then every id again.
+priv fn type_then_ids_twice(entity_type: str, entity_ids: Vec<str>) -> Vec<gest.store.sqlite.Val> {
+    let params = type_then_ids(entity_type, entity_ids)
+    for id in entity_ids {
+        params.push(gest.store.repo.text(id))
+    }
+    params
+}
+
+/// Every id as a text value.
+priv fn ids_only(entity_ids: Vec<str>) -> Vec<gest.store.sqlite.Val> {
+    [gest.store.repo.text(id) for id in entity_ids]
+}
+
+/// Batched `capture_entity_tags`. Empty, with no query, when `entity_ids` is empty.
+priv fn capture_entity_tags_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if entity_ids.is_empty() {
+        return []
+    }
+    let holders = placeholders(2, entity_ids.len())
+    let sql = "SELECT entity_id, entity_type, tag_id, created_at FROM entity_tags WHERE entity_type = ?1 AND entity_id IN (${holders})"
+    let params = type_then_ids(entity_type, entity_ids)
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    entity_tag_rows(rows)?
+}
+
+/// Batched `capture_iteration_tasks_for_iteration`. Empty, with no query, when `iteration_ids` is
+/// empty.
+priv fn capture_iteration_tasks_for_iterations(conn: gest.store.sqlite.Conn, iteration_ids: Vec<str>) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if iteration_ids.is_empty() {
+        return []
+    }
+    let holders = placeholders(1, iteration_ids.len())
+    let sql = "SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE iteration_id IN (${holders})"
+    let params = ids_only(iteration_ids)
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    collect_iteration_task_rows(rows)?
+}
+
+/// Batched `capture_iteration_tasks_for_task`. Empty, with no query, when `task_ids` is empty.
+priv fn capture_iteration_tasks_for_tasks(conn: gest.store.sqlite.Conn, task_ids: Vec<str>) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if task_ids.is_empty() {
+        return []
+    }
+    let holders = placeholders(1, task_ids.len())
+    let sql = "SELECT iteration_id, task_id, phase, created_at FROM iteration_tasks WHERE task_id IN (${holders})"
+    let params = ids_only(task_ids)
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    collect_iteration_task_rows(rows)?
+}
+
+/// Batched `capture_notes`. Empty, with no query, when `entity_ids` is empty.
+priv fn capture_notes_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if entity_ids.is_empty() {
+        return []
+    }
+    let holders = placeholders(2, entity_ids.len())
+    let sql = "SELECT id, entity_id, entity_type, author_id, body, created_at, updated_at FROM notes WHERE entity_type = ?1 AND entity_id IN (${holders})"
+    let params = type_then_ids(entity_type, entity_ids)
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    note_rows(rows)?
+}
+
+/// Batched `capture_parent`: one `(id, row object)` pair per entity, in the order the query
+/// returns them. Fails `Error.NotFound` (`<type> <full id>`, the first missing id in input order)
+/// when any id has no row.
+priv fn capture_parents_many(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_ids: Vec<str>) -> Vec<(str, gest.serde_json.Value)>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if entity_ids.is_empty() {
+        return []
+    }
+    let (table, select_columns) = parent_table_and_columns(entity_type)
+    let columns = column_names(select_columns)
+    let id_column_idx: u64 = 0
+    let found_id_column = false
+    for i in 0..columns.len() {
+        if !found_id_column && columns[i] == "id" {
+            id_column_idx = i
+            found_id_column = true
+        }
+    }
+    // `.expect("entity parent SELECT_COLUMNS must include `id`")`
+    assert found_id_column
+
+    let holders = placeholders(1, entity_ids.len())
+    let sql = "SELECT ${select_columns} FROM ${table} WHERE id IN (${holders})"
+    let params = ids_only(entity_ids)
+
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    let captured: Vec<(str, gest.serde_json.Value)> = []
+    for row in rows {
+        let id_value: Option<str> = match row[id_column_idx] {
+            .Text(s) => .Some(s.clone()),
+            _ => .None,
+        }
+        let obj = row_object(columns, row)
+        let .Some(id) = id_value else {
+            fail gest.store.Error.NotFound { what: "${entity_type.to_string()} row missing id column" }
+        }
+        captured.push((id, obj))
+    }
+
+    if captured.len() != entity_ids.len() {
+        let found: Set<str> = Set.new()
+        for c in captured {
+            found.insert(c.0.clone())
+        }
+        for id in entity_ids {
+            if !found.contains(id) {
+                fail gest.store.Error.NotFound { what: "${entity_type.to_string()} ${id}" }
+            }
+        }
+    }
+
+    captured
+}
+
+/// Batched `capture_relationships`. Empty, with no query, when `entity_ids` is empty.
+priv fn capture_relationships_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>) -> Vec<CapturedChild>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if entity_ids.is_empty() {
+        return []
+    }
+    let source_holders = placeholders(2, entity_ids.len())
+    let target_holders = placeholders(2 + entity_ids.len(), entity_ids.len())
+    let sql = "SELECT id, rel_type, source_id, source_type, target_id, target_type, created_at, updated_at FROM relationships WHERE (source_type = ?1 AND source_id IN (${source_holders})) OR (target_type = ?1 AND target_id IN (${target_holders}))"
+    let params = type_then_ids_twice(entity_type, entity_ids)
+    let rows = gest.store.repo.query(conn, sql, params.view_of())?
+    relationship_rows(rows)?
+}
+
+/// Delete the `entity_tags` rows of many entities in one statement; nothing runs when `any` is
+/// false.
+priv fn delete_entity_tags_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>, any: bool)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if !any {
+        return
+    }
+    let holders = placeholders(2, entity_ids.len())
+    let sql = "DELETE FROM entity_tags WHERE entity_type = ?1 AND entity_id IN (${holders})"
+    let params = type_then_ids(entity_type, entity_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Delete the `iteration_tasks` rows of many iterations in one statement.
+priv fn delete_iteration_tasks_for_iterations(conn: gest.store.sqlite.Conn, iteration_ids: Vec<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let holders = placeholders(1, iteration_ids.len())
+    let sql = "DELETE FROM iteration_tasks WHERE iteration_id IN (${holders})"
+    let params = ids_only(iteration_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Delete the `iteration_tasks` rows of many tasks in one statement.
+priv fn delete_iteration_tasks_for_tasks(conn: gest.store.sqlite.Conn, task_ids: Vec<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let holders = placeholders(1, task_ids.len())
+    let sql = "DELETE FROM iteration_tasks WHERE task_id IN (${holders})"
+    let params = ids_only(task_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Delete the notes of many entities in one statement; nothing runs when `any` is false.
+priv fn delete_notes_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>, any: bool)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if !any {
+        return
+    }
+    let holders = placeholders(2, entity_ids.len())
+    let sql = "DELETE FROM notes WHERE entity_type = ?1 AND entity_id IN (${holders})"
+    let params = type_then_ids(entity_type, entity_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Delete many entities' own rows in one statement.
+priv fn delete_parents_many(conn: gest.store.sqlite.Conn, entity_type: gest.store.model.primitives.entity_type.EntityType, entity_ids: Vec<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let table: str = match entity_type {
+        .Artifact => "artifacts",
+        .Iteration => "iterations",
+        .Task => "tasks",
+    }
+    let holders = placeholders(1, entity_ids.len())
+    let sql = "DELETE FROM ${table} WHERE id IN (${holders})"
+    let params = ids_only(entity_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}
+
+/// Delete the relationships of many entities, in either direction, in one statement; nothing runs
+/// when `any` is false.
+priv fn delete_relationships_many(conn: gest.store.sqlite.Conn, entity_type: str, entity_ids: Vec<str>, any: bool)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if !any {
+        return
+    }
+    let source_holders = placeholders(2, entity_ids.len())
+    let target_holders = placeholders(2 + entity_ids.len(), entity_ids.len())
+    let sql = "DELETE FROM relationships WHERE (source_type = ?1 AND source_id IN (${source_holders})) OR (target_type = ?1 AND target_id IN (${target_holders}))"
+    let params = type_then_ids_twice(entity_type, entity_ids)
+    let _ = gest.store.repo.execute(conn, sql, params.view_of())?
+}

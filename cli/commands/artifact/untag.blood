@@ -1,0 +1,12 @@
+namespace gest.cmdline.commands.artifact.untag
+
+// Port of src/cli/commands/artifact/untag.rs: `gest artifact untag <id> <label>` detaches a tag
+// from an artifact. The arguments are declared in cli/app.blood (`cmd_artifact_untag`).
+
+/// Detach `label` from the artifact `id` names, through the shared untag action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let label = args.one("label") ?? ""
+    gest.actions.tag.untag(context, .Artifact, id, label, gest.ui.json_output.Flags.from_level(args))?
+}

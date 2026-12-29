@@ -1,0 +1,72 @@
+namespace gest.config.loader
+
+// Not in the Rust suite: loading a config takes time linear in its size (n log n), as in the toml
+// crate. Each check builds a document with n keys and one with 4n, parses and merges each three
+// times, keeps the best time of each, and asserts that the time grew by less than 9 times. The old
+// code copied a table per key (`sorted`, `merge_tables`), scanned a table per key (the parser's
+// key lookup) and insertion-sorted each table, and grew by 16 times or more: 8,000 keys took 9 s
+// in a release build, where the oracle takes 0.16 s.
+
+/// A document of `n` keys in the shape `shape`: plain keys, `[tN]` tables or one inline table.
+priv fn timing_doc(shape: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n * 16)
+    if shape == 2 {
+        out.push_str("a = {")
+    }
+    for i in 0..n {
+        if shape == 0 {
+            out.push_str("k${n - i} = ${i}\n")
+        } else if shape == 1 {
+            out.push_str("[t${n - i}]\nx = 1\n")
+        } else {
+            out.push_str("k${n - i} = ${i}, ")
+        }
+    }
+    if shape == 2 {
+        out.push_str("z = 1 }\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// The time to parse `text` and merge it into itself, in nanoseconds.
+priv fn load_ns(text: str) -> u64 needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let parsed: Option<toml.Value> = try gest.config.serde.parse(text)
+    let .Some(p) = parsed else { return std.u64.MAX }
+    let merged = merge_tables(p.clone(), move p)
+    let dt = std.sys.Clock.now() - t0
+    assert gest.config.serde.is_table(merged)
+    dt
+}
+
+/// The growth of the load time from `n` to `4n` keys, times 100: the best of three runs of
+/// each size, taken in turn, with a 20 ms floor on the small time; tried up to three times
+/// until it is under 9 times.
+priv fn load_growth(shape: u64, n: u64) -> u64 needs { std.sys.Clock } {
+    let small_text = timing_doc(shape, n)
+    let big_text = timing_doc(shape, 4 * n)
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let small = std.u64.MAX
+        let big = std.u64.MAX
+        for _ in 0..3 {
+            small = std.num.min(small, load_ns(small_text))
+            big = std.num.min(big, load_ns(big_text))
+        }
+        best = std.num.min(best, big * 100 / std.num.max(small, 20000000))
+        if best < 900 {
+            return best
+        }
+    }
+    best
+}
+
+@timeout(secs: 600)
+test "extra::loader::load::config_tables_load_in_linear_time" {
+    assert timing_doc(0, 2) == "k2 = 0\nk1 = 1\n"
+    provide { std.sys.Host } {
+        assert load_growth(0, 4000) < 900
+        assert load_growth(1, 4000) < 900
+        assert load_growth(2, 4000) < 900
+    }
+}

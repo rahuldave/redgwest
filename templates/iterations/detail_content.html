@@ -1,0 +1,167 @@
+<h1 class="section-heading">{{ iteration.title() }}</h1>
+<div class="summary">
+  <a href="/iterations?status=active">&larr; iterations</a>
+  &nbsp;&middot;&nbsp;
+  <a href="/iterations/{{ iteration.id() }}/board">kanban board &rarr;</a>
+</div>
+
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest iteration show {{ iteration.id().short() }}</span>
+  </div>
+  <div class="term-body">
+    <table>
+      <tbody>
+        <tr>
+          <td class="c-pewter" style="width:120px">ID</td>
+          <td>
+            <span class="id-prefix">{{ iteration.id().short() }}</span>
+          </td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Title</td>
+          <td>{{ iteration.title() }}</td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Status</td>
+          <td>
+            {% if iteration.status().to_string() == "active" %}
+              <span class="status-in-progress">active</span>
+            {% else if iteration.status().to_string() == "cancelled" %}
+              <span class="status-cancelled">cancelled</span>
+            {% else if iteration.status().to_string() == "completed" %}
+              <span class="status-done">completed</span>
+            {% endif %}
+          </td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Tasks</td>
+          <td>
+            {{ task_count }} total
+            &nbsp;&middot;&nbsp;
+            <span class="status-open">{{ status_counts.open }} open</span>
+            &nbsp;&middot;&nbsp;
+            <span class="status-in-progress">{{ status_counts.in_progress }} in progress</span>
+            &nbsp;&middot;&nbsp;
+            <span class="status-done">{{ status_counts.done }} done</span>
+            {% if status_counts.cancelled > 0 %}
+            &nbsp;&middot;&nbsp;
+            <span class="status-cancelled">{{ status_counts.cancelled }} cancelled</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% if !tags.is_empty() %}
+        <tr>
+          <td class="c-pewter">Tags</td>
+          <td>
+            {% for tag in tags %}
+              <a href="/search?q=tag:{{ tag }}" class="tag">#{{ tag }}</a>{{ " " }}
+            {% endfor %}
+          </td>
+        </tr>
+        {% endif %}
+        <tr>
+          <td class="c-pewter">Created</td>
+          <td class="c-dim">{{ iteration.created_at().format("%Y-%m-%d %H:%M UTC") }}</td>
+        </tr>
+        <tr>
+          <td class="c-pewter">Updated</td>
+          <td class="c-dim">{{ iteration.updated_at().format("%Y-%m-%d %H:%M UTC") }}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    {% if !description_html.is_empty() %}
+    <hr class="rule">
+    <h2 class="section-heading">Description</h2>
+    <div class="md-content">
+      {{ description_html|safe }}
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+{% if !timeline_items.is_empty() %}
+<h2 class="section-heading" style="margin-top: 24px;">Activity</h2>
+{% for item in timeline_items %}
+  {% if let Some(note) = item.as_note() %}
+    <div class="note-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          {% if note.author_gravatar.is_some() %}
+          <img class="note-avatar" src="{{ note.author_gravatar.as_deref().unwrap() }}" alt="" />
+          {% endif %}
+          {% if note.author_name.is_some() %}
+          <span style="font-weight: 600;">{{ note.author_name.as_deref().unwrap() }}</span>
+          {% if note.author_is_agent %}<span class="note-agent-badge">agent</span>{% endif %}
+          {% endif %}
+          <span class="c-dim">{{ note.id_short }}</span>
+          <span class="c-dim">&middot; {{ note.created_at_display }}</span>
+        </div>
+      </div>
+      <div class="note-body md-content">
+        {{ note.body_html|safe }}
+      </div>
+    </div>
+  {% else if let Some(event) = item.as_event() %}
+    <div class="note-card event-card">
+      <div class="note-header">
+        <div class="note-meta" style="display: flex; align-items: center; gap: 8px;">
+          {% if event.author_gravatar.is_some() %}
+          <img class="note-avatar" src="{{ event.author_gravatar.as_deref().unwrap() }}" alt="" />
+          {% endif %}
+          <span>{{ event.display_text }}</span>
+          <span class="c-dim">&middot; {{ event.created_at_display }}</span>
+        </div>
+      </div>
+    </div>
+  {% endif %}
+{% endfor %}
+{% endif %}
+
+{% if !phases.is_empty() %}
+<h2 class="section-heading">Tasks by Phase</h2>
+{% for phase in phases %}
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">Phase {{ phase.number }}</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:90px">Status</th>
+          <th style="width:90px">ID</th>
+          <th style="width:auto">Title</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for task in phase.tasks %}
+        <tr{% if task.status == "done" || task.status == "cancelled" %} class="c-dim"{% endif %}>
+          <td>
+            {% if task.status == "open" %}
+              <span class="status-open">open</span>
+            {% else if task.status == "in_progress" %}
+              <span class="status-in-progress">in progress</span>
+            {% else if task.status == "done" %}
+              <span class="status-done">done</span>
+            {% else if task.status == "cancelled" %}
+              <span class="status-cancelled">cancelled</span>
+            {% else %}
+              <span>{{ task.status }}</span>
+            {% endif %}
+          </td>
+          <td>
+            <a href="/tasks/{{ task.id_short }}">
+              <span class="id-prefix">{{ task.id_short }}</span>
+            </a>
+          </td>
+          <td>{{ task.title }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endfor %}
+{% endif %}

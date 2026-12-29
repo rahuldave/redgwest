@@ -1,0 +1,52 @@
+namespace gest.config.log_settings
+
+// Port of src/config/log.rs: log-related configuration (`[log]` table).
+// The Blood namespace is `log_settings`, not `log`: a namespace `gest.config.log` would shadow a
+// package named `log` for every name written inside `gest.config` (see PORTING.md Addenda).
+
+/// Settings from the `[log]` configuration table.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    /// The configured log level filter.
+    priv level: gest.logging.LevelFilter = .Warn
+}
+
+/// The default settings: level `warn`.
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// Settings with the configured level `level`.
+pub fn Settings.with_level(level: gest.logging.LevelFilter) -> Settings {
+    Settings { level }
+}
+
+/// Resolve the effective log level.
+///
+/// The `GEST_LOG__LEVEL` environment variable takes precedence over the config-file value. If the
+/// env var is unset or unparseable, the config-file value (or its default) is used.
+pub fn Settings.level(s: Settings) -> gest.logging.LevelFilter needs { std.sys.Env } {
+    let from_env: Option<gest.logging.LevelFilter> = try gest.config.env.GEST_LOG__LEVEL.level()
+    from_env ?? s.level
+}
+
+/// Deserialize the `[log]` table.
+pub fn Settings.from_value(v: toml.Value) -> Settings fails { gest.config.serde.DeError } {
+    let f = gest.config.serde.de_struct(v, "struct Settings", ["level"])?
+    let s = Settings {}
+    for e in f.entries {
+        if e.key == "level" {
+            s.level = match (try gest.logging.LevelFilter.from_value(e.value)) {
+                .Ok(l) => l,
+                .Err(err) => fail f.under(err, "level"),
+            }
+        }
+    }
+    f.end()?
+    s
+}
+
+/// Serialize the `[log]` table.
+pub fn Settings.to_value(s: Settings) -> toml.Value {
+    toml.Value.Table { entries: [toml.Entry { key: "level", value: s.level.to_value() }] }
+}

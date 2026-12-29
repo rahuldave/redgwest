@@ -1,0 +1,38 @@
+namespace gest.ui.components.views.iteration_list
+
+// Port of src/ui/components/views/iteration_list.rs: the iteration list, or an empty-list message.
+
+pub struct IterationEntry {
+    pub id: str
+    pub prefix_len: u64
+    pub summary: str
+    pub title: str
+}
+
+pub struct Component {
+    pub entries: Vec<IterationEntry>
+}
+
+pub fn Component.new(entries: Vec<IterationEntry>) -> Component {
+    Component { entries: entries.clone() }
+}
+
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch, gest.ui.Terminal } {
+    if c.entries.is_empty() {
+        return gest.ui.components.molecules.empty_list.Component.new("iterations").to_string()
+    }
+    let theme = gest.ui.style.global()
+    let count = c.entries.len()
+    let summary_text = "${count} ${if count == 1 { "iteration" } else { "iterations" }}"
+    let grid = gest.ui.components.molecules.grid.Component.new().spacing(2)
+    for entry in c.entries {
+        let id = gest.ui.components.atoms.id.Component.new(entry.id).prefix_len(entry.prefix_len).to_string()
+        let title = gest.ui.components.atoms.title.Component.new(entry.title, theme.iteration_list_title()).to_string()
+        let row = gest.ui.components.molecules.row.Component.new()
+            .col(gest.ui.components.atoms.column.Component.natural(id))
+            .col(gest.ui.components.atoms.column.Component.natural(title))
+            .col(gest.ui.components.atoms.column.Component.natural(entry.summary))
+        grid.push(row)
+    }
+    gest.ui.components.molecules.grouped_list.Component.new("iterations", summary_text).row(grid.to_string()).to_string()
+}

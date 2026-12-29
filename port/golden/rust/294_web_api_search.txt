@@ -1,0 +1,18 @@
+sh: curl -s -i --noproxy '*' --max-time 5 'http://127.0.0.1:<PORT>/api/search?q=parser'
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+HTTP/1.1 200 OK
+content-type: application/json
+content-security-policy: default-src 'self'; script-src 'self' 'nonce-<NONCE:22>' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+permissions-policy: accelerometer=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), interest-cohort=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()
+referrer-policy: no-referrer
+x-content-type-options: nosniff
+x-frame-options: DENY
+set-cookie: gest_csrf=<CSRF:43.11.43>; Path=/; Max-Age=86400; SameSite=Strict; HttpOnly
+content-length: 109
+date: <HTTPDATE>
+
+[{"id":"<ID2>","type":"task","short_id":"<id2>","title":"Write the parser v2"}]
+<no newline at end>
+--- stderr ---

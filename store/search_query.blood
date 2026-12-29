@@ -1,0 +1,130 @@
+namespace gest.store.search_query
+
+// Port of src/store/search_query.rs: the parsed representation of a search query string with
+// structured filters.
+//
+// Filter syntax:
+// - `is:<type>` filters by entity type (artifact, iteration, task)
+// - `tag:<name>` filters by tag
+// - `status:<status>` filters by status
+// - `-<filter>` negates any filter (e.g. `-tag:wip`)
+//
+// Same filter types OR-combine; different filter types AND-combine. Exclude filters AND-combine
+// (exclude any match). Unknown prefixes are treated as free text.
+
+/// Known filter prefixes (case-insensitive matching is handled by lowercasing the prefix).
+pub const KNOWN_PREFIXES: [str; 3] = ["is", "status", "tag"]
+
+/// A single filter extracted from the query.
+@derive(Eq, Show)
+pub enum Filter {
+    /// Matches entities whose type equals the given lowercase name (e.g. `task`).
+    Is { value: str }
+    /// Matches entities whose status equals the given lowercase name.
+    Status { value: str }
+    /// Matches entities carrying the given lowercase tag label.
+    Tag { value: str }
+}
+
+/// The result of parsing a search query string.
+@derive(Eq, Show)
+pub struct ParsedQuery {
+    /// Negated filters (prefixed with `-`) that must not match.
+    pub exclude: Vec<Filter> = []
+    /// Filters that must match; same-type filters OR-combine, different-type AND-combine.
+    pub include: Vec<Filter> = []
+    /// Free-text tokens to match against entity content.
+    pub text: Vec<str> = []
+}
+
+/// `ParsedQuery::default()`.
+pub fn ParsedQuery.default() -> ParsedQuery {
+    ParsedQuery {}
+}
+
+/// Returns `true` when the query has no filters and no text.
+pub fn ParsedQuery.is_empty(q: ParsedQuery) -> bool {
+    q.text.is_empty() && q.include.is_empty() && q.exclude.is_empty()
+}
+
+/// Rust's `char::is_whitespace` (the Unicode `White_Space` property).
+pub fn is_rust_whitespace(c: u32) -> bool {
+    (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+/// Rust's `str::split_whitespace`: the non-empty runs between Unicode whitespace.
+pub fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_word = false
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_rust_whitespace(d.c) {
+            if in_word {
+                out.push(s[start..i].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+        i += d.len
+    }
+    if in_word {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+/// Parse a search query string into a `ParsedQuery`.
+///
+/// Tokens are split on whitespace. A known prefix with a non-empty value becomes a filter, with
+/// the value lowercased; every other token, including a bare `-` and a negated unknown prefix, is
+/// kept verbatim as free text. Each list keeps the order the tokens appeared in.
+pub fn parse(query: str) -> ParsedQuery {
+    let include: Vec<Filter> = []
+    let exclude: Vec<Filter> = []
+    let text: Vec<str> = []
+
+    for token in split_whitespace(query) {
+        let negated = token.starts_with("-")
+        let body: str = if negated { token[1..token.len()].clone() } else { token.clone() }
+        if negated {
+            // A bare `-` or `-` followed by no colon is just free text.
+            if body.is_empty() || !body.contains(":") {
+                text.push(token.clone())
+                continue
+            }
+        }
+
+        let colon: Option<u64> = try body.find(":")
+        if colon is .Some(at) {
+            let prefix = body[0..at]
+            let value = body[at + 1..body.len()]
+            let prefix_lower = gest.rust_str.to_lowercase(prefix)
+            let known = prefix_lower == "is" || prefix_lower == "status" || prefix_lower == "tag"
+            if known && !value.is_empty() {
+                let value_lower = gest.rust_str.to_lowercase(value)
+                let filter: Filter = match prefix_lower {
+                    "is" => .Is { value: value_lower },
+                    "status" => .Status { value: value_lower },
+                    _ => .Tag { value: value_lower },
+                }
+                if negated {
+                    exclude.push(filter)
+                } else {
+                    include.push(filter)
+                }
+                continue
+            }
+        }
+
+        // Unknown prefix or no colon: treat as free text.
+        text.push(token.clone())
+    }
+
+    ParsedQuery { exclude, include, text }
+}

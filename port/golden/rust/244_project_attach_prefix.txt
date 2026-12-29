@@ -1,0 +1,6 @@
+cmd: gest project attach <id1>
+cwd: <ROOT>/attach
+exit: 74
+--- stdout ---
+--- stderr ---
+ERROR Id must be exactly 32 characters, got 8

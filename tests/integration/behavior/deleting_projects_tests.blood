@@ -1,0 +1,57 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_deleting_projects.rs.
+
+test "integration::behavior::when_deleting_projects::it_deletes_a_project_with_owned_entities_and_children" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("Delete me task")?
+        let artifact_id = g.create_artifact("Delete me artifact", "body")?
+        let iter_id = g.create_iteration("Delete me iteration")?
+        g.attach_tag("task", task_id, "urgent")?
+        assert g.run(["task", "note", "add", task_id.clone(), "--body", "a note"])?.code == 0
+        g.link_task(task_id, artifact_id, "artifact", "relates-to")?
+        assert g.run(["iteration", "add", iter_id.clone(), task_id.clone(), "--phase", "1"])?.code == 0
+        let project_id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        let r = g.run(["project", "delete", project_id.clone(), "--yes"])?
+        assert r.code == 0
+        assert strip_ansi(r.stdout).contains("deleted project")
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM projects WHERE id = '${project_id}';")? == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM tasks WHERE project_id = '${project_id}';")? == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM artifacts WHERE project_id = '${project_id}';")? == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM iterations WHERE project_id = '${project_id}';")? == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM transactions WHERE project_id = '${project_id}';")? == 0
+        let project_yaml = "${g.temp_dir_path()}/.gest/project.yaml"
+        if wp10_exists(project_yaml) {
+            assert std.sys.Fs.read_text(project_yaml)?.contains("deleted_at")
+        }
+    }
+}
+
+test "integration::behavior::when_deleting_projects::it_is_not_reversible_via_undo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("Undo test task")?
+        let project_id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        assert g.run(["project", "delete", project_id.clone(), "--yes"])?.code == 0
+        let _ = g.run(["undo"])?
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM projects WHERE id = '${project_id}';")? == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM tasks WHERE id = '${task_id}';")? == 0
+    }
+}
+
+test "integration::behavior::when_deleting_projects::it_requires_confirmation_without_yes_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let project_id = wp10_project_id_by_root_suffix(g, wp10_file_name(g.temp_dir_path()))?
+        let r = g.run(["project", "delete", project_id.clone()])?
+        assert r.code == 0
+        assert wp10_sql_count(g, "SELECT COUNT(*) FROM projects WHERE id = '${project_id}';")? == 1
+    }
+}

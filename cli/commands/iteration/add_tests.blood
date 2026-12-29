@@ -1,0 +1,34 @@
+namespace gest.cmdline.commands.iteration.add
+
+// Tests of the iteration add port that need no project: the NDJSON batch record decoder and
+// `BufRead::lines` splitting.
+
+/// The decoded record, or serde_json's error, as the reference program prints it.
+pub fn describe_batch_case(src: str) -> str {
+    match (try decode_batch_record(src)) {
+        .Ok(r) => {
+            let phase: gest.serde_json.Value = match r.phase {
+                .Some(p) => gest.serde_json.Value.from_u64(p.to_u64()),
+                .None => gest.serde_json.Value.Null,
+            }
+            let ok = gest.store.json_object([
+                gest.store.json_entry("phase", phase),
+                gest.store.json_entry("task", gest.store.json_str(r.task)),
+            ])
+            gest.serde_json.to_string(gest.store.json_object([gest.store.json_entry("ok", ok)]))
+        },
+        .Err(e) => gest.serde_json.to_string(gest.store.json_object([gest.store.json_entry("err", gest.store.json_str(e.message()))])),
+    }
+}
+
+test "extra::iteration::add::byte_lines splits as BufRead::lines does" {
+    let lines = byte_lines(b"a\r\nb\n\nc\r".to_vec())
+    assert lines.len() == 4
+    assert lines[0] == b"a".to_vec()
+    assert lines[1] == b"b".to_vec()
+    assert lines[2].len() == 0
+    assert lines[3] == b"c\r".to_vec()
+    assert byte_lines(b"x\n".to_vec()).len() == 1
+    let empty: Vec<u8> = []
+    assert byte_lines(empty).len() == 0
+}

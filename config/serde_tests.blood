@@ -1,0 +1,273 @@
+namespace gest.config.serde
+
+// Not in the Rust suite: the document writer and the parser's normalisation compared with the
+// oracle. `gest config set` reads the user's whole file with `toml::from_str::<Table>`, sets one
+// key and writes the table back with `toml::to_string_pretty`, so for each document below the
+// oracle's rewrite (`config set -g aaa x` with GEST_CONFIG naming the file) must equal
+// `to_string_pretty(insert(parse(doc), "aaa", "x"))` byte for byte. Without the oracle binary the
+// test fails, or skips under GEST_SKIP_ORACLE=1.
+
+test "extra::serde::to_string_pretty::it_matches_the_oracle_config_set_rewrite" {
+    assert writer_corpus().len() >= 60
+    provide { std.sys.Host } {
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-serde")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        gest.testing.make_dirs(root)?
+        let file = "${root}/config.toml"
+        let checked: u64 = 0
+        for doc in writer_corpus() {
+            std.sys.Fs.write(file, std.bytes.of_str(doc))?
+            let o = gest.testing.run_oracle(oracle, root, ["config", "set", "-g", "aaa", "x"], [("GEST_CONFIG", file.clone())])?
+            assert o.status == std.sys.Exit.Code { code: 0 }
+            let want = std.sys.Fs.read_text(file)?
+            let table = parse(doc)?
+            let got = to_string_pretty(insert(move table, "aaa", string("x")))
+            if got != want {
+                dbg(doc.clone())
+            }
+            assert got == want
+            checked += 1
+        }
+        assert checked >= 60
+    }
+}
+
+// Pinned without the oracle: the cases the review found.
+test "extra::serde::to_string_pretty::it_escapes_tabs_writes_plain_floats_and_normalises_datetimes" {
+    let doc = "s = \"a\\tb\"\n\"k\\tey\" = 1\nf = 1e-7\ng = 1e21\nh = -0.0\nd = 1979-05-27 07:32:00z\ne = 1979-05-27T07:32:00.5000Z\nt = 07:32\nz = 1979-05-27T07:32:00-00:00\n"
+    let got = to_string_pretty(parse(doc)?)
+    assert got == "d = 1979-05-27T07:32:00Z\ne = 1979-05-27T07:32:00.5Z\nf = 0.0000001\ng = 1000000000000000000000.0\nh = -0.0\n\"k\\tey\" = 1\ns = \"a\\tb\"\nt = 07:32\nz = 1979-05-27T07:32:00+00:00\n"
+    let big = to_string_pretty(parse("f = 1e300\n")?)
+    assert big == "f = 1${std.text.repeat("0", 300)}.0\n"
+}
+
+test "extra::serde::parse::it_skips_a_leading_byte_order_mark" {
+    let t = parse("\u{FEFF}a = 1\n")?
+    assert to_string_pretty(t) == "a = 1\n"
+    let r = try parse("\u{FEFF}\u{FEFF}a = 1\n")
+    assert r.is_err()
+}
+
+test "extra::serde::rust_display::it_never_uses_an_exponent" {
+    assert rust_display(1e-7) == "0.0000001"
+    assert rust_display(1.5e-10) == "0.00000000015"
+    assert rust_display(1e16) == "10000000000000000"
+    assert rust_display(123.456) == "123.456"
+    assert rust_display(-2500.0) == "-2500"
+    assert rust_display(0.1) == "0.1"
+    assert rust_display(std.f64.INFINITY) == "inf"
+    assert float_text(1e21) == "1000000000000000000000.0"
+    assert float_text(1.5) == "1.5"
+}
+
+test "extra::serde::display_datetime::it_matches_toml_datetime" {
+    assert display_datetime("1979-05-27 07:32:00z") == "1979-05-27T07:32:00Z"
+    assert display_datetime("1979-05-27t07:32") == "1979-05-27T07:32"
+    assert display_datetime("07:32:00.000000000123") == "07:32:00.0"
+    assert display_datetime("07:32:00.120") == "07:32:00.12"
+    assert display_datetime("1979-05-27") == "1979-05-27"
+    assert display_datetime("1979-05-27T00:00:00-00:30") == "1979-05-27T00:00:00-00:30"
+    assert display_datetime("1979-05-27T00:00:00+05:30") == "1979-05-27T00:00:00+05:30"
+}
+
+/// Documents `config set` rewrites, one per class of value the writer encodes.
+priv fn writer_corpus() -> Vec<str> {
+    let out: Vec<str> = [
+        "s = \"a\\u0000 b\"\n",
+        "s = \"a\\u0001 b\"\n",
+        "s = \"a\\u0002 b\"\n",
+        "s = \"a\\u0003 b\"\n",
+        "s = \"a\\u0004 b\"\n",
+        "s = \"a\\u0005 b\"\n",
+        "s = \"a\\u0006 b\"\n",
+        "s = \"a\\u0007 b\"\n",
+        "s = \"a\\u0008 b\"\n",
+        "s = \"a\\u0009 b\"\n",
+        "s = \"a\\u000B b\"\n",
+        "s = \"a\\u000C b\"\n",
+        "s = \"a\\u000D b\"\n",
+        "s = \"a\\u000E b\"\n",
+        "s = \"a\\u000F b\"\n",
+        "s = \"a\\u0010 b\"\n",
+        "s = \"a\\u0011 b\"\n",
+        "s = \"a\\u0012 b\"\n",
+        "s = \"a\\u0013 b\"\n",
+        "s = \"a\\u0014 b\"\n",
+        "s = \"a\\u0015 b\"\n",
+        "s = \"a\\u0016 b\"\n",
+        "s = \"a\\u0017 b\"\n",
+        "s = \"a\\u0018 b\"\n",
+        "s = \"a\\u0019 b\"\n",
+        "s = \"a\\u001A b\"\n",
+        "s = \"a\\u001B b\"\n",
+        "s = \"a\\u001C b\"\n",
+        "s = \"a\\u001D b\"\n",
+        "s = \"a\\u001E b\"\n",
+        "s = \"a\\u001F b\"\n",
+        "s = \"a\\u007F b\"\n",
+        "s = \"a\\tb\"\n",
+        "s = \"\\t\"\n",
+        "s = \"a\\nb\"\n",
+        "s = \"a\\n\\tb\"\n",
+        "s = \"a\\r\\nb\"\n",
+        "s = \"say \\\"hi\\\"\"\n",
+        "s = \"it's\"\n",
+        "s = \"both ' and \\\"\"\n",
+        "s = \"back\\\\slash\"\n",
+        "s = \"ünïcödé ✓ 😀\"\n",
+        "s = \"\\u00e9t\\u00e9\"\n",
+        "s = \"\"\"\nline1\nline2\"\"\"\n",
+        "s = \"\"\"\nhas \"quotes\" and \\\\ backslash\nx\"\"\"\n",
+        "s = \"a\\n\\\"\\\"\\\"b\"\n",
+        "s = '''\nlit 'x' \\\\n\n'''\n",
+        "s = \"tab\\tand\\nnewline\\\\\"\n",
+        "s = \"a\\u001bb\\n\"\n",
+        "s = \"\"\n",
+        "s = \" \"\n",
+        "s = \"a.b/c d:e\"\n",
+        "s = \"x,y\"\n",
+        "s = \"'''\"\n",
+        "s = \"\\\"\\\"\\\"'''\"\n",
+        "\"a\\tb\" = 1\n",
+        "\"a b\" = 1\n",
+        "\"a.b\" = 1\n",
+        "\"\" = 1\n",
+        "\"é\" = 1\n",
+        "\"a\\\"b\" = 1\n",
+        "'a\"b' = 1\n",
+        "\"a'b\\\"c\" = 1\n",
+        "\"a\\\\b\" = 1\n",
+        "\"a\\u0001b\" = 1\n",
+        "\"a\\u007fb\" = 1\n",
+        "[ \"x y\" . z ]\nk = 1\n",
+        "[\"\\t\"]\nk = 1\n",
+        "f = 1e300\n",
+        "f = 1e-7\n",
+        "f = 1e21\n",
+        "f = 1e16\n",
+        "f = 1e15\n",
+        "f = 0.1\n",
+        "f = -0.0\n",
+        "f = 0.0\n",
+        "f = inf\n",
+        "f = -inf\n",
+        "f = +inf\n",
+        "f = nan\n",
+        "f = -nan\n",
+        "f = 5e-324\n",
+        "f = 1.7976931348623157e308\n",
+        "f = 123.456\n",
+        "f = 1e-5\n",
+        "f = 1.5e-10\n",
+        "f = 3.0\n",
+        "f = -2.5e3\n",
+        "f = 6.02e23\n",
+        "f = 1e22\n",
+        "f = 0.30000000000000004\n",
+        "f = 100.0\n",
+        "f = -1e-300\n",
+        "f = 2.5e-5\n",
+        "f = 9007199254740993.0\n",
+        "f = 1_000.5\n",
+        "i = 9223372036854775807\n",
+        "i = -9223372036854775808\n",
+        "i = 0xff\n",
+        "i = 0o17\n",
+        "i = 0b101\n",
+        "i = 1_000_000\n",
+        "i = -0\n",
+        "i = +5\n",
+        "i = 0\n",
+        "d = 1979-05-27 07:32:00z\n",
+        "d = 1979-05-27T07:32:00.5000Z\n",
+        "d = 07:32\n",
+        "d = 07:32:00\n",
+        "d = 1979-05-27T07:32\n",
+        "d = 1979-05-27\n",
+        "d = 1979-05-27T07:32:00-00:00\n",
+        "d = 1979-05-27T07:32:00+05:30\n",
+        "d = 1979-05-27t07:32:00.123456789123Z\n",
+        "d = 00:00:00.0\n",
+        "d = 1979-05-27T07:32:00.000001\n",
+        "d = 23:59:60\n",
+        "d = 1979-05-27 07:32Z\n",
+        "d = 1979-05-27T07:32:00-07:00\n",
+        "a = []\n",
+        "a = [1]\n",
+        "a = [1, 2]\n",
+        "a = [[1, 2], [3]]\n",
+        "a = [1, \"x\", 2.5, true]\n",
+        "a = [{x = 1}, {y = 2}]\n",
+        "a = [{x = 1}]\n",
+        "a = [{}, {}]\n",
+        "a = [{}]\n",
+        "[[t]]\nx = 1\n[[t]]\ny = 2\n",
+        "[[t]]\n[[t.u]]\nz = 1\n",
+        "[[t]]\n[t.sub]\nq = 1\n",
+        "t = {a = 1, b = {c = 2}}\n",
+        "t = {}\n",
+        "[a]\n[a.b]\n[a.b.c]\nd = 1\n",
+        "[a.b]\nx = 1\n",
+        "a.b.c = 1\nz = 2\n",
+        "[e]\n",
+        "x = 1\n[t]\ny = [1, [2, 3], {z = 4}]\n",
+        "a = [[{x = 1}]]\n",
+        "arr = [ \"a\\tb\", 1e-7, 07:32 ]\n",
+        "[t]\n\"quoted key\" = { \"in ner\" = \"v\\t\" }\n",
+        "zz = 1\nAA = 2\n_b = 3\n-c = 4\n1 = 5\n",
+        "[t]\nb = 1\n[t.a]\n[s]\n",
+        "\u{FEFF}a = 1\n",
+        "\u{FEFF}s = \"x\\ty\"\n",
+        "a = 1\r\nb = \"c\"\r\n",
+        "# comment\na = 1 # trailing\n",
+        "a = 1\n\n\n[t] # c\nb = 2\n",
+    ]
+    for doc in toml_crate_only() {
+        out.push(doc.clone())
+    }
+    out
+}
+
+/// Documents the `toml` 1.2.1 crate loads and Blood's `toml` package refused, from the round-2
+/// review: newlines around `=` in an inline table, a leap second on a day that is not the end of
+/// a month, and arrays and inline tables nested 65 to 80 deep.
+priv fn toml_crate_only() -> Vec<str> {
+    let out: Vec<str> = [
+        "serve = {port =\n 2400}\n",
+        "serve = {port\n= 2400}\n",
+        "x = 1979-05-27T07:32:60Z\n",
+        "x = 1979-05-27 07:32:60.5+01:00\n",
+    ]
+    for depth in [65u64, 72, 80] {
+        out.push("x = ${std.text.repeat("[", depth)}${std.text.repeat("]", depth)}\n")
+        out.push("x = ${std.text.repeat("{a = ", depth)}1${std.text.repeat("}", depth)}\n")
+    }
+    out.push("x = ${std.text.repeat("[", 40)}${std.text.repeat("{a = ", 40)}1${std.text.repeat("}", 40)}${std.text.repeat("]", 40)}\n")
+    out
+}
+
+test "extra::serde::parse::it_loads_what_the_toml_crate_loads" {
+    assert to_string_pretty(parse("serve = {port =\n 2400}\n")?) == "[serve]\nport = 2400\n"
+    assert to_string_pretty(parse("x = 1979-05-27T07:32:60Z\n")?) == "x = 1979-05-27T07:32:60Z\n"
+    let deep = "${std.text.repeat("[", 80)}${std.text.repeat("]", 80)}"
+    assert to_string_pretty(parse("x = ${deep}\n")?) == "x = ${deep}\n"
+    let too_deep = "x = ${std.text.repeat("[", 81)}${std.text.repeat("]", 81)}\n"
+    let msg = (try parse(too_deep)).err() ?? SyntaxError { message: "" }
+    assert msg.message.starts_with("TOML parse error at line 1, column 85\n")
+    assert msg.message.ends_with("cannot recurse further; max recursion depth met\n")
+    for doc in toml_crate_only() {
+        assert (try parse(doc)) is .Ok(_)
+    }
+}
+
+test "extra::serde::parse::syntax_errors_use_the_toml_crate_words" {
+    let a = try parse("[serve\n")
+    assert a.err() == .Some(SyntaxError { message: "TOML parse error at line 1, column 7\n  |\n1 | [serve\n  |       ^\nunclosed table, expected `]`\n" })
+    let b = try parse("a = \"unterminated\n")
+    assert b.err() == .Some(SyntaxError { message: "TOML parse error at line 1, column 18\n  |\n1 | a = \"unterminated\n  |                  ^\ninvalid basic string, expected `\"`\n" })
+    // Syntax errors come before the duplicate key that the document builder reports.
+    let c = try parse("a = 1\na = 2\nb = [\n")
+    assert c.err() == .Some(SyntaxError { message: "TOML parse error at line 3, column 6\n  |\n3 | b = [\n  |      ^\nunclosed array, expected `]`\n" })
+}

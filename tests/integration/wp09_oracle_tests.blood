@@ -1,0 +1,481 @@
+namespace gest_itest
+
+// WP09 differential tests: the artifact and iteration commands on two copies of one oracle-made
+// project (local mode, so the .gest sidecar files are compared too). Every flag of every command
+// runs at least once, with --json, --quiet and --raw forms and -v/-vv logs; stdout, stderr and
+// exit codes must match, then the database rows and the .gest files, then each binary reads the
+// other's database. Random IDs are numbered by first appearance on each side.
+
+/// A sandbox like port/scripts/golden.sh's: no inherited variables, HOME, XDG and TMPDIR inside
+/// `root`, proxies at a closed port.
+priv fn w9_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${root}/home", "USER=golden", "LANG=C.UTF-8", "TZ=UTC", "TERM=dumb",
+        "XDG_CONFIG_HOME=${root}/home/.config", "XDG_DATA_HOME=${root}/home/.local/share",
+        "XDG_STATE_HOME=${root}/home/.local/state", "XDG_CACHE_HOME=${root}/home/.cache", "TMPDIR=${root}/tmp",
+        "HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+        "EDITOR=false", "NO_COLOR=1",
+    ]
+}
+
+/// Run `bin` in `root/proj` with `args`, writing `input` to its stdin.
+priv fn w9_run_at(bin: str, root: str, move args: Vec<str>, input: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    w9_run_env(bin, root, args, input, w9_env(root))?
+}
+
+/// `w9_env(root)` with colour forced on (`CLICOLOR_FORCE=1`, no `NO_COLOR`).
+priv fn w9_color_env(root: str) -> Vec<str> {
+    let out: Vec<str> = ["CLICOLOR_FORCE=1"]
+    for e in w9_env(root) {
+        if e != "NO_COLOR=1" {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// `s` with every letter `k`-`z` as `*`: coloured output splits an ID into its highlighted prefix
+/// and the rest, so the IDs cannot be numbered, but the prefix lengths still show.
+priv fn w9_mask(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] >= 'k' && b[i] <= 'z' {
+            b[i] = '*'
+        }
+    }
+    std.text.from_utf8(b) ?? ""
+}
+
+/// `w9_run_at` with the environment `env`.
+priv fn w9_run_env(bin: str, root: str, move args: Vec<str>, input: str, move env: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin.clone())
+    cmd.args = args
+    cmd.cwd = "${root}/proj"
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let child = std.sys.spawn_stdin(cmd)?
+    if (try child.write_all(std.bytes.of_str(input).view_of())) is .Err(e) {
+        std.sys.PipeChild.abort(move child)
+        fail e
+    }
+    child.close_stdin()
+    let o = std.sys.PipeChild.close(move child)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+/// `/bin/sh -c script` with `args` as `$1`...; its stdout.
+priv fn w9_sh(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+/// Numbers the random IDs of one side by first appearance: `<I3>` for a 32-character ID,
+/// `<S3>` for its 8-character short form, `<P3+n>` for another prefix of it.
+priv struct IdMap {
+    seen: Vec<str>
+}
+
+priv fn w9_tok(c: u8) -> bool {
+    c >= 'k' && c <= 'z'
+}
+
+priv fn w9_digit(t: str, k: u64) -> bool {
+    k < t.len() && t.byte(k) >= '0' && t.byte(k) <= '9'
+}
+
+/// `s` with `root` as `ROOT`, timestamps as `<TS>`, SHA-256 digests as `<SHA>` and IDs numbered.
+priv fn IdMap.norm(mut m: IdMap, s: str, root: str) -> str {
+    let t = s.replace(root, "ROOT")
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if i + 19 <= t.len() && w9_digit(t, i) && w9_digit(t, i + 3) && t.byte(i + 4) == '-' && t.byte(i + 7) == '-' && t.byte(i + 10) == 'T' {
+            let j = i + 10
+            while j < t.len() && (w9_digit(t, j) || t.byte(j) == ':' || t.byte(j) == '.' || t.byte(j) == 'T' || t.byte(j) == '+' || t.byte(j) == 'Z') {
+                j += 1
+            }
+            out.push("<TS>")
+            i = j
+            continue
+        }
+        if w9_tok(c) && (i == 0 || !(t.byte(i - 1) >= 'a' && t.byte(i - 1) <= 'z')) {
+            let j = i
+            while j < t.len() && w9_tok(t.byte(j)) {
+                j += 1
+            }
+            let ends = j == t.len() || !(t.byte(j) >= 'a' && t.byte(j) <= 'z')
+            let n = j - i
+            if ends && n >= 8 && n <= 32 {
+                let key = t[i..i + 8].clone()
+                let k: u64 = 0
+                while k < m.seen.len() && m.seen[k] != key {
+                    k += 1
+                }
+                if k == m.seen.len() {
+                    m.seen.push(key)
+                }
+                if n == 32 {
+                    out.push("<I${k}>")
+                } else if n == 8 {
+                    out.push("<S${k}>")
+                } else {
+                    out.push("<P${k}+${n}>")
+                }
+                i = j
+                continue
+            }
+        }
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+            let j = i
+            while j < t.len() && (w9_digit(t, j) || t.byte(j) >= 'a' && t.byte(j) <= 'f') {
+                j += 1
+            }
+            if j - i == 64 && (i == 0 || t.byte(i - 1) == '\'') {
+                out.push("<SHA>")
+                i = j
+                continue
+            }
+        }
+        let d = std.text.decode_char(t, i)
+        out.push(t[i..i + d.len].clone())
+        i += d.len
+    }
+    out
+}
+
+/// Sorted normalized lines of the project database dump (`root/proj/.gest/gest.db`); the IDs
+/// are numbered in dump (insertion) order first.
+priv fn w9_dump(mut m: IdMap, root: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw = w9_sh("sqlite3 \"$$1\" .dump", ["${root}/proj/.gest/gest.db"])?
+    let lines: Vec<str> = []
+    for l in rust_lines(raw) {
+        lines.push(m.norm(l, root))
+    }
+    lines.sort()
+    lines
+}
+
+/// Every .gest file but the database, as `path\ncontents`, normalized and sorted by path.
+priv fn w9_files(mut m: IdMap, root: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let list = w9_sh("cd \"$$1\" && find .gest -type f ! -name 'gest.db*' | sort", ["${root}/proj"])?
+    let out: Vec<str> = []
+    for p in rust_lines(list) {
+        let text = std.sys.Fs.read_text("${root}/proj/${p}")?
+        out.push("${m.norm(p, root)}\n${m.norm(text, root)}")
+    }
+    out.sort()
+    out
+}
+
+/// A seed project made by the oracle, copied to `a` (port) and `b` (oracle).
+priv fn w9_copy(seed: str, c: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = w9_sh("cp -R \"$$1\" \"$$2\"", [seed.clone(), c.clone()])?
+}
+
+/// One step: the same command line (and stdin) on both sides.
+priv struct Step {
+    args: Vec<str>
+    input: str
+    /// Run with colour forced on and compare the output with the IDs masked (`w9_mask`).
+    color: bool
+}
+
+/// An ID that no entity has: the 16 zero bytes. A short unknown prefix such as `zzzz` is not
+/// safe, because a random ID starts with it once in 65,536 IDs (its first two bytes are zero),
+/// and then one binary finds an entity that the other does not.
+priv fn w9_noid() -> str {
+    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+}
+
+priv fn st(args: Vec<str>) -> Step {
+    Step { args: args.clone(), input: "", color: false }
+}
+
+priv fn st_in(args: Vec<str>, input: str) -> Step {
+    Step { args: args.clone(), input: input.clone(), color: false }
+}
+
+priv fn st_color(args: Vec<str>) -> Step {
+    Step { args: args.clone(), input: "", color: true }
+}
+
+/// Runs `steps` on copies of `seed`; fails with the first differing step. It returns the count
+/// of steps that ran on both sides, which the test checks, so that a test with no steps fails.
+priv fn w9_compare(ours: str, theirs: str, seed: str, base: str, steps: Vec<Step>) -> u64 needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let a = "${base}/a"
+    let b = "${base}/b"
+    w9_copy(seed, a)?
+    w9_copy(seed, b)?
+    let ma = IdMap { seen: [] }
+    let mb = IdMap { seen: [] }
+    // The seed's IDs first, in the same order on both sides.
+    let _ = w9_dump(mut ma, a)?
+    let _ = w9_dump(mut mb, b)?
+    let ran: u64 = 0
+    for s in steps {
+        ran += 1
+        if s.color {
+            let ca = w9_run_env(ours, a, s.args.clone(), s.input, w9_color_env(a))?
+            let cb = w9_run_env(theirs, b, s.args.clone(), s.input, w9_color_env(b))?
+            std.r#test.expect("${std.text.join(s.args, " ")} -> ${ca.code}", "${std.text.join(s.args, " ")} -> ${cb.code}")
+            std.r#test.expect(w9_mask(ca.stdout.replace(a, "ROOT")), w9_mask(cb.stdout.replace(b, "ROOT")))
+            std.r#test.expect(w9_mask(ca.stderr.replace(a, "ROOT")), w9_mask(cb.stderr.replace(b, "ROOT")))
+            continue
+        }
+        let ra = w9_run_at(ours, a, s.args.clone(), s.input)?
+        let rb = w9_run_at(theirs, b, s.args.clone(), s.input)?
+        std.r#test.expect("${std.text.join(s.args, " ")} -> ${ra.code}", "${std.text.join(s.args, " ")} -> ${rb.code}")
+        std.r#test.expect(ma.norm(ra.stdout, a), mb.norm(rb.stdout, b))
+        std.r#test.expect(ma.norm(ra.stderr, a), mb.norm(rb.stderr, b))
+    }
+    std.r#test.expect(std.text.join(w9_dump(mut ma, a)?, "\n"), std.text.join(w9_dump(mut mb, b)?, "\n"))
+    std.r#test.expect(std.text.join(w9_files(mut ma, a)?, "\n--\n"), std.text.join(w9_files(mut mb, b)?, "\n--\n"))
+    // Interchange: each binary reads the database the other wrote.
+    let reads: Vec<Vec<str>> = [["artifact", "list", "--all", "--json"], ["iteration", "list", "--all", "--json"]]
+    for args in reads {
+        let x = w9_run_at(theirs, a, args.clone(), "")?
+        let y = w9_run_at(ours, b, args.clone(), "")?
+        assert x.code == 0 && y.code == 0
+        std.r#test.expect(ma.norm(x.stdout, a), mb.norm(y.stdout, b))
+    }
+    ran
+}
+
+/// The oracle through a link named `gest`, so usage lines say `gest`.
+priv fn w9_oracle_link(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let link = "${dir}/gest"
+    let _ = w9_sh("ln -s \"$$1\" \"$$2\"", [oracle_bin()?, link.clone()])?
+    link
+}
+
+/// A fresh sandbox root under `base` with an oracle-made local project.
+priv fn w9_seed(theirs: str, base: str) -> str needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let seed = "${base}/s"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${seed}/${d}")?
+    }
+    assert w9_run_at(theirs, seed, ["init", "--local"], "")?.code == 0
+    seed
+}
+
+priv fn w9_make(theirs: str, seed: str, args: Vec<str>) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let r = w9_run_at(theirs, seed, args.clone(), "")?
+    assert r.code == 0
+    r.stdout.trim()
+}
+
+@timeout(secs: 900)
+test "extra::wp09::artifact_commands_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "g9a")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = w9_oracle_link(t.path())?
+        let seed = w9_seed(theirs, t.path())?
+        let it = w9_make(theirs, seed, ["iteration", "create", "Sprint", "-q"])?
+        let doc = w9_make(theirs, seed, ["artifact", "create", "Doc", "-b", "body text", "-t", "one", "-q"])?
+        let other = w9_make(theirs, seed, ["artifact", "create", "Other", "-b", "# H\n\ntext", "-m", "a.b=1", "-q"])?
+        // Review mutant M21: a quote line of 77 columns wraps at the default 80 columns (the body
+        // gets 78, the quote's text 76), and one of 76 does not.
+        let words = "word word word word word word word word word word word word word word word"
+        let quote = w9_make(theirs, seed, ["artifact", "create", "Quote", "-b", "> ${words} ab\n\n> ${words} a", "-q"])?
+        let quoted = w9_make(theirs, seed, ["task", "create", "Quote", "-d", "> ${words} ab\n\n> ${words} a", "-q"])?
+        let steps: Vec<Step> = [
+            st(["artifact", "show", quote.clone()]), st(["task", "show", quoted.clone()]),
+            st(["-vv", "artifact", "create", "A1", "-b", "hello", "-t", "x,y", "-m", "k=v", "-i", it.clone()]),
+            st(["-vv", "artifact", "create", "A2", "--body", "b", "--json"]),
+            st(["artifact", "create", "A3", "-b", "b", "-q"]),
+            st(["artifact", "create", "A4", "-b", "b", "--metadata-json", "{\"j\":[1,2.5]}", "--tag", "z", "--iteration", it[0..3].clone(), "--raw"]),
+            st_in(["artifact", "create"], "# Heading\n\nbody\n"),
+            st_in(["artifact", "create"], "no heading\n"),
+            st_in(["artifact", "create", "T"], "piped body"),
+            st(["artifact", "create", "S", "--source", "/nonexistent/file.md"]),
+            st(["artifact", "create", "S2", "-s", "/dev/null", "-b", "ignored"]),
+            st(["artifact", "create", "Bad", "-b", "x", "-i", w9_noid()]),
+            st(["artifact", "create", "Bad", "-b", "x", "-m", "novalue"]),
+            st_in(["artifact", "create", "--batch"], "{\"title\":\"B1\",\"tags\":[\"a\"],\"iteration\":\"${it}\"}\n\n{\"title\":\"B2\",\"body\":\"x\",\"metadata\":{\"a\":1}}\n"),
+            st_in(["-vv", "artifact", "create", "--batch", "--json"], "[null,null,null,null,\"S\"]\n"),
+            st_in(["artifact", "create", "--batch", "-q"], "  {\"title\":\"Q\"}  \r\n"),
+            st_in(["artifact", "create", "--batch"], "{\"title\":\"ok\"}\n{\"body\":1}\n"),
+            st_in(["artifact", "create", "--batch"], "{\"title\":\"x\",\"title\":\"y\"}\n"),
+            st_in(["artifact", "create", "--batch"], "{\"title\":\"x\",\"iteration\":\"${w9_noid()}\"}\n"),
+            st_in(["artifact", "create", "--batch"], ""),
+            st_in(["artifact", "create", "--batch", "--json"], "{\"title\":\"a\\u0000b\",\"body\":\"x\\u0000y\",\"metadata\":{\"k\\u0000\":\"v\\u0000w\"}}\n"),
+            st(["artifact", "list"]), st(["artifact", "list", "--json"]), st(["artifact", "list", "-q"]),
+            st(["artifact", "list", "--all", "--limit", "2"]), st(["artifact", "list", "--archived"]),
+            st(["artifact", "list", "--tag", "x"]), st(["artifact", "ls", "-r"]),
+            st(["artifact", "show", doc.clone()]), st(["artifact", "show", doc.clone(), "--json"]),
+            st(["artifact", "show", doc.clone(), "-q"]), st(["artifact", "view", other.clone(), "--raw"]),
+            st(["artifact", "show", w9_noid()]), st(["artifact", "show", "abc"]),
+            st(["artifact", "update", other.clone(), "--title", "New", "-b", "nb", "-m", "z=1", "--tag", "q"]),
+            st(["artifact", "update", other.clone(), "--json", "--metadata-json", "{\"j\":[1]}"]),
+            st(["artifact", "edit", other.clone(), "-q"]), st(["artifact", "update", other.clone(), "--edit"]),
+            st(["artifact", "archive", other.clone()]), st(["artifact", "archive", other.clone(), "--json"]),
+            st(["artifact", "archive", doc.clone(), "-q"]), st(["artifact", "list", "--archived"]),
+            st(["artifact", "list", "--all"]),
+            st(["artifact", "tag", doc.clone(), "foo"]), st(["artifact", "tag", doc.clone(), "foo", "--json"]),
+            st(["artifact", "untag", doc.clone(), "foo", "-q"]), st(["artifact", "untag", doc.clone(), "nope"]),
+            st(["artifact", "meta", doc.clone()]), st(["artifact", "meta", other.clone(), "--json"]),
+            st(["artifact", "meta", other.clone(), "--raw"]), st(["artifact", "meta"]),
+            st(["artifact", "meta", "get", other.clone(), "z"]), st(["artifact", "meta", "get", other.clone(), "j", "--json"]),
+            st(["artifact", "meta", "get", other.clone(), "missing"]),
+            st(["artifact", "meta", "set", other.clone(), "a.b", "2"]), st(["artifact", "meta", "set", other.clone(), "l", "[1]", "--as-json"]),
+            st(["artifact", "meta", "set", other.clone(), "l", "{", "--as-json"]),
+            st(["artifact", "meta", "unset", other.clone(), "a.b"]), st(["artifact", "meta", "delete", other.clone(), "a.b", "--json"]),
+            st(["artifact", "note", "add", doc.clone(), "-b", "note1"]), st(["artifact", "note", "add", doc.clone(), "--body", "n2", "--agent", "bot", "--json"]),
+            st(["artifact", "note", "add", doc.clone(), "-b", "n3", "-q"]),
+            st(["artifact", "note", "list", doc.clone()]), st(["artifact", "note", "list", doc.clone(), "--json"]),
+            st(["artifact", "note", "list", doc.clone(), "-q", "--limit", "1"]), st(["artifact", "note", "ls", other.clone()]),
+            st(["-vv", "artifact", "delete", other.clone(), "--yes"]), st(["artifact", "delete", w9_noid(), "--yes"]),
+            st_in(["artifact", "delete", doc.clone()], "n\n"),
+            st(["-v", "artifact", "list"]), st(["-vv", "artifact", "show", "nope"]), st(["-vv", "artifact", "untag", doc.clone(), "one"]),
+            st(["artifact", "rm", doc.clone(), "--yes", "--json"]),
+        ]
+        let n = steps.len()
+        assert w9_compare(ours, theirs, seed, t.path(), steps)? == n
+    }
+}
+
+@timeout(secs: 900)
+test "extra::wp09::iteration_commands_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "g9i")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = w9_oracle_link(t.path())?
+        let seed = w9_seed(theirs, t.path())?
+        let it = w9_make(theirs, seed, ["iteration", "create", "Sprint", "-q"])?
+        let t1 = w9_make(theirs, seed, ["task", "create", "T1", "-q"])?
+        let t2 = w9_make(theirs, seed, ["task", "create", "T2", "-q", "--priority", "1"])?
+        let t3 = w9_make(theirs, seed, ["task", "create", "T3", "-q", "--priority", "2"])?
+        let t4 = w9_make(theirs, seed, ["task", "create", "T4", "-q"])?
+        let _ = w9_make(theirs, seed, ["task", "block", t1.clone(), t4.clone()])?
+        let other = w9_make(theirs, seed, ["iteration", "create", "Other", "-q"])?
+        let art = w9_make(theirs, seed, ["artifact", "create", "Doc", "-b", "x", "-q"])?
+        let steps: Vec<Step> = [
+            st(["-vv", "iteration", "add", it.clone(), t1.clone()]), st(["iteration", "add", it.clone(), t2.clone(), "--json"]),
+            st(["iteration", "add", it.clone(), t3.clone(), "-p", "1", "-q"]), st(["iteration", "add", it.clone(), t4.clone(), "--phase", "3", "--raw"]),
+            st(["iteration", "add", it.clone()]), st(["iteration", "add", it.clone(), w9_noid()]),
+            st(["iteration", "status", it.clone()]), st(["iteration", "status", it.clone(), "--json"]),
+            st(["iteration", "status", it.clone(), "--raw"]), st(["iteration", "status", it.clone(), "-q"]),
+            st(["iteration", "graph", it.clone()]), st(["iteration", "graph", it.clone(), "--json"]),
+            st(["iteration", "graph", it.clone(), "-q"]), st(["iteration", "graph", it.clone(), "--raw"]),
+            st(["iteration", "show", it.clone()]), st(["iteration", "show", it.clone(), "--json"]), st(["iteration", "view", it.clone(), "-q"]),
+            st(["iteration", "list"]), st(["iteration", "list", "--json"]), st(["iteration", "ls", "-q"]),
+            st(["iteration", "list", "--all"]), st(["iteration", "list", "-s", "active"]), st(["iteration", "list", "--status", "bogus"]),
+            st(["iteration", "list", "--has-available"]), st(["iteration", "list", "--limit", "1"]), st(["iteration", "list", "-t", "x"]),
+            st(["iteration", "next", it.clone()]), st(["iteration", "next", it.clone(), "--json"]), st(["iteration", "next", it.clone(), "--raw"]),
+            st(["iteration", "next", it.clone(), "--agent", "bot"]), st(["iteration", "next", other.clone()]),
+            st(["iteration", "advance", it.clone()]), st(["iteration", "advance", it.clone(), "--force"]),
+            st(["iteration", "advance", it.clone(), "--force", "--json"]), st(["iteration", "advance", other.clone()]),
+            st(["-vv", "iteration", "next", it.clone(), "--claim", "--agent", "bot"]), st(["iteration", "next", it.clone(), "--claim", "-q"]),
+            st(["iteration", "next", it.clone(), "--claim", "--json"]),
+            st(["iteration", "link", it.clone(), other.clone()]), st(["iteration", "link", it.clone(), "blocks", other.clone()]),
+            st(["iteration", "link", it.clone(), other.clone(), "--rel", "blocked-by", "--json"]),
+            st(["iteration", "link", it.clone(), "blocks", other.clone(), "--rel", "x"]), st(["iteration", "link", it.clone(), "bogus", other.clone()]),
+            st(["iteration", "link", it.clone(), art.clone(), "--artifact", "-q"]), st(["iteration", "link", it.clone()]),
+            st(["iteration", "unlink", it.clone(), other.clone()]), st(["-vv", "iteration", "unlink", it.clone(), other.clone(), "--rel", "blocks"]),
+            st(["iteration", "unlink", it.clone(), other.clone(), "--rel", "child-of"]), st(["iteration", "unlink", it.clone(), art.clone(), "--artifact", "--json"]),
+            st(["iteration", "remove", it.clone(), t3.clone()]), st(["iteration", "rm", it.clone(), t3.clone(), "--json"]),
+            st(["iteration", "update", it.clone(), "-t", "Renamed", "-d", "desc", "-m", "a=1"]),
+            st(["iteration", "edit", it.clone(), "--title", "R2", "--description", "d2", "--metadata-json", "{\"b\":2}", "--json"]),
+            st(["iteration", "update", w9_noid(), "-t", "x"]),
+            st(["iteration", "tag", it.clone(), "tg"]), st(["iteration", "tag", it.clone(), "t2", "--json"]), st(["iteration", "untag", it.clone(), "tg", "-q"]),
+            st(["iteration", "meta", it.clone()]), st(["iteration", "meta", it.clone(), "--raw"]), st(["iteration", "meta", "get", it.clone(), "a"]),
+            st(["iteration", "meta", "set", it.clone(), "c", "3"]), st(["iteration", "meta", "unset", it.clone(), "c", "--json"]),
+            st(["-vv", "iteration", "create", "New", "-d", "d", "-s", "completed", "-t", "a,b", "-m", "k=v"]),
+            st(["iteration", "create", "Bad", "-s", "nope"]), st(["iteration", "new", "J", "--json", "--metadata-json", "{\"x\":null}"]),
+            st(["iteration", "create", "Q", "-q", "--tag", "a", "--description", "dd", "--status", "cancelled", "--metadata", "z=1"]),
+            st(["iteration", "complete", other.clone()]), st(["iteration", "reopen", other.clone()]), st(["iteration", "cancel", other.clone(), "--json"]),
+            st(["iteration", "reopen", other.clone(), "-q"]), st(["iteration", "complete", other.clone(), "--raw"]),
+            st(["iteration", "advance", other.clone()]), st(["iteration", "next", other.clone()]), st(["iteration", "reopen", other.clone()]),
+            st_in(["-vv", "iteration", "add", other.clone(), "--batch"], "{\"task\":\"${t1}\"}\n{\"task\":\"${t2}\",\"phase\":5}\n\n{\"task\":\"${t3}\",\"phase\":null}\n"),
+            st_in(["iteration", "add", other.clone(), "--batch", "--json"], "[3,\"${t1}\"]\n"),
+            st_in(["iteration", "add", other.clone(), "--batch", "-q"], "{\"task\":\"${t4}\",\"phase\":-1}\n"),
+            st_in(["iteration", "add", other.clone(), "--batch"], "[3]\n"),
+            st_in(["-vv", "iteration", "add", other.clone(), "--batch"], "{\"task\":\"${w9_noid()}\"}\n"),
+            st(["iteration", "delete", other.clone(), "--yes"]), st_in(["iteration", "delete", it.clone()], "n\n"),
+            st(["-vv", "iteration", "list"]), st(["iteration", "show", w9_noid()]), st(["-v", "iteration", "status", it.clone()]),
+            st(["-vv", "iteration", "graph", it.clone()]),
+            st(["iteration", "delete", it.clone(), "--yes", "--force", "--json"]),
+        ]
+        let n = steps.len()
+        assert w9_compare(ours, theirs, seed, t.path(), steps)? == n
+    }
+}
+
+// Review mutants (WP09 round 1, finding 8): each step below fails against one mutant that every
+// other WP09 test let through. (The sixth, a line of `iteration add --batch` that is not UTF-8,
+// is in wp09_stdin_tests.blood.)
+@timeout(secs: 900)
+test "extra::wp09::review_mutants_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "g9m")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = w9_oracle_link(t.path())?
+        let seed = w9_seed(theirs, t.path())?
+        let it = w9_make(theirs, seed, ["iteration", "create", "One phase", "-q"])?
+        let empty = w9_make(theirs, seed, ["iteration", "create", "Empty", "-q"])?
+        for title in ["T1", "T2", "T3"] {
+            let task = w9_make(theirs, seed, ["task", "create", title.clone(), "-q"])?
+            let _ = w9_make(theirs, seed, ["iteration", "add", it.clone(), task.clone(), "--phase", "1"])?
+            if title == "T1" {
+                let _ = w9_make(theirs, seed, ["task", "complete", task.clone()])?
+            }
+        }
+        // add.blood: a batch line with no phase takes the next phase after the highest, and that
+        // wraps from 4294967295 to 0 (the oracle gives phases 0, 1, 4294967294 and 4294967295).
+        let wrap = w9_make(theirs, seed, ["iteration", "create", "Wrap", "-q"])?
+        let w0 = w9_make(theirs, seed, ["task", "create", "W0", "-q"])?
+        let _ = w9_make(theirs, seed, ["iteration", "add", wrap.clone(), w0.clone(), "--phase", "4294967294"])?
+        let batch = ""
+        for title in ["W1", "W2", "W3"] {
+            let w = w9_make(theirs, seed, ["task", "create", title.clone(), "-q"])?
+            batch.push("{\"task\":\"${w}\"}\n")
+        }
+        let steps: Vec<Step> = [
+            st_in(["iteration", "add", wrap.clone(), "--batch"], batch.clone()),
+            st(["iteration", "show", wrap.clone(), "--json"]), st(["iteration", "status", wrap.clone(), "--json"]),
+            // status.blood: 1 of 3 tasks done is 33 per cent, rounded down.
+            st(["iteration", "status", it.clone()]), st(["iteration", "status", it.clone(), "--json"]),
+            // status.blood: an empty iteration has 0 phases.
+            st(["iteration", "status", empty.clone()]), st(["iteration", "status", empty.clone(), "--json"]),
+            // advance.blood: `--force` on the last phase still fails.
+            st(["iteration", "advance", it.clone(), "--force"]), st(["iteration", "advance", it.clone(), "--force", "--json"]),
+            // create.blood: the tags are normalised, so `-t ,` attaches no empty label.
+            st(["iteration", "create", "Comma", "-t", ",", "--json"]), st(["iteration", "create", "Commas", "--tag", " , a,,", "-q"]),
+            st(["tag", "list", "--iteration", "--json"]),
+        ]
+        let n = steps.len()
+        assert w9_compare(ours, theirs, seed, t.path(), steps)? == n
+        // create.blood: the highlighted prefix of the new ID, in a project with no other
+        // iteration (so its length, 1, is the same on both sides).
+        let u = std.r#test.TempDir.new_in("/tmp", "g9c")?
+        defer std.r#test.TempDir.close_quiet(move u)
+        let fresh = w9_seed(theirs, u.path())?
+        assert w9_compare(ours, theirs, fresh, u.path(), [st_color(["iteration", "create", "Solo"])])? == 1
+    }
+}

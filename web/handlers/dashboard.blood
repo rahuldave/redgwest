@@ -1,0 +1,124 @@
+namespace gest.web.handlers.dashboard
+
+// Dashboard page and fragment handlers (src/web/handlers/dashboard.rs).
+
+/// The ten counts the dashboard shows (Rust returns them as a tuple in this field order).
+@derive(Eq, Show)
+pub struct Counts {
+    pub active_iteration_count: u64
+    pub artifact_count: u64
+    pub cancelled_count: u64
+    pub cancelled_iteration_count: u64
+    pub completed_iteration_count: u64
+    pub done_count: u64
+    pub in_progress_count: u64
+    pub iteration_count: u64
+    pub open_count: u64
+    pub task_count: u64
+}
+
+/// `GET /`: the full dashboard page.
+pub fn dashboard(state: gest.web.state.AppState) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    match (try load_counts(state)) {
+        .Ok(c) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.dashboard.render_dashboard(mut h, gest.web.templates.dashboard.Ctx {
+                active_iteration_count: c.active_iteration_count,
+                artifact_count: c.artifact_count,
+                cancelled_count: c.cancelled_count,
+                cancelled_iteration_count: c.cancelled_iteration_count,
+                completed_iteration_count: c.completed_iteration_count,
+                done_count: c.done_count,
+                in_progress_count: c.in_progress_count,
+                iteration_count: c.iteration_count,
+                open_count: c.open_count,
+                task_count: c.task_count,
+            })
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => gest.web.Error.from_store(e).into_response(),
+    }
+}
+
+/// `GET /_dashboard`: the dashboard body for live reload.
+pub fn dashboard_fragment(state: gest.web.state.AppState) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    match (try load_counts(state)) {
+        .Ok(c) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.dashboard_content.render_dashboard_content(mut h, gest.web.templates.dashboard_content.Ctx {
+                active_iteration_count: c.active_iteration_count,
+                artifact_count: c.artifact_count,
+                cancelled_count: c.cancelled_count,
+                cancelled_iteration_count: c.cancelled_iteration_count,
+                completed_iteration_count: c.completed_iteration_count,
+                done_count: c.done_count,
+                in_progress_count: c.in_progress_count,
+                iteration_count: c.iteration_count,
+                open_count: c.open_count,
+                task_count: c.task_count,
+            })
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => gest.web.Error.from_store(e).into_response(),
+    }
+}
+
+priv fn load_counts(state: gest.web.state.AppState) -> Counts
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let conn = state.store().connect()?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let pid = state.project_id()
+    let tasks = gest.store.repo.task.all(conn, pid, gest.store.model.task.Filter.all())?
+    let artifacts = gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter {})?
+    let iterations = gest.store.repo.iteration.all(conn, pid, gest.store.model.iteration.Filter.all())?
+    dashboard_counts(tasks, artifacts, iterations)
+}
+
+/// Count tasks and iterations by status. Rust's quirks stay: the `tasks` card counts only open
+/// and in-progress tasks, and the `iterations` card only active ones.
+pub fn dashboard_counts(
+    tasks: Vec<gest.store.model.task.Model>,
+    artifacts: Vec<gest.store.model.artifact.Model>,
+    iterations: Vec<gest.store.model.iteration.Model>,
+) -> Counts {
+    let open_count: u64 = 0
+    let in_progress_count: u64 = 0
+    let done_count: u64 = 0
+    let cancelled_count: u64 = 0
+    for t in tasks {
+        match t.status {
+            .Open => open_count += 1,
+            .InProgress => in_progress_count += 1,
+            .Done => done_count += 1,
+            .Cancelled => cancelled_count += 1,
+        }
+    }
+    let active_iteration_count: u64 = 0
+    let completed_iteration_count: u64 = 0
+    let cancelled_iteration_count: u64 = 0
+    for i in iterations {
+        match i.status {
+            .Active => active_iteration_count += 1,
+            .Completed => completed_iteration_count += 1,
+            .Cancelled => cancelled_iteration_count += 1,
+        }
+    }
+    Counts {
+        active_iteration_count,
+        artifact_count: artifacts.len(),
+        cancelled_count,
+        cancelled_iteration_count,
+        completed_iteration_count,
+        done_count,
+        in_progress_count,
+        iteration_count: active_iteration_count,
+        open_count,
+        task_count: open_count + in_progress_count,
+    }
+}

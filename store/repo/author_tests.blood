@@ -1,0 +1,141 @@
+namespace gest.store.repo.author
+
+// Port of the tests in src/store/repo/author.rs. Rust's `setup()` opens a temp store with no
+// project.
+
+test "gest::store::repo::author::tests::all::it_returns_authors_sorted_by_name" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let b = gest.store.model.author.Model.new("Bravo", .Human)
+        let a = gest.store.model.author.Model.new("Alpha", .Agent)
+        let _ = create(conn, b)?
+        let _ = create(conn, a)?
+
+        let authors = all(conn)?
+        assert authors.len() == 2
+        assert authors[0].name == "Alpha"
+        assert authors[1].name == "Bravo"
+    }
+}
+
+test "gest::store::repo::author::tests::create_fn::it_persists_the_author" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let author = gest.store.model.author.Model.new("Alice", .Human).with_email("alice@example.com")
+        let created = create(conn, author)?
+
+        assert created.name == "Alice"
+        assert created.email == .Some("alice@example.com")
+        assert created.author_type == .Human
+    }
+}
+
+test "gest::store::repo::author::tests::find_by_name::it_finds_by_name_without_email" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let author = gest.store.model.author.Model.new("Bob", .Agent)
+        let _ = create(conn, author)?
+
+        let found = find_by_name(conn, "Bob", .None)?
+
+        assert found is .Some(a) && a.name == "Bob"
+    }
+}
+
+test "gest::store::repo::author::tests::find_by_name::it_returns_none_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let found = find_by_name(conn, "Nobody", .None)?
+
+        assert found == .None
+    }
+}
+
+test "gest::store::repo::author::tests::find_or_create_fn::it_creates_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let author = find_or_create(conn, "New Author", .None, .Human)?
+
+        assert author.name == "New Author"
+    }
+}
+
+test "gest::store::repo::author::tests::find_or_create_fn::it_returns_existing_when_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let first = find_or_create(conn, "Same Author", .None, .Human)?
+        let second = find_or_create(conn, "Same Author", .None, .Human)?
+
+        assert first.id == second.id
+    }
+}
+
+// `email IS NULL`: a lookup without an email does not match an author that has one.
+test "extra::author::find_by_name_without_email_skips_an_author_with_an_email" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, gest.store.model.author.Model.new("Bob", .Human).with_email("bob@example.com"))?
+
+        assert find_by_name(conn, "Bob", .None)? == .None
+        assert find_by_name(conn, "Bob", .Some("bob@example.com"))? is .Some(a) && a.email == .Some("bob@example.com")
+        assert find_by_name(conn, "Bob", .Some("other@example.com"))? == .None
+    }
+}
+
+// find_or_create stores the email it is given, so a second call with the same email finds the row
+// and a call without one makes a new author.
+test "extra::author::find_or_create_stores_the_email" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-author")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = gest.store.open_temp(tmp.path())?
+        let conn = store.connect()?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let first = find_or_create(conn, "Ann", .Some("ann@example.com"), .Human)?
+        assert first.email == .Some("ann@example.com")
+        let again = find_or_create(conn, "Ann", .Some("ann@example.com"), .Agent)?
+        assert again.id == first.id
+        assert again.author_type == .Human
+        let rows = gest.store.repo.query(conn, "SELECT email FROM authors WHERE id = ?1", [first.id.to_value()])?
+        assert rows.len() == 1 && rows[0][0] == gest.store.sqlite.Val.Text("ann@example.com")
+        let bare = find_or_create(conn, "Ann", .None, .Human)?
+        assert bare.id != first.id
+        assert bare.email == .None
+    }
+}

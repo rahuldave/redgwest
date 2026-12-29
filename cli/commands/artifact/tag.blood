@@ -1,0 +1,12 @@
+namespace gest.cmdline.commands.artifact.tag
+
+// Port of src/cli/commands/artifact/tag.rs: `gest artifact tag <id> <label>` attaches a tag to an
+// artifact. The arguments are declared in cli/app.blood (`cmd_artifact_tag`).
+
+/// Attach `label` to the artifact `id` names, through the shared tag action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let label = args.one("label") ?? ""
+    gest.actions.tag.tag(context, .Artifact, id, label, gest.ui.json_output.Flags.from_level(args))?
+}

@@ -1,0 +1,487 @@
+namespace gest.store.sync.entities
+
+// Port of src/store/sync/entities.rs: the per-entity sync adapters, one namespace per entity
+// (`gest.store.sync.entities.task` and so on). Each adapter exposes `read_all` (import from disk
+// into SQLite) and `write_all` (export from SQLite to disk).
+//
+// This file also holds the pieces the eight Rust adapters repeat word for word: the libsql calls
+// with their error conversion, `parse_dt`, the `Id` parse with `Error::Io`, and the serde derive
+// glue for the file structs (field loops with serde's duplicate and missing field errors).
+
+// ---------------------------------------------------------------------------------------------
+// SQL
+
+/// `conn.query(sql, params).await?`.
+pub fn query(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> Vec<Vec<gest.store.sqlite.Val>> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try conn.query(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `conn.query(sql, params).await?`, kept open as libsql's `Rows`: the caller steps it with
+/// `next_row` and closes it where Rust drops it. Use it where Rust writes while the statement is
+/// open (each `write_all` loop, `sync_*_tags`, the project upsert), so a write meets the lock as
+/// it does in Rust: with the statement holding a read transaction, it fails at once with
+/// `database is locked` instead of waiting the busy timeout.
+pub fn open_rows(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> gest.store.sqlite.Rows needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try conn.rows(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `rows.next().await?`.
+pub fn next_row(mut rows: gest.store.sqlite.Rows) -> Option<Vec<gest.store.sqlite.Val>> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try rows.next()) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `conn.execute(sql, params).await?`.
+pub fn execute(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    match (try conn.execute(sql, params)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// A text parameter.
+pub fn text(s: str) -> gest.store.sqlite.Val {
+    gest.store.sqlite.Val.Text(s.clone())
+}
+
+/// An `Option<String>` parameter: NULL for `None`.
+pub fn opt_text(s: Option<str>) -> gest.store.sqlite.Val {
+    match s {
+        .Some(v) => gest.store.sqlite.Val.Text(v.clone()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+}
+
+/// An `Option<Id>` parameter.
+pub fn opt_id(id: Option<gest.store.model.primitives.id.Id>) -> gest.store.sqlite.Val {
+    match id {
+        .Some(v) => gest.store.sqlite.Val.Text(v.to_string()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+}
+
+/// An `Option<DateTime<Utc>>` parameter, as `to_rfc3339`.
+pub fn opt_time(t: Option<gest.chrono.DateTime>) -> gest.store.sqlite.Val {
+    match t {
+        .Some(v) => gest.store.sqlite.Val.Text(v.to_rfc3339()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+}
+
+/// `row.get::<String>(i).unwrap_or_else(|_| "{}".to_string())`: a NULL reads as `{}`.
+pub fn text_or_empty_object(row: Vec<gest.store.sqlite.Val>, i: u64) -> str {
+    let r: Option<str> = try gest.store.text_at(row, i)
+    r ?? "{}"
+}
+
+/// `serde_json::from_str(&s).unwrap_or(JsonValue::Null)`.
+pub fn json_or_null(s: str) -> gest.serde_json.Value {
+    let r: Option<gest.serde_json.Value> = try gest.serde_json.from_str(s)
+    r ?? gest.serde_json.Value.Null
+}
+
+/// The labels of the tags attached to an entity, from the adapter's `SELECT t.label ...` query.
+pub fn tag_labels(conn: gest.store.sqlite.Conn, sql: str, entity_id: gest.store.model.primitives.id.Id) -> Vec<str> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let labels: Vec<str> = []
+    for row in query(conn, sql, [text(entity_id.to_string())])? {
+        labels.push(gest.store.text_at(row, 0)?)
+    }
+    labels
+}
+
+/// The `sync_*_tags` loop: detach every tag of the entity, then attach each label of the file,
+/// creating a missing tag definition with a new id. `delete_sql` and `insert_sql` carry the
+/// adapter's entity type literal.
+pub fn sync_tags(conn: gest.store.sqlite.Conn, delete_sql: str, insert_sql: str, entity_id: gest.store.model.primitives.id.Id, labels: Vec<str>)
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    execute(conn, delete_sql, [text(entity_id.to_string())])?
+    for label in labels {
+        // Rust keeps `rows` until the end of the loop body: after a found row the statement is
+        // still open, so the `INSERT OR IGNORE` below runs inside its read transaction.
+        let rows = open_rows(conn, "SELECT id FROM tags WHERE label = ?1", [text(label)])?
+        defer gest.store.sqlite.Rows.close(move rows)
+        let found = next_row(mut rows)?
+        let tag_id: str = match found {
+            .Some(row) => gest.store.text_at(row, 0)?,
+            .None => {
+                // Auto-create the tag definition if missing.
+                let new_id = gest.store.model.primitives.id.Id.new()
+                execute(conn, "INSERT INTO tags (id, label) VALUES (?1, ?2)", [text(new_id.to_string()), text(label)])?
+                new_id.to_string()
+            },
+        }
+        execute(conn, insert_sql, [text(entity_id.to_string()), text(tag_id)])?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values read back from rows
+
+/// `s.parse::<Id>().map_err(|e: String| Error::Io(std::io::Error::other(e)))`.
+pub fn parse_id(s: str) -> gest.store.model.primitives.id.Id fails { gest.store.Error } {
+    match (try gest.store.model.primitives.id.Id.parse(s)) {
+        .Ok(id) => id,
+        .Err(e) => fail gest.store.sync.yaml_file.io_other(e.msg),
+    }
+}
+
+/// `parse_id` over an optional column.
+pub fn parse_opt_id(s: Option<str>) -> Option<gest.store.model.primitives.id.Id> fails { gest.store.Error } {
+    match s {
+        .Some(v) => .Some(parse_id(v)?),
+        .None => .None,
+    }
+}
+
+/// `parse_dt`: `DateTime::parse_from_rfc3339` with the error as `Error::Io`.
+pub fn parse_dt(s: str) -> gest.chrono.DateTime fails { gest.store.Error } {
+    match (try gest.chrono.parse_from_rfc3339(s)) {
+        .Ok(t) => t,
+        .Err(e) => fail gest.store.sync.yaml_file.io_other(e.message()),
+    }
+}
+
+/// `parse_dt` over an optional column.
+pub fn parse_opt_dt(s: Option<str>) -> Option<gest.chrono.DateTime> fails { gest.store.Error } {
+    match s {
+        .Some(v) => .Some(parse_dt(v)?),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serialize glue
+
+/// A `DateTime<Utc>` field as chrono serializes it (RFC 3339, `Z`).
+pub fn dt_node(t: gest.chrono.DateTime) -> gest.yaml_serde.Node {
+    gest.yaml_serde.str_node(t.to_serde())
+}
+
+/// An `Id` field (`into = "String"`).
+pub fn id_node(id: gest.store.model.primitives.id.Id) -> gest.yaml_serde.Node {
+    gest.yaml_serde.str_node(id.to_string())
+}
+
+/// A `Vec<String>` field.
+pub fn str_seq(items: Vec<str>) -> gest.yaml_serde.Node {
+    gest.yaml_serde.Node.Seq { items: [gest.yaml_serde.str_node(s) for s in items] }
+}
+
+/// Push `name: value` when `value` is present (`skip_serializing_if = "Option::is_none"`).
+pub fn push_opt_dt(mut fields: Vec<gest.yaml_serde.NodeEntry>, name: str, t: Option<gest.chrono.DateTime>) {
+    if t is .Some(v) {
+        fields.push(gest.yaml_serde.field(name, dt_node(v)))
+    }
+}
+
+/// Push an `Option<String>` field when present.
+pub fn push_opt_str(mut fields: Vec<gest.yaml_serde.NodeEntry>, name: str, s: Option<str>) {
+    if s is .Some(v) {
+        fields.push(gest.yaml_serde.field(name, gest.yaml_serde.str_node(v)))
+    }
+}
+
+/// Push an `Option<Id>` field when present.
+pub fn push_opt_id(mut fields: Vec<gest.yaml_serde.NodeEntry>, name: str, id: Option<gest.store.model.primitives.id.Id>) {
+    if id is .Some(v) {
+        fields.push(gest.yaml_serde.field(name, id_node(v)))
+    }
+}
+
+/// Push a `JsonValue` field unless it is null (`skip_serializing_if = "JsonValue::is_null"`).
+pub fn push_json(mut fields: Vec<gest.yaml_serde.NodeEntry>, name: str, v: gest.serde_json.Value) {
+    if !(v is .Null) {
+        fields.push(gest.yaml_serde.field(name, gest.yaml_serde.json_node(v)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deserialize glue (the code `#[derive(Deserialize)]` generates)
+
+/// The derived visitor's check of a field name: `false` for a field it does not know (read as
+/// `IgnoredAny`), `duplicate field` for a known field seen before.
+pub fn known_field(name: str, mut seen: Vec<str>, known: [str]) -> bool fails { gest.yaml_serde.Error } {
+    let is_known = false
+    for k in known {
+        if k == name {
+            is_known = true
+        }
+    }
+    if !is_known {
+        return false
+    }
+    if seen.contains(name) {
+        fail gest.yaml_serde.duplicate_field(name)
+    }
+    seen.push(name.clone())
+    true
+}
+
+/// `missing field` for a required field that was never seen.
+pub fn require(seen: Vec<str>, name: str) fails { gest.yaml_serde.Error } {
+    if !seen.contains(name) {
+        fail gest.yaml_serde.missing_field(name)
+    }
+}
+
+/// An `Id` field (`#[serde(from = "String")]`): a string, then `Id::from(String)`, which panics
+/// on a malformed id.
+pub fn de_id(mut de: gest.yaml_serde.De) -> gest.store.model.primitives.id.Id fails { gest.yaml_serde.Error } {
+    let s = de.de_string()?
+    match (try gest.store.model.primitives.id.Id.parse(s)) {
+        .Ok(id) => id,
+        .Err(e) => fail gest.yaml_serde.panic(ID_FROM_PANIC_LOCATION, "invalid Id: ${e.msg}"),
+    }
+}
+
+/// Where `impl From<String> for Id` panics (`s.parse().unwrap_or_else(|e| panic!(..))`) in the
+/// oracle's build.
+pub const ID_FROM_PANIC_LOCATION: str = "src/store/model/primitives/id.rs:214:34"
+
+/// An `Option<Id>` field.
+pub fn de_opt_id(mut de: gest.yaml_serde.De) -> Option<gest.store.model.primitives.id.Id> fails { gest.yaml_serde.Error } {
+    let o = de.opt_begin()?
+    let r: Option<gest.store.model.primitives.id.Id> = if o.some { .Some(de_id(mut de)?) } else { .None }
+    de.opt_end(o)
+    r
+}
+
+/// A `Vec<Id>` field.
+pub fn de_id_vec(mut de: gest.yaml_serde.De) -> Vec<gest.store.model.primitives.id.Id> fails { gest.yaml_serde.Error } {
+    let c = de.seq_begin("a sequence")?
+    let out: Vec<gest.store.model.primitives.id.Id> = []
+    loop {
+        let r: Result<Option<gest.yaml_serde.Saved>, gest.yaml_serde.Error> = try de.next_elem(mut c)
+        let s = match r {
+            .Ok(.Some(x)) => x,
+            .Ok(.None) => break,
+            .Err(e) => fail c.fail(e),
+        }
+        let v: Result<gest.store.model.primitives.id.Id, gest.yaml_serde.Error> = try de_id(mut de)
+        match v {
+            .Ok(x) => out.push(x),
+            .Err(e) => fail c.fail(e),
+        }
+        de.leave(s)
+    }
+    de.seq_end(c)?
+    out
+}
+
+/// A placeholder for a required field until the loop has seen it.
+pub fn zero_id() -> gest.store.model.primitives.id.Id {
+    gest.store.model.primitives.id.Id.from("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+/// A placeholder time for a required field until the loop has seen it.
+pub fn zero_time() -> gest.chrono.DateTime {
+    gest.chrono.DateTime { secs: 0, nanos: 0 }
+}
+
+/// `yaml::read` decoded with `decode`, the YAML error as `Error::Yaml`.
+pub fn yaml_error(e: gest.yaml_serde.Error) -> gest.store.Error {
+    gest.store.sync.yaml_file.yaml_error(e)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cleanup of the direct children of a directory (task, iteration and artifact files)
+
+/// The loop over `std::fs::read_dir(dir).into_iter().flatten().flatten()` that removes files with
+/// `extension` whose stem is not alive and that are not tombstones, dropping their digest rows.
+/// Errors while listing are ignored; a failed removal fails. `artifact` picks the frontmatter
+/// tombstone check of artifact files.
+pub fn prune_direct_children(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str, dir: str, extension: str, alive: Vec<str>, artifact: bool)
+    needs { gest.store.sqlite.Lite, std.sys.Fs }
+    fails { gest.store.Error }
+{
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let entries = listed ?? []
+    let alive_set = gest.store.sync.yaml_file.id_set(alive)
+    for entry in entries {
+        let path = gest.store.sync.paths.join(dir, entry.name)
+        // `Path::is_file` follows symlinks.
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        let is_file = match st {
+            .Some(s) => s.kind == .File,
+            .None => false,
+        }
+        if is_file && gest.store.sync.paths.extension(path) == .Some(extension.clone()) {
+            let stem = gest.store.sync.paths.file_stem(path) ?? ""
+            let tombstoned = if artifact {
+                gest.store.sync.entities.artifact.is_tombstoned_artifact_file(path)
+            } else {
+                gest.store.sync.yaml_file.is_tombstoned_yaml_file(path)
+            }
+            if !alive_set.contains(stem) && !tombstoned {
+                let relative = gest.store.sync.paths.relative(gest_dir, path) ?? ""
+                gest.store.sync.yaml_file.remove_file(path)?
+                execute(conn, "DELETE FROM sync_digests WHERE relative_path = ?1 AND project_id = ?2", [text(relative), text(project_id.to_string())])?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notes: `TaskNoteFile`, `ArtifactNoteFile` and `IterationNoteFile` share one shape.
+
+/// The on-disk shape of a note file. `struct_name` is the Rust struct's name, which serde's
+/// `invalid type` errors quote.
+@derive(Eq, Show)
+pub struct NoteFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub entity_id: gest.store.model.primitives.id.Id
+    pub author_id: Option<gest.store.model.primitives.id.Id>
+    pub body: str
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+}
+
+/// `Serialize` for a note file.
+pub fn NoteFile.to_node(f: NoteFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", id_node(f.id)))
+    fields.push(gest.yaml_serde.field("entity_id", id_node(f.entity_id)))
+    push_opt_id(mut fields, "author_id", f.author_id)
+    fields.push(gest.yaml_serde.field("body", gest.yaml_serde.str_node(f.body)))
+    fields.push(gest.yaml_serde.field("created_at", dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", dt_node(f.updated_at)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for a note file named `struct_name`.
+pub fn NoteFile.from_de(mut de: gest.yaml_serde.De, struct_name: str) -> NoteFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct ${struct_name}")?
+    let r: Result<NoteFile, gest.yaml_serde.Error> = try NoteFile.visit(mut de, mut c, struct_name)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<NoteFile>` on a loaded document.
+pub fn NoteFile.decode(mut de: gest.yaml_serde.De, struct_name: str) -> NoteFile fails { gest.yaml_serde.Error } {
+    let f = NoteFile.from_de(mut de, struct_name)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `NoteFile`.
+priv fn NoteFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll, struct_name: str) -> NoteFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "entity_id", "author_id", "body", "created_at", "updated_at"]
+    let seen: Vec<str> = []
+    let f = NoteFile { deleted_at: .None, id: zero_id(), entity_id: zero_id(), author_id: .None, body: "", created_at: zero_time(), updated_at: zero_time() }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = de_id(mut de)?
+        } else if k == "entity_id" {
+            f.entity_id = de_id(mut de)?
+        } else if k == "author_id" {
+            f.author_id = de_opt_id(mut de)?
+        } else if k == "body" {
+            f.body = de.de_string()?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        }
+        de.leave(saved)
+    }
+    require(seen, "id")?
+    require(seen, "entity_id")?
+    require(seen, "body")?
+    require(seen, "created_at")?
+    require(seen, "updated_at")?
+    f
+}
+
+/// The notes half of a `read_all`: import each note file under `notes_dir`. `what` names the
+/// entity in the tombstone log line (`task note`); `upsert_sql` is the adapter's insert.
+pub fn read_notes(conn: gest.store.sqlite.Conn, notes_dir: str, struct_name: str, what: str, upsert_sql: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    for path in gest.store.sync.yaml_file.walk_files(notes_dir, "yaml")? {
+        let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+            continue
+        }
+        let file = match (try NoteFile.decode(mut de, struct_name)) {
+            .Ok(f) => f,
+            .Err(e) => fail yaml_error(e),
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for ${what} ${file.id.short()}")
+            execute(conn, "DELETE FROM notes WHERE id = ?1", [text(file.id.to_string())])?
+            continue
+        }
+        execute(conn, upsert_sql, [
+            text(file.id.to_string()),
+            text(file.entity_id.to_string()),
+            opt_id(file.author_id),
+            text(file.body),
+            text(file.created_at.to_rfc3339()),
+            text(file.updated_at.to_rfc3339()),
+        ])?
+    }
+}
+
+/// The notes half of a `write_all`: export each note row of `select_sql` to
+/// `<entity_dir>/notes/<id>.yaml` and return the ids written.
+pub fn write_notes(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str, select_sql: str, entity_dir: str) -> Vec<str>
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive: Vec<str> = []
+    let rows = open_rows(conn, select_sql, [text(project_id.to_string())])?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let entity_id_str = gest.store.text_at(row, 1)?
+        let author_id = gest.store.opt_text_at(row, 2)
+        let body = gest.store.text_at(row, 3)?
+        let created_at = gest.store.text_at(row, 4)?
+        let updated_at = gest.store.text_at(row, 5)?
+        let id = parse_id(id_str)?
+        let entity_id = parse_id(entity_id_str)?
+        let author = parse_opt_id(author_id)?
+        let file = NoteFile {
+            deleted_at: .None,
+            id: id.clone(),
+            entity_id,
+            author_id: author,
+            body,
+            created_at: parse_dt(created_at)?,
+            updated_at: parse_dt(updated_at)?,
+        }
+        let path = gest.store.sync.paths.join(gest.store.sync.paths.join(gest.store.sync.paths.join(gest_dir, entity_dir), gest.store.sync.paths.NOTES_DIR), "${id.to_string()}.yaml")
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive.push(id.to_string())
+    }
+    alive
+}

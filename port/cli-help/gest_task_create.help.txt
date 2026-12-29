@@ -1,0 +1,26 @@
+Create a new task
+
+Usage: gest task create [OPTIONS] [TITLE]
+
+Arguments:
+  [TITLE]  The task title (extracted from the first `# heading` when piping stdin)
+
+Options:
+      --assign <ASSIGN>            Assign the task to an author by name
+      --batch                      Read NDJSON task objects from stdin (one per line)
+  -d, --description <DESCRIPTION>  The task description (opens `$EDITOR` if omitted and stdin is a terminal)
+  -i, --iteration <ITERATION>      Add the task to an iteration (ID or prefix)
+  -l, --link <LINK>                Link the task to another entity (format: `rel:target`). Repeatable
+  -m, --metadata <KEY=VALUE>       Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)
+      --metadata-json <JSON>       Merge a JSON object into metadata (repeatable; applied after --metadata pairs)
+      --phase <PHASE>              The phase within the iteration (defaults to max existing + 1). Requires `--iteration`
+  -p, --priority <PRIORITY>        The task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest
+  -s, --status <STATUS>            The initial task status
+      --tag <TAG>                  Add a tag to the task. Repeatable; comma-separated values split into multiple tags
+  -j, --json                       Emit output as JSON
+  -q, --quiet                      Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw                        Emit script-friendly plain output (no themed styling)
+      --no-color                   Disable ANSI color output
+      --no-pager                   Disable paging of long command output
+  -v, --verbose...                 Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help                       Print help

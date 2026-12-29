@@ -1,0 +1,65 @@
+$ gest init --local
+  ✓  initialized project  nmtkpyqs
+
+  root      <tmp>/proj
+  gest dir  .gest/
+$ gest task create First task -d Do the first thing -p high --tag backend,api -m owner=alice -m size=3 -q
+wqlqrxus
+$ gest task create Second task -d Depends on the first -p 3 --tag backend -q
+wmtlqypq
+$ gest task create Doomed task -q
+luoslxlz
+$ gest task note add wqlqrxus --body A note by the human. -q
+lvrwwvvp
+$ gest task note add wqlqrxus --body A note by an agent. --agent claude -q
+xtltlovx
+$ gest task meta set wqlqrxus review.done true
+  ✓  set metadata  wqlqrxus
+
+  path  review.done
+$ gest task block wqlqrxus wmtlqypq
+  ✓  linked task  wqlqrxus
+
+  rel     blocks
+  target  wmtlqypq
+$ gest artifact create Design spec -b # Design spec
+
+Body of the spec.
+ -t spec -m kind=adr -q
+mzpnovwu
+$ gest artifact note add mzpnovwu --body Artifact note. -q
+xyzwxpxp
+$ gest task link wmtlqypq mzpnovwu --artifact --rel relates-to
+  ✓  linked task  wmtlqypq
+
+  rel     relates-to
+  target  mzpnovwu
+$ gest iteration create Sprint 1 -d First sprint -t sprint -m goal=ship -q
+plsmmvxn
+$ gest iteration add plsmmvxn wqlqrxus -p 1
+  ✓  added task to iteration
+
+  task       wqlqrxus
+  iteration  plsmmvxn
+  phase      1
+$ gest iteration add plsmmvxn wmtlqypq -p 2
+  ✓  added task to iteration
+
+  task       wmtlqypq
+  iteration  plsmmvxn
+  phase      2
+$ gest iteration note add plsmmvxn --body Iteration note. -q
+(no iteration note command)
+$ gest task claim wqlqrxus
+  ✓  claimed task  wqlqrxus
+
+  title        First task
+  assigned to  Example Human
+$ gest task delete luoslxlz --yes
+  ✓  deleted task  luoslxlz
+
+  title                  Doomed task
+  notes                  0
+  tags                   0
+  relationships          0
+  iteration_memberships  0

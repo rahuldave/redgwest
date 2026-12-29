@@ -1,0 +1,706 @@
+namespace gest.config.loader
+
+// Port of the tests in src/config/loader.rs. Rust changes the process's current directory and
+// sets variables with `temp_env`; here every test runs under a fixed environment inside a temp
+// dir (gest.testing.env) and passes the directory to `load_in`.
+
+/// `Value::String(s)`.
+priv fn s(text: str) -> toml.Value {
+    gest.config.serde.string(text)
+}
+
+/// The string at `key` of table `t`, or `""`.
+priv fn str_at(t: toml.Value, key: str) -> str {
+    let .Some(v) = gest.config.serde.get(t, key) else { return "" }
+    gest.config.serde.as_str(v) ?? ""
+}
+
+/// Run `load` in an empty directory with no global config and the given `GEST_*` variables set.
+/// The fixed sandbox environment holds no other `GEST_*` variable (Rust unsets them all), and
+/// `XDG_CONFIG_HOME` points at `<dir>/.config`, which does not exist.
+priv fn load_with_env(vars: Vec<(str, str)>) -> Option<gest.config.Settings> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.with_prefix("gest-loader")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = gest.testing.make_dirs(t.path())?
+    let patch = std.sys.EnvPatch.new().set("XDG_CONFIG_HOME", "${dir}/.config")?
+    for (k, v) in vars {
+        patch = patch.set(k, v)?
+    }
+    let result: Option<gest.config.Settings> = .None
+    provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+        provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+            result = try load_in(dir)
+        }
+    }
+    result
+}
+
+test "gest::config::loader::tests::load::it_merges_per_directory_config_into_settings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = gest.testing.make_dirs(t.path())?
+        std.sys.Fs.write("${dir}/.gest.toml", std.bytes.of_str("[storage]\ndata_dir = \"/custom/data\"\n"))?
+        let patch = std.sys.EnvPatch.new().unset("GEST_CONFIG").unset("GEST_DATA_DIR").set("XDG_CONFIG_HOME", "${dir}/.config")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+                let settings = load_in(dir)?
+                assert settings.storage.data_dir()? == "/custom/data"
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::load::it_reads_a_bool_from_the_environment" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, bool)> = [("false", false), ("true", true), ("off", false), ("1", true)]
+        for (raw, expected) in cases {
+            let .Some(settings) = load_with_env([("GEST_STORAGE__SYNC", raw.clone())])? else { fail std.Malformed { at: 0 } }
+            let storage = gest.config.serde.sorted(settings.storage.to_value())
+            let got = gest.config.serde.get(storage, "sync")
+            let ok = match got {
+                .Some(.Bool { v }) => v == expected,
+                _ => false,
+            }
+            assert ok
+        }
+    }
+}
+
+test "gest::config::loader::tests::load::it_reads_an_integer_from_the_environment" {
+    provide { std.sys.Host } {
+        let .Some(settings) = load_with_env([("GEST_SERVE__PORT", "8123")])? else { fail std.Malformed { at: 0 } }
+        assert settings.serve.port == 8123
+    }
+}
+
+test "gest::config::loader::tests::load::it_keeps_a_string_value_that_looks_like_a_number" {
+    provide { std.sys.Host } {
+        let .Some(settings) = load_with_env([("GEST_PAGER__COMMAND", "42")])? else { fail std.Malformed { at: 0 } }
+        assert settings.pager.command() == .Some("42")
+    }
+}
+
+test "gest::config::loader::tests::load::it_ignores_gest_pager_which_names_a_table" {
+    provide { std.sys.Host } {
+        let .Some(settings) = load_with_env([("GEST_PAGER", "less")])? else { fail std.Malformed { at: 0 } }
+        assert settings.pager == gest.config.pager.Settings.default()
+    }
+}
+
+test "gest::config::loader::tests::load::it_ignores_a_variable_that_nests_under_a_value" {
+    provide { std.sys.Host } {
+        let .Some(settings) = load_with_env([("GEST_SERVE__PORT__EXTRA", "1")])? else { fail std.Malformed { at: 0 } }
+        assert settings.serve.port == 2300
+    }
+}
+
+test "gest::config::loader::tests::load::it_reads_a_log_level_in_any_case_or_as_a_number" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, gest.logging.LevelFilter)> = [("DEBUG", .Debug), ("3", .Info), ("trace", .Trace)]
+        for (raw, expected) in cases {
+            let t = std.r#test.TempDir.with_prefix("gest-loader")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let dir = gest.testing.make_dirs(t.path())?
+            let patch = std.sys.EnvPatch.new().set("XDG_CONFIG_HOME", "${dir}/.config")?.set("GEST_LOG__LEVEL", raw)?.set("GEST_SERVE__LOG_LEVEL", raw)?
+            provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+                provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+                    let settings = load_in(dir)?
+                    assert settings.log.level() == expected
+                    assert settings.serve.log_level == .Some(expected)
+                }
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::load::it_ignores_a_variable_that_nests_under_a_field_that_defaults_to_none" {
+    provide { std.sys.Host } {
+        for key in ["GEST_STORAGE__SYNC__X", "GEST_DATABASE__URL__X", "GEST_PAGER__COMMAND__X", "GEST_SERVE__LOG_LEVEL__X"] {
+            let r = load_with_env([(key.clone(), "1")])?
+            assert r is .Some(_)
+        }
+    }
+}
+
+test "gest::config::loader::tests::load::it_accepts_an_empty_table_for_every_section" {
+    let defaults = gest.config.serde.sorted(gest.config.Settings.default().to_value())
+    let sections = gest.config.serde.keys(defaults)
+    assert sections.len() == 6
+    for section in sections {
+        assert fits([section.clone()], gest.config.serde.table())
+    }
+}
+
+test "gest::config::loader::tests::load::it_still_rejects_a_value_of_the_wrong_type" {
+    provide { std.sys.Host } {
+        let r = load_with_env([("GEST_STORAGE__SYNC", "maybe")])?
+        assert r == .None
+    }
+}
+
+test "gest::config::loader::tests::merge_env::it_inserts_a_flat_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_TESTFLAT", "hello")?), gest.logging.Logger.Off } {
+                let table = merge_env(gest.config.serde.table())?
+                assert str_at(table, "testflat") == "hello"
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::merge_env::it_inserts_a_nested_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_SECTION__NESTED_KEY", "val")?), gest.logging.Logger.Off } {
+                let table = merge_env(gest.config.serde.table())?
+                let .Some(section) = gest.config.serde.get(table, "section") else { fail std.Malformed { at: 0 } }
+                assert gest.config.serde.is_table(section)
+                assert str_at(section, "nested_key") == "val"
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::merge_env::it_lowercases_key_segments" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_UPPER__CASE", "low")?), gest.logging.Logger.Off } {
+                let table = merge_env(gest.config.serde.table())?
+                let .Some(section) = gest.config.serde.get(table, "upper") else { fail std.Malformed { at: 0 } }
+                assert gest.config.serde.is_table(section)
+                assert str_at(section, "case") == "low"
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::merge_env::it_skips_gest_config_env_var" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("GEST_CONFIG", "/some/path")?), gest.logging.Logger.Off } {
+                let table = merge_env(gest.config.serde.table())?
+                assert gest.config.serde.get(table, "config") is .None
+            }
+        }
+    }
+}
+
+test "gest::config::loader::tests::merge_tables::it_inserts_new_keys" {
+    let base = gest.config.serde.table()
+    let overlay = gest.config.serde.insert(gest.config.serde.table(), "key", s("value"))
+    base = merge_tables(move base, move overlay)
+    assert str_at(base, "key") == "value"
+}
+
+test "gest::config::loader::tests::merge_tables::it_overwrites_scalar_values" {
+    let base = gest.config.serde.insert(gest.config.serde.table(), "key", s("old"))
+    let overlay = gest.config.serde.insert(gest.config.serde.table(), "key", s("new"))
+    base = merge_tables(move base, move overlay)
+    assert str_at(base, "key") == "new"
+}
+
+test "gest::config::loader::tests::merge_tables::it_recursively_merges_nested_tables" {
+    let inner_base = gest.config.serde.insert(gest.config.serde.table(), "a", s("1"))
+    inner_base = gest.config.serde.insert(move inner_base, "b", s("2"))
+    let base = gest.config.serde.insert(gest.config.serde.table(), "section", move inner_base)
+    let inner_overlay = gest.config.serde.insert(gest.config.serde.table(), "b", s("overridden"))
+    inner_overlay = gest.config.serde.insert(move inner_overlay, "c", s("3"))
+    let overlay = gest.config.serde.insert(gest.config.serde.table(), "section", move inner_overlay)
+
+    base = merge_tables(move base, move overlay)
+
+    let .Some(section) = gest.config.serde.get(base, "section") else { fail std.Malformed { at: 0 } }
+    assert str_at(section, "a") == "1"
+    assert str_at(section, "b") == "overridden"
+    assert str_at(section, "c") == "3"
+}
+
+test "gest::config::loader::tests::merge_tables::it_replaces_scalar_with_table" {
+    let base = gest.config.serde.insert(gest.config.serde.table(), "key", s("scalar"))
+    let inner = gest.config.serde.insert(gest.config.serde.table(), "nested", s("value"))
+    let overlay = gest.config.serde.insert(gest.config.serde.table(), "key", move inner)
+    base = merge_tables(move base, move overlay)
+    let .Some(table) = gest.config.serde.get(base, "key") else { fail std.Malformed { at: 0 } }
+    assert gest.config.serde.is_table(table)
+    assert str_at(table, "nested") == "value"
+}
+
+test "gest::config::loader::tests::merge_tables::it_replaces_table_with_scalar" {
+    let inner = gest.config.serde.insert(gest.config.serde.table(), "nested", s("value"))
+    let base = gest.config.serde.insert(gest.config.serde.table(), "key", move inner)
+    let overlay = gest.config.serde.insert(gest.config.serde.table(), "key", s("scalar"))
+    base = merge_tables(move base, move overlay)
+    assert str_at(base, "key") == "scalar"
+}
+
+test "gest::config::loader::tests::read_toml::it_parses_a_valid_toml_file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/config.toml"
+        std.sys.Fs.write(path, std.bytes.of_str("[section]\nkey = \"value\"\n"))?
+        let .Some(result) = read_toml(path)? else { fail std.Malformed { at: 0 } }
+        let .Some(section) = gest.config.serde.get(result, "section") else { fail std.Malformed { at: 0 } }
+        assert gest.config.serde.is_table(section)
+        assert str_at(section, "key") == "value"
+    }
+}
+
+test "gest::config::loader::tests::read_toml::it_returns_an_error_for_invalid_toml" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/bad.toml"
+        std.sys.Fs.write(path, std.bytes.of_str("not valid [[ toml"))?
+        let result = try read_toml(path)
+        assert result.is_err()
+    }
+}
+
+test "gest::config::loader::tests::read_toml::it_returns_none_for_missing_file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/nonexistent.toml"
+        assert read_toml(path)? is .None
+    }
+}
+
+// Not in the Rust suite: messages and documents compared with the oracle (gest-rust 0.6.0
+// `config show` in a sandbox HOME).
+
+/// The `Parse` message of loading a global config file holding `text`.
+priv fn load_error(text: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.with_prefix("gest-loader")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = gest.testing.make_dirs(t.path())?
+    std.sys.Fs.make_dir_all("${t.path()}/xdg/config/gest")?
+    std.sys.Fs.write("${t.path()}/xdg/config/gest/config.toml", std.bytes.of_str(text))?
+    let msg = ""
+    provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+        msg = try {
+            load_in(dir)?
+            ""
+        } catch {
+            gest.config.Error.Parse { msg } => msg.clone(),
+            gest.config.Error.Read { msg } => msg.clone(),
+            gest.config.Error.XDGDirNotFound { what } => "could not resolve user's ${what} directory",
+            gest.config.Error.RemoteDatabaseUnsupported => "${gest.config.Error.message(gest.config.Error.RemoteDatabaseUnsupported)}",
+            gest.io.Panic { text: panic } => panic.clone(),
+        }
+    }
+    msg
+}
+
+test "extra::loader::load::errors_match_the_oracle" {
+    provide { std.sys.Host } {
+        assert load_error("[storage]\nsync = \"maybe\"")? == "invalid type: string \"maybe\", expected a boolean\nin `storage.sync`\n"
+        assert load_error("[serve]\nport = 70000")? == "invalid value: integer `70000`, expected u16\nin `serve.port`\n"
+        assert load_error("[serve]\nport = 1.5")? == "invalid type: floating point `1.5`, expected u16\nin `serve.port`\n"
+        assert load_error("[serve]\nbind_address = \"nope\"")? == "invalid IP address syntax\nin `serve.bind_address`\n"
+        assert load_error("[serve]\nport = \"x\"\nopen = \"y\"")? == "invalid type: string \"y\", expected a boolean\nin `serve.open`\n"
+        assert load_error("[storage]\ndata_dir = [1]")? == "invalid type: sequence, expected path string\nin `storage.data_dir`\n"
+        assert load_error("storage = 5")? == "invalid type: integer `5`, expected struct Settings\nin `storage`\n"
+        assert load_error("colors = 1")? == "invalid type: integer `1`, expected struct RawSettings\nin `colors`\n"
+        assert load_error("[colors]\npalette = 5")? == "invalid type: integer `5`, expected a map\nin `colors.palette`\n"
+        assert load_error("[colors.palette]\nprimary = \"nope\"")? == "unknown color name: nope\nin `colors`\n"
+        assert load_error("[colors.overrides]\nx = 5")? == "data did not match any variant of untagged enum RawColorValue\nin `colors.overrides.x`\n"
+        assert load_error("[colors.overrides]\nx = \"#12345\"")? == "invalid hex color: #12345 (expected 6 hex digits)\nin `colors.overrides.x`\n"
+        assert load_error("[log]\nlevel = \"loud\"")? == "invalid log level \"loud\": use off, error, warn, info, debug, trace or 0-5\nin `log.level`\n"
+        assert load_error("[log]\nlevel = 1.5")? == "data did not match any variant of untagged enum RawLevel\nin `log.level`\n"
+        assert load_error("[serve]\nport = 2020-01-01")? == "invalid type: string \"2020-01-01\", expected u16\nin `serve.port`\n"
+        assert load_error("not valid [[ toml")? == "TOML parse error at line 1, column 5\n  |\n1 | not valid [[ toml\n  |     ^\nkey with no value, expected `=`\n"
+        assert load_error("a = 1\na = 2")? == "TOML parse error at line 2, column 1\n  |\n2 | a = 2\n  | ^\nduplicate key\n"
+    }
+}
+
+test "extra::loader::config_show::default_settings_match_the_oracle" {
+    let out = gest.config.serde.to_string_pretty(gest.config.Settings.default().to_value())
+    assert out == "[colors]\n\n[database]\n\n[log]\nlevel = \"warn\"\n\n[pager]\nenabled = true\n\n[serve]\nbind_address = \"127.0.0.1\"\ndebounce_ms = 2000\nopen = true\nport = 2300\n\n[storage]\n"
+}
+
+test "extra::loader::config_show::set_settings_match_the_oracle" {
+    let settings = gest.config.Settings.default()
+    settings.colors.overrides.insert("c", gest.config.colors.ColorValue { fg: .Some(.Rgb { r: 255, g: 0, b: 0 }) })
+    settings.colors.overrides.insert("a.b", gest.config.colors.ColorValue { fg: .Some(.Red), bold: true })
+    settings.colors.overrides.insert("d", gest.config.colors.ColorValue { bg: .Some(.Red) })
+    settings.colors.palette.insert("primary", gest.ui.yansi.Color.Blue)
+    settings.pager = gest.config.pager.Settings.new(.Some("less \"x\" \\ é \t"), true)
+    let out = gest.config.serde.to_string_pretty(settings.to_value())
+    let expected = "[colors.overrides]\nc = \"#FF0000\"\n\n[colors.overrides.\"a.b\"]\nfg = \"red\"\nbold = true\n\n[colors.overrides.d]\nbg = \"red\"\n\n[colors.palette]\nprimary = \"blue\"\n\n[database]\n\n[log]\nlevel = \"warn\"\n\n[pager]\ncommand = 'less \"x\" \\ é \t'\nenabled = true\n\n[serve]\nbind_address = \"127.0.0.1\"\ndebounce_ms = 2000\nopen = true\nport = 2300\n\n[storage]\n"
+    assert out == expected
+}
+
+// Not in the Rust suite: `Path::is_file` follows links. The oracle merges a linked global config
+// and a linked `.gest.toml`, and skips a dangling link and a link to a directory without an error.
+test "extra::loader::is_file::it_follows_symlinks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        std.sys.Fs.make_dir_all("${r}/real/dir")?
+        std.sys.Fs.write("${r}/real/f.toml", std.bytes.of_str("a = 1\n"))?
+        std.sys.Fs.symlink("${r}/real/f.toml", "${r}/file-link")?
+        std.sys.Fs.symlink("${r}/missing", "${r}/dangling-link")?
+        std.sys.Fs.symlink("${r}/real/dir", "${r}/dir-link")?
+        std.sys.Fs.symlink("${r}/file-link", "${r}/link-to-link")?
+        assert is_file("${r}/real/f.toml")
+        assert is_file("${r}/file-link")
+        assert is_file("${r}/link-to-link")
+        assert !is_file("${r}/dangling-link")
+        assert !is_file("${r}/dir-link")
+        assert !is_file("${r}/real/dir")
+        assert !is_file("")
+        assert read_toml("${r}/dangling-link")? is .None
+        assert read_toml("${r}/dir-link")? is .None
+        assert read_toml("${r}/file-link")? is .Some(_)
+    }
+}
+
+test "extra::loader::load::it_merges_symlinked_global_and_project_configs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let dir = gest.testing.make_dirs(r)?
+        std.sys.Fs.make_dir_all("${r}/real")?
+        std.sys.Fs.make_dir_all("${r}/xdg/config/gest")?
+        std.sys.Fs.make_dir_all("${dir}/sub/.config")?
+        std.sys.Fs.write("${r}/real/g.toml", std.bytes.of_str("[log]\nlevel = \"debug\"\n"))?
+        std.sys.Fs.write("${r}/real/p.toml", std.bytes.of_str("[storage]\ndata_dir = \"/from/link\"\n"))?
+        std.sys.Fs.symlink("${r}/real/g.toml", "${r}/xdg/config/gest/config.toml")?
+        std.sys.Fs.symlink("${r}/real/p.toml", "${dir}/.gest.toml")?
+        std.sys.Fs.symlink("${r}/nowhere", "${dir}/sub/.gest.toml")?
+        std.sys.Fs.symlink("${r}/real", "${dir}/sub/.config/gest.toml")?
+        provide { std.sys.Env.Fixed(gest.testing.env(r)?), gest.logging.Logger.Off } {
+            assert active_global_config_path() == .Some("${r}/xdg/config/gest/config.toml")
+            assert active_project_config_paths_in("${dir}/sub") == ["${dir}/.gest.toml"]
+            let settings = load_in("${dir}/sub")?
+            assert settings.storage.data_dir()? == "/from/link"
+            assert settings.log.level() == .Debug
+        }
+    }
+}
+
+// Not in the Rust suite: the load order. Each layer overrides the one before: the global file,
+// then per directory from the root down `.config/gest.toml` before `.gest.toml`, then `GEST_*`.
+
+/// The `serve.port` that loading in `cwd` gives under the sandbox at `root` plus `vars`.
+priv fn port_after_load(root: str, cwd: str, vars: Vec<(str, str)>) -> u16 needs { std.sys.Host } fails { std.Malformed, gest.config.Error, gest.io.Panic } {
+    let patch = std.sys.EnvPatch.new()
+    for (k, v) in vars {
+        patch = patch.set(k, v)?
+    }
+    let port: u16 = 0
+    provide { std.sys.Env.Fixed(gest.testing.env(root)?) } {
+        provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+            port = load_in(cwd)?.serve.port
+        }
+    }
+    port
+}
+
+priv fn write_port(path: str, port: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str("[serve]\nport = ${port}\n"))?
+}
+
+test "extra::loader::load::it_applies_layers_in_order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let dir = gest.testing.make_dirs(r)?
+        let sub = "${dir}/sub"
+        std.sys.Fs.make_dir_all("${sub}/.config")?
+        std.sys.Fs.make_dir_all("${dir}/.config")?
+        std.sys.Fs.make_dir_all("${r}/xdg/config/gest")?
+        write_port("${r}/xdg/config/gest/config.toml", 1001)?
+        assert port_after_load(r, sub, [])? == 1001
+        write_port("${dir}/.config/gest.toml", 1002)?
+        assert port_after_load(r, sub, [])? == 1002
+        write_port("${dir}/.gest.toml", 1003)?
+        assert port_after_load(r, sub, [])? == 1003
+        write_port("${sub}/.config/gest.toml", 1004)?
+        assert port_after_load(r, sub, [])? == 1004
+        write_port("${sub}/.gest.toml", 1005)?
+        assert port_after_load(r, sub, [])? == 1005
+        assert port_after_load(r, sub, [("GEST_SERVE__PORT", "1006")])? == 1006
+        // From the parent directory the child's files do not count.
+        assert port_after_load(r, dir, [])? == 1003
+        provide { std.sys.Env.Fixed(gest.testing.env(r)?) } {
+            assert active_project_config_paths_in(sub) == ["${dir}/.config/gest.toml", "${dir}/.gest.toml", "${sub}/.config/gest.toml", "${sub}/.gest.toml"]
+        }
+    }
+}
+
+test "extra::loader::load::env_overrides_every_file_and_files_merge_by_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let r = t.path()
+        let dir = gest.testing.make_dirs(r)?
+        std.sys.Fs.make_dir_all("${r}/xdg/config/gest")?
+        std.sys.Fs.write("${r}/xdg/config/gest/config.toml", std.bytes.of_str("[serve]\nport = 2001\nopen = false\n"))?
+        std.sys.Fs.write("${dir}/.gest.toml", std.bytes.of_str("[serve]\nport = 2002\n"))?
+        let patch = std.sys.EnvPatch.new().set("GEST_SERVE__PORT", "2003")?
+        provide { std.sys.Env.Fixed(gest.testing.env(r)?) } {
+            provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+                let s = load_in(dir)?
+                assert s.serve.port == 2003
+                assert !s.serve.open
+            }
+        }
+    }
+}
+
+test "extra::loader::ancestors_root_first::it_walks_from_the_root_down" {
+    assert ancestors_root_first("/a/b/c") == ["/", "/a", "/a/b", "/a/b/c"]
+    assert ancestors_root_first("/a/b/") == ["/", "/a", "/a/b/"]
+    assert ancestors_root_first("/") == ["/"]
+}
+
+// Round-2 review: key segments are lowercased with Rust's `str::to_lowercase`, which maps `İ` to
+// `i` + U+0307, so `GEST_STORAGE__DATA_DİR` names no key (the oracle prints `(not set)` for
+// `config get storage.data_dir`); Blood's `std.text.lower` made it `data_dir`.
+test "extra::loader::merge_env::a_dotted_capital_i_names_no_key" {
+    provide { std.sys.Host } {
+        let .Some(settings) = load_with_env([("GEST_STORAGE__DATA_DİR", "/EVIL")])? else { fail std.Malformed { at: 0 } }
+        assert settings.storage.data_dir is .None
+        let .Some(plain) = load_with_env([("GEST_STORAGE__DATA_DIR", "/fine")])? else { fail std.Malformed { at: 0 } }
+        assert plain.storage.data_dir == .Some("/fine")
+    }
+}
+
+test "extra::loader::merge_env::it_lowercases_with_the_final_sigma_rule" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let patch = std.sys.EnvPatch.new().set("GEST_COLORS__PALETTE__ΣΑΣ", "red")?.set("GEST_COLORS__OVERRIDES__ΣΑΣ.İ", "red")?
+        provide { std.sys.Env.Fixed(gest.testing.env(t.path())?) } {
+            provide { std.sys.Env.Overlay(move patch), gest.logging.Logger.Off } {
+                let table = merge_env(gest.config.serde.table())?
+                let .Some(colors) = gest.config.serde.get(table, "colors") else { fail std.Malformed { at: 0 } }
+                let .Some(palette) = gest.config.serde.get(colors, "palette") else { fail std.Malformed { at: 0 } }
+                assert str_at(palette, "σας") == "red"
+                let .Some(overrides) = gest.config.serde.get(colors, "overrides") else { fail std.Malformed { at: 0 } }
+                assert str_at(overrides, "σασ.i\u{307}") == "red"
+            }
+        }
+    }
+}
+
+/// The text `merge_env` fails with under the sandbox at `root` plus the raw variable `k=v`, or
+/// `""` when it does not fail.
+priv fn env_panic(root: str, k: [u8], v: [u8]) -> str needs { std.sys.Host } fails { std.Malformed } {
+    let text = ""
+    provide { std.sys.Env.Fixed(gest.testing.env(root)?.set_bytes(k, v)?), gest.logging.Logger.Off } {
+        text = try {
+            merge_env(gest.config.serde.table())?
+            ""
+        } catch {
+            gest.io.Panic { text } => text.clone(),
+        }
+    }
+    text
+}
+
+priv fn raw(parts: Vec<str>, bad: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 {
+            b.push_byte(bad)
+        }
+        b.push_str(parts[i])
+    }
+    b
+}
+
+// Rust's `env::vars()` unwraps `into_string()` of each key (env.rs:162:57) and value (:83), so any
+// variable that is not UTF-8, GEST_ or not, panics with exit status 101.
+test "extra::loader::merge_env::a_variable_that_is_not_utf8_panics_as_rust_does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let head = "\nthread 'main' (0) panicked at /rustc/59807616e1fa2540724bfbac14d7976d7e4a3860/library/std/src/env.rs:162:"
+        let note = "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+        let value = raw(["a'\"", "\u{301}\n"], 0xFF)
+        assert env_panic(t.path(), std.bytes.of_str("FOO").view_of(), value.view_of())? == "${head}83:\ncalled `Result::unwrap()` on an `Err` value: \"a'\\\"\\xFF\\u{301}\\n\"\n${note}"
+        let key = raw(["GEST_", ""], 0xFE)
+        assert env_panic(t.path(), key.view_of(), std.bytes.of_str("1").view_of())? == "${head}57:\ncalled `Result::unwrap()` on an `Err` value: \"GEST_\\xFE\"\n${note}"
+        assert env_panic(t.path(), std.bytes.of_str("FOO").view_of(), std.bytes.of_str("ok").view_of())? == ""
+    }
+}
+
+// The same variables given to the oracle: exit 101 and the same stderr but for the thread id.
+test "extra::loader::load::a_variable_that_is_not_utf8_panics_like_the_oracle" {
+    assert mask_tid("x (12) y (3)") == "x (?) y (3)"
+    provide { std.sys.Host } {
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-loader")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let cases: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = [
+            (gest.io.bytes("FOO"), raw(["a'\"", "\u{301}\n\t\u{1}é\u{200b}z\\\u{7f}\u{ffff}😀"], 0xFF)),
+            (raw(["B", "AD"], 0xFF), gest.io.bytes("1")),
+            (gest.io.bytes("GEST_STORAGE__DATA_DIR"), raw(["/x", ""], 0xC3)),
+        ]
+        for (k, v) in cases {
+            let o = gest.testing.run_oracle_bytes(oracle, t.path(), ["config", "show"], [(k.clone(), v.clone())])?
+            assert o.status == std.sys.Exit.Code { code: 101 }
+            let got = std.text.from_utf8(o.stderr)?
+            let mine = env_panic(t.path(), k.view_of(), v.view_of())?
+            assert mask_tid(got) == mask_tid(mine)
+            assert mine.starts_with("\nthread 'main' (0) panicked at ")
+        }
+    }
+}
+
+/// `text` with the thread id of the first line as `?`.
+priv fn mask_tid(text: str) -> str {
+    let open: Option<u64> = try text.find("(")
+    let close: Option<u64> = try text.find(")")
+    let .Some(a) = open else { return text.clone() }
+    let .Some(b) = close else { return text.clone() }
+    "${text[0..a + 1]}?${text[b..text.len()]}"
+}
+
+// Not in the Rust suite: serde's derived struct visitor takes a sequence, the fields in
+// declaration order, so a section written as an array loads. The texts are the oracle's.
+
+/// What loading a global config file holding `text` gives: the `to_string_pretty` document of the
+/// settings, or the error message.
+priv fn load_outcome(text: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.with_prefix("gest-loader")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = gest.testing.make_dirs(t.path())?
+    std.sys.Fs.make_dir_all("${t.path()}/xdg/config/gest")?
+    std.sys.Fs.write("${t.path()}/xdg/config/gest/config.toml", std.bytes.of_str(text))?
+    let out = ""
+    provide { std.sys.Env.Fixed(gest.testing.env(t.path())?), gest.logging.Logger.Off } {
+        out = try {
+            gest.config.serde.to_string_pretty(load_in(dir)?.to_value())
+        } catch {
+            gest.config.Error.Parse { msg } => "ERROR ${msg}",
+            gest.config.Error.Read { msg } => "ERROR ${msg}",
+            gest.config.Error.XDGDirNotFound { what } => "ERROR ${what}",
+            gest.config.Error.RemoteDatabaseUnsupported => "ERROR remote",
+            gest.io.Panic { text: panic } => panic.clone(),
+        }
+    }
+    out
+}
+
+priv const SEQ_DEFAULTS: str = "[colors]\n\n[database]\n\n[log]\nlevel = \"warn\"\n\n[pager]\nenabled = true\n\n[serve]\nbind_address = \"127.0.0.1\"\ndebounce_ms = 2000\nopen = true\nport = 2300\n\n[storage]\n"
+
+test "extra::loader::load::a_section_written_as_an_array_fills_fields_in_order" {
+    provide { std.sys.Host } {
+        assert load_outcome("serve = []")? == SEQ_DEFAULTS
+        assert load_outcome("colors = [{}, {}]")? == SEQ_DEFAULTS
+        assert load_outcome("log = [\"debug\"]")? == SEQ_DEFAULTS.replace("level = \"warn\"", "level = \"debug\"")
+        assert load_outcome("pager = [\"less\"]")? == SEQ_DEFAULTS.replace("[pager]\n", "[pager]\ncommand = \"less\"\n")
+        assert load_outcome("pager = [\"less\", false]")? == SEQ_DEFAULTS.replace("[pager]\nenabled = true", "[pager]\ncommand = \"less\"\nenabled = false")
+        assert load_outcome("storage = [\"/c\", \"/d\", false]")? == SEQ_DEFAULTS.replace("[storage]\n", "[storage]\ncache_dir = \"/c\"\ndata_dir = \"/d\"\nsync = false\n")
+        assert load_outcome("serve = [\"::1\", \"k\", 5, \"info\", false, 80]")? == SEQ_DEFAULTS.replace("bind_address = \"127.0.0.1\"\ndebounce_ms = 2000\nopen = true\nport = 2300", "bind_address = \"::1\"\ncsrf_signing_key = \"k\"\ndebounce_ms = 5\nlog_level = \"info\"\nopen = false\nport = 80")
+        assert load_outcome("colors = [{x = \"red\"}, {primary = \"blue\"}]")? == SEQ_DEFAULTS.replace("[colors]\n", "[colors.overrides]\nx = \"red\"\n\n[colors.palette]\nprimary = \"blue\"\n")
+    }
+}
+
+test "extra::loader::load::a_section_written_as_an_array_fails_as_in_rust" {
+    provide { std.sys.Host } {
+        assert load_outcome("serve = [\"x\"]")? == "ERROR invalid IP address syntax\nin `serve`\n"
+        assert load_outcome("log = [1, 2]")? == "ERROR invalid length 2, expected fewer elements in array\nin `log`\n"
+        assert load_outcome("[[serve]]")? == "ERROR invalid type: map, expected IP address\nin `serve`\n"
+        assert load_outcome("colors = [{}, {}, {}]")? == "ERROR invalid length 3, expected fewer elements in array\nin `colors`\n"
+        assert load_outcome("serve = [\"::1\", \"k\", 5, \"info\", false, 80, 9, 10]")? == "ERROR invalid length 8, expected fewer elements in array\nin `serve`\n"
+        assert load_outcome("serve = [\"::1\", 1, 5, \"info\", false, 80, 9]")? == "ERROR invalid type: integer `1`, expected a string\nin `serve`\n"
+        assert load_outcome("log = [\"x\", 2]")? == "ERROR invalid log level \"x\": use off, error, warn, info, debug, trace or 0-5\nin `log`\n"
+        assert load_outcome("colors = [{a = 1}]")? == "ERROR data did not match any variant of untagged enum RawColorValue\nin `colors.a`\n"
+        assert load_outcome("colors = [[]]")? == "ERROR invalid type: sequence, expected a map\nin `colors`\n"
+        assert load_outcome("colors = [{}, {primary = \"nope\"}, 3]")? == "ERROR invalid length 3, expected fewer elements in array\nin `colors`\n"
+        assert load_outcome("colors = [{}, {primary = \"nope\"}]")? == "ERROR unknown color name: nope\nin `colors`\n"
+        assert load_outcome("database = [\"t\", \"h\", \"p\", 5, \"s\", \"u\", \"n\", 1]")? == "ERROR invalid length 8, expected fewer elements in array\nin `database`\n"
+        assert load_outcome("database = [\"t\", \"h\", \"p\", 70000]")? == "ERROR invalid value: integer `70000`, expected u16\nin `database`\n"
+        assert load_outcome("pager = [1]")? == "ERROR invalid type: integer `1`, expected a string\nin `pager`\n"
+        assert load_outcome("storage = [1]")? == "ERROR invalid type: integer `1`, expected path string\nin `storage`\n"
+        assert load_outcome("storage = 5")? == "ERROR invalid type: integer `5`, expected struct Settings\nin `storage`\n"
+    }
+}
+
+/// The settings document or the error that the oracle's `config show` prints for a global config
+/// holding `text`, in `load_outcome`'s form.
+priv fn oracle_outcome(oracle: str, text: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.with_prefix("gest-loader")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    gest.testing.make_dirs(t.path())?
+    std.sys.Fs.make_dir_all("${t.path()}/xdg/config/gest")?
+    std.sys.Fs.write("${t.path()}/xdg/config/gest/config.toml", std.bytes.of_str(text))?
+    let o = gest.testing.run_oracle(oracle, t.path(), ["config", "show"], [])?
+    let ok = o.status == std.sys.Exit.Code { code: 0 }
+    if !ok {
+        return o.stderr[0..o.stderr.len() - 1].clone()
+    }
+    let at = o.stdout.find("\n\n") ?? 0
+    o.stdout[at + 2..o.stdout.len() - 1].clone()
+}
+
+test "extra::loader::load::sections_written_as_arrays_match_the_oracle" {
+    assert SEQ_DEFAULTS.ends_with("[storage]\n")
+    provide { std.sys.Host } {
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let cases: Vec<str> = [
+            "serve = []", "log = [\"debug\"]", "log = [1, 2]", "[[serve]]", "[[log]]\nlevel = \"x\"",
+            "pager = [\"less\", false]", "pager = [\"less\", false, 1]", "storage = [1]", "storage = []",
+            "colors = [{x = [\"red\", true]}, {primary = \"blue\"}]", "colors = [{}, {primary = 2}]",
+            "serve = [\"::1\", \"k\", 5, \"info\", false, 80]", "serve = [\"::1\", \"k\", -5]",
+            "database = [\"t\", \"h\", \"p\", 5, \"s\", \"u\", \"n\", 1]", "log = []\nserve = [\"0.0.0.0\", 3]",
+        ]
+        for c in cases {
+            assert load_outcome(c)? == oracle_outcome(oracle, c)?
+        }
+    }
+}
+
+// Not in the Rust suite: `str::parse::<i64>` takes one sign only, so `+-0` and `++1` stay strings
+// and fail as the oracle fails (`invalid type: string "+-0", expected u16`).
+test "extra::loader::merge_env::a_number_with_two_signs_stays_a_string" {
+    assert typed_env_value(["serve", "port"], "+-0") is .Str { .. }
+    assert typed_env_value(["serve", "port"], "++1") is .Str { .. }
+    assert typed_env_value(["serve", "port"], "-+1") is .Str { .. }
+    assert typed_env_value(["serve", "port"], "+1") is .Int { v: 1 }
+    assert typed_env_value(["serve", "port"], "-0") is .Int { v: 0 }
+    assert typed_env_value(["log", "level"], "+-0") is .Str { .. }
+    provide { std.sys.Host } {
+        assert load_with_env([("GEST_SERVE__PORT", "+-0")])? is .None
+        assert load_with_env([("GEST_SERVE__PORT", "++1")])? is .None
+        assert load_with_env([("GEST_LOG__LEVEL", "+-0")])? is .None
+        let .Some(s) = load_with_env([("GEST_SERVE__PORT", "+7")])? else {
+            assert false
+            return
+        }
+        assert s.serve.port == 7
+    }
+}
+
+// Not in the Rust suite: typed-env trims with `str::trim`, which drops Unicode white space too.
+test "extra::loader::merge_env::bool_and_level_words_are_trimmed_of_unicode_white_space" {
+    assert gest.config.env.parse_bool("GEST_X", "\u{a0}yes\u{3000}")?
+    assert !gest.config.env.parse_bool("GEST_X", "\u{85}\u{2003}")?
+    assert gest.logging.LevelFilter.parse_env("GEST_X", "\u{3000}debug")? == .Debug
+    provide { std.sys.Host } {
+        let .Some(s) = load_with_env([("GEST_PAGER__ENABLED", "\u{85}off")])? else {
+            assert false
+            return
+        }
+        assert !s.pager.enabled
+    }
+}

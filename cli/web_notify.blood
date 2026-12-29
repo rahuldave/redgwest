@@ -1,0 +1,33 @@
+namespace gest.cmdline.web_notify
+
+// Port of src/cli/web_notify.rs: the fire-and-forget ping that tells a running web server to
+// reload. The server (when running) listens on a Unix socket; a CLI mutation connects to it, and
+// the bare connection is the signal. Absence of the server is the common case and stays silent.
+
+/// The socket's file name (`web::RELOAD_SOCKET_FILE`).
+pub const RELOAD_SOCKET_FILE: str = "web.sock"
+
+/// `crate::web::reload_socket_path`: `<gest_dir>/web.sock` for a project with a `.gest`
+/// directory, else `<data_dir>/web.sock`.
+pub fn reload_socket_path(gest_dir: Option<str>, data_dir: str) -> str {
+    match gest_dir {
+        .Some(dir) => gest.path_join(dir, RELOAD_SOCKET_FILE),
+        .None => gest.path_join(data_dir, RELOAD_SOCKET_FILE),
+    }
+}
+
+/// Notify a running web server that project state has changed.
+///
+/// Opens a short-lived connection to the reload socket and closes it at once; no bytes are
+/// written or read. Any error (no file, refused) means "no server running" and is swallowed;
+/// Rust's result is always `Ok(())`. Rust bounds the connect with a 50 ms timeout; a Unix
+/// `connect` answers at once here (`std.sys.Unix` has no timeout), so the port has none.
+pub fn notify_web_reload(gest_dir: Option<str>, data_dir: str) needs { std.sys.Unix, std.sys.Fs } {
+    let socket_path = reload_socket_path(gest_dir, data_dir)
+    let fd: Option<std.os.Fd> = try std.sys.Unix.connect(socket_path)
+    let .Some(stream) = fd else {
+        return
+    }
+    // Drop the stream immediately; the bare connection is the signal.
+    let _ = try std.sys.Fs.close(move stream)
+}

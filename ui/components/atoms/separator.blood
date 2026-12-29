@@ -1,0 +1,58 @@
+namespace gest.ui.components.atoms.separator
+
+// Port of src/ui/components/atoms/separator.rs: a horizontal rule with an optional centered
+// label.
+
+/// A horizontal separator line with optional centered label.
+pub struct Component {
+    /// Glyph repeated to draw the line: `─` for solid, `╌` for dashed.
+    pub ch: str
+    /// Text centred in the line, with a space on each side.
+    pub label: Option<str>
+    /// Style painted over the line and its label.
+    pub style: gest.ui.yansi.Style
+    /// Total width in columns, with the label measured in bytes; `.None` uses
+    /// `row.terminal_width`.
+    pub width: Option<u64>
+}
+
+/// Create a solid, unlabeled rule as wide as the terminal.
+pub fn Component.rule(style: gest.ui.yansi.Style) -> Component {
+    Component { ch: "\u{2500}", label: .None, style, width: .None }
+}
+
+/// Create a solid separator with a centered label.
+pub fn Component.labeled(label: str, style: gest.ui.yansi.Style) -> Component {
+    Component { ch: "\u{2500}", label: .Some(label.clone()), style, width: .None }
+}
+
+/// Create a dashed separator with a centered label.
+pub fn Component.dashed(label: str, style: gest.ui.yansi.Style) -> Component {
+    Component { ch: "\u{254C}", label: .Some(label.clone()), style, width: .None }
+}
+
+/// Override the separator width (defaults to the full terminal width).
+pub fn Component.width(move c: Component, width: u64) -> Component {
+    Component { width: .Some(width), ..c }
+}
+
+/// `Display`: without a label, `width` glyphs as one span. With one, `left` glyphs, a space, the
+/// label, a space and `right` glyphs, where the label counts its bytes plus 2 and the two lines
+/// split what is left, the extra glyph going right. The lines and the label are three spans.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.Terminal, gest.ui.yansi.Switch } {
+    let width = match c.width {
+        .Some(w) => w,
+        .None => gest.ui.components.molecules.row.terminal_width().to_u64(),
+    }
+    match c.label {
+        .Some(label) => {
+            let label_len = label.len() + 2 // " label "
+            let left = gest.ui.components.molecules.row.sat_sub(width, label_len) / 2
+            let right = gest.ui.components.molecules.row.sat_sub(width, label_len + left)
+            let left_line = c.ch.repeat(left)
+            let right_line = c.ch.repeat(right)
+            "${gest.ui.yansi.paint(left_line, c.style)} ${gest.ui.yansi.paint(label, c.style)} ${gest.ui.yansi.paint(right_line, c.style)}"
+        },
+        .None => gest.ui.yansi.paint(c.ch.repeat(width), c.style),
+    }
+}

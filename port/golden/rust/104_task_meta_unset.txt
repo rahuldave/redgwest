@@ -1,0 +1,8 @@
+cmd: gest task meta unset <id10> review.score
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  unset metadata  <id10>
+
+  path  review.score
+--- stderr ---

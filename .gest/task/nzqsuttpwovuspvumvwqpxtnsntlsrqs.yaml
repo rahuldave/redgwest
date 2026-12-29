@@ -1,0 +1,12 @@
+id: nzqsuttpwovuspvumvwqpxtnsntlsrqs
+title: 'WP12: web entity handlers'
+status: done
+description: 'Layer 5. Spec: port/web.md. Spec: port/modules.md. Done when its Rust tests in port/tests.tsv are ported and pass, and an adversarial review is clean.'
+tags:
+- port
+metadata:
+  github:
+    issue: 14
+created_at: 2026-12-28T04:23:22.243155Z
+updated_at: 2026-12-29T01:15:27.211019Z
+resolved_at: 2026-12-29T01:15:27.211019Z

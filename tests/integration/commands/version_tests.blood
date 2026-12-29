@@ -1,0 +1,14 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/version/when_printing.rs. `CARGO_PKG_VERSION` is 0.6.0, the
+// version the port reproduces.
+
+test "integration::commands::version::when_printing::it_prints_the_version_with_the_long_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["--version"])?
+        assert "${r.stdout}${r.stderr}".contains("0.6.0")
+    }
+}

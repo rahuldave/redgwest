@@ -1,0 +1,212 @@
+namespace gest.ui.components.molecules.banner
+
+// Port of the tests in src/ui/components/molecules/banner.rs. The `fmt` tests render with
+// `to_string()` under the global switch, which the Rust harness leaves on.
+
+priv fn render(c: Component) -> str needs { std.sys.Env } {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } { c.to_string() }
+}
+
+/// A fixed environment with no real variable; `platform()` only asks `uname`.
+priv fn sandbox() -> std.sys.EnvMap fails { std.Malformed } {
+    gest.testing.env("/nonexistent-gest-sandbox")?
+}
+
+test "gest::ui::components::molecules::banner::tests::fg_color_fn::it_defaults_to_white_when_no_foreground" {
+    let style = gest.ui.yansi.Style.new()
+    assert fg_color(style) == gest.ui.yansi.Color.White
+}
+
+test "gest::ui::components::molecules::banner::tests::fg_color_fn::it_extracts_the_foreground_color" {
+    let style = gest.ui.yansi.Style.new().fg(.Rgb { r: 10, g: 20, b: 30 })
+    assert fg_color(style) == gest.ui.yansi.Color.Rgb { r: 10, g: 20, b: 30 }
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_falls_back_to_start_for_non_rgb_colors" {
+    assert lerp_color(.Red, .Blue, 0.5) == gest.ui.yansi.Color.Red
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_falls_back_when_only_end_is_non_rgb" {
+    let start = gest.ui.yansi.Color.Rgb { r: 100, g: 100, b: 100 }
+    assert lerp_color(start, .Blue, 0.5) == gest.ui.yansi.Color.Rgb { r: 100, g: 100, b: 100 }
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_falls_back_when_only_start_is_non_rgb" {
+    let end = gest.ui.yansi.Color.Rgb { r: 100, g: 100, b: 100 }
+    assert lerp_color(.Red, end, 0.5) == gest.ui.yansi.Color.Red
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_interpolates_at_midpoint" {
+    let start = gest.ui.yansi.Color.Rgb { r: 0, g: 0, b: 0 }
+    let end = gest.ui.yansi.Color.Rgb { r: 100, g: 200, b: 50 }
+    assert lerp_color(start, end, 0.5) == gest.ui.yansi.Color.Rgb { r: 50, g: 100, b: 25 }
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_returns_end_at_t_one" {
+    let start = gest.ui.yansi.Color.Rgb { r: 0, g: 100, b: 200 }
+    let end = gest.ui.yansi.Color.Rgb { r: 200, g: 50, b: 0 }
+    assert lerp_color(start, end, 1.0) == end
+}
+
+test "gest::ui::components::molecules::banner::tests::lerp_color_fn::it_returns_start_at_t_zero" {
+    let start = gest.ui.yansi.Color.Rgb { r: 0, g: 100, b: 200 }
+    let end = gest.ui.yansi.Color.Rgb { r: 200, g: 50, b: 0 }
+    assert lerp_color(start, end, 0.0) == start
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_does_not_include_author_by_default" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new())
+        assert !output.contains("aaronmallen")
+    }
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_does_not_include_version_by_default" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new())
+        assert !output.contains(VERSION)
+    }
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_includes_author_when_enabled" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new().with_author())
+        assert output.contains("aaronmallen")
+    }
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_includes_both_author_and_version_when_enabled" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new().with_author().with_version())
+        assert output.contains("aaronmallen")
+        assert output.contains(VERSION)
+    }
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_includes_version_when_enabled" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new().with_version())
+        assert output.contains(VERSION)
+    }
+}
+
+test "gest::ui::components::molecules::banner::tests::fmt::it_renders_all_ascii_art_rows" {
+    provide { std.sys.Env.Fixed(sandbox()?) } {
+        let output = render(Component.new())
+        let lines = output.lines()
+        assert lines.len() == ROW_COUNT
+    }
+}
+
+// Not in the Rust suite: the gradient rows match the RGB table in port/output.md (from the
+// oracle), the plain art has no trailing spaces on rows 3 to 6, each glyph is its own span, and
+// the author and version lines have the exact layout.
+test "extra::banner::gradient_plain_and_lines" {
+    provide { gest.ui.style.Themes.Default } {
+        let theme = gest.ui.style.global()
+        let start = fg_color(theme.banner_gradient_start())
+        let end = fg_color(theme.banner_gradient_end())
+        let want: Vec<(u8, u8, u8)> = [(24, 178, 155), (32, 176, 166), (41, 174, 177), (50, 172, 188), (59, 170, 199), (68, 169, 211)]
+        for i in 0..6 {
+            let t: f32 = i.to_f32() / 5.0
+            let (r, g, b) = want[i]
+            assert lerp_color(start, end, t) == gest.ui.yansi.Color.Rgb { r, g, b }
+        }
+    }
+    let plain = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, std.sys.Env.Fixed(sandbox()?) } {
+        Component.new().with_author().to_string()
+    }
+    let lines = plain.lines()
+    assert lines.len() == 7
+    assert lines[2] == "\u{2588}\u{2588}\u{2551}  \u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}   \u{2588}\u{2588}\u{2551}"
+    assert lines[6] == "                   by @aaronmallen"
+    let colored = provide { std.sys.Env.Fixed(sandbox()?) } { render(Component.new()) }
+    // Row 0 starts with a painted space, then a painted block in the row color.
+    assert colored.starts_with("\x1b[38;2;24;178;155m \x1b[0m\x1b[38;2;24;178;155m\u{2588}\x1b[0m")
+    // Shadow glyphs use the shadow color.
+    let shadow = provide { gest.ui.style.Themes.Default } { gest.ui.style.global().banner_shadow() }
+    assert colored.contains("${shadow.prefix()}\u{2557}\x1b[0m")
+    let versioned = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, std.sys.Env.Fixed(sandbox()?) } {
+        Component.new().with_version().to_string()
+    }
+    let vlines = versioned.lines()
+    assert vlines.len() == 8
+    assert vlines[6] == ""
+    assert vlines[7].starts_with("v0.6.0 ")
+    assert vlines[7].ends_with(" (${BUILD_DATE} revision ${GIT_SHA})")
+}
+
+// Not in the Rust suite: the version line shows the values that port/scripts/build.sh writes
+// into build_info.blood, as Rust's banner shows `env!("BUILD_DATE")` and `env!("GIT_SHA")`.
+test "extra::banner::version_line_uses_build_info" {
+    assert BUILD_DATE == gest.ui.components.molecules.build_info.BUILD_DATE
+    assert GIT_SHA == gest.ui.components.molecules.build_info.GIT_SHA
+    let versioned = provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, std.sys.Env.Fixed(sandbox()?) } {
+        Component.new().with_version().to_string()
+    }
+    let want = " (${gest.ui.components.molecules.build_info.BUILD_DATE} revision ${gest.ui.components.molecules.build_info.GIT_SHA})"
+    assert versioned.ends_with(want)
+}
+
+/// The first python3 of the usual install places, or `None`.
+priv fn find_python3() -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Runs port/scripts/build_info.py with `PATH` holding only `dir/bin`, where `date` and `git`
+/// are the shell bodies given (`""` leaves that program out). Returns the file it writes.
+priv fn run_build_info(python: str, dir: str, date_body: str, git_body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("${dir}/bin")?
+    if !date_body.is_empty() {
+        std.sys.write_text("${dir}/bin/date", "#!/bin/sh\n${date_body}\n")?
+    }
+    if !git_body.is_empty() {
+        std.sys.write_text("${dir}/bin/git", "#!/bin/sh\n${git_body}\n")?
+    }
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["-R", "+x", "${dir}/bin"]
+    let _ = std.sys.Process.run_status(chmod)?
+    let cmd = std.sys.command(python)
+    cmd.args = ["port/scripts/build_info.py", "--out", "${dir}/out.blood", "--cwd", dir.clone()]
+    cmd.env = .Some(["PATH=${dir}/bin"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let ok = o.status == std.sys.Exit.Code { code: 0 }
+    if !ok {
+        fail std.sys.IoError { kind: .Invalid, path: o.stderr }
+    }
+    std.sys.Fs.read_text("${dir}/out.blood")?
+}
+
+// Not in the Rust suite: build_info.py takes build.rs's values and fallbacks. `date` output is
+// trimmed and its exit status ignored; `git` gives "unknown" when it fails, is missing, or
+// prints only white space; a missing `date` gives "unknown".
+test "extra::banner::build_info_script_follows_build_rs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-build-info")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let python = find_python3()
+        assert python is .Some(_)
+        let .Some(py) = python else { return }
+        let a = run_build_info(py, "${t.path()}/a", "echo ' 2031-02-03 '", "echo abc1234")?
+        assert a.contains("pub const BUILD_DATE: str = \"2031-02-03\"\n")
+        assert a.contains("pub const GIT_SHA: str = \"abc1234\"\n")
+        assert a.starts_with("namespace gest.ui.components.molecules.build_info\n")
+        let b = run_build_info(py, "${t.path()}/b", "echo x; exit 3", "echo abc1234; exit 128")?
+        assert b.contains("pub const BUILD_DATE: str = \"x\"\n")
+        assert b.contains("pub const GIT_SHA: str = \"unknown\"\n")
+        let c = run_build_info(py, "${t.path()}/c", "", "printf '  \\n'")?
+        assert c.contains("pub const BUILD_DATE: str = \"unknown\"\n")
+        assert c.contains("pub const GIT_SHA: str = \"unknown\"\n")
+        let d = run_build_info(py, "${t.path()}/d", "printf 'a$$b\"c'", "")?
+        assert d.contains("pub const BUILD_DATE: str = \"a\\$$b\\\"c\"\n")
+        assert d.contains("pub const GIT_SHA: str = \"unknown\"\n")
+    }
+}

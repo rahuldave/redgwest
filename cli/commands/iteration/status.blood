@@ -1,0 +1,61 @@
+namespace gest.cmdline.commands.iteration.status
+
+// Port of src/cli/commands/iteration/status.rs: `gest iteration status <id>` prints the task
+// counts and progress of an iteration.
+
+/// Print the iteration's status, phase count, task counts by status and progress percentage:
+/// pretty JSON (`--json`), the short id (`--raw`), nothing (`--quiet`), else a field list.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration status: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let id = st(try gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id))?
+    let iteration = st(try gest.store.repo.iteration.find_required_by_id(conn, id))?
+    let counts = st(try gest.store.repo.iteration.task_status_counts(conn, id))?
+    let max_phase = st(try gest.store.repo.iteration.max_phase(conn, id))?
+
+    // i64 division truncates toward zero, as Rust's does.
+    let progress: i64 = if counts.total > 0 { (counts.done * 100) / counts.total } else { 0 }
+    let phases: u32 = max_phase ?? 0
+    let status_json = gest.store.json_object([
+        gest.store.json_entry("id", gest.store.json_str(id.to_string())),
+        gest.store.json_entry("title", gest.store.json_str(iteration.title)),
+        gest.store.json_entry("status", gest.store.json_str(iteration.status.to_string())),
+        gest.store.json_entry("phases", gest.serde_json.Value.from_u64(phases.to_u64())),
+        gest.store.json_entry("total_tasks", gest.serde_json.Value.from_i64(counts.total)),
+        gest.store.json_entry("open", gest.serde_json.Value.from_i64(counts.open)),
+        gest.store.json_entry("in_progress", gest.serde_json.Value.from_i64(counts.in_progress)),
+        gest.store.json_entry("done", gest.serde_json.Value.from_i64(counts.done)),
+        gest.store.json_entry("cancelled", gest.serde_json.Value.from_i64(counts.cancelled)),
+        gest.store.json_entry("progress", gest.serde_json.Value.from_i64(progress)),
+    ])
+    output.print_raw_or(
+        status_json,
+        { => id.short().clone() },
+        { =>
+            gest.ui.components.molecules.field_list.Component.new()
+                .field("iteration", iteration.title)
+                .field("status", iteration.status.to_string())
+                .field("phases", "${phases}")
+                .field("total tasks", "${counts.total}")
+                .field("open", "${counts.open}")
+                .field("in progress", "${counts.in_progress}")
+                .field("done", "${counts.done}")
+                .field("cancelled", "${counts.cancelled}")
+                .field("progress", "${progress}%")
+                .to_string()
+        },
+    )?
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

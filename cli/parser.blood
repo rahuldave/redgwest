@@ -1,0 +1,1451 @@
+namespace gest.cmdline.parser
+
+// Port of clap_builder 4.6.7's parser (parser/parser.rs `Parser`, parser/arg_matcher.rs
+// `ArgMatcher`, parser/validator.rs `Validator`) and its error messages (error/mod.rs
+// constructors, error/format.rs `RichFormatter`). Functions keep clap's names and order so a
+// reader can follow both side by side. Left out, because no gest argument uses them: flag
+// subcommands, external subcommands, `last`, `trailing_var_arg`, `allow_hyphen_values`,
+// `allow_negative_numbers`, `require_equals`, `value_terminator`, `overrides_with`, `exclusive`,
+// `required_if`/`required_unless`, environment variables and the version flag.
+
+/// How a parse ends.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// The command line parsed; run the command.
+    Run { m: gest.cmdline.matches.Matches }
+    /// `-h`, `--help` or `help ...`: print the help of the command at `path` (from `gest`) on
+    /// stdout and exit 0. `long` is `--help` (clap `ErrorKind::DisplayHelp`). `bin` is the
+    /// program name the usage line starts with (see `gest.cmdline.build.build`).
+    Help { path: Vec<str>, long: bool, bin: Option<str> }
+    /// A command that needs a subcommand got no argument: its short help on stderr, exit 2
+    /// (clap `DisplayHelpOnMissingArgumentOrSubcommand`).
+    HelpOnMissing { path: Vec<str>, bin: Option<str> }
+    /// A usage error: `message` (styled) on stderr, exit 2.
+    Fail { message: str }
+}
+
+/// One command-line word as the OS gave it (clap_lex `ParsedArg`): its bytes, its text with each
+/// invalid UTF-8 sequence replaced by U+FFFD as Rust's `to_string_lossy` does, and the length of
+/// its valid UTF-8 prefix (`bytes.len()` when it is all valid). The parser matches names on the
+/// text, which is exact for valid words; no name holds U+FFFD, so an invalid word names nothing.
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    pub bytes: Vec<u8>
+    pub valid_up_to: u64
+}
+
+/// Whether the word is valid UTF-8.
+pub fn Word.is_utf8(w: Word) -> bool {
+    w.valid_up_to == w.bytes.len()
+}
+
+/// The word of valid text `s`.
+pub fn word_of_str(s: str) -> Word {
+    let b = std.bytes.of_str(s)
+    Word { text: s.clone(), valid_up_to: b.len(), bytes: b }
+}
+
+/// The word of the OS bytes `b`.
+pub fn word_of_bytes(b: [u8]) -> Word {
+    let (text, valid_up_to) = lossy(b)
+    let v: Vec<u8> = []
+    for x in b {
+        v.push(x)
+    }
+    Word { text, bytes: v, valid_up_to }
+}
+
+/// The bytes `b[from..to]` as a word.
+priv fn sub_word(w: Word, from: u64, to: u64) -> Word {
+    let v: Vec<u8> = []
+    for i in from..to {
+        v.push(w.bytes[i])
+    }
+    word_of_bytes(v)
+}
+
+/// `str::from_utf8_lossy` (core `Utf8Chunks`): every maximal invalid subsequence becomes one
+/// U+FFFD. Also returns where the first invalid sequence starts (`b.len()` when there is none).
+pub fn lossy(b: [u8]) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let first_bad = b.len()
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        let n = utf8_valid_len(b, i)
+        if n > 0 {
+            for k in start..start + n {
+                out.push_byte(b[k])
+            }
+            i = start + n
+            continue
+        }
+        if first_bad == b.len() {
+            first_bad = start
+        }
+        out.push_str("\u{FFFD}")
+        i = start + invalid_len(b, start)
+    }
+    let text = out.to_str() ?? ""
+    (text, first_bad)
+}
+
+priv fn at_or_zero(b: [u8], i: u64) -> u8 {
+    if i < b.len() {
+        return b[i]
+    }
+    0
+}
+
+priv fn is_cont(x: u8) -> bool {
+    x >= 0x80 && x <= 0xbf
+}
+
+/// The length of the valid UTF-8 character at `i`, or 0 when the bytes there are not one.
+priv fn utf8_valid_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 {
+        return 1
+    }
+    let n = invalid_len(b, i)
+    let w: u64 = if c >= 0xc2 && c <= 0xdf { 2 } else if c >= 0xe0 && c <= 0xef { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 }
+    if w == 0 || n < w {
+        return 0
+    }
+    w
+}
+
+/// How many bytes from `i` core's `Utf8Chunks` takes before it stops: the whole character when it
+/// is valid, else the maximal prefix of one (at least 1 byte), which one U+FFFD replaces.
+priv fn invalid_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    let x1 = at_or_zero(b, i + 1)
+    if c >= 0xc2 && c <= 0xdf {
+        return if is_cont(x1) { 2 } else { 1 }
+    }
+    if c >= 0xe0 && c <= 0xef {
+        let ok1 = if c == 0xe0 { x1 >= 0xa0 && x1 <= 0xbf } else if c == 0xed { x1 >= 0x80 && x1 <= 0x9f } else { is_cont(x1) }
+        if !ok1 {
+            return 1
+        }
+        return if is_cont(at_or_zero(b, i + 2)) { 3 } else { 2 }
+    }
+    if c >= 0xf0 && c <= 0xf4 {
+        let ok1 = if c == 0xf0 { x1 >= 0x90 && x1 <= 0xbf } else if c == 0xf4 { x1 >= 0x80 && x1 <= 0x8f } else { is_cont(x1) }
+        if !ok1 {
+            return 1
+        }
+        if !is_cont(at_or_zero(b, i + 2)) {
+            return 2
+        }
+        return if is_cont(at_or_zero(b, i + 3)) { 4 } else { 3 }
+    }
+    1
+}
+
+/// Carries an `Outcome` other than `Run` out of the parser.
+pub struct Stop {
+    pub outcome: Outcome
+}
+
+/// clap `Identifier`: how an argument was named on the command line.
+@derive(Copy, Eq, Show)
+priv enum Ident {
+    Short
+    Long
+    Index
+}
+
+/// clap `PendingArg`: an option or positional still collecting values.
+@derive(Eq, Show)
+priv struct Pending {
+    id: str
+    ident: Option<Ident>
+    raw: Vec<Word>
+    trailing_idx: Option<u64>
+}
+
+/// clap `ArgMatcher` for one command, plus the levels of the subcommand chain below it.
+@derive(Eq, Show)
+priv struct Matcher {
+    args: Vec<gest.cmdline.matches.Matched> = []
+    pending: Option<Pending> = .None
+    sub: Vec<gest.cmdline.matches.Level> = []
+}
+
+/// clap `ParseState`.
+@derive(Eq, Show)
+priv enum State {
+    ValuesDone
+    Opt { id: str }
+    Pos { id: str }
+}
+
+/// clap `ParseResult`, the cases gest can reach.
+@derive(Eq, Show)
+priv enum Res {
+    NoArg
+    ValuesDone
+    Opt { id: str }
+    UnneededAttachedValue { rest: str, used: Vec<str>, arg: str }
+    NoMatchingArg { arg: str }
+}
+
+/// One command's parser: the built command and the whole argv, read from `cursor`. `bin` is
+/// the program name from argv[0] the tree was built with (see `gest.cmdline.build.build`).
+priv struct Parser {
+    cmd: gest.cmdline.spec.Cmd
+    argv: Vec<Word>
+    cursor: u64
+    bin: Option<str>
+}
+
+/// Parses `argv` (valid text, without the program name) against the built tree `root`.
+pub fn parse(root: gest.cmdline.spec.Cmd, argv: Vec<str>) -> Outcome {
+    parse_words(root, [word_of_str(a) for a in argv], .Some("gest"))
+}
+
+/// Parses the OS words `argv` (without the program name) against the tree `root` built for the
+/// program name `bin`, as `Command::try_get_matches_from` does, then copies global values
+/// across levels.
+pub fn parse_words(root: gest.cmdline.spec.Cmd, argv: Vec<Word>, bin: Option<str>) -> Outcome {
+    let p = Parser { cmd: root.clone(), argv: argv.clone(), cursor: 0, bin: bin.clone() }
+    let m = Matcher {}
+    let r: Result<(), Stop> = try get_matches_with(mut p, mut m)
+    if r is .Err(stop) {
+        return stop.outcome
+    }
+    let levels: Vec<gest.cmdline.matches.Level> = [gest.cmdline.matches.Level { name: root.name.clone(), args: m.args.clone() }]
+    for l in m.sub {
+        levels.push(l.clone())
+    }
+    let global_ids = used_global_ids(root, levels)
+    let vals_map: Vec<gest.cmdline.matches.Matched> = []
+    fill_in_global_values(mut levels, 0, global_ids, mut vals_map)
+    .Run { m: gest.cmdline.matches.Matches { levels } }
+}
+
+// ---- Command `get_used_global_args` and ArgMatcher `propagate_globals`.
+
+priv fn used_global_ids(root: gest.cmdline.spec.Cmd, levels: Vec<gest.cmdline.matches.Level>) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = root.clone()
+    for i in 0..levels.len() {
+        if i > 0 {
+            let .Some(k) = cur.find_sub(levels[i].name) else {
+                break
+            }
+            let next = cur.subs[k].clone()
+            cur = next
+        }
+        for a in cur.args {
+            if a.global {
+                out.push(a.id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `fill_in_global_values`: each global's value goes to every level; a deeper level's wins
+/// unless the shallower one's source ranks higher.
+priv fn fill_in_global_values(mut levels: Vec<gest.cmdline.matches.Level>, i: u64, ids: Vec<str>, mut vals_map: Vec<gest.cmdline.matches.Matched>) {
+    for gid in ids {
+        let .Some(ma) = find_matched(levels[i].args, gid) else {
+            continue
+        }
+        let to_update = ma.clone()
+        if find_matched(vals_map, gid) is .Some(parent) {
+            if parent.source.rank() > ma.source.rank() {
+                to_update = parent.clone()
+            }
+        }
+        flat_insert(mut vals_map, move to_update)
+    }
+    if i + 1 < levels.len() {
+        fill_in_global_values(mut levels, i + 1, ids, mut vals_map)
+    }
+    for v in vals_map {
+        flat_insert(mut levels[i].args, v.clone())
+    }
+}
+
+priv fn find_matched(args: Vec<gest.cmdline.matches.Matched>, id: str) -> Option<gest.cmdline.matches.Matched> {
+    for a in args {
+        if a.id == id {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// `FlatMap::insert`: replace in place, or append.
+priv fn flat_insert(mut args: Vec<gest.cmdline.matches.Matched>, move v: gest.cmdline.matches.Matched) {
+    for k in 0..args.len() {
+        if args[k].id == v.id {
+            let _old = std.mem.replace(mut args[k], v)
+            return
+        }
+    }
+    args.push(v)
+}
+
+// ---- ArgMatcher.
+
+priv fn m_index(m: Matcher, id: str) -> Option<u64> {
+    for k in 0..m.args.len() {
+        if m.args[k].id == id {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn m_contains(m: Matcher, id: str) -> bool {
+    m_index(m, id).is_some()
+}
+
+/// `FlatMap::remove`, keeping the order of the rest. In place: a repeated flag such as
+/// `-vvvv...` removes and re-adds its entry on every occurrence.
+priv fn m_remove(mut m: Matcher, id: str) -> bool {
+    let .Some(k) = m_index(m, id) else {
+        return false
+    }
+    let r: Result<gest.cmdline.matches.Matched, NotFound> = try m.args.remove(k)
+    r.is_ok()
+}
+
+/// `check_explicit(id, IsPresent)`: present and not from a default.
+priv fn m_explicit(m: Matcher, id: str) -> bool {
+    if m_index(m, id) is .Some(k) {
+        return m.args[k].source != .Default
+    }
+    false
+}
+
+/// The explicitly present ids (arguments and groups), in matcher order.
+priv fn m_explicit_ids(m: Matcher) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in m.args {
+        if a.source != .Default {
+            out.push(a.id.clone())
+        }
+    }
+    out
+}
+
+/// `start_custom_arg` / `start_custom_group`: the entry (appended when new), its source raised
+/// to `source`, and a new value group.
+priv fn m_start(mut m: Matcher, id: str, is_group: bool, source: gest.cmdline.matches.Source) {
+    let k = m_index(m, id) ?? m.args.len()
+    if k == m.args.len() {
+        m.args.push(gest.cmdline.matches.Matched { id: id.clone(), source, raw: [], vals: [], bytes: [], is_group })
+    }
+    if source.rank() > m.args[k].source.rank() {
+        m.args[k].source = source
+    }
+    m.args[k].raw.push([])
+    m.args[k].vals.push([])
+    m.args[k].bytes.push([])
+}
+
+/// `add_val_to`: the value joins the last group: its typed text, its command line text and its
+/// command line bytes.
+priv fn m_add_val(mut m: Matcher, id: str, val: str, raw: Word) {
+    let .Some(k) = m_index(m, id) else {
+        return
+    }
+    let g = m.args[k].raw.len() - 1
+    m.args[k].raw[g].push(raw.text.clone())
+    m.args[k].vals[g].push(val.clone())
+    m.args[k].bytes[g].push(raw.bytes.clone())
+}
+
+priv fn m_pending_id(m: Matcher) -> Option<str> {
+    if m.pending is .Some(p) {
+        return .Some(p.id.clone())
+    }
+    .None
+}
+
+/// `pending_values_mut`: starts the pending argument if none, notes where trailing values
+/// start, and pushes `val` if given.
+priv fn m_pending_push(mut m: Matcher, id: str, ident: Option<Ident>, trailing: bool, val: Option<Word>) {
+    if m.pending.is_none() {
+        m.pending = .Some(Pending { id: id.clone(), ident, raw: [], trailing_idx: .None })
+    }
+    let .Some(p) = std.mem.replace(mut m.pending, .None) else {
+        return
+    }
+    if trailing && p.trailing_idx.is_none() {
+        p.trailing_idx = .Some(p.raw.len())
+    }
+    if val is .Some(v) {
+        p.raw.push(v.clone())
+    }
+    m.pending = .Some(p)
+}
+
+/// `start_trailing`.
+priv fn m_start_trailing(mut m: Matcher) {
+    let .Some(p) = std.mem.replace(mut m.pending, .None) else {
+        return
+    }
+    if p.trailing_idx.is_none() {
+        p.trailing_idx = .Some(p.raw.len())
+    }
+    m.pending = .Some(p)
+}
+
+/// `needs_more_vals`.
+priv fn m_needs_more_vals(m: Matcher, a: gest.cmdline.spec.Arg) -> bool {
+    let num: u64 = 0
+    if m.pending is .Some(p) {
+        if p.id == a.id {
+            num = p.raw.len()
+        }
+    }
+    num < a.range().max
+}
+
+// ---- Parser.
+
+priv fn arg(p: Parser, id: str) -> gest.cmdline.spec.Arg {
+    p.cmd.find(id) ?? gest.cmdline.spec.flag(id)
+}
+
+/// `get_matches_with`.
+priv fn get_matches_with(mut p: Parser, mut m: Matcher) fails { Stop } {
+    parse_args(mut p, mut m)?
+    resolve_pending(p, mut m)?
+    add_defaults(p, mut m)?
+    validate(p, m)?
+}
+
+/// clap_lex `to_long`: `--name` or `--name=value`, split at the first `=` byte. A name that is
+/// not UTF-8 comes back as its lossy text, which names no argument.
+priv fn to_long(w: Word) -> Option<(str, Option<Word>)> {
+    let a = w.text
+    if !a.starts_with("--") || w.bytes.len() == 2 {
+        return .None
+    }
+    for k in 2..w.bytes.len() {
+        if w.bytes[k] == '=' {
+            return .Some((sub_word(w, 2, k).text, .Some(sub_word(w, k + 1, w.bytes.len()))))
+        }
+    }
+    .Some((sub_word(w, 2, w.bytes.len()).text, .None))
+}
+
+priv fn is_long(a: str) -> bool {
+    a.starts_with("--") && a != "--"
+}
+
+priv fn is_short(a: str) -> bool {
+    a.starts_with("-") && a != "-" && !a.starts_with("--")
+}
+
+/// `possible_subcommand`: the name of the subcommand `a` names, by name or alias.
+priv fn possible_subcommand(p: Parser, a: str) -> Option<str> {
+    if p.cmd.find_sub(a) is .Some(k) {
+        return .Some(p.cmd.subs[k].name.clone())
+    }
+    .None
+}
+
+/// `Parser::parse`.
+priv fn parse_args(mut p: Parser, mut m: Matcher) fails { Stop } {
+    let subcmd: Option<str> = .None
+    let state: State = .ValuesDone
+    let pos_counter: u64 = 1
+    let valid_arg_found = false
+    let trailing_values = false
+    let positionals = p.cmd.positionals()
+    let positional_count = positionals.len()
+    while p.cursor < p.argv.len() {
+        let w = p.argv[p.cursor].clone()
+        let a = w.text.clone()
+        p.cursor += 1
+        if !trailing_values {
+            let in_value = match state {
+                .Opt { .. } => true,
+                .Pos { .. } => true,
+                .ValuesDone => false,
+            }
+            if !in_value {
+                if possible_subcommand(p, a) is .Some(sc) {
+                    if sc == "help" && !p.cmd.disable_help_subcommand {
+                        parse_help_subcommand(p)?
+                    }
+                    subcmd = .Some(sc)
+                    break
+                }
+            }
+            if a == "--" {
+                trailing_values = true
+                m_start_trailing(mut m)
+                continue
+            } else if to_long(w) is .Some((name, value)) {
+                let r = parse_long_arg(p, mut m, name, value, pos_counter, mut valid_arg_found)?
+                match r {
+                    .ValuesDone => {
+                        state = .ValuesDone
+                        continue
+                    },
+                    .Opt { id } => {
+                        state = .Opt { id }
+                        continue
+                    },
+                    .NoMatchingArg { arg } => {
+                        let _ignored: Result<(), Stop> = try resolve_pending(p, mut m)
+                        let remaining: Vec<str> = []
+                        for k in p.cursor..p.argv.len() {
+                            remaining.push(p.argv[k].text.clone())
+                        }
+                        fail Stop { outcome: .Fail { message: did_you_mean_error(p, arg, mut m, remaining, trailing_values) } }
+                    },
+                    .UnneededAttachedValue { rest, used, arg } => {
+                        let _ignored: Result<(), Stop> = try resolve_pending(p, mut m)
+                        fail Stop { outcome: .Fail { message: err_too_many_values(p.cmd, rest, arg, usage(p.cmd, .None, used)) } }
+                    },
+                    _ => {},
+                }
+            } else if is_short(a) {
+                let r = parse_short_arg(p, mut m, sub_word(w, 1, w.bytes.len()), mut valid_arg_found)?
+                match r {
+                    .ValuesDone => {
+                        state = .ValuesDone
+                        continue
+                    },
+                    .Opt { id } => {
+                        state = .Opt { id }
+                        continue
+                    },
+                    .NoMatchingArg { arg } => {
+                        let _ignored: Result<(), Stop> = try resolve_pending(p, mut m)
+                        let suggested_trailing = !trailing_values && !positionals.is_empty()
+                        fail Stop { outcome: .Fail { message: err_unknown_argument(p.cmd, arg, .None, suggested_trailing, usage(p.cmd, .None, [])) } }
+                    },
+                    _ => {},
+                }
+            }
+            if state is .Opt { id } {
+                let o = arg(p, id)
+                m_pending_push(mut m, id, .None, false, .Some(w.clone()))
+                if m_needs_more_vals(m, o) {
+                    state = .Opt { id }
+                } else {
+                    state = .ValuesDone
+                }
+                continue
+            }
+        }
+        // Correct `pos_counter` for a multiple-value positional before the last one.
+        let is_second_to_last = pos_counter + 1 == positional_count
+        let low_index_mults = false
+        if is_second_to_last {
+            for pa in positionals {
+                if pa.is_multiple() && positional_count != (pa.index ?? 0) {
+                    low_index_mults = true
+                }
+            }
+            if positionals[positionals.len() - 1].last {
+                low_index_mults = false
+            }
+        }
+        if low_index_mults {
+            let skip_current = true
+            if p.cursor < p.argv.len() {
+                let next = p.argv[p.cursor].text.clone()
+                if p.cmd.positional_at(pos_counter).is_some() {
+                    skip_current = is_long(next) || is_short(next) || possible_subcommand(p, next).is_some()
+                }
+            }
+            if skip_current {
+                pos_counter += 1
+            }
+        }
+        if p.cmd.positional_at(pos_counter) is .Some(pa) {
+            let pending_same = m_pending_id(m) == .Some(pa.id.clone())
+            if !pending_same || !pa.multiple_values() {
+                resolve_pending(p, mut m)?
+            }
+            m_pending_push(mut m, pa.id, .Some(.Index), trailing_values, .Some(w.clone()))
+            if !pa.is_multiple() {
+                pos_counter += 1
+                state = .ValuesDone
+            } else {
+                state = .Pos { id: pa.id.clone() }
+            }
+            valid_arg_found = true
+        } else {
+            let _ignored: Result<(), Stop> = try resolve_pending(p, mut m)
+            fail Stop { outcome: .Fail { message: match_arg_error(p, a, trailing_values) } }
+        }
+    }
+    if subcmd is .Some(name) {
+        parse_subcommand(p, name, mut m)?
+    }
+}
+
+/// `parse_help_subcommand`: walks the remaining arguments down the tree and shows the long help
+/// of the command they name.
+priv fn parse_help_subcommand(p: Parser) fails { Stop } {
+    let sc = p.cmd.clone()
+    for k in p.cursor..p.argv.len() {
+        let name = p.argv[k].text.clone()
+        let .Some(i) = sc.find_sub(name) else {
+            fail Stop { outcome: .Fail { message: err_unrecognized_subcommand(sc, name, usage(sc, .None, [])) } }
+        }
+        let next = sc.subs[i].clone()
+        sc = next
+    }
+    fail Stop { outcome: .Help { path: sc.path.clone(), long: true, bin: p.bin.clone() } }
+}
+
+/// `parse_subcommand`: a fresh parser and matcher for the subcommand, reading on from here.
+priv fn parse_subcommand(p: Parser, name: str, mut m: Matcher) fails { Stop } {
+    let .Some(k) = p.cmd.find_sub(name) else {
+        return
+    }
+    let sp = Parser { cmd: p.cmd.subs[k].clone(), argv: p.argv.clone(), cursor: p.cursor, bin: p.bin.clone() }
+    let sm = Matcher {}
+    get_matches_with(mut sp, mut sm)?
+    let levels: Vec<gest.cmdline.matches.Level> = [gest.cmdline.matches.Level { name: sp.cmd.name.clone(), args: sm.args.clone() }]
+    for l in sm.sub {
+        levels.push(l.clone())
+    }
+    m.sub = levels
+}
+
+/// `parse_long_arg`.
+priv fn parse_long_arg(p: Parser, mut m: Matcher, name: str, value: Option<Word>, _pos_counter: u64, mut valid_arg_found: bool) -> Res fails { Stop } {
+    let .Some(a) = p.cmd.find_long(name) else {
+        return .NoMatchingArg { arg: name.clone() }
+    }
+    valid_arg_found = true
+    if a.takes_value() {
+        let has_eq = value.is_some()
+        return parse_opt_value(p, .Long, value, a, mut m, has_eq)?
+    }
+    if value is .Some(rest) {
+        let required = gest.cmdline.usage.required_graph(p.cmd)
+        let used: Vec<str> = []
+        for id in m_explicit_ids(m) {
+            let keep = if p.cmd.find(id) is .Some(x) { !(x.hide || required.contains(x.id)) } else { true }
+            if keep {
+                used.push(id.clone())
+            }
+        }
+        used.push(a.id.clone())
+        return .UnneededAttachedValue { rest: rest.text.clone(), used, arg: gest.cmdline.usage.display(a) }
+    }
+    react(p, .Some(.Long), .Cli, a, [], .None, mut m)?
+}
+
+/// `parse_short_arg`: each character a flag, until one takes the rest as its value. The flags
+/// are the word after its `-`; past its valid UTF-8 prefix the rest is one unknown flag
+/// (clap_lex `ShortFlags::next_flag` gives it as `Err(rest)`).
+priv fn parse_short_arg(p: Parser, mut m: Matcher, flags: Word, mut valid_arg_found: bool) -> Res fails { Stop } {
+    let ret: Res = .NoArg
+    let text = flags.text
+    let i: u64 = 0
+    while i < flags.bytes.len() {
+        if i >= flags.valid_up_to {
+            return .NoMatchingArg { arg: "-${text[i..text.len()]}" }
+        }
+        let d = std.text.decode_char(text, i)
+        let c = text[i..i + d.len].clone()
+        i += d.len
+        if p.cmd.find_short(c) is .Some(a) {
+            valid_arg_found = true
+            if !a.takes_value() {
+                ret = react(p, .Some(.Short), .Cli, a, [], .None, mut m)?
+                continue
+            }
+            let rest = sub_word(flags, i, flags.bytes.len())
+            let val: Option<Word> = if rest.bytes.is_empty() { .None } else { .Some(rest.clone()) }
+            let has_eq = false
+            if !rest.bytes.is_empty() && rest.bytes[0] == '=' {
+                val = .Some(sub_word(rest, 1, rest.bytes.len()))
+                has_eq = true
+            }
+            return parse_opt_value(p, .Short, val, a, mut m, has_eq)?
+        }
+        return .NoMatchingArg { arg: "-${c}" }
+    }
+    ret
+}
+
+/// `parse_opt_value`: an attached value now, else wait for the next arguments.
+priv fn parse_opt_value(p: Parser, ident: Ident, attached: Option<Word>, a: gest.cmdline.spec.Arg, mut m: Matcher, _has_eq: bool) -> Res fails { Stop } {
+    if attached is .Some(v) {
+        let _r = react(p, .Some(ident), .Cli, a, [v.clone()], .None, mut m)?
+        return .ValuesDone
+    }
+    resolve_pending(p, mut m)?
+    m_pending_push(mut m, a.id, .Some(ident), false, .None)
+    .Opt { id: a.id.clone() }
+}
+
+/// `push_arg_values`: each value through the value parser. A `PathBuf` takes any bytes (its
+/// typed text is the lossy one; `Level.path` gives the bytes). Every other parser wants UTF-8:
+/// a `ValueEnum` or `bool` refuses other bytes as an invalid value, the rest with clap's
+/// `invalid_utf8` error.
+priv fn push_arg_values(p: Parser, a: gest.cmdline.spec.Arg, raw_vals: Vec<Word>, mut m: Matcher) fails { Stop } {
+    let kind = a.kind.clone() ?? .Str
+    for raw in raw_vals {
+        if !raw.is_utf8() {
+            let path = kind is .PathBuf
+            if path {
+                m_add_val(mut m, a.id, raw.text, raw)
+                continue
+            }
+            let good: Vec<str> = []
+            let enum_like = false
+            if kind is .Choice { values } {
+                good = values.clone()
+                enum_like = true
+            }
+            if kind is .Bool {
+                good = ["true", "false"]
+                enum_like = true
+            }
+            if enum_like {
+                fail Stop { outcome: .Fail { message: err_invalid_value(p.cmd, raw.text, good, gest.cmdline.usage.display(a)) } }
+            }
+            fail Stop { outcome: .Fail { message: err_invalid_utf8(p.cmd, usage(p.cmd, .None, [])) } }
+        }
+        let r: Result<str, gest.cmdline.values.BadValue> = try gest.cmdline.values.parse(kind, raw.text)
+        match r {
+            .Ok(v) => m_add_val(mut m, a.id, v, raw),
+            .Err(e) => fail Stop { outcome: .Fail { message: value_error(p.cmd, a, raw.text, e.why) } },
+        }
+    }
+}
+
+priv fn value_error(c: gest.cmdline.spec.Cmd, a: gest.cmdline.spec.Arg, raw: str, why: gest.cmdline.values.Bad) -> str {
+    match why {
+        .Invalid { bad, good } => err_invalid_value(c, bad, good, gest.cmdline.usage.display(a)),
+        .Validation { source } => err_value_validation(c, gest.cmdline.usage.display(a), raw, source),
+    }
+}
+
+/// `resolve_pending`.
+priv fn resolve_pending(p: Parser, mut m: Matcher) fails { Stop } {
+    let .Some(pending) = std.mem.replace(mut m.pending, .None) else {
+        return
+    }
+    let a = arg(p, pending.id)
+    let _r = react(p, pending.ident, .Cli, a, pending.raw, pending.trailing_idx, mut m)?
+}
+
+/// `react`: what the argument's action does with its values.
+priv fn react(p: Parser, ident: Option<Ident>, source: gest.cmdline.matches.Source, a: gest.cmdline.spec.Arg, raw_vals: Vec<Word>, _trailing_idx: Option<u64>, mut m: Matcher) -> Res fails { Stop } {
+    resolve_pending(p, mut m)?
+    if source == .Cli {
+        verify_num_args(p, a, raw_vals)?
+    }
+    let vals = raw_vals.clone()
+    if vals.is_empty() && !a.default_missing.is_empty() {
+        vals = [word_of_str(v) for v in a.default_missing]
+    }
+    if a.delimiter is .Some(d) {
+        // `OsStr::split` on the delimiter's bytes; gest's delimiters are one ASCII byte.
+        let db = std.bytes.of_str(d)[0]
+        let split: Vec<Word> = []
+        for v in vals {
+            let from: u64 = 0
+            for k in 0..v.bytes.len() {
+                if v.bytes[k] == db {
+                    split.push(sub_word(v, from, k))
+                    from = k + 1
+                }
+            }
+            if from == 0 {
+                split.push(v.clone())
+            } else {
+                split.push(sub_word(v, from, v.bytes.len()))
+            }
+        }
+        vals = split
+    }
+    match a.action_or_set() {
+        .Set => {
+            if m_remove(mut m, a.id) {
+                let shown = gest.cmdline.usage.display(a)
+                fail Stop { outcome: .Fail { message: err_argument_conflict(p.cmd, shown, [shown.clone()], usage(p.cmd, .None, [])) } }
+            }
+            start_custom_arg(p, mut m, a, source)
+            push_arg_values(p, a, vals, mut m)?
+            .ValuesDone
+        },
+        .Append => {
+            start_custom_arg(p, mut m, a, source)
+            push_arg_values(p, a, vals, mut m)?
+            .ValuesDone
+        },
+        .SetTrue => {
+            if vals.is_empty() {
+                vals = [word_of_str("true")]
+            }
+            if m_remove(mut m, a.id) {
+                let shown = gest.cmdline.usage.display(a)
+                fail Stop { outcome: .Fail { message: err_argument_conflict(p.cmd, shown, [shown.clone()], usage(p.cmd, .None, [])) } }
+            }
+            start_custom_arg(p, mut m, a, source)
+            push_arg_values(p, a, vals, mut m)?
+            .ValuesDone
+        },
+        .SetFalse => {
+            if vals.is_empty() {
+                vals = [word_of_str("false")]
+            }
+            if m_remove(mut m, a.id) {
+                let shown = gest.cmdline.usage.display(a)
+                fail Stop { outcome: .Fail { message: err_argument_conflict(p.cmd, shown, [shown.clone()], usage(p.cmd, .None, [])) } }
+            }
+            start_custom_arg(p, mut m, a, source)
+            push_arg_values(p, a, vals, mut m)?
+            .ValuesDone
+        },
+        .Count => {
+            if vals.is_empty() {
+                let existing: u64 = 0
+                if m_index(m, a.id) is .Some(k) {
+                    let groups = m.args[k].vals.len()
+                    if groups > 0 {
+                        let last = m.args[k].vals[groups - 1].len()
+                        if last > 0 {
+                            let n: Option<u64> = try std.num.parse_u64(m.args[k].vals[groups - 1][last - 1])
+                            existing = n ?? 0
+                        }
+                    }
+                }
+                let next = if existing >= 255 { 255 } else { existing + 1 }
+                vals = [word_of_str("${next}")]
+            }
+            let _removed = m_remove(mut m, a.id)
+            start_custom_arg(p, mut m, a, source)
+            push_arg_values(p, a, vals, mut m)?
+            .ValuesDone
+        },
+        _ => {
+            let long = if ident is .Some(i) { i != .Short } else { true }
+            fail Stop { outcome: .Help { path: p.cmd.path.clone(), long, bin: p.bin.clone() } }
+        },
+    }
+}
+
+/// `verify_num_args`.
+priv fn verify_num_args(p: Parser, a: gest.cmdline.spec.Arg, raw_vals: Vec<Word>) fails { Stop } {
+    let actual = raw_vals.len()
+    let r = a.range()
+    let shown = gest.cmdline.usage.display(a)
+    if 0 < r.min && actual == 0 {
+        let good: Vec<str> = []
+        if a.takes_value() {
+            if a.kind is .Some(k) {
+                if k is .Choice { values } {
+                    good = values.clone()
+                }
+            }
+        }
+        fail Stop { outcome: .Fail { message: err_invalid_value(p.cmd, "", good, shown) } }
+    }
+    if r.min == r.max {
+        if r.min != actual {
+            fail Stop { outcome: .Fail { message: err_wrong_number_of_values(p.cmd, shown, r.min, actual, usage(p.cmd, .None, [])) } }
+        }
+        return
+    }
+    if actual < r.min {
+        fail Stop { outcome: .Fail { message: err_too_few_values(p.cmd, shown, r.min, actual, usage(p.cmd, .None, [])) } }
+    }
+    if r.max < actual {
+        fail Stop { outcome: .Fail { message: err_too_many_values(p.cmd, raw_vals[actual - 1].text, shown, usage(p.cmd, .None, [])) } }
+    }
+}
+
+/// `add_defaults`.
+priv fn add_defaults(p: Parser, mut m: Matcher) fails { Stop } {
+    for a in p.cmd.args {
+        if !a.defaults.is_empty() && !m_contains(m, a.id) {
+            let _r = react(p, .None, .Default, a, [word_of_str(v) for v in a.defaults], .None, mut m)?
+        }
+    }
+}
+
+/// `start_custom_arg`: the argument's entry, and for a command line value each of its groups.
+priv fn start_custom_arg(p: Parser, mut m: Matcher, a: gest.cmdline.spec.Arg, source: gest.cmdline.matches.Source) {
+    m_start(mut m, a.id, false, source)
+    if source != .Default {
+        for g in p.cmd.groups_for(a.id) {
+            m_start(mut m, g, true, source)
+            m_add_val(mut m, g, a.id, word_of_str(a.id))
+        }
+    }
+}
+
+/// `match_arg_error`: an argument that fits no positional.
+priv fn match_arg_error(p: Parser, a: str, trailing_values: bool) -> str {
+    if trailing_values && possible_subcommand(p, a).is_some() {
+        return err_unnecessary_double_dash(p.cmd, a, usage(p.cmd, .None, []))
+    }
+    let has_positionals = !p.cmd.positionals().is_empty()
+    let suggested_trailing = !trailing_values && has_positionals && (is_long(a) || is_short(a))
+    if !p.cmd.subs.is_empty() {
+        let candidates = gest.cmdline.style.did_you_mean(a, p.cmd.all_sub_names())
+        if !candidates.is_empty() {
+            return err_invalid_subcommand(p.cmd, a, candidates, p.cmd.bin_name, suggested_trailing, usage(p.cmd, .None, []))
+        }
+        if !has_positionals {
+            return err_unrecognized_subcommand(p.cmd, a, usage(p.cmd, .None, []))
+        }
+    }
+    err_unknown_argument(p.cmd, a, .None, suggested_trailing, usage(p.cmd, .None, []))
+}
+
+/// The long names of `c` in clap's key map order: each argument's long, then its aliases.
+priv fn longs_of(c: gest.cmdline.spec.Cmd) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in c.args {
+        if a.positional {
+            continue
+        }
+        if a.long is .Some(l) {
+            out.push(l.clone())
+        }
+        for al in a.aliases {
+            out.push(al.name.clone())
+        }
+    }
+    out
+}
+
+/// `did_you_mean_error`: an unknown `--name`, with the closest long of this command, or else a
+/// subcommand's long whose subcommand comes later on the command line.
+priv fn did_you_mean_error(p: Parser, name: str, mut m: Matcher, remaining: Vec<str>, trailing_values: bool) -> str {
+    let best = gest.cmdline.style.did_you_mean(name, longs_of(p.cmd))
+    let dym_flag: Option<str> = .None
+    let dym_sub: Option<str> = .None
+    if !best.is_empty() {
+        dym_flag = .Some(best[best.len() - 1].clone())
+    } else {
+        let best_score = std.u64.MAX
+        for s in p.cmd.subs {
+            let cands = gest.cmdline.style.did_you_mean(name, longs_of(s))
+            if cands.is_empty() {
+                continue
+            }
+            let score = std.u64.MAX
+            for k in 0..remaining.len() {
+                if remaining[k] == s.name {
+                    score = k
+                    break
+                }
+            }
+            if score == std.u64.MAX {
+                continue
+            }
+            if score < best_score {
+                best_score = score
+                dym_flag = .Some(cands[cands.len() - 1].clone())
+                dym_sub = .Some(s.name.clone())
+            }
+        }
+    }
+    if dym_flag is .Some(f) {
+        if p.cmd.find_long(f) is .Some(a) {
+            start_custom_arg(p, mut m, a, .Cli)
+        }
+    }
+    let used: Vec<str> = []
+    for id in m_explicit_ids(m) {
+        if p.cmd.find(id) is .Some(a) {
+            if !a.hide {
+                used.push(id.clone())
+            }
+        }
+    }
+    let has_positionals = !p.cmd.positionals().is_empty()
+    let suggested_trailing = dym_flag.is_none() && !trailing_values && has_positionals
+    let dym: Option<(str, Option<str>)> = if dym_flag is .Some(f) { .Some(("--${f}", dym_sub)) } else { .None }
+    err_unknown_argument(p.cmd, "--${name}", dym, suggested_trailing, usage(p.cmd, .Some(gest.cmdline.usage.required_graph(p.cmd)), used))
+}
+
+// ---- Validator.
+
+/// `Validator::validate`.
+priv fn validate(p: Parser, m: Matcher) fails { Stop } {
+    let required = gest.cmdline.usage.required_graph(p.cmd)
+    let has_subcmd = !m.sub.is_empty()
+    if !has_subcmd && p.cmd.arg_required_else_help {
+        if m_explicit_ids(m).is_empty() {
+            fail Stop { outcome: .HelpOnMissing { path: p.cmd.path.clone(), bin: p.bin.clone() } }
+        }
+    }
+    if !has_subcmd && p.cmd.subcommand_required {
+        fail Stop { outcome: .Fail { message: err_missing_subcommand(p.cmd, p.cmd.bin_name, p.cmd.all_sub_names(), usage(p.cmd, .Some(required), [])) } }
+    }
+    let potential = conflicts_with_args(p, m)
+    validate_conflicts(p, m, potential, required)?
+    validate_required(p, m, potential, required)?
+}
+
+/// One entry of clap's `Conflicts::potential`: a present id and what it conflicts with.
+@derive(Eq, Show)
+priv struct Potential {
+    id: str
+    conflicts: Vec<str>
+}
+
+/// `gather_direct_conflicts`.
+priv fn direct_conflicts(p: Parser, id: str) -> Vec<str> {
+    if p.cmd.find(id) is .Some(a) {
+        let conf = a.conflicts.clone()
+        for g in p.cmd.groups_for(a.id) {
+            if p.cmd.find_group(g) is .Some(grp) {
+                for c in grp.conflicts {
+                    conf.push(c.clone())
+                }
+                if !grp.multiple {
+                    for member in grp.args {
+                        if member != a.id {
+                            conf.push(member.clone())
+                        }
+                    }
+                }
+            }
+        }
+        for o in a.overrides {
+            conf.push(o.clone())
+        }
+        return conf
+    }
+    if p.cmd.find_group(id) is .Some(g) {
+        return g.conflicts.clone()
+    }
+    []
+}
+
+/// `Conflicts::with_args`.
+priv fn conflicts_with_args(p: Parser, m: Matcher) -> Vec<Potential> {
+    let out: Vec<Potential> = []
+    for id in m_explicit_ids(m) {
+        out.push(Potential { id: id.clone(), conflicts: direct_conflicts(p, id) })
+    }
+    out
+}
+
+/// `Conflicts::gather_conflicts`.
+priv fn gather_conflicts(p: Parser, potential: Vec<Potential>, id: str) -> Vec<str> {
+    let own: Vec<str> = []
+    let found = false
+    for e in potential {
+        if e.id == id {
+            own = e.conflicts.clone()
+            found = true
+        }
+    }
+    if !found {
+        own = direct_conflicts(p, id)
+    }
+    let out: Vec<str> = []
+    for e in potential {
+        if e.id == id {
+            continue
+        }
+        if own.contains(e.id) {
+            out.push(e.id.clone())
+        }
+        if e.conflicts.contains(id) {
+            out.push(e.id.clone())
+        }
+    }
+    out
+}
+
+/// `validate_conflicts` and `build_conflict_err`.
+priv fn validate_conflicts(p: Parser, m: Matcher, potential: Vec<Potential>, required: Vec<str>) fails { Stop } {
+    for id in m_explicit_ids(m) {
+        let .Some(a) = p.cmd.find(id) else {
+            continue
+        }
+        let conflict_ids = gather_conflicts(p, potential, id)
+        if conflict_ids.is_empty() {
+            continue
+        }
+        let unrolled: Vec<str> = []
+        for c in conflict_ids {
+            let ids: Vec<str> = if p.cmd.find_group(c).is_some() { gest.cmdline.usage.unroll_group(p.cmd, c) } else { [c.clone()] }
+            for x in ids {
+                if !unrolled.contains(x) {
+                    unrolled.push(x.clone())
+                }
+            }
+        }
+        let shown: Vec<str> = []
+        for c in unrolled {
+            shown.push(gest.cmdline.usage.display(arg(p, c)))
+        }
+        // `build_conflict_err_usage`.
+        let used_filtered: Vec<str> = []
+        for u in m_explicit_ids(m) {
+            if p.cmd.find(u) is .Some(x) {
+                if !x.hide && !unrolled.contains(u) {
+                    used_filtered.push(u.clone())
+                }
+            }
+        }
+        let incl: Vec<str> = []
+        for u in used_filtered {
+            for r in arg(p, u).needs_args {
+                if !used_filtered.contains(r) && !unrolled.contains(r) {
+                    incl.push(r.clone())
+                }
+            }
+        }
+        for u in used_filtered {
+            incl.push(u.clone())
+        }
+        fail Stop { outcome: .Fail { message: err_argument_conflict(p.cmd, gest.cmdline.usage.display(a), shown, usage(p.cmd, .Some(required.clone()), incl)) } }
+    }
+}
+
+/// `is_missing_required_ok`: a missing required argument that conflicts with a present one.
+priv fn missing_ok(p: Parser, potential: Vec<Potential>, a: gest.cmdline.spec.Arg) -> bool {
+    if !gather_conflicts(p, potential, a.id).is_empty() {
+        return true
+    }
+    for g in p.cmd.groups_for(a.id) {
+        if !gather_conflicts(p, potential, g).is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// `validate_required` (with `gather_requires`) and `missing_required_error`.
+priv fn validate_required(p: Parser, m: Matcher, potential: Vec<Potential>, graph: Vec<str>) fails { Stop } {
+    let required = graph.clone()
+    for id in m_explicit_ids(m) {
+        if p.cmd.find(id).is_some() {
+            for r in gest.cmdline.usage.unroll_requires(p.cmd, id) {
+                if !required.contains(r) {
+                    required.push(r.clone())
+                }
+            }
+        } else if p.cmd.find_group(id) is .Some(g) {
+            for r in g.needs_args {
+                if !required.contains(r) {
+                    required.push(r.clone())
+                }
+            }
+        }
+    }
+    let missing: Vec<str> = []
+    let highest_index: u64 = 0
+    for r in required {
+        if m_explicit(m, r) {
+            continue
+        }
+        if p.cmd.find(r) is .Some(a) {
+            if !missing_ok(p, potential, a) {
+                missing.push(a.id.clone())
+                if !a.last {
+                    let idx = a.index ?? 0
+                    if idx > highest_index {
+                        highest_index = idx
+                    }
+                }
+            }
+        } else if p.cmd.find_group(r).is_some() {
+            let any = false
+            for member in gest.cmdline.usage.unroll_group(p.cmd, r) {
+                if m_explicit(m, member) {
+                    any = true
+                }
+            }
+            if !any {
+                missing.push(r.clone())
+            }
+        }
+    }
+    for pos in p.cmd.positionals() {
+        if m_explicit(m, pos.id) {
+            continue
+        }
+        if (pos.index ?? 0) < highest_index {
+            missing.push(pos.id.clone())
+        }
+    }
+    if missing.is_empty() {
+        return
+    }
+    let present = m_explicit_ids(m)
+    let req_args: Vec<str> = []
+    for s in gest.cmdline.usage.required_usage_from(p.cmd, .Some(required.clone()), missing, .Some(present.clone()), true) {
+        req_args.push(gest.cmdline.strip.strip(s))
+    }
+    let used: Vec<str> = []
+    for id in present {
+        if p.cmd.find(id) is .Some(a) {
+            if !a.hide {
+                used.push(id.clone())
+            }
+        }
+    }
+    for id in missing {
+        used.push(id.clone())
+    }
+    fail Stop { outcome: .Fail { message: err_missing_required(p.cmd, req_args, usage(p.cmd, .Some(required), used)) } }
+}
+
+// ---- Error messages (error/format.rs `RichFormatter::format_error`).
+
+priv fn usage(c: gest.cmdline.spec.Cmd, required: Option<Vec<str>>, used: Vec<str>) -> str {
+    gest.cmdline.usage.usage_with_title(c, required, used)
+}
+
+/// `get_help_flag`: what "For more information, try '...'" names.
+pub fn help_flag(c: gest.cmdline.spec.Cmd) -> Option<str> {
+    if !c.disable_help_flag {
+        return .Some("--help")
+    }
+    if !c.subs.is_empty() && !c.disable_help_subcommand {
+        return .Some("help")
+    }
+    .None
+}
+
+priv fn start_error() -> str {
+    "${gest.cmdline.style.ERROR}error:${gest.cmdline.style.RESET} "
+}
+
+priv fn try_help(c: gest.cmdline.spec.Cmd) -> str {
+    if help_flag(c) is .Some(h) {
+        return "\n\nFor more information, try '${gest.cmdline.style.lit(h)}'.\n"
+    }
+    "\n"
+}
+
+priv fn put_usage(u: str) -> str {
+    "\n\n${u}"
+}
+
+/// `did_you_mean` of format.rs: `  tip: a similar argument exists: '--priority'`.
+priv fn tip_similar(context: str, possibles: Vec<str>, single: bool) -> str {
+    let out = "  ${gest.cmdline.style.valid("tip:")}"
+    if single {
+        out.push(" a similar ${context} exists: '${gest.cmdline.style.valid(possibles[0])}'")
+        return out
+    }
+    if possibles.len() == 1 {
+        out.push(" a similar ${context} exists: ")
+    } else {
+        out.push(" some similar ${context}s exist: ")
+    }
+    for i in 0..possibles.len() {
+        if i != 0 {
+            out.push(", ")
+        }
+        out.push("'${gest.cmdline.style.valid(possibles[i])}'")
+    }
+    out
+}
+
+/// The `Suggested` tips, after any `a similar ... exists` tip.
+priv fn tips(suggested: bool, list: Vec<str>) -> str {
+    let out = ""
+    if !suggested {
+        out.push("\n")
+    }
+    for s in list {
+        out.push("\n  ${gest.cmdline.style.valid("tip:")} ${s}")
+    }
+    out
+}
+
+priv fn err_argument_conflict(c: gest.cmdline.spec.Cmd, a: str, others: Vec<str>, u: str) -> str {
+    let out = start_error()
+    if others.len() == 1 && others[0] == a {
+        out.push("the argument '${gest.cmdline.style.invalid(a)}' cannot be used multiple times")
+    } else {
+        out.push("the argument '${gest.cmdline.style.invalid(a)}' cannot be used with")
+        if others.is_empty() {
+            out.push(" one or more of the other specified arguments")
+        } else if others.len() == 1 {
+            out.push(" '${gest.cmdline.style.invalid(others[0])}'")
+        } else {
+            out.push(":")
+            for v in others {
+                out.push("\n  ${gest.cmdline.style.invalid(v)}")
+            }
+        }
+    }
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+/// `invalid_value` (and `empty_value` with an empty `bad`): no usage block.
+priv fn err_invalid_value(c: gest.cmdline.spec.Cmd, bad: str, good: Vec<str>, a: str) -> str {
+    let out = start_error()
+    if bad.is_empty() {
+        out.push("a value is required for '${gest.cmdline.style.invalid(a)}' but none was supplied")
+    } else {
+        out.push("invalid value '${gest.cmdline.style.invalid(bad)}' for '${gest.cmdline.style.lit(a)}'")
+    }
+    if !good.is_empty() {
+        out.push("\n  [possible values: ")
+        for i in 0..good.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(gest.cmdline.style.valid(gest.cmdline.style.escape(good[i])))
+        }
+        out.push("]")
+    }
+    let similar = gest.cmdline.style.did_you_mean(bad, good)
+    if !similar.is_empty() {
+        out.push("\n\n")
+        out.push(tip_similar("value", [similar[similar.len() - 1].clone()], true))
+    }
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_value_validation(c: gest.cmdline.spec.Cmd, a: str, val: str, source: str) -> str {
+    let out = start_error()
+    out.push("invalid value '${gest.cmdline.style.invalid(val)}' for '${gest.cmdline.style.lit(a)}': ${source}")
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_invalid_subcommand(c: gest.cmdline.spec.Cmd, sub: str, did_you_mean: Vec<str>, name: str, suggested_trailing: bool, u: str) -> str {
+    let out = start_error()
+    out.push("unrecognized subcommand '${gest.cmdline.style.invalid(sub)}'")
+    out.push("\n\n")
+    out.push(tip_similar("subcommand", did_you_mean, false))
+    let list: Vec<str> = []
+    if suggested_trailing {
+        list.push("to pass '${gest.cmdline.style.invalid(sub)}' as a value, use '${gest.cmdline.style.valid("${name} -- ${sub}")}'")
+    }
+    out.push(tips(true, list))
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_unrecognized_subcommand(c: gest.cmdline.spec.Cmd, sub: str, u: str) -> str {
+    let out = start_error()
+    out.push("unrecognized subcommand '${gest.cmdline.style.invalid(sub)}'")
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_missing_required(c: gest.cmdline.spec.Cmd, req: Vec<str>, u: str) -> str {
+    let out = start_error()
+    out.push("the following required arguments were not provided:")
+    for v in req {
+        out.push("\n  ${gest.cmdline.style.valid(v)}")
+    }
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_missing_subcommand(c: gest.cmdline.spec.Cmd, parent: str, available: Vec<str>, u: str) -> str {
+    let out = start_error()
+    out.push("'${gest.cmdline.style.invalid(parent)}' requires a subcommand but one was not provided")
+    if !available.is_empty() {
+        out.push("\n  [subcommands: ")
+        for i in 0..available.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(gest.cmdline.style.valid(gest.cmdline.style.escape(available[i])))
+        }
+        out.push("]")
+    }
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_too_many_values(c: gest.cmdline.spec.Cmd, val: str, a: str, u: str) -> str {
+    let out = start_error()
+    out.push("unexpected value '${gest.cmdline.style.invalid(val)}' for '${gest.cmdline.style.lit(a)}' found; no more were expected")
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn were_provided(n: u64) -> str {
+    if n > 1 {
+        return " were provided"
+    }
+    " was provided"
+}
+
+priv fn err_too_few_values(c: gest.cmdline.spec.Cmd, a: str, min: u64, actual: u64, u: str) -> str {
+    let out = start_error()
+    out.push("${gest.cmdline.style.valid("${min}")} values required by '${gest.cmdline.style.lit(a)}'; only ${gest.cmdline.style.invalid("${actual}")}${were_provided(actual)}")
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_wrong_number_of_values(c: gest.cmdline.spec.Cmd, a: str, expected: u64, actual: u64, u: str) -> str {
+    let out = start_error()
+    out.push("${gest.cmdline.style.valid("${expected}")} values required for '${gest.cmdline.style.lit(a)}' but ${gest.cmdline.style.invalid("${actual}")}${were_provided(actual)}")
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_unknown_argument(c: gest.cmdline.spec.Cmd, a: str, did_you_mean: Option<(str, Option<str>)>, suggested_trailing: bool, u: str) -> str {
+    let out = start_error()
+    out.push("unexpected argument '${gest.cmdline.style.invalid(a)}' found")
+    let list: Vec<str> = []
+    if suggested_trailing {
+        list.push("to pass '${gest.cmdline.style.invalid(a)}' as a value, use '${gest.cmdline.style.valid("-- ${a}")}'")
+    }
+    let suggested = false
+    if did_you_mean is .Some((flag, sub)) {
+        if sub is .Some(s) {
+            list.push("'${gest.cmdline.style.valid("${s} ${flag}")}' exists")
+        } else {
+            out.push("\n\n")
+            out.push(tip_similar("argument", [flag.clone()], true))
+            suggested = true
+        }
+    }
+    if !list.is_empty() {
+        out.push(tips(suggested, list))
+    }
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+/// `invalid_utf8`: a value that is not UTF-8 for a parser that wants text.
+priv fn err_invalid_utf8(c: gest.cmdline.spec.Cmd, u: str) -> str {
+    let out = start_error()
+    out.push("invalid UTF-8 was detected in one or more arguments")
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}
+
+priv fn err_unnecessary_double_dash(c: gest.cmdline.spec.Cmd, a: str, u: str) -> str {
+    let out = start_error()
+    out.push("unexpected argument '${gest.cmdline.style.invalid(a)}' found")
+    out.push(tips(false, ["subcommand '${gest.cmdline.style.valid(a)}' exists; to use it, remove the '${gest.cmdline.style.invalid("--")}' before it"]))
+    out.push(put_usage(u))
+    out.push(try_help(c))
+    out
+}

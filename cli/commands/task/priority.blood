@@ -1,0 +1,35 @@
+namespace gest.cmdline.commands.task.priority
+
+// Port of src/cli/commands/task/priority.rs: the shared `--priority` value parser of `task create`
+// and `task update`. The command-line parser runs the same rule as `gest.cmdline.values.priority`
+// (cli/values.blood) when it reads `-p`; the `extra::` test in priority_tests.blood checks that
+// the two agree.
+
+/// Human-readable list of accepted forms, used in error messages.
+pub const ACCEPTED_FORMS: str = "0-4, critical, high, medium, low, lowest"
+
+/// `parse_priority`'s `Err(String)`.
+@derive(Show)
+pub struct Invalid {
+    pub msg: str
+}
+
+/// Parse a `--priority` argument value: the labelled form first (`Priority::from_str`, case
+/// folded with Rust's `to_lowercase`), then the integer form (`u8`, validated as a priority).
+/// Returns the priority as its `u8`, or fails with the message listing the accepted forms.
+pub fn parse_priority(value: str) -> u8 fails { Invalid } {
+    let named: Option<gest.store.model.primitives.priority.Priority> = try gest.store.model.primitives.priority.Priority.parse(value)
+    if named is .Some(p) {
+        return p.to_u8()
+    }
+    let byte: Option<u64> = try gest.cmdline.values.parse_u64(value)
+    if byte is .Some(b) {
+        if b <= 255 {
+            let p: Option<gest.store.model.primitives.priority.Priority> = try gest.store.model.primitives.priority.Priority.try_from_u8(b.to_u8())
+            if p is .Some(q) {
+                return q.to_u8()
+            }
+        }
+    }
+    fail Invalid { msg: "invalid priority `${value}` (accepted: ${ACCEPTED_FORMS})" }
+}

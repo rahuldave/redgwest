@@ -1,0 +1,72 @@
+namespace gest.ui.json_output
+
+// Port of the tests in src/ui/json.rs.
+
+priv fn render(flags: Flags) -> Option<str> {
+    let v = gest.store.json_object([gest.store.json_entry("k", gest.serde_json.Value.from_i64(1))])
+    flags.render_raw_or(v, { => "RAW" }, { => "NORMAL" })
+}
+
+test "gest::ui::json::tests::render_raw_or::it_prefers_json_over_everything" {
+    let out = render(Flags { json: true, quiet: true, raw: true })
+    let .Some(text) = out else {
+        assert false
+        return
+    }
+    assert text.contains("\"k\"")
+}
+
+test "gest::ui::json::tests::render_raw_or::it_prefers_raw_over_quiet" {
+    assert render(Flags { json: false, quiet: true, raw: true }) == .Some("RAW")
+}
+
+test "gest::ui::json::tests::render_raw_or::it_returns_none_for_quiet" {
+    assert render(Flags { json: false, quiet: true, raw: false }) == .None
+}
+
+test "gest::ui::json::tests::render_raw_or::it_returns_normal_when_no_flags_set" {
+    assert render(Flags.default()) == .Some("NORMAL")
+}
+
+// Beyond the Rust suite.
+
+test "extra::json::pretty_json_text_and_flag_parse" {
+    let v = gest.store.json_object([gest.store.json_entry("k", gest.serde_json.Value.from_i64(1))])
+    assert Flags { json: true }.render_raw_or(v, { => "RAW" }, { => "NORMAL" }) == .Some("{\n  \"k\": 1\n}")
+    assert Flags { raw: true }.render_raw_or(v, { => "RAW" }, { => "NORMAL" }) == .Some("RAW")
+    let .Run { m } = gest.cmdline.parse(["task", "show", "x", "-j", "-q"]) else {
+        assert false
+        return
+    }
+    let f = Flags.from_level(m.leaf())
+    assert f.json && f.quiet && !f.raw
+}
+
+test "extra::json::envelopes_json_is_an_array_of_ordered_envelopes" {
+    let e = gest.ui.envelope.Envelope { entity: gest.store.json_object([gest.store.json_entry("id", gest.store.json_str("x"))]), notes: .None, relationships: [], tags: [] }
+    std.r#test.expect(gest.serde_json.to_string(envelopes_json([e.clone(), e])), "[{\"id\":\"x\",\"relationships\":[],\"tags\":[]},{\"id\":\"x\",\"relationships\":[],\"tags\":[]}]")
+    std.r#test.expect(gest.serde_json.to_string(envelopes_json([])), "[]")
+}
+
+priv fn printed(f: Flags, delete: bool) -> str needs { std.sys.Env } fails { std.Malformed, gest.io.Panic } {
+    provide { std.sys.Stdio.Capture } {
+        if delete {
+            f.print_delete({ => "NORMAL" })?
+        } else {
+            f.print_envelopes([], { => "RAW" }, { => "NORMAL" })?
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "extra::json::print_envelopes_and_print_delete_by_flag" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        assert printed(Flags { json: false, quiet: false, raw: true }, false)? == "RAW\n"
+        assert printed(Flags { json: false, quiet: true, raw: true }, false)? == "RAW\n"
+        assert printed(Flags { json: false, quiet: true, raw: false }, false)? == ""
+        assert printed(Flags { json: false, quiet: false, raw: false }, false)? == "NORMAL\n"
+        assert printed(Flags { json: true, quiet: false, raw: true }, false)? == "[]\n"
+        assert printed(Flags { json: true, quiet: false, raw: false }, true)? == "{}\n"
+        assert printed(Flags { json: false, quiet: false, raw: true }, true)? == "NORMAL\n"
+    }
+}

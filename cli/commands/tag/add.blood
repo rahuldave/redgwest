@@ -1,0 +1,43 @@
+namespace gest.cmdline.commands.tag.add
+
+// Port of src/cli/commands/tag/add.rs: `gest tag add <id> <tags>...` attaches tags to any entity
+// (task, artifact or iteration). Tags split at commas and are trimmed by clap; blank and repeated
+// labels are dropped. The arguments are declared in cli/app.blood (`cmd_tag_add`).
+
+/// Resolve the entity across all types and attach each label in one recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("tag add: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let (entity_type, id) = gest.cmdline.commands.task.create.lift(try gest.store.repo.resolve.resolve_entity(conn, args.one("id") ?? ""))?
+
+    let labels = gest.cmdline.tag_arg.normalize_tags(args.many("tags"))
+    let attached = gest.cmdline.commands.task.create.lift(try attach_all(conn, project_id, entity_type, id, labels))?
+
+    let short_id = id.short().clone()
+    let kind = entity_type.to_string()
+    output.print_entity(gest.serde_json.Value.Array { items: [t.to_json() for t in attached] }, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("tagged ${kind}")
+            .id(short_id.clone())
+            .field("tags", std.text.join(labels, ", "))
+            .to_string()
+    })?
+}
+
+priv fn attach_all(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    entity_type: gest.store.model.primitives.entity_type.EntityType,
+    id: gest.store.model.primitives.id.Id,
+    labels: Vec<str>,
+) -> Vec<gest.store.model.tag.Model> needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "${entity_type.to_string()} tag")?
+    let attached_tags: Vec<gest.store.model.tag.Model> = []
+    for label in labels {
+        attached_tags.push(gest.store.repo.tag.attach_recorded(conn, tx.id, entity_type, id, label)?)
+    }
+    attached_tags
+}

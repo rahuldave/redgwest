@@ -1,0 +1,144 @@
+namespace gest.web.templates.artifacts.list_content
+
+/// Generated from templates/artifacts/list_content.html by tools/askama_to_blood.py, then fixed by hand.
+pub fn render_list_content(mut h: gest.web.templates.Html, ctx: gest.web.handlers.artifact.ArtifactListData) {
+    h.raw(r#"<h1 class="section-heading">Artifacts</h1>
+<div class="summary">
+  "#)
+    h.text("${ctx.open_count}")
+    h.raw(r#" open &middot; "#)
+    h.text("${ctx.archived_count}")
+    h.raw(r#" archived
+  &middot;
+  <a href="/artifacts/new">+ new</a>
+</div>
+
+<div class="summary">
+  "#)
+    if ctx.current_status == "all" {
+        h.raw(r#"
+    <strong>All</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/artifacts?status=all">All</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "open" {
+        h.raw(r#"
+    <strong>Open</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/artifacts?status=open">Open</a>
+  "#)
+    }
+    h.raw(r#"
+  &middot;
+  "#)
+    if ctx.current_status == "archived" {
+        h.raw(r#"
+    <strong>Archived</strong>
+  "#)
+    } else {
+        h.raw(r#"
+    <a href="/artifacts?status=archived">Archived</a>
+  "#)
+    }
+    h.raw(r#"
+</div>
+
+"#)
+    if ctx.artifacts.is_empty() {
+        h.raw(r#"
+<p class="empty">No artifacts found.</p>
+"#)
+    } else {
+        h.raw(r#"
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">gest artifact list</span>
+  </div>
+  <div class="term-body">
+    <table class="list-table">
+      <thead>
+        <tr>
+          <th style="width:90px">ID</th>
+          <th style="width:auto">Title</th>
+          <th style="width:auto">Tags</th>
+          <th style="width:130px">Updated</th>
+        </tr>
+      </thead>
+      <tbody>
+        "#)
+        for row in ctx.artifacts {
+            h.raw(r#"
+        <tr"#)
+            if row.artifact.is_archived() {
+                h.raw(r#" class="c-dim""#)
+            }
+            h.raw(r#">
+          <td>
+            <a href="/artifacts/"#)
+            h.text("${row.artifact.id.to_string()}")
+            h.raw(r#"">
+              <span class="id-prefix">"#)
+            h.text("${row.artifact.id.short()}")
+            h.raw(r#"</span>
+            </a>
+          </td>
+          <td>
+            "#)
+            h.text("${row.artifact.title}")
+            h.raw(r#"
+            "#)
+            if row.artifact.is_archived() {
+                h.raw(r#"<span class="c-dim"> [archived]</span>"#)
+            }
+            h.raw(r#"
+          </td>
+          <td>
+            "#)
+            for tag in row.tags {
+                h.raw(r#"
+              <a href="/search?q=tag:"#)
+                h.text("${tag}")
+                h.raw(r#"" class="tag">#"#)
+                h.text("${tag}")
+                h.raw(r#"</a>"#)
+                h.text(" ")
+                h.raw(r#"
+            "#)
+            }
+            h.raw(r#"
+            "#)
+            if row.link_count > 0 {
+                h.raw(r#"
+              <span class="c-dim" title="linked entities">["#)
+                h.text("${row.link_count}")
+                h.raw(r#" link"#)
+                if row.link_count != 1 {
+                    h.raw(r#"s"#)
+                }
+                h.raw(r#"]</span>
+            "#)
+            }
+            h.raw(r#"
+          </td>
+          <td class="c-dim">"#)
+            h.text(gest.web.handlers.artifact.format_minute(row.artifact.updated_at))
+            h.raw(r#"</td>
+        </tr>
+        "#)
+        }
+        h.raw(r#"
+      </tbody>
+    </table>
+  </div>
+</div>
+"#)
+    }
+}

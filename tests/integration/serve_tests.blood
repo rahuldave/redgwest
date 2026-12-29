@@ -1,0 +1,130 @@
+namespace gest_itest
+
+// `gest serve` through the real binaries: port/scripts/web_serve_diff.py starts the oracle and
+// the port's binary in fresh sandboxes under /tmp and compares the banner, the log lines, the
+// answers, the exit status on SIGINT and SIGTERM (Rust installs no handler: the signal kills it
+// and the reload socket file stays), a taken port, the bind options, the CSRF key saved to the
+// global config, and a store panic inside a request.
+
+priv fn serve_python() -> Option<str> needs { std.sys.Fs } {
+    for p in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        if (try std.sys.Fs.exists(p)) is .Ok(true) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+@timeout(secs: 300)
+test "extra::serve::the_command_behaves_like_the_oracle_through_the_binaries" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = [std.sys.Fs.resolve("../../port/scripts/web_serve_diff.py")?, gest_bin()?]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let passed = out.status == .Code { code: 0 }
+        if !passed {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert passed
+    }
+}
+
+// Review finding 7 (WP11): at 20,000 tasks, 50 clients at once. Rust runs each connection on
+// tokio's worker threads; the port's single-threaded loop took 4-9 times as long. The port must
+// stay within 3 times the oracle (port/scripts/web_perf.py, best of three runs each).
+@timeout(secs: 600)
+test "extra::serve::fifty_parallel_clients_at_20k_tasks_stay_within_3x_of_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = [std.sys.Fs.resolve("../../port/scripts/web_perf.py")?, gest_bin()?]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let answered = out.status == .Code { code: 0 }
+        let ratio_ok = false
+        for line in out.stdout.lines() {
+            if line.starts_with("max_parallel_ratio ") {
+                let r = line["max_parallel_ratio ".len()..].clone()
+                // "W.FF": the whole part must be 0, 1 or 2.
+                ratio_ok = r.len() > 1 && r.byte(1) == '.' && r.byte(0) >= '0' && r.byte(0) <= '2'
+            }
+        }
+        if !answered || !ratio_ok {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert answered
+        assert ratio_ok
+    }
+}
+
+/// Run port/scripts/web_serve_load.py `check` against the port's binary; passes when the script
+/// does (it compares with the oracle).
+priv fn serve_load(check: str) -> bool needs { std.sys.Host } fails { std.sys.IoError, ToolMissing } {
+    let .Some(py) = require_tool("python3", serve_python())? else {
+        return true
+    }
+    let .Some(_) = require_oracle()? else {
+        return true
+    }
+    let cmd = std.sys.command(py)
+    cmd.args = [std.sys.Fs.resolve("../../port/scripts/web_serve_load.py")?, gest_bin()?, check.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let passed = out.status == .Code { code: 0 }
+    if !passed {
+        std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+    }
+    passed
+}
+
+// Web review round 2, finding 1: a write whose client closes while it waits for the web write
+// lock is dropped by tokio; the port saved every one of them.
+@timeout(secs: 300)
+test "extra::serve::a_write_whose_client_left_while_it_waited_for_the_lock_is_dropped_like_the_oracle" {
+    provide { std.sys.Host } {
+        assert serve_load("abort")?
+    }
+}
+
+// Finding 2: writes waiting for the lock held the pool's workers, so a read waited seconds.
+@timeout(secs: 300)
+test "extra::serve::a_read_is_not_held_up_by_writes_waiting_for_the_lock" {
+    provide { std.sys.Host } {
+        assert serve_load("hol")?
+    }
+}
+
+// Finding 3: at the descriptor limit axum logs the accept error and pauses 1 s, leaving the
+// clients in the backlog; the port logged nothing and reset them.
+@timeout(secs: 120)
+test "extra::serve::at_the_descriptor_limit_accept_errors_are_logged_and_clients_wait" {
+    provide { std.sys.Host } {
+        assert serve_load("emfile")?
+    }
+}
+
+// Finding 4: at `-vvv` mio and axum log each event source and connection.
+@timeout(secs: 120)
+test "extra::serve::trace_logging_shows_the_mio_and_axum_lines_like_the_oracle" {
+    provide { std.sys.Host } {
+        assert serve_load("trace")?
+    }
+}

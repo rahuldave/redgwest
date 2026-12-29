@@ -1,0 +1,607 @@
+namespace gest.store.sqlite
+
+/// The C shim in c/gest_sqlite.c over the system libsqlite3.
+pub shareable extern service Lite {
+    fn open(path: [u8], mut out: u64) -> i32 = "gs_open";
+    fn close(db: u64) -> i32 = "gs_close";
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "gs_busy_timeout";
+    fn get_autocommit(db: u64) -> i32 = "gs_get_autocommit";
+    fn limit(db: u64, id: i32, v: i32) -> i32 = "gs_limit";
+    fn exec(db: u64, sql: [u8]) -> i32 = "gs_exec";
+    fn errmsg(db: u64, mut out: [u8]) -> i64 = "gs_errmsg";
+    fn prepare(db: u64, sql: [u8], mut out: u64, mut tail: i32) -> i32 = "gs_prepare";
+    fn bind_null(st: u64, i: i32) -> i32 = "gs_bind_null";
+    fn bind_int64(st: u64, i: i32, v: i64) -> i32 = "gs_bind_int64";
+    fn bind_double(st: u64, i: i32, v: f64) -> i32 = "gs_bind_double";
+    fn bind_text(st: u64, i: i32, v: [u8]) -> i32 = "gs_bind_text";
+    fn bind_blob(st: u64, i: i32, v: [u8]) -> i32 = "gs_bind_blob";
+    fn param_count(st: u64) -> i32 = "gs_param_count";
+    fn step(st: u64) -> i32 = "gs_step";
+    fn finalize(st: u64) -> i32 = "gs_finalize";
+    fn column_count(st: u64) -> i32 = "gs_column_count";
+    fn column_type(st: u64, i: i32) -> i32 = "gs_column_type";
+    fn column_int64(st: u64, i: i32) -> i64 = "gs_column_int64";
+    fn column_double(st: u64, i: i32) -> f64 = "gs_column_double";
+    fn column_bytes(st: u64, i: i32) -> i64 = "gs_column_bytes";
+    fn column_copy(st: u64, i: i32, mut out: [u8]) -> i64 = "gs_column_copy";
+    fn column_blob_bytes(st: u64, i: i32) -> i64 = "gs_column_blob_bytes";
+    fn column_blob_copy(st: u64, i: i32, mut out: [u8]) -> i64 = "gs_column_blob_copy";
+    fn changes(db: u64) -> i64 = "gs_changes";
+    fn shm_readonly(db: u64) -> i32 = "gs_shm_readonly";
+    fn set_trace(prefix: [u8]) -> i32 = "gs_set_trace";
+    fn trace_on() -> i32 = "gs_trace_on";
+    fn trace(msg: [u8]) -> i32 = "gs_trace";
+}
+
+/// Turns libsql's trace lines on, with `prefix` (the logger's rendered `TRACE` tag) before each,
+/// or off for an empty `prefix`. The oracle prints them through its logger when the log level is
+/// `trace` (`-vvv`, or `[log] level = "trace"`); a root calls this whenever it sets the level.
+pub fn set_trace(prefix: str) needs { Lite } {
+    let _ = Lite.set_trace(std.bytes.of_str(prefix))
+}
+
+/// One of libsql's `tracing::trace!` lines, such as ``executing `<sql>` ``, on stderr when a root
+/// turned them on (`set_trace`).
+pub fn trace(msg: str) needs { Lite } {
+    if Lite.trace_on() != 0 {
+        let _ = Lite.trace(std.bytes.of_str(msg))
+    }
+}
+
+/// Which libsql error a `SqlError` stands for; it decides the error's display text.
+@derive(Copy, Eq, Show)
+pub enum SqlErrorKind {
+    /// libsql `SqliteFailure(code, message)`: ``SQLite failure: `message` ``.
+    Sqlite
+    /// libsql `ConnectionFailed`: `sqlite3_open_v2` failed. `message` is libsql's text,
+    /// `Unable to open connection to local database <path>: <code>`.
+    ConnectionFailed
+    /// libsql `ExecuteReturnedRows`: `execute` met a statement that returns rows.
+    ExecuteReturnedRows
+    /// Not a libsql error: libsql panics here, at `location` with message `message`. A read of
+    /// TEXT that is not UTF-8 does this (`CStr::to_str().unwrap()` in libsql's value.rs).
+    /// `gest.store.Error.from_sql` turns it into `gest.store.Error.Panic`.
+    Panic
+}
+
+/// A failed SQLite call: the extended result code and sqlite3_errmsg. Checks made by this wrapper
+/// use SQLite's codes too: MISUSE for bad SQL text, RANGE for a parameter count, MISMATCH for text
+/// that is not UTF-8. `kind` says which libsql error the failure is.
+@derive(Show)
+pub struct SqlError {
+    pub code: i32
+    pub message: str
+    pub kind: SqlErrorKind = .Sqlite
+    /// Where libsql panics (`file:line:col`), for kind `Panic` only.
+    pub location: str = ""
+}
+
+/// The Display text of the libsql error that `e` stands for.
+pub fn SqlError.display(e: SqlError) -> str {
+    match e.kind {
+        .Sqlite => "SQLite failure: `${e.message}`",
+        .ConnectionFailed => "Failed to connect to database: `${e.message}`",
+        .ExecuteReturnedRows => "Execute returned rows",
+        .Panic => e.message.clone(),
+    }
+}
+
+/// One SQLite value.
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// An open connection. Linear: it must be closed.
+pub linear struct Conn {
+    priv handle: u64
+}
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+const MISMATCH: i32 = 20
+const MISUSE: i32 = 21
+const RANGE: i32 = 25
+
+/// How long a connection waits for another connection's lock, as gest's `BUSY_TIMEOUT`.
+pub const BUSY_TIMEOUT_MS: i32 = 5000
+
+priv fn error_of(db: u64, code: i32) -> SqlError needs { Lite } {
+    // A WAL index (`-shm`) that this process cannot write, for example after a command ran on a
+    // read-only gest.db: libsql's SQLite 3.45.1 refuses the write with SQLITE_READONLY, where the
+    // system library answers SQLITE_BUSY at once (WP09 review finding 6).
+    if code % 256 == 5 && Lite.shm_readonly(db) != 0 {
+        return SqlError { code: 8, message: "attempt to write a readonly database" }
+    }
+    let buf = Vec.zeroed_u8(512)
+    let n = Lite.errmsg(db, mut buf).to_u64()
+    if n > buf.len() {
+        // The whole message, so no character is cut in two.
+        buf = Vec.zeroed_u8(n)
+        let again = Lite.errmsg(db, mut buf).to_u64()
+        if again < n {
+            n = again
+        }
+    }
+    let m = std.num.min(n, buf.len())
+    SqlError { code, message: std.text.from_utf8_lossy(buf.view_of()[0..m]) }
+}
+
+/// Fails when `text` holds a NUL byte: the C API would cut SQL or a path short at the NUL.
+priv fn refuse_nul(what: str, text: str) fails { SqlError } {
+    for b in std.bytes.of_str(text) {
+        if b == 0 {
+            fail SqlError { code: MISUSE, message: "${what} holds a NUL byte" }
+        }
+    }
+}
+
+/// The run-time limits of the SQLite that libsql 0.9.30 bundles (3.45.1), the one the oracle
+/// runs: `sqlite3_limit(db, id, -1)` for each `SQLITE_LIMIT_*` id, in id order. The system
+/// library's defaults differ in two: `LENGTH` (2147483645 on macOS) and `VARIABLE_NUMBER` (500000
+/// on macOS, 250000 on Debian). With libsql, `?32767` fails to compile with
+/// "variable number must be between ?1 and ?32766", so a list of 32,766 ids fails `task list`.
+pub const LIBSQL_LIMITS: [i32; 12] = [
+    1000000000, // LENGTH
+    1000000000, // SQL_LENGTH
+    2000, // COLUMN
+    1000, // EXPR_DEPTH
+    500, // COMPOUND_SELECT
+    250000000, // VDBE_OP
+    127, // FUNCTION_ARG
+    10, // ATTACHED
+    50000, // LIKE_PATTERN_LENGTH
+    32766, // VARIABLE_NUMBER
+    1000, // TRIGGER_DEPTH
+    0, // WORKER_THREADS
+]
+
+/// The connection settings in which the bundled SQLite of libsql differs from the system
+/// library, set back to libsql's values. In WAL mode libsql syncs FULL (its
+/// `SQLITE_DEFAULT_WAL_SYNCHRONOUS=2`), never truncates the WAL file, leaves freed pages as they
+/// were, renames with the modern `ALTER TABLE` rules, caches 2000 KiB, and does no F_FULLFSYNC at
+/// checkpoints. macOS's library defaults to NORMAL, a 32 KiB WAL limit, `secure_delete = FAST`,
+/// `legacy_alter_table = ON`, 2000 pages and `checkpoint_fullfsync = ON`.
+pub const LIBSQL_PRAGMAS: str = "PRAGMA synchronous = FULL; PRAGMA journal_size_limit = -1; PRAGMA secure_delete = OFF; PRAGMA legacy_alter_table = OFF; PRAGMA cache_size = -2000; PRAGMA checkpoint_fullfsync = OFF"
+
+/// Reads run-time limit `id` (an `SQLITE_LIMIT_*` value) of the connection.
+pub fn Conn.limit(c: Conn, id: i32) -> i32 needs { Lite } {
+    Lite.limit(c.handle, id, -1)
+}
+
+/// Opens (creating if needed) the database at `path`, with gest's connection settings:
+/// WAL journal, foreign keys on, a 5 s busy timeout. Port of src/store.rs `Db::connect`. The
+/// limits and the settings in `LIBSQL_LIMITS` and `LIBSQL_PRAGMAS` are set first, so the system
+/// library acts as libsql's bundled SQLite does.
+pub fn Conn.open(path: str) -> Conn needs { Lite } fails { SqlError } {
+    refuse_nul("database path", path)?
+    let h: u64 = 0
+    let rc = Lite.open(std.bytes.of_str(path), mut h)
+    if rc != 0 {
+        // libsql's local `Connection::connect`: any result but SQLITE_OK from sqlite3_open_v2 is
+        // `ConnectionFailed`, worded with the path and the (primary) result code.
+        if h != 0 {
+            let _ = Lite.close(h)
+        }
+        fail SqlError { code: rc, message: "Unable to open connection to local database ${path}: ${rc}", kind: .ConnectionFailed }
+    }
+    let c = Conn { handle: h }
+    errdefer Conn.close(move c)
+    for id in 0..LIBSQL_LIMITS.len() {
+        let _ = Lite.limit(h, id.to_i32(), LIBSQL_LIMITS[id])
+    }
+    let _ = Lite.busy_timeout(h, BUSY_TIMEOUT_MS)
+    // Not `exec_batch`, which writes libsql's trace line: these settings are the port's own.
+    // `gest.store.Db.connect` writes the lines of Rust's `Db::connect`.
+    let prc = Lite.exec(h, std.bytes.of_str("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; ${LIBSQL_PRAGMAS}"))
+    if prc != 0 {
+        fail error_of(h, prc)
+    }
+    c
+}
+
+pub fn Conn.close(move c: Conn) needs { Lite } {
+    let Conn { handle } = c
+    let _ = Lite.close(handle)
+}
+
+/// Sets how long this connection waits for a lock; 0 fails at once with SQLITE_BUSY.
+pub fn Conn.set_busy_timeout(c: Conn, ms: i32) needs { Lite } {
+    let _ = Lite.busy_timeout(c.handle, ms)
+}
+
+/// True when no transaction is open on this connection (rusqlite/libsql `is_autocommit`).
+pub fn Conn.is_autocommit(c: Conn) -> bool needs { Lite } {
+    Lite.get_autocommit(c.handle) != 0
+}
+
+/// Runs every statement in `sql`, in order, without parameters. Stops at the first error;
+/// earlier statements stay applied. Port of libsql `execute_batch`, which gest uses only to apply
+/// a migration (src/store/migration.rs:91).
+pub fn Conn.exec_batch(c: Conn, sql: str) needs { Lite } fails { SqlError } {
+    trace("executing batch `${sql}`")
+    refuse_nul("SQL", sql)?
+    let rc = Lite.exec(c.handle, std.bytes.of_str(sql))
+    if rc != 0 {
+        fail error_of(c.handle, rc)
+    }
+}
+
+/// Runs one statement without parameters. Fails when `sql` holds more than one statement.
+pub fn Conn.exec(c: Conn, sql: str) needs { Lite } fails { SqlError } {
+    let _ = c.execute(sql, [])?
+}
+
+/// Prepares exactly one statement and binds `params` to `?1`..`?N`. Fails on a NUL byte, on SQL
+/// with no statement, on a second statement after the first, and when the statement's parameter
+/// count differs from `params.len()`.
+///
+/// libsql's trace lines: ``executing `<sql>` `` for `execute` before anything else; for `query`,
+/// ``preparing `<sql>` `` first and `query for prepared statement` once the statement compiled.
+priv fn prepare_bound(c: Conn, sql: str, params: [Val], query: bool) -> u64 needs { Lite } fails { SqlError } {
+    trace(if query { "preparing `${sql}`" } else { "executing `${sql}`" })
+    refuse_nul("SQL", sql)?
+    let st: u64 = 0
+    let tail: i32 = 0
+    let rc = Lite.prepare(c.handle, std.bytes.of_str(sql), mut st, mut tail)
+    if rc != 0 {
+        let e = error_of(c.handle, rc)
+        if st != 0 {
+            let _ = Lite.finalize(st)
+        }
+        fail e
+    }
+    if st == 0 {
+        fail SqlError { code: MISUSE, message: "no SQL statement in: ${sql}" }
+    }
+    if query {
+        trace("query for prepared statement")
+    }
+    if tail != 0 {
+        let _ = Lite.finalize(st)
+        fail SqlError { code: MISUSE, message: "more than one SQL statement (use exec_batch): ${sql}" }
+    }
+    let want = Lite.param_count(st).to_u64()
+    if want != params.len() {
+        let _ = Lite.finalize(st)
+        fail SqlError { code: RANGE, message: "statement takes ${want} parameters, got ${params.len()}" }
+    }
+    for i in 0..params.len() {
+        let slot = (i + 1).to_i32()
+        let brc = match params[i] {
+            .Null => Lite.bind_null(st, slot),
+            .Int(v) => Lite.bind_int64(st, slot, v),
+            .Real(v) => Lite.bind_double(st, slot, v),
+            .Text(s) => Lite.bind_text(st, slot, std.bytes.of_str(s)),
+            .Blob(b) => Lite.bind_blob(st, slot, b.view_of()),
+        }
+        if brc != 0 {
+            let e = error_of(c.handle, brc)
+            let _ = Lite.finalize(st)
+            fail e
+        }
+    }
+    st
+}
+
+/// The source of libsql 0.9.30 as the oracle's build names it in a panic location.
+pub const LIBSQL_SRC: str = "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsql-0.9.30/src"
+
+/// Where libsql panics on TEXT that is not UTF-8: `v.to_str().unwrap()` in
+/// `impl From<libsql_sys::Value> for Value`, which every `Row::get` goes through.
+pub const UTF8_PANIC_LOCATION: str = "${LIBSQL_SRC}/value.rs:237:40"
+
+/// Rust's `Debug` of the `Utf8Error` that `str::from_utf8` gives for `b`, such as
+/// `Utf8Error { valid_up_to: 0, error_len: Some(1) }`, or `.None` when `b` is UTF-8. It follows
+/// core's `run_utf8_validation`: `error_len` is the length of the bad sequence (1 to 3), or `None`
+/// when the bytes end inside a sequence that could still be completed.
+pub fn utf8_error_debug(b: [u8]) -> Option<str> {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let first = b[i]
+        if first < 0x80 {
+            i += 1
+            continue
+        }
+        let width: u64 = if first >= 0xC2 && first <= 0xDF { 2 } else if first >= 0xE0 && first <= 0xEF { 3 } else if first >= 0xF0 && first <= 0xF4 { 4 } else { 0 }
+        if width == 0 {
+            return .Some(utf8_error_text(i, .Some(1)))
+        }
+        if i + 1 >= n {
+            return .Some(utf8_error_text(i, .None))
+        }
+        let second = b[i + 1]
+        let second_ok = if width == 2 {
+            second >= 0x80 && second <= 0xBF
+        } else if width == 3 {
+            if first == 0xE0 { second >= 0xA0 && second <= 0xBF } else if first == 0xED { second >= 0x80 && second <= 0x9F } else { second >= 0x80 && second <= 0xBF }
+        } else {
+            if first == 0xF0 { second >= 0x90 && second <= 0xBF } else if first == 0xF4 { second >= 0x80 && second <= 0x8F } else { second >= 0x80 && second <= 0xBF }
+        }
+        if !second_ok {
+            return .Some(utf8_error_text(i, .Some(1)))
+        }
+        for k in 2..width {
+            if i + k >= n {
+                return .Some(utf8_error_text(i, .None))
+            }
+            let c = b[i + k]
+            if c < 0x80 || c > 0xBF {
+                return .Some(utf8_error_text(i, .Some(k)))
+            }
+        }
+        i += width
+    }
+    .None
+}
+
+priv fn utf8_error_text(valid_up_to: u64, error_len: Option<u64>) -> str {
+    let len = match error_len {
+        .Some(k) => "Some(${k})",
+        .None => "None",
+    }
+    "Utf8Error { valid_up_to: ${valid_up_to}, error_len: ${len} }"
+}
+
+/// Reads column `i`. TEXT that is not UTF-8 makes libsql panic (`Row::get` of any type reads the
+/// value through `CStr::to_str().unwrap()`), so the port fails with kind `Panic` and libsql's
+/// panic text. A BLOB comes back as its bytes.
+priv fn column(st: u64, i: i32) -> Val needs { Lite } fails { SqlError } {
+    match Lite.column_type(st, i) {
+        1 => .Int(Lite.column_int64(st, i)),
+        2 => .Real(Lite.column_double(st, i)),
+        4 => {
+            let n = Lite.column_blob_bytes(st, i).to_u64()
+            let buf = Vec.zeroed_u8(n)
+            let _ = Lite.column_blob_copy(st, i, mut buf)
+            .Blob(buf)
+        },
+        5 => .Null,
+        _ => {
+            let n = Lite.column_bytes(st, i).to_u64()
+            let buf = Vec.zeroed_u8(n)
+            let _ = Lite.column_copy(st, i, mut buf)
+            // libsql reads TEXT through `CStr::from_ptr(sqlite3_column_text(..))`, so a value
+            // ends at its first NUL byte (WP09 finding: `"a\u0000b"` reads back as `a`).
+            for k in 0..buf.len() {
+                if buf[k] == 0 {
+                    buf.truncate(k)
+                    break
+                }
+            }
+            if utf8_error_debug(buf.view_of()) is .Some(debug) {
+                fail SqlError { code: MISMATCH, message: "called `Result::unwrap()` on an `Err` value: ${debug}", kind: .Panic, location: UTF8_PANIC_LOCATION }
+            }
+            .Text(std.text.from_utf8(buf) ?? "")
+        },
+    }
+}
+
+/// Runs one statement with `?N` parameters and returns every row.
+pub fn Conn.query(c: Conn, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Lite } fails { SqlError } {
+    let st = prepare_bound(c, sql, params, true)?
+    let rows: Vec<Vec<Val>> = []
+    let ncol = Lite.column_count(st)
+    loop {
+        let rc = Lite.step(st)
+        if rc == DONE {
+            break
+        }
+        if rc != ROW {
+            let e = error_of(c.handle, rc)
+            let _ = Lite.finalize(st)
+            fail e
+        }
+        let row: Vec<Val> = []
+        for i in 0..ncol {
+            let v: Result<Val, SqlError> = try column(st, i)
+            match v {
+                .Ok(x) => row.push(x),
+                .Err(e) => {
+                    let _ = Lite.finalize(st)
+                    fail e
+                },
+            }
+        }
+        rows.push(row)
+    }
+    let _ = Lite.finalize(st)
+    rows
+}
+
+/// Runs one statement with `?N` parameters and hands its rows to `each` one at a time, as
+/// libsql's `Rows::next` does. It stops when `each` returns false, and never reads a later row:
+/// a row whose text is not UTF-8 fails only when it is reached.
+pub fn Conn.query_each(c: Conn, sql: str, params: [Val], each: (Vec<Val>) -> bool fails E) needs { Lite } fails { SqlError, E } {
+    let st = prepare_bound(c, sql, params, true)?
+    defer finalize_quiet(st)
+    let ncol = Lite.column_count(st)
+    loop {
+        let rc = Lite.step(st)
+        if rc == DONE {
+            break
+        }
+        if rc != ROW {
+            fail error_of(c.handle, rc)
+        }
+        let row: Vec<Val> = []
+        for i in 0..ncol {
+            row.push(column(st, i)?)
+        }
+        if !each(row)? {
+            break
+        }
+    }
+}
+
+priv fn finalize_quiet(st: u64) needs { Lite } {
+    let _ = Lite.finalize(st)
+}
+
+/// An open statement, as libsql's `Rows`: the caller steps it with `next` and may run other
+/// statements on the same connection while it is open. Linear: `close` finalizes it, as dropping
+/// libsql's `Rows` does.
+///
+/// While the statement has returned a row and not yet ended, it holds the connection's read
+/// transaction. A write on the connection then cannot wait for another writer's lock: SQLite
+/// invokes no busy handler for a connection that holds a read transaction, so the write fails at
+/// once with `database is locked` (`SQLITE_BUSY`, or `SQLITE_BUSY_SNAPSHOT` when another
+/// connection committed after the read began). gest's sync adapters write in that state, and the
+/// oracle's sync import and export fail at once under a concurrent writer because of it.
+pub linear struct Rows {
+    priv st: u64
+    priv db: u64
+    priv ncol: i32
+    /// The result of the step that `Conn.rows` made, until `next` reports it.
+    priv pending: Option<i32>
+    /// The error of that step, captured when it ran, as libsql does.
+    priv pending_err: Option<SqlError>
+}
+
+/// Prepares one statement, binds `params` and steps it once, as libsql's `Connection::query` does
+/// (`Statement::query` steps before it returns). The result of that step, or its error, comes
+/// from the first `next`.
+pub fn Conn.rows(c: Conn, sql: str, params: [Val]) -> Rows needs { Lite } fails { SqlError } {
+    let st = prepare_bound(c, sql, params, true)?
+    let ncol = Lite.column_count(st)
+    let rc = Lite.step(st)
+    let err: Option<SqlError> = if rc == ROW || rc == DONE { .None } else { .Some(error_of(c.handle, rc)) }
+    Rows { st, db: c.handle, ncol, pending: .Some(rc), pending_err: err }
+}
+
+/// The next row, or `.None` when the statement is done: libsql's `Rows::next`. A call after the
+/// end steps the statement again, which SQLite answers by running it from the start, as with
+/// libsql.
+pub fn Rows.next(mut r: Rows) -> Option<Vec<Val>> needs { Lite } fails { SqlError } {
+    let rc = match r.pending {
+        .Some(p) => p,
+        .None => Lite.step(r.st),
+    }
+    let failed = std.mem.take(mut r.pending_err)
+    r.pending = .None
+    if rc == DONE {
+        return .None
+    }
+    if rc != ROW {
+        match failed {
+            .Some(e) => fail e,
+            .None => fail error_of(r.db, rc),
+        }
+    }
+    let row: Vec<Val> = []
+    for i in 0..r.ncol {
+        row.push(column(r.st, i)?)
+    }
+    .Some(row)
+}
+
+/// Finalizes the statement, ending its read transaction.
+pub fn Rows.close(move r: Rows) needs { Lite } {
+    let Rows { st, .. } = r
+    let _ = Lite.finalize(st)
+}
+
+/// Runs one statement with parameters and returns the number of rows it changed. As libsql's
+/// `Statement::execute`, it steps the statement once: a statement that returns a row fails with
+/// `ExecuteReturnedRows` (after that first step, whatever it changed), so read rows with `query`.
+pub fn Conn.execute(c: Conn, sql: str, params: [Val]) -> i64 needs { Lite } fails { SqlError } {
+    let st = prepare_bound(c, sql, params, false)?
+    let rc = Lite.step(st)
+    if rc == DONE {
+        let _ = Lite.finalize(st)
+        return Lite.changes(c.handle)
+    }
+    if rc == ROW {
+        let _ = Lite.finalize(st)
+        fail SqlError { code: 0, message: "Execute returned rows", kind: .ExecuteReturnedRows }
+    }
+    let e = error_of(c.handle, rc)
+    let _ = Lite.finalize(st)
+    fail e
+}
+
+/// Opens a write transaction with `BEGIN IMMEDIATE`. Port of src/store.rs `begin_write`: it takes
+/// the write lock before the first statement and waits up to the busy timeout for another writer.
+pub fn Conn.begin_write(c: Conn) needs { Lite } fails { SqlError } {
+    c.exec("BEGIN IMMEDIATE")?
+}
+
+pub fn Conn.commit(c: Conn) needs { Lite } fails { SqlError } {
+    c.exec("COMMIT")?
+}
+
+pub fn Conn.rollback(c: Conn) needs { Lite } fails { SqlError } {
+    c.exec("ROLLBACK")?
+}
+
+/// Fails unless `name` is a plain SQL identifier, so it can be pasted into a SAVEPOINT statement.
+priv fn check_savepoint_name(name: str) fails { SqlError } {
+    let ok = !name.is_empty()
+    let i: u64 = 0
+    for b in std.bytes.of_str(name) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if !(letter || (digit && i > 0)) {
+            fail SqlError { code: MISUSE, message: "bad savepoint name: ${name}" }
+        }
+        i += 1
+    }
+    if !ok {
+        fail SqlError { code: MISUSE, message: "empty savepoint name" }
+    }
+}
+
+pub fn Conn.savepoint(c: Conn, name: str) needs { Lite } fails { SqlError } {
+    check_savepoint_name(name)?
+    c.exec("SAVEPOINT ${name}")?
+}
+
+pub fn Conn.release(c: Conn, name: str) needs { Lite } fails { SqlError } {
+    check_savepoint_name(name)?
+    c.exec("RELEASE ${name}")?
+}
+
+pub fn Conn.rollback_to(c: Conn, name: str) needs { Lite } fails { SqlError } {
+    check_savepoint_name(name)?
+    c.exec("ROLLBACK TO ${name}")?
+}
+
+/// Undoes an `atomically` scope after a failure. Never RELEASEs after a failed ROLLBACK TO: as the
+/// outermost transaction, RELEASE would commit the half-applied work (src/store/repo/transaction.rs).
+priv fn discard_scope(c: Conn, owned: bool, name: str) needs { Lite } {
+    if owned {
+        let _: Option<()> = try c.rollback()
+        return
+    }
+    let r: Option<()> = try c.rollback_to(name)
+    if r.is_some() {
+        let _: Option<()> = try c.release(name)
+    }
+}
+
+/// Runs `body` as one unit, as `repo::transaction::undo` does. On a connection in autocommit it
+/// opens `BEGIN IMMEDIATE` and ends with `COMMIT`; inside a caller's transaction it uses
+/// `SAVEPOINT name` and `RELEASE name`. When `body` or the commit fails, every change made in the
+/// scope is rolled back and the caller's transaction stays open.
+pub fn Conn.atomically<R>(c: Conn, name: str, body: () -> R fails E) -> R needs { Lite } fails { SqlError, E } {
+    check_savepoint_name(name)?
+    let owned = c.is_autocommit()
+    if owned {
+        c.begin_write()?
+    } else {
+        c.savepoint(name)?
+    }
+    errdefer discard_scope(c, owned, name)
+    let r = body()?
+    if owned {
+        c.commit()?
+    } else {
+        c.release(name)?
+    }
+    r
+}

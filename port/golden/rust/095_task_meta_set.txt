@@ -1,0 +1,8 @@
+cmd: gest task meta set <id10> review.state approved
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  set metadata  <id10>
+
+  path  review.state
+--- stderr ---

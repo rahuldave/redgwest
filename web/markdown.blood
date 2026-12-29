@@ -1,0 +1,16 @@
+namespace gest.web.markdown
+
+// Markdown rendering for web views (src/web/markdown.rs).
+
+/// Convert a markdown string to HTML suitable for template rendering.
+///
+/// Tables, strikethrough and task lists are on. Raw HTML in the input passes through as
+/// pulldown-cmark writes it. The page middleware does not write the nonce or the CSRF token into
+/// user text, because the placeholders it replaces are random in each process. Raw HTML is not
+/// sanitized.
+pub fn render_markdown_to_html(text: str) -> str {
+    let opts = gest.pulldown_cmark.ENABLE_TABLES | gest.pulldown_cmark.ENABLE_STRIKETHROUGH | gest.pulldown_cmark.ENABLE_TASKLISTS
+    let html_output = ""
+    gest.pulldown_cmark.push_html(mut html_output, gest.pulldown_cmark.parse_events_ext(text, opts))
+    html_output
+}

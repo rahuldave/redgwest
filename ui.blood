@@ -1,0 +1,101 @@
+namespace gest.ui
+
+// Port of src/ui.rs: the UI subsystem's start-up color decision, plus the terminal-size query
+// that `ui::components::molecules::row::terminal_width` and the pager share (the
+// `terminal_size` 0.4 crate).
+//
+// Rust keeps yansi's color switch in a process-wide global, set by `init()` and flipped by
+// `--no-color` and by the test helpers in `ui::testing`. The port models the switch as the
+// `gest.ui.yansi.Switch` service: a root computes `init()` and wires `Switch.Fixed(on)`. Tests
+// wire `Switch.Off` (Rust's `ui::testing::plain`) or `Switch.On` (`ui::testing::with_color`).
+// Because each `provide` is lexical, no lock is needed: a render can never see another thread's
+// switch, which is what the Rust lock in `ui::testing` exists to guarantee.
+
+/// `env_set_or(name, default)` from yansi: `default` when unset, else whether the value is not
+/// exactly `0`. An empty value counts as set, and so does a value that is not UTF-8: yansi reads
+/// it with `var_os`.
+priv fn env_set_or(name: str, default: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) {
+        .Some(v) => !(v.len() == 1 && v.view_of()[0] == '0'),
+        .None => default,
+    }
+}
+
+/// `ui::init()`: whether colored output is on.
+///
+/// `CLICOLOR_FORCE` set to anything but `0` turns color on, even over `NO_COLOR`. Otherwise
+/// color follows yansi's `Condition::TTY_AND_COLOR`: stdout and stderr are both terminals,
+/// `CLICOLOR` is unset or not `0`, and `NO_COLOR` is unset or `0`. yansi caches that condition on
+/// first use, so the answer is computed once, here.
+pub fn init() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if env_set_or("CLICOLOR_FORCE", false) {
+        return true
+    }
+    let tty = std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+    // `Condition::clicolor()` is `CLICOLOR_FORCE` or `CLICOLOR`; `CLICOLOR_FORCE` is unset or
+    // `0` here.
+    let clicolor = env_set_or("CLICOLOR_FORCE", false) || env_set_or("CLICOLOR", true)
+    let no_color = !env_set_or("NO_COLOR", false)
+    tty && clicolor && no_color
+}
+
+/// A terminal's size in character cells.
+@derive(Copy, Eq, Show)
+pub struct TermSize {
+    /// Width in columns.
+    pub cols: u16
+    /// Height in rows.
+    pub rows: u16
+}
+
+/// The terminal size query, `terminal_size::terminal_size()`.
+pub service gest.ui.Terminal {
+    /// The size of the first terminal among stdout, stderr and stdin that reports more than 0
+    /// rows and 0 columns; `.None` when none does.
+    fn size() -> Option<TermSize>;
+}
+
+/// The real terminal: `isatty` and `TIOCGWINSZ` on fd 1, then 2, then 0.
+pub layer Terminal.Live: Terminal needs { std.sys.Stdio, std.sys.Tty } {
+    fn size() -> Option<TermSize> {
+        let fds: Vec<i32> = [1, 2, 0]
+        for fd in fds {
+            if size_of(fd) is .Some(s) {
+                return .Some(s)
+            }
+        }
+        .None
+    }
+}
+
+/// No terminal at all, as when stdin, stdout and stderr are all pipes or files.
+pub layer Terminal.None: Terminal {
+    fn size() -> Option<TermSize> {
+        .None
+    }
+}
+
+/// A terminal of a fixed size, for tests.
+pub layer Terminal.Fixed(cols: u16, rows: u16): Terminal {
+    fn size() -> Option<TermSize> {
+        .Some(TermSize { cols, rows })
+    }
+}
+
+/// `terminal_size_of(fd)`: the size of `fd` when it is a terminal with more than 0 rows and 0
+/// columns.
+priv fn size_of(fd: i32) -> Option<TermSize> needs { std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(fd) {
+        return .None
+    }
+    let handle = std.os.from_raw(fd)
+    let got: Option<std.sys.Winsize> = try std.sys.Tty.winsize(handle)
+    // Give the descriptor back without closing it: it is the process's own stream.
+    let _ = std.os.into_raw(move handle)
+    let .Some(ws) = got else { return .None }
+    if ws.rows > 0 && ws.cols > 0 {
+        .Some(TermSize { cols: ws.cols, rows: ws.rows })
+    } else {
+        .None
+    }
+}

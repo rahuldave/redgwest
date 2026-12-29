@@ -1,0 +1,68 @@
+namespace gest.cmdline.commands.tag.list
+
+// Port of src/cli/commands/tag/list.rs: `gest tag list [--task|--artifact|--iteration]` lists
+// tags, optionally only those attached to one entity type. It needs no project. The arguments are
+// declared in cli/app.blood (`cmd_tag_list`); clap rejects two type flags together.
+
+/// `gest tag list`: read the flags and list.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    run(context, args.flag("artifact"), args.flag("iteration"), args.flag("task"), gest.cmdline.limit.LimitArgs.from_level(args), gest.ui.json_output.Flags.from_level(args))?
+}
+
+/// `Command::call`: query the tags and print them as pretty JSON (`--json`), one bare label per
+/// line (`--quiet`), or `  #<label>` lines through the pager (`  no tags` when there are none).
+pub fn run(
+    context: gest.AppContext,
+    artifact: bool,
+    iteration: bool,
+    task: bool,
+    limit: gest.cmdline.limit.LimitArgs,
+    output: gest.ui.json_output.Flags,
+) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("tag list: entry")
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+    let filter = entity_type_filter(artifact, iteration, task)
+    let tags = match filter {
+        .Some(entity_type) => gest.cmdline.commands.task.create.lift(try gest.store.repo.tag.by_entity_type(conn, entity_type))?,
+        .None => gest.cmdline.commands.task.create.lift(try gest.store.repo.tag.all(conn))?,
+    }
+    limit.apply(mut tags)
+
+    if output.json {
+        gest.cmdline.println(gest.serde_json.to_string_pretty(gest.serde_json.Value.Array { items: [t.to_json() for t in tags] }))?
+        return
+    }
+
+    if output.quiet {
+        for tag in tags {
+            gest.cmdline.println(tag.label)?
+        }
+        return
+    }
+
+    if tags.is_empty() {
+        gest.io.pager.page("  no tags\n", context)?
+        return
+    }
+
+    let text = ""
+    for tag in tags {
+        text.push("  #${tag.label}\n")
+    }
+    gest.io.pager.page(text, context)?
+}
+
+/// The entity type the flags select: `--task`, then `--artifact`, then `--iteration`.
+pub fn entity_type_filter(artifact: bool, iteration: bool, task: bool) -> Option<gest.store.model.primitives.entity_type.EntityType> {
+    if task {
+        .Some(.Task)
+    } else if artifact {
+        .Some(.Artifact)
+    } else if iteration {
+        .Some(.Iteration)
+    } else {
+        .None
+    }
+}

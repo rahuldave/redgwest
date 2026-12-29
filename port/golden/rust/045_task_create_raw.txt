@@ -1,0 +1,8 @@
+cmd: gest task create Raw\ shaped -d body -r
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  created task  <id7>
+
+  title  Raw shaped
+--- stderr ---

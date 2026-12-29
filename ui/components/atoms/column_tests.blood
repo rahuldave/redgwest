@@ -1,0 +1,26 @@
+namespace gest.ui.components.atoms.column
+
+// Port of the tests in src/ui/components/atoms/column.rs.
+
+test "gest::ui::components::atoms::column::tests::it_creates_fixed_column" {
+    let col = Component.fixed(10, "hello")
+    assert col.content() == "hello"
+    assert col.flex_intent() == Flex.Fixed { width: 10 }
+}
+
+test "gest::ui::components::atoms::column::tests::it_creates_flex_column" {
+    let col = Component.flex(2, "content")
+    assert col.content() == "content"
+    assert col.flex_intent() == Flex.Flex { weight: 2 }
+}
+
+test "gest::ui::components::atoms::column::tests::it_creates_natural_column" {
+    let col = Component.natural("test")
+    assert col.content() == "test"
+    assert col.flex_intent() == Flex.Natural
+}
+
+test "gest::ui::components::atoms::column::tests::it_displays_content" {
+    let col = Component.natural("hello world")
+    assert col.to_string() == "hello world"
+}

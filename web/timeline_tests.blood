@@ -1,0 +1,84 @@
+namespace gest.web.timeline
+
+priv fn event(semantic_type: str, old: Option<str>, new: Option<str>) -> gest.store.repo.transaction.SemanticEvent {
+    let id = gest.store.model.primitives.id.Id.parse("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk") ?? gest.store.model.primitives.id.Id.parse("k") ?? panic_id()
+    gest.store.repo.transaction.SemanticEvent {
+        author_id: .None,
+        created_at: gest.chrono.DateTime { secs: 1_700_000_000, nanos: 0 },
+        id,
+        new_value: new.clone(),
+        old_value: old.clone(),
+        row_id: "row",
+        semantic_type: semantic_type.clone(),
+        table_name: "tasks",
+    }
+}
+
+priv fn panic_id() -> gest.store.model.primitives.id.Id {
+    assert false
+    gest.store.model.primitives.id.Id.parse("k") ?? panic_id()
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_falls_back_to_someone_when_author_is_missing" {
+    assert render_event_text(event("completed", .None, .None), .None) == "someone completed this"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_archived" {
+    assert render_event_text(event("archived", .None, .None), .Some("Aaron Allen")) == "Aaron Allen archived this"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_created_with_author" {
+    assert render_event_text(event("created", .None, .None), .Some("Aaron Allen")) == "Aaron Allen created this"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_phase_change_between_phases" {
+    assert render_event_text(event("phase-change", .Some("1"), .Some("2")), .Some("Aaron Allen")) == "Aaron Allen moved from phase 1 to phase 2"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_priority_change_when_only_new_value_is_set" {
+    assert render_event_text(event("priority-change", .None, .Some("1")), .Some("Aaron Allen")) == "Aaron Allen set priority to P1"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_priority_change_with_values" {
+    assert render_event_text(event("priority-change", .Some("2"), .Some("1")), .Some("Aaron Allen")) == "Aaron Allen changed priority from P2 to P1"
+}
+
+test "gest::web::timeline::tests::render_event_text_fn::it_renders_status_change_with_old_and_new" {
+    assert render_event_text(event("status-change", .Some("open"), .Some("in-progress")), .Some("Aaron Allen")) == "Aaron Allen changed status from open to in-progress"
+}
+
+test "extra::web::timeline::render_event_text_covers_every_fallback_branch" {
+    let a: Option<str> = .Some("A")
+    assert render_event_text(event("cancelled", .None, .None), a) == "A cancelled this"
+    assert render_event_text(event("phase-change", .None, .Some("3")), a) == "A moved to phase 3"
+    assert render_event_text(event("phase-change", .Some("3"), .None), a) == "A changed phase"
+    assert render_event_text(event("priority-change", .Some("0"), .None), a) == "A cleared priority (was P0)"
+    assert render_event_text(event("priority-change", .None, .None), a) == "A changed priority"
+    assert render_event_text(event("status-change", .None, .Some("done")), a) == "A set status to done"
+    assert render_event_text(event("status-change", .Some("done"), .None), a) == "A changed status"
+    assert render_event_text(event("note-added", .None, .None), a) == "A performed note-added"
+    assert render_event_text(event("", .None, .None), .Some("")) == " performed "
+}
+
+test "extra::web::timeline::format_display_is_chrono_ymd_hm_utc" {
+    assert format_display(gest.chrono.DateTime { secs: 0, nanos: 0 }) == "1970-01-01 00:00 UTC"
+    assert format_display(gest.chrono.DateTime { secs: 1_700_000_059, nanos: 999_999_999 }) == "2023-11-14 22:14 UTC"
+    assert format_display(gest.chrono.DateTime { secs: -1, nanos: 0 }) == "1969-12-31 23:59 UTC"
+}
+
+test "extra::web::timeline::the_sort_is_stable_and_by_time" {
+    let e1 = EventDisplay { author_gravatar: .None, author_is_agent: false, author_name: .None, created_at: gest.chrono.DateTime { secs: 5, nanos: 0 }, created_at_display: "", display_text: "e5", id_short: "" }
+    let e2 = EventDisplay { author_gravatar: .None, author_is_agent: false, author_name: .None, created_at: gest.chrono.DateTime { secs: 3, nanos: 0 }, created_at_display: "", display_text: "e3", id_short: "" }
+    let n1 = NoteItem { author_gravatar: .None, author_is_agent: false, author_name: .None, body_html: "n5", created_at: gest.chrono.DateTime { secs: 5, nanos: 0 }, created_at_display: "", id_short: "" }
+    let n2 = NoteItem { author_gravatar: .None, author_is_agent: false, author_name: .None, body_html: "n1", created_at: gest.chrono.DateTime { secs: 1, nanos: 0 }, created_at_display: "", id_short: "" }
+    let items: Vec<TimelineItem> = [.Note { n: n1 }, .Note { n: n2 }, .Event { e: e1 }, .Event { e: e2 }]
+    let sorted = stable_sort_by_time(move items)
+    let names: Vec<str> = []
+    for it in sorted {
+        match it {
+            .Note { n } => names.push(n.body_html.clone()),
+            .Event { e } => names.push(e.display_text.clone()),
+        }
+    }
+    assert std.text.join(names, ",") == "n1,e3,n5,e5"
+}

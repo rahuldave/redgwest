@@ -1,0 +1,21 @@
+namespace gest.cmdline.commands.helpers
+
+// Port of src/cli/commands/helpers.rs: helpers that several command implementations share.
+// src/cli/commands.rs only declares the command modules; Blood has no module declarations, so
+// it has no file of its own.
+
+/// The text of the first non-empty markdown `# heading` in `input`, trimmed; `None` when there is
+/// none. Each line (`str::lines`) is trimmed (Unicode whitespace, `str::trim`) before the `# `
+/// prefix check, so indented headings are recognized; `##` and deeper are not.
+pub fn extract_heading(input: str) -> Option<str> {
+    for line in gest.ui.markdown.render.rust_lines(input) {
+        let trimmed = gest.cmdline.style.trim(line)
+        if trimmed.starts_with("# ") {
+            let heading = gest.cmdline.style.trim(trimmed[2..trimmed.len()].clone())
+            if !heading.is_empty() {
+                return .Some(heading)
+            }
+        }
+    }
+    .None
+}

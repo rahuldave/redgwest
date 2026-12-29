@@ -1,0 +1,811 @@
+namespace gest.web.handlers.task
+
+// Task list, board, detail, create, edit and note handlers (src/web/handlers/task.rs).
+//
+// Each handler takes the state and the request, runs axum's extractors in Rust's order (path,
+// then query, form or body), and answers like Rust's `Result<_, web::Error>`: the page, a 303
+// redirect, or the error page of `web::Error::into_response`. A write sets `reload` on its
+// redirect, which stands for Rust's `state.reload_tx().send(())`.
+
+/// Shared data of the task board page and its fragment (`TaskBoardData`).
+@derive(Eq, Show)
+pub struct TaskBoardData {
+    /// The most rows the Cancelled column shows: 10, 20 or 50.
+    pub cancelled_limit: u32
+    /// The project's cancelled tasks, cut to `cancelled_limit` rows.
+    pub cancelled_tasks: Vec<gest.store.model.task.Model>
+    /// The most rows the Done column shows: 10, 20 or 50.
+    pub done_limit: u32
+    /// The project's done tasks, cut to `done_limit` rows.
+    pub done_tasks: Vec<gest.store.model.task.Model>
+    /// The project's tasks that are in progress.
+    pub in_progress_tasks: Vec<gest.store.model.task.Model>
+    /// The project's open tasks.
+    pub open_tasks: Vec<gest.store.model.task.Model>
+}
+
+/// Shared data of the task detail page and its fragment (`TaskDetailData`).
+@derive(Eq, Show)
+pub struct TaskDetailData {
+    pub blocking: bool
+    pub description_html: str
+    pub display_links: Vec<DisplayLink>
+    pub is_blocked: bool
+    pub tags: Vec<str>
+    pub task: gest.store.model.task.Model
+    pub timeline_items: Vec<gest.web.timeline.TimelineItem>
+}
+
+/// Shared data of the task list page and its fragment (`TaskListData`).
+@derive(Eq, Show)
+pub struct TaskListData {
+    pub cancelled_count: u64
+    pub current_status: str
+    pub done_count: u64
+    pub in_progress_count: u64
+    pub open_count: u64
+    pub rows: Vec<TaskRow>
+}
+
+/// A relationship as the detail page shows it, from the task's side.
+@derive(Eq, Show)
+pub struct DisplayLink {
+    pub display_text: str
+    pub href: Option<str>
+    pub rel: str
+}
+
+/// The context of tasks/create.html (`TaskCreateTemplate`).
+@derive(Eq, Show)
+pub struct TaskCreateCtx {
+    pub description: str
+    pub error: Option<str>
+    pub priority_options: Vec<PriorityOption>
+    pub title: str
+}
+
+/// The context of tasks/edit.html (`TaskEditTemplate`).
+@derive(Eq, Show)
+pub struct TaskEditCtx {
+    pub description: str
+    pub error: Option<str>
+    pub existing_links: Vec<gest.web.forms.ExistingLink>
+    pub priority_options: Vec<PriorityOption>
+    pub tags: str
+    pub task: gest.store.model.task.Model
+    pub title: str
+}
+
+/// One choice of the priority `<select>`.
+@derive(Eq, Show)
+pub struct PriorityOption {
+    pub label: str
+    pub selected: bool
+    pub value: str
+}
+
+/// A list row: the task with its tags and blocking state.
+@derive(Eq, Show)
+pub struct TaskRow {
+    pub blocked_by_display: str
+    pub blocking: bool
+    pub is_blocked: bool
+    pub tags: Vec<str>
+    pub task: gest.store.model.task.Model
+}
+
+/// The fields of the update form (`TaskUpdateFields`); a missing key leaves its field empty.
+@derive(Eq, Show)
+pub struct TaskUpdateFields {
+    pub description: str = ""
+    pub link_rels: Vec<str> = []
+    pub link_refs: Vec<str> = []
+    pub priority: str = ""
+    pub status: str = ""
+    pub tags: str = ""
+    pub title: str = ""
+}
+
+/// `From<store::Error> for web::Error`.
+pub fn web_err(e: gest.store.Error) -> gest.web.Error {
+    gest.web.Error.from_store(e)
+}
+
+/// The page or redirect of a handler result, else its error page.
+pub fn respond(move r: Result<gest.web.axum.Response, gest.web.Error>) -> gest.web.axum.Response
+    needs { gest.logging.Logger, gest.web.nonce.Markers }
+{
+    match r {
+        .Ok(resp) => resp,
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `Redirect::to(uri)` after `reload_tx().send(())`: a 303 that also signals the live reload.
+pub fn redirect_reload(uri: str) -> gest.web.axum.Response {
+    let r = gest.web.axum.Response.redirect_to(uri)
+    r.reload = true
+    r
+}
+
+/// `POST /tasks/{id}/notes`: add a note to a task (author: the server's author), then redirect to
+/// the task.
+pub fn note_add(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let form = match (try gest.web.axum.form_required_fields(request, ["body"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    gest.logging.debug("note_add: task=${id}")
+    respond(try note_add_inner(state, id, form[0]))
+}
+
+priv fn note_add_inner(state: gest.web.state.AppState, id: str, body: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try note_add_store(state, conn, id, body)) {
+        .Ok(task_id) => redirect_reload("/tasks/${task_id.to_string()}"),
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn note_add_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, id: str, body: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, id)?
+    let new = gest.store.model.note.New { body: body.clone(), author_id: state.author_id() }
+    let tx = gest.web.forms.begin(state, conn, "task note add")?
+    let note = gest.store.repo.note.create(conn, .Task, task_id, new)?
+    gest.store.repo.transaction.record_event(conn, tx.id, "notes", note.id.to_string(), "created", .None)?
+    task_id
+}
+
+/// `GET /tasks/board`: the board page.
+pub fn task_board(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["cancelled", "done"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_board(state, params[1].clone(), params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_task_board(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /tasks/_board`: the board fragment for the live reload.
+pub fn task_board_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["cancelled", "done"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_board(state, params[1].clone(), params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.tasks.board_content.render_board_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /tasks/new`: the empty create form.
+pub fn task_create_form() -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+    let h = gest.web.templates.Html {}
+    gest.web.templates.tasks.create.render_create(mut h, TaskCreateCtx {
+        description: "",
+        error: .None,
+        priority_options: build_priority_options(.None),
+        title: "",
+    })
+    gest.web.axum.Response.html(200, h.out)
+}
+
+/// `POST /tasks`: create a task from the form's `title`, `description` and `priority` (the last
+/// value of a repeated key wins; an empty priority is none). A priority that is not a known number
+/// or name re-renders the form with the input and `invalid priority`, status 200.
+pub fn task_create_submit(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let body = match (try gest.web.axum.bytes_body(request)) {
+        .Ok(b) => b,
+        .Err(r) => return r.into_response(),
+    }
+    let title = ""
+    let description = ""
+    let priority_str = ""
+    for p in gest.web.form_urlencoded.parse(body.view_of()) {
+        if p.name == "title" {
+            title = p.value.clone()
+        } else if p.name == "description" {
+            description = p.value.clone()
+        } else if p.name == "priority" {
+            priority_str = p.value.clone()
+        }
+    }
+    gest.logging.debug("task_create_submit: title=${title}")
+    let priority: Option<u8> = .None
+    if !priority_str.is_empty() {
+        let .Some(b) = parse_priority_byte(priority_str) else {
+            gest.logging.error("task_create_submit: invalid priority: ${priority_str}")
+            return render_create_form_error(title, description, priority_str, "invalid priority")
+        }
+        priority = .Some(b)
+    }
+    respond(try task_create_inner(state, title, description, priority))
+}
+
+priv fn task_create_inner(state: gest.web.state.AppState, title: str, description: str, priority: Option<u8>) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try task_create_store(state, conn, title, description, priority)) {
+        .Ok(id) => redirect_reload("/tasks/${id.to_string()}"),
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn task_create_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, title: str, description: str, priority: Option<u8>) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let new = gest.store.model.task.New { description: description.clone(), priority, title: title.clone() }
+    let tx = gest.web.forms.begin(state, conn, "task create")?
+    let task = gest.store.repo.task.create(conn, state.project_id(), new)?
+    gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+    task.id.clone()
+}
+
+/// `GET /tasks/{id}`: the detail page.
+pub fn task_detail(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_task_detail(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /tasks/{id}/_detail`: the detail fragment for the live reload.
+pub fn task_detail_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_detail(state, id)) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.tasks.detail_content.render_detail_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /tasks/{id}/edit`: the edit form, filled with the task's fields, tags and links.
+pub fn task_edit_form(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_edit(state, id)) {
+        .Ok(ctx) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.tasks.edit.render_edit(mut h, ctx)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// The edit page's context for the task `id` names.
+pub fn load_task_edit(state: gest.web.state.AppState, id: str) -> TaskEditCtx
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_task_edit_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some(ctx) = got else {
+        fail gest.web.Error.NotFound
+    }
+    ctx
+}
+
+priv fn load_task_edit_store(conn: gest.store.sqlite.Conn, id: str) -> Option<TaskEditCtx>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, id)?
+    let found = gest.store.repo.task.find_by_id(conn, task_id)?
+    let .Some(task) = found else {
+        return .None
+    }
+    let tags = gest.store.repo.tag.for_entity(conn, .Task, task_id)?
+    let rels = gest.store.repo.relationship.for_entity(conn, .Task, task_id)?
+    let existing_links = gest.web.forms.build_existing_links_for_entity(task_id, .Task, rels)
+    let priority_options = build_priority_options(task.priority)
+    .Some(TaskEditCtx {
+        title: task.title.clone(),
+        description: task.description.clone(),
+        priority_options,
+        tags: std.text.join(tags, ", "),
+        task: task.clone(),
+        error: .None,
+        existing_links,
+    })
+}
+
+/// `GET /tasks`: the list page.
+pub fn task_list(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.pages.render_task_list(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `GET /tasks/_list`: the list fragment for the live reload.
+pub fn task_list_fragment(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, gest.web.nonce.Markers }
+{
+    let params = match (try gest.web.axum.query_fields(request, ["status"])) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    match (try load_task_list(state, params[0].clone())) {
+        .Ok(data) => {
+            let h = gest.web.templates.Html {}
+            gest.web.templates.tasks.list_content.render_list_content(mut h, data)
+            gest.web.axum.Response.html(200, h.out)
+        },
+        .Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /tasks/{id}`: save the edit form. Sets title and description, the status when one is
+/// given, the priority (none when empty); replaces the tags and syncs the links. A bad status or
+/// priority answers 400 after the id resolves and before anything is saved.
+pub fn task_update(state: gest.web.state.AppState, request: gest.web.axum.Request) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let id = match (try gest.web.axum.path_param(request)) {
+        .Ok(v) => v,
+        .Err(r) => return r.into_response(),
+    }
+    let body = match (try gest.web.axum.bytes_body(request)) {
+        .Ok(b) => b,
+        .Err(r) => return r.into_response(),
+    }
+    gest.logging.debug("task_update: task=${id}")
+    respond(try task_update_inner(state, id, body))
+}
+
+priv fn task_update_inner(state: gest.web.state.AppState, id: str, body: Vec<u8>) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let task_id = match (try gest.store.repo.resolve.resolve_id(conn, .Tasks, id)) {
+        .Ok(t) => t,
+        .Err(e) => fail web_err(e),
+    }
+    let fields = parse_task_update_fields(body.view_of())
+    let status: Option<gest.store.model.primitives.task_status.TaskStatus> = .None
+    if !fields.status.is_empty() {
+        match (try gest.store.model.primitives.task_status.TaskStatus.parse(fields.status)) {
+            .Ok(s) => {
+                status = .Some(s)
+            },
+            .Err(e) => fail gest.web.Error.BadRequest { msg: "invalid status: ${e.msg}" },
+        }
+    }
+    let priority: Option<u8> = .None
+    if !fields.priority.is_empty() {
+        let .Some(b) = parse_priority_byte(fields.priority) else {
+            fail gest.web.Error.BadRequest { msg: "invalid priority" }
+        }
+        priority = .Some(b)
+    }
+    let patch = gest.store.model.task.Patch {
+        title: .Some(fields.title.clone()),
+        description: .Some(fields.description.clone()),
+        status,
+        priority: .Some(priority),
+    }
+    let tx_id = match (try task_update_fields_store(state, conn, task_id, patch)) {
+        .Ok(t) => t,
+        .Err(e) => fail web_err(e),
+    }
+    match (try gest.web.forms.sync_form_tags(conn, tx_id, .Task, task_id, gest.web.forms.parse_tags(fields.tags))) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    match (try gest.web.forms.sync_form_links(conn, tx_id, .Task, task_id, fields.link_rels, fields.link_refs)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    redirect_reload("/tasks/${task_id.to_string()}")
+}
+
+/// Read the task, open the transaction, and save the scalar fields only when the form changed
+/// one (so a save that changes nothing is no undo step). Returns the transaction id.
+priv fn task_update_fields_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, task_id: gest.store.model.primitives.id.Id, patch: gest.store.model.task.Patch) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let before = gest.store.repo.task.find_required_by_id(conn, task_id)?
+    let tx = gest.web.forms.begin(state, conn, "task update")?
+    let title_changed = match patch.title {
+        .Some(t) => t != before.title,
+        .None => true,
+    }
+    let description_changed = match patch.description {
+        .Some(d) => d != before.description,
+        .None => true,
+    }
+    let status_changed = match patch.status {
+        .Some(s) => s != before.status,
+        .None => false,
+    }
+    let priority_changed = match patch.priority {
+        .Some(p) => p != before.priority,
+        .None => false,
+    }
+    if title_changed || description_changed || status_changed || priority_changed {
+        let after = gest.store.repo.task.update(conn, task_id, patch)?
+        gest.store.repo.task.record_update(conn, tx.id, before, after)?
+    }
+    tx.id.clone()
+}
+
+/// One display link per relationship, labelled from the task's side; a task or artifact at the
+/// other end gets a link to its page. The side is found by id alone, as in Rust.
+pub fn build_display_links(task_id: gest.store.model.primitives.id.Id, rels: Vec<gest.store.model.relationship.Model>) -> Vec<DisplayLink> {
+    let links: Vec<DisplayLink> = []
+    for rel in rels {
+        let rel_label = rel.rel_type.to_string()
+        let other_id = rel.target_id.clone()
+        let other_type = rel.target_type
+        if rel.source_id != task_id {
+            rel_label = rel.rel_type.inverse().to_string()
+            other_id = rel.source_id.clone()
+            other_type = rel.source_type
+        }
+        let href: Option<str> = match other_type {
+            .Task => .Some("/tasks/${other_id.to_string()}"),
+            .Artifact => .Some("/artifacts/${other_id.to_string()}"),
+            _ => .None,
+        }
+        links.push(DisplayLink { rel: rel_label, display_text: other_id.short().clone(), href })
+    }
+    links
+}
+
+/// The priority options of the create and edit forms: `— none —`, then each priority in
+/// `Priority::ALL` order, with the one matching `current` selected.
+pub fn build_priority_options(current: Option<u8>) -> Vec<PriorityOption> {
+    let options: Vec<PriorityOption> = [PriorityOption { label: "— none —", selected: current.is_none(), value: "" }]
+    for p in gest.store.model.primitives.priority.Priority.all() {
+        let byte = p.to_u8()
+        let selected = current == .Some(byte)
+        options.push(PriorityOption { label: p.to_string(), selected, value: "${byte}" })
+    }
+    options
+}
+
+/// The list rows of `tasks`, with tags and relationships fetched in one query each.
+priv fn build_task_rows(conn: gest.store.sqlite.Conn, tasks: Vec<gest.store.model.task.Model>) -> Vec<TaskRow>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let rows: Vec<TaskRow> = []
+    if tasks.is_empty() {
+        return rows
+    }
+    let ids: Vec<gest.store.model.primitives.id.Id> = []
+    for t in tasks {
+        ids.push(t.id.clone())
+    }
+    let tags_by_id = gest.store.repo.tag.for_entities(conn, .Task, ids)?
+    let rels_by_id = gest.store.repo.relationship.for_entities(conn, .Task, ids)?
+    for task in tasks {
+        let tags: Vec<str> = []
+        if tags_by_id.lookup(task.id) is .Some(ts) {
+            for t in ts {
+                tags.push(t.label.clone())
+            }
+        }
+        let rels = rels_by_id.lookup(task.id) ?? []
+        let (is_blocked, blocking, blocked_by_display) = compute_blocking(task.id, rels)
+        rows.push(TaskRow { task: task.clone(), tags, is_blocked, blocking, blocked_by_display })
+    }
+    rows
+}
+
+/// Whether the task is blocked, whether it blocks, and `blocked by <short ids>` (empty when no
+/// blocker). Only links whose source is the task count.
+pub fn compute_blocking(task_id: gest.store.model.primitives.id.Id, rels: Vec<gest.store.model.relationship.Model>) -> (bool, bool, str) {
+    let is_blocked = false
+    let blocking = false
+    let blocked_by_ids: Vec<str> = []
+    for rel in rels {
+        if rel.source_id == task_id {
+            if rel.rel_type == .BlockedBy {
+                is_blocked = true
+                blocked_by_ids.push(rel.target_id.short().clone())
+            } else if rel.rel_type == .Blocks {
+                blocking = true
+            }
+        }
+    }
+    let display = if blocked_by_ids.is_empty() { "" } else { "blocked by ${std.text.join(blocked_by_ids, ", ")}" }
+    (is_blocked, blocking, display)
+}
+
+/// The board's four columns; Done and Cancelled are cut to the caps `done_raw` and
+/// `cancelled_raw` give (10, 20 or 50; anything else is 10).
+pub fn load_task_board(state: gest.web.state.AppState, done_raw: Option<str>, cancelled_raw: Option<str>) -> TaskBoardData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let tasks = match (try gest.store.repo.task.all(conn, state.project_id(), gest.store.model.task.Filter.all())) {
+        .Ok(v) => v,
+        .Err(e) => fail web_err(e),
+    }
+    let open_tasks: Vec<gest.store.model.task.Model> = []
+    let in_progress_tasks: Vec<gest.store.model.task.Model> = []
+    let done_tasks: Vec<gest.store.model.task.Model> = []
+    let cancelled_tasks: Vec<gest.store.model.task.Model> = []
+    let done_limit = parse_board_limit(done_raw)
+    let cancelled_limit = parse_board_limit(cancelled_raw)
+    for t in tasks {
+        match t.status {
+            .InProgress => in_progress_tasks.push(t.clone()),
+            .Done => {
+                if done_tasks.len() < done_limit.to_u64() {
+                    done_tasks.push(t.clone())
+                }
+            },
+            .Cancelled => {
+                if cancelled_tasks.len() < cancelled_limit.to_u64() {
+                    cancelled_tasks.push(t.clone())
+                }
+            },
+            .Open => open_tasks.push(t.clone()),
+        }
+    }
+    TaskBoardData { cancelled_limit, cancelled_tasks, done_limit, done_tasks, in_progress_tasks, open_tasks }
+}
+
+/// The detail payload of the task `id` names: description HTML (empty for no description),
+/// tags, blocking state, display links and timeline.
+pub fn load_task_detail(state: gest.web.state.AppState, id: str) -> TaskDetailData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    let got = match (try load_task_detail_store(conn, id)) {
+        .Ok(g) => g,
+        .Err(e) => fail web_err(e),
+    }
+    let .Some(found) = got else {
+        fail gest.web.Error.NotFound
+    }
+    let task = found.task.clone()
+    let description_html = if task.description.is_empty() { "" } else { gest.web.markdown.render_markdown_to_html(task.description) }
+    let (is_blocked, blocking, _) = compute_blocking(task.id, found.rels)
+    let display_links = build_display_links(task.id, found.rels)
+    let timeline_items = match (try gest.web.timeline.build_timeline(conn, .Task, task.id)) {
+        .Ok(v) => v,
+        .Err(e) => fail gest.web.Error.Internal { detail: e.msg.clone() },
+    }
+    TaskDetailData { blocking, description_html, display_links, is_blocked, tags: found.tags.clone(), task, timeline_items }
+}
+
+/// The rows `load_task_detail` reads from the store.
+@derive(Eq, Show)
+pub struct DetailRows {
+    pub task: gest.store.model.task.Model
+    pub tags: Vec<str>
+    pub rels: Vec<gest.store.model.relationship.Model>
+}
+
+priv fn load_task_detail_store(conn: gest.store.sqlite.Conn, id: str) -> Option<DetailRows>
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let task_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, id)?
+    let found = gest.store.repo.task.find_by_id(conn, task_id)?
+    let .Some(task) = found else {
+        return .None
+    }
+    let tags = gest.store.repo.tag.for_entity(conn, .Task, task_id)?
+    let rels = gest.store.repo.relationship.for_entity(conn, .Task, task_id)?
+    .Some(DetailRows { task, tags, rels })
+}
+
+/// The list payload: the rows of the `status` tab (`all` when none; a value that is no status
+/// shows every task too) and the counts of every status, whatever the tab.
+pub fn load_task_list(state: gest.web.state.AppState, status_param: Option<str>) -> TaskListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.web.Error }
+{
+    let conn = match (try state.store().connect()) {
+        .Ok(c) => c,
+        .Err(e) => fail web_err(e),
+    }
+    defer gest.store.sqlite.Conn.close(move conn)
+    match (try load_task_list_store(state, conn, status_param)) {
+        .Ok(d) => d,
+        .Err(e) => fail web_err(e),
+    }
+}
+
+priv fn load_task_list_store(state: gest.web.state.AppState, conn: gest.store.sqlite.Conn, status_param: Option<str>) -> TaskListData
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let counts = gest.store.repo.task.status_counts(conn, state.project_id())?
+    let current_status = status_param.clone() ?? "all"
+    let filter = gest.store.model.task.Filter.all()
+    if current_status != "all" {
+        let parsed: Option<gest.store.model.primitives.task_status.TaskStatus> = try gest.store.model.primitives.task_status.TaskStatus.parse(current_status)
+        filter.status = parsed
+    }
+    let tasks = gest.store.repo.task.all(conn, state.project_id(), filter)?
+    let rows = build_task_rows(conn, tasks)?
+    TaskListData {
+        cancelled_count: counts.cancelled.to_u64(),
+        current_status,
+        done_count: counts.done.to_u64(),
+        in_progress_count: counts.in_progress.to_u64(),
+        open_count: counts.open.to_u64(),
+        rows,
+    }
+}
+
+/// A board column cap: `20` and `50` as given, anything else (or nothing) 10.
+pub fn parse_board_limit(raw: Option<str>) -> u32 {
+    match raw {
+        .Some(v) => if v == "20" { 20 } else if v == "50" { 50 } else { 10 },
+        .None => 10,
+    }
+}
+
+/// Rust's `str::parse::<u8>`: an optional `+`, then one or more ASCII digits, at most 255.
+pub fn parse_u8(raw: str) -> Option<u8> {
+    let start: u64 = if raw.len() > 0 && raw.byte(0) == '+' { 1 } else { 0 }
+    if raw.len() == start {
+        return .None
+    }
+    let v: u64 = 0
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_u64()
+        if v > 255 {
+            return .None
+        }
+    }
+    .Some(v.to_u8())
+}
+
+/// A form priority, as a number (0 to 4) or a name (any case), as the stored byte; `None` for
+/// anything else.
+pub fn parse_priority_byte(raw: str) -> Option<u8> {
+    if parse_u8(raw) is .Some(b) {
+        let ok: Option<gest.store.model.primitives.priority.Priority> = try gest.store.model.primitives.priority.Priority.try_from_u8(b)
+        return if ok.is_some() { .Some(b) } else { .None }
+    }
+    let p: Option<gest.store.model.primitives.priority.Priority> = try gest.store.model.primitives.priority.Priority.parse(raw)
+    match p {
+        .Some(v) => .Some(v.to_u8()),
+        .None => .None,
+    }
+}
+
+/// The update form's fields and link pairs, in one pass; unknown keys are skipped and the last
+/// value of a repeated scalar key wins.
+pub fn parse_task_update_fields(body: [u8]) -> TaskUpdateFields {
+    let fields = TaskUpdateFields {}
+    for p in gest.web.form_urlencoded.parse(body) {
+        if p.name == "title" {
+            fields.title = p.value.clone()
+        } else if p.name == "description" {
+            fields.description = p.value.clone()
+        } else if p.name == "status" {
+            fields.status = p.value.clone()
+        } else if p.name == "priority" {
+            fields.priority = p.value.clone()
+        } else if p.name == "tags" {
+            fields.tags = p.value.clone()
+        } else if p.name == "link_rel[]" {
+            fields.link_rels.push(p.value.clone())
+        } else if p.name == "link_ref[]" {
+            fields.link_refs.push(p.value.clone())
+        }
+    }
+    fields
+}
+
+/// The create form again with the user's input and `error`, status 200. The option of
+/// `priority_str` read as a `u8` is selected, if any matches.
+pub fn render_create_form_error(title: str, description: str, priority_str: str, error: str) -> gest.web.axum.Response
+    needs { gest.web.nonce.Markers }
+{
+    let h = gest.web.templates.Html {}
+    gest.web.templates.tasks.create.render_create(mut h, TaskCreateCtx {
+        description: description.clone(),
+        error: .Some(error.clone()),
+        priority_options: build_priority_options(parse_u8(priority_str)),
+        title: title.clone(),
+    })
+    gest.web.axum.Response.html(200, h.out)
+}

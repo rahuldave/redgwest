@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.meta.unset
+
+// Port of src/cli/commands/task/meta/unset.rs: `gest task meta unset <id> <path>` (alias
+// `delete`).
+
+/// Remove the metadata value at the given dot-path from the task within a recorded transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    gest.actions.meta.unset(context, .Task, args.one("id") ?? "", args.one("path") ?? "", gest.ui.json_output.Flags.from_level(args))?
+}

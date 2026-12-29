@@ -1,0 +1,6 @@
+cmd: gest project detach
+cwd: <ROOT>/attach
+exit: 66
+--- stdout ---
+--- stderr ---
+ERROR no workspace found for <ROOT>/attach

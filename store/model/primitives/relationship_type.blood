@@ -1,0 +1,55 @@
+namespace gest.store.model.primitives.relationship_type
+
+// Port of src/store/model/primitives/relationship_type.rs: the kinds of relationship between two
+// entities, and the inverse of each.
+
+/// The type of relationship between two entities.
+@derive(Copy, Eq, Hash, Show)
+pub enum RelationshipType {
+    /// Source cannot progress until the target is resolved.
+    BlockedBy
+    /// Source prevents the target from progressing.
+    Blocks
+    /// Source is a child of the target in a parent/child hierarchy.
+    ChildOf
+    /// Source is a parent of the target in a parent/child hierarchy.
+    ParentOf
+    /// Symmetric, loose association between source and target.
+    RelatesTo
+}
+
+/// The inverse relationship type: `blocks` and `blocked-by` swap, `parent-of` and `child-of`
+/// swap, and `relates-to` stays `relates-to`.
+pub fn RelationshipType.inverse(t: RelationshipType) -> RelationshipType {
+    match t {
+        .BlockedBy => .Blocks,
+        .Blocks => .BlockedBy,
+        .ChildOf => .ParentOf,
+        .ParentOf => .ChildOf,
+        .RelatesTo => .RelatesTo,
+    }
+}
+
+/// `Display`; serde (`kebab-case`) writes the same name.
+pub fn RelationshipType.to_string(t: RelationshipType) -> str {
+    match t {
+        .BlockedBy => "blocked-by",
+        .Blocks => "blocks",
+        .ChildOf => "child-of",
+        .ParentOf => "parent-of",
+        .RelatesTo => "relates-to",
+    }
+}
+
+/// `FromStr`: case-insensitive.
+pub fn RelationshipType.parse(s: str) -> RelationshipType fails { gest.store.model.primitives.Invalid } {
+    let lower = gest.store.model.primitives.lowercase(s)
+    match lower {
+        "blocked-by" => .BlockedBy,
+        "blocks" => .Blocks,
+        "child-of" => .ChildOf,
+        "parent-of" => .ParentOf,
+        "relates-to" => .RelatesTo,
+        other => fail gest.store.model.primitives.Invalid { msg: "invalid relationship type: ${other}" },
+    }
+}

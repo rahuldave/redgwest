@@ -1,0 +1,50 @@
+namespace gest.cmdline.commands.iteration.remove
+
+// Port of src/cli/commands/iteration/remove.rs: `gest iteration remove <iteration> <task>`
+// (alias `rm`) takes a task out of an iteration.
+
+/// What the store part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    iteration_id: gest.store.model.primitives.id.Id
+    task_id: gest.store.model.primitives.id.Id
+    removed: bool
+}
+
+/// Remove the task from the iteration in a recorded transaction (begun even when the task was
+/// not in it), then print the iteration.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration remove: entry")
+    let args = m.leaf()
+    let iteration_ref = args.one("iteration") ?? ""
+    let task_ref = args.one("task") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let done = match (try store_part(conn, project_id, iteration_ref, task_ref)) {
+        .Ok(d) => d,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+
+    let short_id = done.iteration_id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        let message = if done.removed { "removed task from iteration" } else { "task was not in iteration" }
+        gest.logging.info(message)
+        gest.ui.components.molecules.success_message.Component.new(message)
+            .field("task", done.task_id.short().clone())
+            .field("iteration", done.iteration_id.short().clone())
+            .to_string()
+    })?
+}
+
+priv fn store_part(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, iteration_ref: str, task_ref: str) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.store.Error } {
+    let iteration_id = gest.store.repo.resolve.resolve_id(conn, .Iterations, iteration_ref)?
+    let task_id = gest.store.repo.resolve.resolve_id(conn, .Tasks, task_ref)?
+    let tx = gest.store.repo.transaction.begin(conn, project_id, "iteration remove")?
+    let removed = gest.store.repo.iteration.remove_task_recorded(conn, tx.id, iteration_id, task_id)?
+    let iteration = gest.store.repo.iteration.find_required_by_id(conn, iteration_id)?
+    let envelope = gest.ui.envelope.load_one(conn, .Iteration, iteration_id, iteration.to_json(), true)?
+    Done { envelope, iteration_id, task_id, removed }
+}

@@ -1,0 +1,123 @@
+namespace gest.logging
+
+// Port of the tests in src/logging.rs.
+
+test "gest::logging::tests::level_filter_from::it_converts_all_variants_to_log_level_filter" {
+    let cases: Vec<(LevelFilter, LogLevelFilter)> = [
+        (.Debug, .Debug),
+        (.Error, .Error),
+        (.Info, .Info),
+        (.Off, .Off),
+        (.Trace, .Trace),
+        (.Warn, .Warn),
+    ]
+    for (input, expected) in cases {
+        assert LogLevelFilter.from(input) == expected
+    }
+}
+
+/// `EnvarParser::<LevelFilter>::parse("TEST_VAR", value)`.
+priv fn parse(value: str) -> LevelFilter fails { gest.config.env.EnvarError } {
+    LevelFilter.parse_env("TEST_VAR", value)?
+}
+
+test "gest::logging::tests::level_filter_parse::it_is_case_insensitive" {
+    assert parse("DEBUG")? == .Debug
+    assert parse("Info")? == .Info
+    assert parse("WARN")? == .Warn
+}
+
+test "gest::logging::tests::level_filter_parse::it_parses_all_named_levels" {
+    let cases: Vec<(str, LevelFilter)> = [
+        ("debug", .Debug),
+        ("error", .Error),
+        ("info", .Info),
+        ("off", .Off),
+        ("trace", .Trace),
+        ("warn", .Warn),
+    ]
+    for (input, expected) in cases {
+        assert parse(input)? == expected
+    }
+}
+
+test "gest::logging::tests::level_filter_parse::it_parses_all_numeric_levels" {
+    let cases: Vec<(str, LevelFilter)> = [
+        ("0", .Off),
+        ("1", .Error),
+        ("2", .Warn),
+        ("3", .Info),
+        ("4", .Debug),
+        ("5", .Trace),
+    ]
+    for (input, expected) in cases {
+        assert parse(input)? == expected
+    }
+}
+
+test "gest::logging::tests::level_filter_parse::it_rejects_invalid_values" {
+    let a: Option<LevelFilter> = try parse("invalid")
+    let b: Option<LevelFilter> = try parse("6")
+    let c: Option<LevelFilter> = try parse("")
+    assert a == .None
+    assert b == .None
+    assert c == .None
+}
+
+test "gest::logging::tests::level_filter_parse::it_trims_whitespace" {
+    assert parse("  debug  ")? == .Debug
+    assert parse("\ttrace\n")? == .Trace
+}
+
+/// `Wrapper { level }` deserialized from a TOML document.
+priv fn wrapper_from_toml(text: str) -> LevelFilter fails { gest.config.serde.SyntaxError, gest.config.serde.DeError } {
+    let doc = gest.config.serde.parse(text)?
+    let .Some(v) = gest.config.serde.get(doc, "level") else { fail gest.config.serde.DeError.custom("missing field `level`") }
+    LevelFilter.from_value(v)?
+}
+
+test "gest::logging::tests::level_filter_serde::it_deserializes_lowercase_names" {
+    let level = wrapper_from_toml("level = \"debug\"")?
+    assert level == .Debug
+}
+
+test "gest::logging::tests::level_filter_serde::it_roundtrips_all_variants" {
+    let variants: Vec<LevelFilter> = [.Debug, .Error, .Info, .Off, .Trace, .Warn]
+    for variant in variants {
+        let wrapper = toml.Value.Table { entries: [toml.Entry { key: "level", value: variant.to_value() }] }
+        let serialized = gest.config.serde.to_string(wrapper)
+        let deserialized = wrapper_from_toml(serialized)?
+        assert deserialized == variant
+    }
+}
+
+// Not in the Rust suite: the logger's line format, checked against the oracle's stderr.
+test "extra::logging::prefix::it_is_the_themed_fixed_width_level_tag" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        assert prefix(.Info) == "INFO "
+        assert prefix(.Warn) == "WARN "
+    }
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On } {
+        assert prefix(.Warn) == "\x1b[38;2;204;152;32mWARN \x1b[0m"
+    }
+}
+
+// Not in the Rust suite: the logger lets through exactly the records at or below its level.
+test "extra::logging::stderr::it_filters_by_level" {
+    provide { std.sys.Stdio.Capture, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        provide { Logger.Stderr(.Info) } {
+            error("e")
+            warn("w")
+            info("i")
+            debug("d")
+            trace("t")
+        }
+        provide { Logger.Stderr(.Off) } {
+            error("never")
+        }
+        provide { Logger.Stderr(.Trace) } {
+            trace("t2")
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "ERROR e\nWARN  w\nINFO  i\nTRACE t2\n"
+    }
+}

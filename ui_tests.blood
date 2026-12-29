@@ -1,0 +1,124 @@
+namespace gest.ui
+
+// Port of the test in src/ui.rs (`ui::testing`), and checks of `init()`.
+
+priv fn red(text: str) -> str needs { gest.ui.yansi.Switch } {
+    gest.ui.yansi.paint(text, gest.ui.yansi.Style.new().fg(.Red))
+}
+
+priv fn blue(text: str) -> str needs { gest.ui.yansi.Switch } {
+    gest.ui.yansi.paint(text, gest.ui.yansi.Style.new().fg(.Blue))
+}
+
+/// One toggler round: render under color, then plain, as the Rust toggler thread does.
+priv fn toggle_once() -> bool {
+    let colored = provide { gest.ui.yansi.Switch.On } { red("x") }
+    let plain = provide { gest.ui.yansi.Switch.Off } { blue("y") }
+    colored.contains("\x1b") && !plain.contains("\x1b")
+}
+
+/// Rust holds a lock so that a `plain` render on one thread never sees another thread turn
+/// color on. The port has no global switch: each render sees the `Switch` its own `provide`
+/// wires. This test keeps the Rust shape (a toggler task running beside 20 000 plain renders)
+/// and checks that no plain render leaks an escape.
+test "gest::ui::testing::tests::it_keeps_plain_output_free_of_ansi_while_other_threads_toggle_color" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (leaked, toggles_ok) = scope {
+            let toggler = fork {
+                let ok = true
+                for _ in 0..2000 {
+                    if !toggle_once() {
+                        ok = false
+                    }
+                }
+                ok
+            }
+            let leaked: Option<str> = .None
+            for _ in 0..20000 {
+                let out = provide { gest.ui.yansi.Switch.Off } { red("text") }
+                if out.contains("\x1b") && leaked is .None {
+                    leaked = .Some(out)
+                }
+            }
+            let ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move toggler) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (leaked, ok)
+        }
+        assert leaked == .None
+        assert toggles_ok
+    }
+}
+
+priv fn init_with(vars: Vec<(str, str)>) -> bool needs { std.sys.Stdio } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(env) } { init() }
+}
+
+// Not in the Rust suite: the precedence of CLICOLOR_FORCE, NO_COLOR and CLICOLOR. Under
+// `blood test` the streams are not terminals, so only CLICOLOR_FORCE can turn color on.
+test "extra::ui::init_precedence" {
+    provide { std.sys.Stdio.Null } {
+        assert !init_with([])?
+        assert init_with([("CLICOLOR_FORCE", "1")])?
+        assert init_with([("CLICOLOR_FORCE", "")])?
+        assert init_with([("CLICOLOR_FORCE", "yes"), ("NO_COLOR", "1")])?
+        assert !init_with([("CLICOLOR_FORCE", "0")])?
+        assert !init_with([("CLICOLOR", "1")])?
+        assert !init_with([("NO_COLOR", "0")])?
+    }
+}
+
+/// `init()` with stdout and stderr as terminals (the capture layer answers `is_tty` with
+/// `true`) and the environment `vars` plus `raw`, whose values may be any bytes.
+priv fn init_on_tty(vars: Vec<(str, str)>, raw: Vec<(str, Vec<u8>)>) -> bool fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    for (k, v) in raw {
+        env = env.set_bytes(std.bytes.of_str(k).view_of(), v.view_of())?
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { std.sys.Env.Fixed(env) } { init() }
+    }
+}
+
+// Not in the Rust suite: on a terminal, color is on unless NO_COLOR is set to anything but `0`
+// or CLICOLOR is `0` (yansi's TTY_AND_COLOR). Checked against gest's `ui::init` on a pty.
+test "extra::ui::init_on_a_terminal" {
+    assert init_on_tty([], [])?
+    assert !init_on_tty([("NO_COLOR", "1")], [])?
+    assert !init_on_tty([("NO_COLOR", "")], [])?
+    assert init_on_tty([("NO_COLOR", "0")], [])?
+    assert !init_on_tty([("NO_COLOR", "00")], [])?
+    assert !init_on_tty([("CLICOLOR", "0")], [])?
+    assert init_on_tty([("CLICOLOR", "")], [])?
+    assert init_on_tty([("CLICOLOR_FORCE", "0"), ("CLICOLOR", "1")], [])?
+}
+
+// Not in the Rust suite: yansi reads the variables with `var_os`, so a value that is not UTF-8
+// is set and is not `0`. NO_COLOR=\xff turns color off on a terminal; CLICOLOR_FORCE=\xfe turns
+// it on without one. Both checked against gest's `ui::init` on a pty.
+test "extra::ui::init_reads_values_that_are_not_utf8" {
+    let ff: Vec<u8> = [0xFF]
+    assert !init_on_tty([], [("NO_COLOR", ff)])?
+    let fe: Vec<u8> = [0xFE]
+    let env = std.sys.EnvMap.from([])?.set_bytes(std.bytes.of_str("CLICOLOR_FORCE").view_of(), fe.view_of())?
+    let forced = provide { std.sys.Stdio.Null, std.sys.Env.Fixed(env) } { init() }
+    assert forced
+    let zero: Vec<u8> = [0x30]
+    assert init_on_tty([], [("NO_COLOR", zero)])?
+}
+
+test "extra::ui::terminal_layers" {
+    provide { gest.ui.Terminal.Fixed(120, 40) } {
+        assert gest.ui.Terminal.size() == .Some(TermSize { cols: 120, rows: 40 })
+    }
+    provide { gest.ui.Terminal.None } {
+        assert gest.ui.Terminal.size() == .None
+    }
+    // Under the test runner no standard stream is a terminal.
+    provide { std.sys.Stdio.Null, std.sys.Tty.Live, gest.ui.Terminal.Live } {
+        assert gest.ui.Terminal.size() == .None
+    }
+}

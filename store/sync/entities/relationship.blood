@@ -1,0 +1,166 @@
+namespace gest.store.sync.entities.relationship
+
+// Port of src/store/sync/entities/relationship.rs: the relationship sync adapter, which writes
+// `.gest/relationship/<id>.yaml`.
+//
+// Relationships have no `project_id` column, so the adapter exports any relationship whose source
+// or target belongs to the current project (task, artifact or iteration).
+
+/// The on-disk shape of a relationship file (`RelationshipFile`).
+@derive(Eq, Show)
+pub struct RelationshipFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub rel_type: str
+    pub source_type: str
+    pub source_id: gest.store.model.primitives.id.Id
+    pub target_type: str
+    pub target_id: gest.store.model.primitives.id.Id
+}
+
+/// `Serialize` for `RelationshipFile`.
+pub fn RelationshipFile.to_node(f: RelationshipFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("rel_type", gest.yaml_serde.str_node(f.rel_type)))
+    fields.push(gest.yaml_serde.field("source_type", gest.yaml_serde.str_node(f.source_type)))
+    fields.push(gest.yaml_serde.field("source_id", gest.store.sync.entities.id_node(f.source_id)))
+    fields.push(gest.yaml_serde.field("target_type", gest.yaml_serde.str_node(f.target_type)))
+    fields.push(gest.yaml_serde.field("target_id", gest.store.sync.entities.id_node(f.target_id)))
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `RelationshipFile`.
+pub fn RelationshipFile.from_de(mut de: gest.yaml_serde.De) -> RelationshipFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct RelationshipFile")?
+    let r: Result<RelationshipFile, gest.yaml_serde.Error> = try RelationshipFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<RelationshipFile>` on a loaded document.
+pub fn RelationshipFile.decode(mut de: gest.yaml_serde.De) -> RelationshipFile fails { gest.yaml_serde.Error } {
+    let f = RelationshipFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `RelationshipFile`.
+priv fn RelationshipFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> RelationshipFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "rel_type", "source_type", "source_id", "target_type", "target_id"]
+    let seen: Vec<str> = []
+    let z = gest.store.sync.entities.zero_id()
+    let f = RelationshipFile { deleted_at: .None, id: z.clone(), rel_type: "", source_type: "", source_id: z.clone(), target_type: "", target_id: z.clone() }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "rel_type" {
+            f.rel_type = de.de_string()?
+        } else if k == "source_type" {
+            f.source_type = de.de_string()?
+        } else if k == "source_id" {
+            f.source_id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "target_type" {
+            f.target_type = de.de_string()?
+        } else if k == "target_id" {
+            f.target_id = gest.store.sync.entities.de_id(mut de)?
+        }
+        de.leave(saved)
+    }
+    for name in ["id", "rel_type", "source_type", "source_id", "target_type", "target_id"] {
+        gest.store.sync.entities.require(seen, name)?
+    }
+    f
+}
+
+/// `yaml::read::<RelationshipFile>`.
+pub fn read_file(path: str) -> Option<RelationshipFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try RelationshipFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every relationship file under `.gest/relationship/` into SQLite. Tombstoned files
+/// hard-delete the row.
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let _ = project_id
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.RELATIONSHIP_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(dir, "yaml")? {
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for relationship ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM relationships WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        gest.store.sync.entities.execute(
+            conn,
+            "INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET rel_type = ?2, source_id = ?3, source_type = ?4, target_id = ?5, target_type = ?6",
+            [
+                gest.store.sync.entities.text(file.id.to_string()),
+                gest.store.sync.entities.text(file.rel_type),
+                gest.store.sync.entities.text(file.source_id.to_string()),
+                gest.store.sync.entities.text(file.source_type),
+                gest.store.sync.entities.text(file.target_id.to_string()),
+                gest.store.sync.entities.text(file.target_type),
+            ],
+        )?
+    }
+}
+
+/// Export every relationship touching this project's entities to disk.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(
+        conn,
+        "SELECT DISTINCT r.id, r.rel_type, r.source_id, r.source_type, r.target_id, r.target_type FROM relationships r WHERE r.source_id IN (SELECT id FROM tasks WHERE project_id = ?1) OR r.source_id IN (SELECT id FROM artifacts WHERE project_id = ?1) OR r.source_id IN (SELECT id FROM iterations WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM tasks WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM artifacts WHERE project_id = ?1) OR r.target_id IN (SELECT id FROM iterations WHERE project_id = ?1) ORDER BY r.id",
+        [gest.store.sync.entities.text(project_id.to_string())],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let rel_type = gest.store.text_at(row, 1)?
+        let source_id_str = gest.store.text_at(row, 2)?
+        let source_type = gest.store.text_at(row, 3)?
+        let target_id_str = gest.store.text_at(row, 4)?
+        let target_type = gest.store.text_at(row, 5)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let source_id = gest.store.sync.entities.parse_id(source_id_str)?
+        let target_id = gest.store.sync.entities.parse_id(target_id_str)?
+        let file = RelationshipFile { deleted_at: .None, id: id.clone(), rel_type, source_type, source_id, target_type, target_id }
+        let path = gest.store.sync.paths.relationship_path(gest_dir, id)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive.push(id.to_string())
+    }
+    let dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.RELATIONSHIP_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, dir, "yaml", alive)?
+}

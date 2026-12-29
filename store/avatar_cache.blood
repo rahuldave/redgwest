@@ -1,0 +1,609 @@
+namespace gest.store.avatar_cache
+
+// Port of src/store/avatar_cache.rs: a filesystem-backed cache for Gravatar avatar bytes.
+//
+// The cache lives under `{storage.cache_dir}/avatars/` and keys each entry by an already-hashed
+// Gravatar identifier (typically the lowercase trimmed email passed through MD5 or SHA-256).
+// Entries are reused for `DEFAULT_TTL_NS` before they are refetched. The web handler that serves
+// cached bytes to browsers (WP11) consumes this cache via `AvatarCache.get_or_fetch`.
+//
+// Rust fetches with reqwest over TLS. Blood's HTTP client has no verified TLS, so the port runs
+// `curl` through `std.sys.Process`, as PORTING.md says, set up to behave as reqwest's default
+// client (`curl_args`), and words each failure as reqwest's error display.
+
+/// How long a cached avatar remains valid before it is refetched, in nanoseconds: seven days.
+pub const DEFAULT_TTL_NS: u64 = 604800000000000
+
+/// Subdirectory (under `storage.cache_dir`) where avatar bytes are written.
+pub const AVATAR_SUBDIR: str = "avatars"
+
+/// Default query appended to `GRAVATAR_URL` when fetching a missing entry.
+pub const GRAVATAR_QUERY: str = "?d=identicon&s=160"
+
+/// Upstream template for fetching Gravatar bytes by identifier hash.
+pub const GRAVATAR_URL: str = "https://www.gravatar.com/avatar/"
+
+/// `mime::IMAGE_JPEG`.
+pub const IMAGE_JPEG: str = "image/jpeg"
+
+/// Filesystem-backed Gravatar avatar cache, scoped to one `storage.cache_dir` root. Bytes are
+/// written to `{root}/{hash}`, where `root` is `{cache_dir}/avatars`.
+@derive(Eq, Show)
+pub struct AvatarCache {
+    /// The `avatars/` directory under `storage.cache_dir` that holds one file per hash.
+    pub root: str
+    /// How old an entry may be, in nanoseconds, before it is refetched.
+    pub ttl_ns: u64
+}
+
+/// Construct a new cache rooted at `cache_dir` with the default TTL. Nothing is created on disk.
+pub fn AvatarCache.new(cache_dir: str) -> AvatarCache {
+    AvatarCache.with_ttl(cache_dir, DEFAULT_TTL_NS)
+}
+
+/// Construct a new cache with an explicit TTL in nanoseconds. Primarily used by tests.
+pub fn AvatarCache.with_ttl(cache_dir: str, ttl_ns: u64) -> AvatarCache {
+    AvatarCache { root: gest.config.dirs.join(cache_dir, AVATAR_SUBDIR), ttl_ns }
+}
+
+/// Return the cached bytes for `hash` and their MIME type, fetching from Gravatar on a miss or
+/// when the on-disk copy is older than the TTL.
+///
+/// The MIME type comes from the upstream `Content-Type` header when fetching and is `image/jpeg`
+/// on cache hits. It is an error when the hash is invalid, the fetch, its status or reading its
+/// body fails, or the cache file cannot be read or written.
+pub fn AvatarCache.get_or_fetch(cache: AvatarCache, hash: str) -> (Vec<u8>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    validate_hash(hash)?
+    let path = cache.entry_path(hash)
+
+    if cache.read_fresh(path)? is .Some(bytes) {
+        gest.logging.trace("avatar cache hit for ${hash}")
+        return (bytes, IMAGE_JPEG)
+    }
+
+    gest.logging.trace("avatar cache miss for ${hash}; fetching upstream")
+    let url = "${GRAVATAR_URL}${hash}${GRAVATAR_QUERY}"
+    let fetched = fetch(url)?
+    cache.write(path, fetched.0)?
+    fetched
+}
+
+/// The marker of the line that curl's `-w` writes on stderr after the transfer.
+priv const WRITE_OUT_MARK: str = "@@gest-curl@@ "
+
+/// curl's arguments for one GET of `url`, set to behave as gest's `reqwest::Client::new()`:
+///
+/// - `-q` first, so no `~/.curlrc` changes the request.
+/// - HTTP/1.1 only, as reqwest without its `http2` feature; so a status line has a reason phrase.
+/// - Only `http` and `https` (`--proto`), the schemes reqwest's client speaks, and the URL
+///   after `--`, so it is never read as an option.
+/// - Redirects followed up to 10 times (`redirect::Policy::default()`), to http and https only,
+///   with an automatic `Referer`, as reqwest sets one.
+/// - No `User-Agent` (reqwest sends none) and `Accept: */*`, curl's default and reqwest's.
+/// - No total or read timeout, as reqwest's defaults. curl's connect timeout cannot be switched
+///   off; its 300 s default is longer than the system's own connect timeout.
+/// - The body on stdout, so it stays in memory as reqwest's `bytes()` does and no scratch file
+///   is shared between concurrent fetches. The response headers and the `-w` line go to stderr.
+pub fn curl_args(url: str) -> Vec<str> {
+    [
+        "-q", "-s", "--http1.1", "-L", "--max-redirs", "10", "--proto", "=http,https", "--proto-redir", "=http,https",
+        "-e", ";auto", "-H", "User-Agent:", "-D", "/dev/stderr",
+        "-w", "%{stderr}\n${WRITE_OUT_MARK}%{http_code} %{url_effective}\n", "--", url.clone(),
+    ]
+}
+
+/// What curl reported about the last response it read.
+@derive(Eq, Show)
+pub struct CurlReport {
+    /// `%{http_code}`: the status of the last response, 0 when none came.
+    pub http_code: u64
+    /// `%{url_effective}`: the URL of the last request, after redirects.
+    pub url_effective: str
+    /// The reason phrase of the last response's status line, as bytes; `.None` when it has none.
+    pub reason: Option<Vec<u8>>
+    /// The value of the last response's first `Content-Type` header, trimmed, as bytes.
+    pub content_type: Option<Vec<u8>>
+}
+
+priv fn trim_ows(b: Vec<u8>) -> Vec<u8> {
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && (b[lo] == ' ' || b[lo] == '\t') {
+        lo += 1
+    }
+    while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t') {
+        hi -= 1
+    }
+    b.slice(lo, hi)
+}
+
+priv fn starts_with_bytes(b: Vec<u8>, p: str) -> bool {
+    let pb = std.bytes.of_str(p)
+    if b.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        if b[i] != pb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads curl's stderr: the header blocks that `-D` wrote (one per response, redirects included)
+/// and the `-w` line. Lines end in CRLF or LF.
+pub fn parse_curl_report(err: Vec<u8>) -> CurlReport {
+    let lines: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for b in err {
+        if b == '\n' {
+            if !cur.is_empty() && cur[cur.len() - 1] == '\r' {
+                let _: Option<u8> = try cur.pop()
+            }
+            lines.push(std.mem.replace(mut cur, []))
+        } else {
+            cur.push(b)
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur)
+    }
+    let report = CurlReport { http_code: 0, url_effective: "", reason: .None, content_type: .None }
+    let in_block = false
+    for line in lines {
+        if starts_with_bytes(line, WRITE_OUT_MARK) {
+            let text = std.text.from_utf8_lossy(line.view_of()[WRITE_OUT_MARK.len()..line.len()])
+            let sp: Option<u64> = try text.find(" ")
+            let (code, url) = match sp {
+                .Some(at) => (text[0..at].clone(), text[at + 1..text.len()].clone()),
+                .None => (text.clone(), ""),
+            }
+            report.http_code = std.num.parse_u64(code) ?? 0
+            report.url_effective = url
+            continue
+        }
+        if starts_with_bytes(line, "HTTP/") {
+            // A new response: `HTTP/1.1 404 Not Found`. The reason follows the space after the code.
+            in_block = true
+            report.content_type = .None
+            report.reason = .None
+            let first: Option<u64> = try std.text.from_utf8_lossy(line.view_of()).find(" ")
+            if first is .Some(at) {
+                if line.len() > at + 4 && line[at + 4] == ' ' {
+                    report.reason = .Some(line.slice(at + 5, line.len()))
+                } else {
+                    report.reason = .Some([])
+                }
+            }
+            continue
+        }
+        if line.is_empty() {
+            in_block = false
+            continue
+        }
+        if in_block && report.content_type.is_none() {
+            let colon: Option<u64> = try std.text.from_utf8_lossy(line.view_of()).find(":")
+            if colon is .Some(at) {
+                let name = std.text.from_utf8_lossy(line.view_of()[0..at])
+                if std.text.eq_ignore_ascii_case(name, "content-type") {
+                    report.content_type = .Some(trim_ows(line.slice(at + 1, line.len())))
+                }
+            }
+        }
+    }
+    report
+}
+
+/// `http::StatusCode::canonical_reason` (http 1.5.0).
+pub fn canonical_reason(code: u64) -> Option<str> {
+    let r = match code {
+        100 => "Continue", 101 => "Switching Protocols", 102 => "Processing", 103 => "Early Hints",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 203 => "Non Authoritative Information",
+        204 => "No Content", 205 => "Reset Content", 206 => "Partial Content", 207 => "Multi-Status",
+        208 => "Already Reported", 226 => "IM Used",
+        300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other",
+        304 => "Not Modified", 305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 406 => "Not Acceptable",
+        407 => "Proxy Authentication Required", 408 => "Request Timeout", 409 => "Conflict", 410 => "Gone",
+        411 => "Length Required", 412 => "Precondition Failed", 413 => "Payload Too Large",
+        414 => "URI Too Long", 415 => "Unsupported Media Type", 416 => "Range Not Satisfiable",
+        417 => "Expectation Failed", 418 => "I'm a teapot", 421 => "Misdirected Request",
+        422 => "Unprocessable Entity", 423 => "Locked", 424 => "Failed Dependency", 425 => "Too Early",
+        426 => "Upgrade Required", 428 => "Precondition Required", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates", 507 => "Insufficient Storage", 508 => "Loop Detected",
+        510 => "Not Extended", 511 => "Network Authentication Required",
+        _ => "",
+    }
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
+/// reqwest's `Escape` of a reason phrase: Rust byte escapes for `\n \r \t \\ " \0`, printable
+/// ASCII as is, every other byte as `\xNN`.
+pub fn escape_reason(b: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for c in b {
+        if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\\' || c == '"' {
+            out.push("\\")
+            out.push(std.text.from_scalar(c.to_u32()))
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c >= 0x20 && c < 0x7f {
+            out.push(std.text.from_scalar(c.to_u32()))
+        } else {
+            let v = c.to_u64()
+            out.push("\\x")
+            out.push(hex[v / 16..v / 16 + 1])
+            out.push(hex[v % 16..v % 16 + 1])
+        }
+    }
+    out
+}
+
+/// The status part of reqwest's `Kind::Status` display: `404 Not Found`. hyper keeps a reason
+/// phrase only when it differs from the canonical one; reqwest then prints it escaped, else it
+/// prints `StatusCode`'s display, the canonical reason.
+pub fn status_text(code: u64, reason: Option<Vec<u8>>) -> str {
+    let canonical = canonical_reason(code)
+    // httparse reads a reason that is not UTF-8 as empty.
+    let given: Option<str> = match reason {
+        .Some(b) => .Some(std.text.from_utf8(b.clone()) ?? ""),
+        .None => .None,
+    }
+    let kept: Option<str> = match given {
+        .Some(g) => if canonical is .Some(c) && c == g { .None } else { .Some(g) },
+        .None => .None,
+    }
+    match kept {
+        .Some(g) => "${code} ${escape_reason(std.bytes.of_str(g))}",
+        .None => "${code} ${canonical ?? "<unknown status code>"}",
+    }
+}
+
+/// mime's token bytes (`TOKEN_MAP`).
+priv fn is_token(c: u8) -> bool {
+    if c <= 0x20 || c >= 0x7f {
+        return false
+    }
+    !(c == '"' || c == '(' || c == ')' || c == ',' || c == '/' || c == ':' || c == ';' || c == '<'
+        || c == '=' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']'
+        || c == '{' || c == '}')
+}
+
+/// `s.to_ascii_lowercase()`, as a new string.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.of_str(s)
+    for k in 0..out.len() {
+        out[k] = std.text.ascii_lower(out[k])
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// `HeaderValue::to_str`: the bytes when each is visible ASCII or a tab.
+pub fn header_value_str(b: Vec<u8>) -> Option<str> {
+    for c in b {
+        if !((c >= 32 && c < 127) || c == '\t') {
+            return .None
+        }
+    }
+    .Some(std.text.from_utf8(b.clone()) ?? "")
+}
+
+/// `s.parse::<mime::Mime>()` (mime 0.3.18) and the parsed value's display: `.None` when the parse
+/// fails. The display is `s` with the type, subtype and parameter names in ASCII lowercase, and
+/// a `charset` value too; with no parameters it stops before the `;`.
+pub fn parse_mime(s: str) -> Option<str> {
+    if s == "*/*" {
+        return .Some("*/*")
+    }
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0
+    loop {
+        if i >= n {
+            return .None
+        }
+        let c = b[i]
+        if is_token(c) {
+            i += 1
+            continue
+        }
+        if c == '/' && i > 0 {
+            break
+        }
+        return .None
+    }
+    let start = i + 1
+    i = start
+    let semicolon: u64 = 0
+    loop {
+        if i >= n {
+            return .Some(ascii_lower(s))
+        }
+        let c = b[i]
+        if c == '+' && i > start {
+            i += 1
+            continue
+        }
+        if c == ';' && i > start {
+            semicolon = i
+            break
+        }
+        if is_token(c) {
+            i += 1
+            continue
+        }
+        return .None
+    }
+    // params_from_str: `(name start, name end, value start, value end)` per parameter.
+    let params: Vec<(u64, u64, u64, u64)> = []
+    let pstart = semicolon + 1
+    i = semicolon + 1
+    while pstart < n {
+        // A name, after any spaces, up to `=`.
+        let name_lo: u64 = 0
+        let name_hi: u64 = 0
+        let skip_param = false
+        loop {
+            if i >= n {
+                return .None
+            }
+            let c = b[i]
+            if c == ' ' && i == pstart {
+                pstart = i + 1
+                i += 1
+                skip_param = true
+                break
+            }
+            if is_token(c) {
+                i += 1
+                continue
+            }
+            if c == '=' && i > pstart {
+                name_lo = pstart
+                name_hi = i
+                pstart = i + 1
+                i += 1
+                break
+            }
+            return .None
+        }
+        if skip_param {
+            continue
+        }
+        let quoted = false
+        let value_lo: u64 = 0
+        let value_hi: u64 = 0
+        loop {
+            if quoted {
+                if i >= n {
+                    return .None
+                }
+                let c = b[i]
+                if c == '"' && i > pstart {
+                    value_lo = pstart
+                    value_hi = i
+                    i += 1
+                    break
+                }
+                if c > 31 && c != 127 {
+                    i += 1
+                    continue
+                }
+                return .None
+            }
+            if i >= n {
+                value_lo = pstart
+                value_hi = n
+                pstart = n
+                break
+            }
+            let c = b[i]
+            if c == '"' && i == pstart {
+                quoted = true
+                pstart = i + 1
+                i += 1
+                continue
+            }
+            if is_token(c) {
+                i += 1
+                continue
+            }
+            if c == ';' && i > pstart {
+                value_lo = pstart
+                value_hi = i
+                pstart = i + 1
+                i += 1
+                break
+            }
+            return .None
+        }
+        if quoted {
+            loop {
+                if i >= n {
+                    pstart = n
+                    break
+                }
+                let c = b[i]
+                if c == ';' {
+                    pstart = i + 1
+                    i += 1
+                    break
+                }
+                if c == ' ' {
+                    i += 1
+                    continue
+                }
+                return .None
+            }
+        }
+        params.push((name_lo, name_hi, value_lo, value_hi))
+    }
+    if params.is_empty() {
+        return .Some(ascii_lower(s[0..semicolon]))
+    }
+    // lower_ascii_with_params: the type and subtype, every name, and a charset's value.
+    let out = b.clone()
+    for k in 0..semicolon {
+        out[k] = std.text.ascii_lower(out[k])
+    }
+    for (nlo, nhi, vlo, vhi) in params {
+        for k in nlo..nhi {
+            out[k] = std.text.ascii_lower(out[k])
+        }
+        let name = ascii_lower(s[nlo..nhi])
+        if name == "charset" {
+            for k in vlo..vhi {
+                out[k] = std.text.ascii_lower(out[k])
+            }
+        }
+    }
+    .Some(std.text.from_utf8(out) ?? s.clone())
+}
+
+/// GET `url` as reqwest does (see `curl_args`) and return the body and its MIME type, or the
+/// error reqwest's `send`, `error_for_status` or `bytes` would give, worded as gest words it.
+/// `curl` is found on the `PATH` the Env service shows, and runs with that environment, except
+/// for the proxy: reqwest picks it from the environment as hyper-util's matcher does, and curl
+/// gets only that one (`gest.cmdline.commands.version.curl_env`). A `socks*` proxy fails the
+/// request before it connects, as reqwest without its `socks` feature does.
+priv fn fetch(url: str) -> (Vec<u8>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { gest.store.Error }
+{
+    let send_failed = gest.store.Error.InvalidValue { msg: "avatar fetch failed: error sending request for url (${url})" }
+    let proxy = gest.cmdline.commands.version.Matcher.from_env().intercept(url)
+    if proxy is .Some(p) {
+        if p.curl_url().is_none() {
+            fail send_failed
+        }
+    }
+    let cmd = std.sys.command(gest.io.find_program("curl"))
+    cmd.args = curl_args(url)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.env = .Some(gest.cmdline.commands.version.curl_env(url, proxy))
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 0)
+    let .Some(out) = ran else {
+        fail send_failed
+    }
+    if out.spawn.is_some() {
+        fail send_failed
+    }
+    let exit_ok = out.status == std.sys.Exit.Code { code: 0 }
+    let report = parse_curl_report(out.stderr)
+    let too_many_redirects = out.status == std.sys.Exit.Code { code: 47 }
+    if too_many_redirects {
+        // curl: too many redirects. reqwest: `TooManyRedirects` at the URL that redirected last.
+        fail gest.store.Error.InvalidValue { msg: "avatar fetch failed: error following redirect for url (${report.url_effective})" }
+    }
+    let redirected = report.http_code >= 300 && report.http_code < 400
+    if report.http_code == 0 || (!exit_ok && redirected) {
+        // No response came, or a redirect could not be followed: `send` fails.
+        fail send_failed
+    }
+    if report.http_code >= 400 && report.http_code < 600 {
+        let kind = if report.http_code < 500 { "client" } else { "server" }
+        fail gest.store.Error.InvalidValue {
+            msg: "avatar fetch status: HTTP status ${kind} error (${status_text(report.http_code, report.reason)}) for url (${report.url_effective})"
+        }
+    }
+    if !exit_ok || out.truncated {
+        fail gest.store.Error.InvalidValue { msg: "avatar body read failed: error decoding response body for url (${report.url_effective})" }
+    }
+    let mime: str = match report.content_type {
+        .Some(v) => match header_value_str(v) {
+            .Some(text) => parse_mime(text) ?? IMAGE_JPEG,
+            .None => IMAGE_JPEG,
+        },
+        .None => IMAGE_JPEG,
+    }
+    (out.stdout, mime)
+}
+
+/// Resolve the on-disk path for a cache entry: `{root}/{hash}`; the file may not exist.
+pub fn AvatarCache.entry_path(cache: AvatarCache, hash: str) -> str {
+    gest.config.dirs.join(cache.root, hash)
+}
+
+/// Read a cache entry if it exists and is still within TTL.
+///
+/// Returns `None` for both misses and expired entries; expired entries are also eagerly removed so
+/// the caller always observes a clean slate on the subsequent write. Any other failure to read the
+/// file is an I/O error.
+pub fn AvatarCache.read_fresh(cache: AvatarCache, path: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    // `fs::metadata` follows a symbolic link: a dangling link is a miss, and a link's age is its
+    // target's.
+    let metadata = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(m) => m,
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return .None
+            }
+            fail gest.store.Error.from_io(e)
+        }
+    }
+
+    let now = std.time.wall_ns()
+    let modified = metadata.modified.ns
+    let age: u64 = if now > modified { (now - modified).to_u64() } else { 0 }
+    if age > cache.ttl_ns {
+        gest.logging.trace("avatar cache expired at ${path}")
+        // `let _ = fs::remove_file(path)`.
+        let _: Option<()> = try gest.rust_fs.remove_file(path)
+        return .None
+    }
+
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Some(bytes),
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// Persist `bytes` to `path`, creating parent directories as needed.
+pub fn AvatarCache.write(cache: AvatarCache, path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { gest.store.Error } {
+    let _ = cache
+    let parent: str = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        match (try gest.rust_fs.create_dir_all(parent)) {
+            .Ok(_) => (),
+            .Err(e) => fail gest.store.Error.from_io(e),
+        }
+    }
+    // `fs::write`: in place, through a symlink, mode 0666 under the umask (`gest.rust_fs`).
+    match (try gest.rust_fs.write(path, bytes.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// Reject hashes that would escape the cache directory or contain suspicious characters: the hash
+/// must be non-empty and every character an ASCII hex digit, in either case.
+pub fn validate_hash(hash: str) fails { gest.store.Error } {
+    let ok = !hash.is_empty()
+    for i in 0..hash.len() {
+        let c = hash.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            ok = false
+        }
+    }
+    if !ok {
+        fail gest.store.Error.InvalidValue { msg: "invalid avatar hash: ${gest.io.debug_str(hash)}" }
+    }
+}

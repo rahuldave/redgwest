@@ -1,0 +1,24 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/init/when_initializing.rs.
+
+test "integration::commands::init::when_initializing::it_initializes_a_new_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["init"])?
+        assert r.code == 0
+        assert r.stdout.contains("initialized project")
+    }
+}
+
+test "integration::commands::init::when_initializing::it_reports_project_root_after_init" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        let r = g.run(["init"])?
+        assert r.stdout.contains("root")
+    }
+}

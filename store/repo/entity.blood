@@ -1,0 +1,5 @@
+namespace gest.store.repo.entity
+
+// Port of src/store/repo/entity.rs: cross-entity repository helpers that coordinate mutations
+// across multiple tables. The Rust file only declares `pub mod delete;`, which has no Blood form;
+// the cascade delete lives in `gest.store.repo.entity.delete` (store/repo/entity/delete.blood).

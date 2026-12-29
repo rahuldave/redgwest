@@ -1,0 +1,133 @@
+namespace gest.ui.components.molecules.task_row
+
+// Port of src/ui/components/molecules/task_row.rs: one task line in a phase of the iteration
+// graph: parallel column markers (the task's status icon in its own column, `│` in sibling
+// columns), the task ID, an optional `[Pn]` priority badge, a padded title, the status badge, and
+// any blocked/blocking indicators.
+
+/// Max display width for task titles in iteration graph rows.
+pub const TITLE_PAD: u64 = 35
+
+/// Renders one task row inside a phase block of the iteration graph.
+@derive(Eq, Show)
+pub struct Component {
+    /// IDs of the tasks that block this one; any blocker turns the icon and badge to blocked.
+    pub blocked_by: Vec<str>
+    /// Parallel column, counted from 0, that holds this task's icon.
+    pub col_index: u64
+    /// Task ID to show; at most 8 characters are shown.
+    pub id_short: str
+    /// Whether the task blocks others, which adds the `! blocking` indicator.
+    pub is_blocking: bool
+    /// Highlighted prefix length for this ID and the blocker IDs.
+    pub prefix_len: u64
+    /// Priority shown as `[Pn]`; `.None` leaves the badge slot blank.
+    pub priority: Option<u8>
+    /// Width of the priority slot, from `priority_pad_width`; `0` omits the slot.
+    pub priority_pad: u64
+    /// Task status, which picks the icon, badge and title style.
+    pub status: str
+    /// Task title, cut to 35 characters with `…` and padded to 35 columns.
+    pub title: str
+    /// Number of parallel columns in the phase; the others show `│`.
+    pub total_cols: u64
+}
+
+/// Create a task row.
+pub fn Component.new(
+    col_index: u64,
+    total_cols: u64,
+    id_short: str,
+    title: str,
+    status: str,
+    priority: Option<u8>,
+    priority_pad: u64,
+    prefix_len: u64,
+    blocked_by: Vec<str>,
+    is_blocking: bool,
+) -> Component {
+    Component {
+        blocked_by: blocked_by.clone(),
+        col_index,
+        id_short: id_short.clone(),
+        is_blocking,
+        prefix_len,
+        priority,
+        priority_pad,
+        status: status.clone(),
+        title: title.clone(),
+        total_cols,
+    }
+}
+
+/// `Display`.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let theme = gest.ui.style.global()
+    let is_blocked = !c.blocked_by.is_empty()
+    let out = ""
+
+    for col in 0..c.total_cols {
+        if col == c.col_index {
+            let icon = if is_blocked {
+                gest.ui.components.atoms.icon.Component.blocked()
+            } else {
+                gest.ui.components.atoms.icon.Component.status(c.status)
+            }
+            out.push(icon.to_string())
+        } else {
+            out.push(gest.ui.yansi.paint("\u{2502}", theme.iteration_graph_branch()))
+        }
+        if col < c.total_cols - 1 {
+            out.push(" ")
+        }
+    }
+
+    out.push("  ${gest.ui.components.atoms.id.Component.new(c.id_short).prefix_len(c.prefix_len).to_string()}")
+
+    if c.priority_pad > 0 {
+        let badge_str = match priority_badge(c.priority) {
+            .Some(b) => b.to_string(),
+            .None => "",
+        }
+        let pad = gest.ui.components.molecules.row.sat_sub(c.priority_pad, gest.ui.components.molecules.row.display_width(badge_str))
+        out.push("  ${badge_str}${" ".repeat(pad)}")
+    }
+
+    let title_style = if c.status == "cancelled" { theme.task_list_title_cancelled() } else { theme.task_list_title() }
+    let title = gest.ui.components.atoms.title.Component.new(c.title, title_style).max_width(TITLE_PAD).pad_to(TITLE_PAD)
+    out.push("  ${title.to_string()}")
+
+    let status_label = if is_blocked { "blocked" } else { c.status.clone() }
+    out.push("  ${gest.ui.components.molecules.status_badge.Component.new(status_label).to_string()}")
+
+    let indicators = gest.ui.components.molecules.indicators.Component.new()
+        .blocking(c.is_blocking)
+        .blocked_by(c.blocked_by)
+        .prefix_len(c.prefix_len)
+    let indicators_str = indicators.to_string()
+    if !indicators_str.is_empty() {
+        out.push("  ${indicators_str}")
+    }
+    out
+}
+
+/// The column width that fits the widest `[Pn]` badge among `priorities`, or `0` if none has one.
+pub fn priority_pad_width(priorities: Vec<Option<u8>>) -> u64 needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    let widest: u64 = 0
+    for p in priorities {
+        let w = match priority_badge(p) {
+            .Some(b) => gest.ui.components.molecules.row.display_width(b.to_string()),
+            .None => 0,
+        }
+        widest = std.num.max(widest, w)
+    }
+    widest
+}
+
+/// Build the `[Pn]` badge for a priority, in the `task.list.priority` style; `.None` when the
+/// task has no priority.
+priv fn priority_badge(priority: Option<u8>) -> Option<gest.ui.components.atoms.badge.Component> needs { gest.ui.style.Themes } {
+    let .Some(p) = priority else { return .None }
+    let theme = gest.ui.style.global()
+    .Some(gest.ui.components.atoms.badge.Component.new("[P${p}]", theme.task_list_priority()))
+}

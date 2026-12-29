@@ -1,0 +1,20 @@
+namespace gest.cmdline.commands.iteration.reopen
+
+// Port of src/cli/commands/iteration/reopen.rs: `gest iteration reopen <id>` reopens an iteration
+// (status `active`) through the shared status-transition action.
+
+/// Transition the iteration `id` names, recording a `status-change` event.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    gest.actions.transition.transition_status(
+        context,
+        .Iteration,
+        id,
+        gest.actions.Status.Iteration { s: .Active },
+        "iteration reopen",
+        "status-change",
+        "reopened iteration",
+        gest.ui.json_output.Flags.from_level(args),
+    )?
+}

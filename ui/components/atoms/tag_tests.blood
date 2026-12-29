@@ -1,0 +1,27 @@
+namespace gest.ui.components.atoms.tag
+
+// Port of the tests in src/ui/components/atoms/tag.rs.
+
+priv fn render(c: Component) -> str {
+    provide { gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "gest::ui::components::atoms::tag::tests::it_renders_single_tag_without_spacing" {
+    let tags = Component.new(["core"], gest.ui.yansi.Style.new())
+    assert render(tags) == "#core"
+}
+
+test "gest::ui::components::atoms::tag::tests::it_uses_double_space_between_tags" {
+    let tags = Component.new(["bug", "ui", "v2"], gest.ui.yansi.Style.new())
+    assert render(tags) == "#bug  #ui  #v2"
+}
+
+// Not in the Rust suite: each tag is its own span, the spaces stay unpainted, and an empty list
+// renders nothing.
+test "extra::tag::spans_and_empty" {
+    provide { gest.ui.yansi.Switch.On } {
+        let tags = Component.new(["a", "b"], gest.ui.yansi.Style.new().fg(.Red))
+        assert tags.to_string() == "\x1b[31m#a\x1b[0m  \x1b[31m#b\x1b[0m"
+        assert Component.new([], gest.ui.yansi.Style.new().fg(.Red)).to_string() == ""
+    }
+}

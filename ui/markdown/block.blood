@@ -1,0 +1,24 @@
+namespace gest.ui.markdown.block
+
+// Port of src/ui/markdown/block.rs: the intermediate representation the parse pass builds.
+
+@derive(Eq, Show)
+pub enum Block {
+    BlockQuote { blocks: Vec<Block>, kind: Option<gest.pulldown_cmark.BlockQuoteKind> }
+    /// `lang` is `None` for an indented block or an empty fence tag.
+    CodeBlock { content: str, lang: Option<str> }
+    /// `level` is 1 to 6.
+    Heading { inlines: Vec<Inline>, level: u8 }
+    List { items: Vec<Vec<Block>>, ordered: bool }
+    Paragraph { inlines: Vec<Inline> }
+    Rule
+}
+
+@derive(Eq, Show)
+pub enum Inline {
+    Code { text: str }
+    Emphasis { children: Vec<Inline> }
+    Link { text: Vec<Inline>, url: str }
+    Strong { children: Vec<Inline> }
+    Text { text: str }
+}

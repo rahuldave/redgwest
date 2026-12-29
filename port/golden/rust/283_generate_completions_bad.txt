@@ -1,0 +1,11 @@
+cmd: gest generate completions tcsh
+cwd: <ROOT>/proj
+exit: 2
+--- stdout ---
+--- stderr ---
+error: invalid value 'tcsh' for '<SHELL>'
+  [possible values: bash, elvish, fish, powershell, zsh]
+
+  tip: a similar value exists: 'zsh'
+
+For more information, try '--help'.

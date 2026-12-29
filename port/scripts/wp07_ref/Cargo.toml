@@ -1,0 +1,11 @@
+[package]
+name = "rref"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+hyper-util = { version = "=0.1.21", default-features = false, features = ["client-proxy"] }
+http = "=1.5.0"
+url = "=2.5.8"
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+serde_json = "1"
+base64 = "0.22"

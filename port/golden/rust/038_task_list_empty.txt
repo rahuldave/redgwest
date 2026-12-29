@@ -1,0 +1,6 @@
+cmd: gest task list
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  no tasks
+--- stderr ---

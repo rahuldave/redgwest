@@ -1,0 +1,56 @@
+namespace gest.web.state
+
+// Shared state for the web server (src/web/state.rs).
+//
+// Rust's `AppState` also holds `reload_tx`, a tokio broadcast channel (capacity 16) that the
+// watcher and the reload socket send on and each `/events` stream subscribes to. The port's
+// server is one event loop that owns the open `/events` connections itself (see
+// `gest.web.serve`), so the channel lives there and not in this struct.
+
+/// The state every handler reads.
+@derive(Eq, Show)
+pub struct AppState {
+    priv author_id: Option<gest.store.model.primitives.id.Id> = .None
+    priv avatar_cache: gest.store.avatar_cache.AvatarCache
+    priv project_id: gest.store.model.primitives.id.Id
+    priv store: gest.store.Db
+}
+
+/// State for `store` and `project_id`, with no author and the avatar cache in
+/// `<temp_dir>/gest-avatar-cache` (Rust: `std::env::temp_dir()`).
+pub fn AppState.new(store: gest.store.Db, project_id: gest.store.model.primitives.id.Id) -> AppState needs { std.sys.Env } {
+    let dir = gest.io.temp_dir()
+    AppState {
+        avatar_cache: gest.store.avatar_cache.AvatarCache.new(gest.config.dirs.join(dir, "gest-avatar-cache")),
+        project_id: project_id.clone(),
+        store: store.clone(),
+    }
+}
+
+/// The same state with `id` as the author of web writes.
+pub fn AppState.with_author_id(move s: AppState, id: gest.store.model.primitives.id.Id) -> AppState {
+    s.author_id = .Some(id.clone())
+    s
+}
+
+/// The same state with another avatar cache.
+pub fn AppState.with_avatar_cache(move s: AppState, cache: gest.store.avatar_cache.AvatarCache) -> AppState {
+    s.avatar_cache = cache.clone()
+    s
+}
+
+pub fn AppState.author_id(s: AppState) -> Option<gest.store.model.primitives.id.Id> {
+    s.author_id.clone()
+}
+
+pub fn AppState.avatar_cache(s: AppState) -> gest.store.avatar_cache.AvatarCache {
+    s.avatar_cache.clone()
+}
+
+pub fn AppState.project_id(s: AppState) -> gest.store.model.primitives.id.Id {
+    s.project_id.clone()
+}
+
+pub fn AppState.store(s: AppState) -> gest.store.Db {
+    s.store.clone()
+}

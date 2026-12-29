@@ -1,0 +1,459 @@
+namespace gest.store.repo.relationship
+
+// Port of the tests in src/store/repo/relationship.rs. Rust's `setup()` makes a temp store with
+// one project and two tasks, `t1` and `t2`; `setup_two_tasks` adds the tasks to
+// `gest.store.testing.setup_project_db`.
+
+/// Inserts a task with the given title and returns its id.
+priv fn insert_task(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title) VALUES (?1, ?2, ?3)",
+        [id.to_value(), project_id.to_value(), .Text(title.clone())],
+    )?
+    id
+}
+
+/// The two tasks of Rust's `setup()`.
+priv fn two_tasks(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) -> (gest.store.model.primitives.id.Id, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let t1 = insert_task(conn, pid, "Task 1")?
+    let t2 = insert_task(conn, pid, "Task 2")?
+    (t1, t2)
+}
+
+test "gest::store::repo::relationship::tests::create_fn::it_creates_a_relationship" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        assert rel.rel_type == .Blocks
+        assert rel.source_id == t1
+        assert rel.target_id == t2
+    }
+}
+
+test "gest::store::repo::relationship::tests::delete_fn::it_deletes_a_relationship" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let deleted = delete(conn, rel.id)?
+
+        assert deleted
+    }
+}
+
+test "gest::store::repo::relationship::tests::find_by_endpoints_fn::it_returns_empty_vec_when_no_rows_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rels = find_by_endpoints(conn, .Task, t1, .Task, t2, .None)?
+
+        assert rels.is_empty()
+    }
+}
+
+test "gest::store::repo::relationship::tests::find_by_endpoints_fn::it_returns_single_row_when_one_matches" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let rels = find_by_endpoints(conn, .Task, t1, .Task, t2, .None)?
+
+        assert rels.len() == 1
+        assert rels[0].id == rel.id
+    }
+}
+
+test "gest::store::repo::relationship::tests::find_by_endpoints_fn::it_returns_multiple_rows_when_rel_type_is_none_and_multiple_rel_types_exist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let _ = create(conn, .RelatesTo, .Task, t1, .Task, t2)?
+
+        let rels = find_by_endpoints(conn, .Task, t1, .Task, t2, .None)?
+
+        assert rels.len() == 2
+    }
+}
+
+test "gest::store::repo::relationship::tests::find_by_endpoints_fn::it_filters_to_one_row_when_rel_type_is_some" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let _ = create(conn, .RelatesTo, .Task, t1, .Task, t2)?
+
+        let rels = find_by_endpoints(conn, .Task, t1, .Task, t2, .Some(.Blocks))?
+
+        assert rels.len() == 1
+        assert rels[0].rel_type == .Blocks
+    }
+}
+
+test "gest::store::repo::relationship::tests::find_by_endpoints_fn::it_orders_rows_by_rel_type_ascending" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        // Insert in non-alphabetical order to exercise the ORDER BY clause.
+        let _ = create(conn, .RelatesTo, .Task, t1, .Task, t2)?
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let _ = create(conn, .ParentOf, .Task, t1, .Task, t2)?
+
+        let rels = find_by_endpoints(conn, .Task, t1, .Task, t2, .None)?
+
+        assert rels.len() == 3
+        let types: Vec<gest.store.model.primitives.relationship_type.RelationshipType> = [r.rel_type for r in rels]
+        let want: Vec<gest.store.model.primitives.relationship_type.RelationshipType> = [.Blocks, .ParentOf, .RelatesTo]
+        assert types == want
+    }
+}
+
+test "gest::store::repo::relationship::tests::for_entities_fn::it_groups_relationships_by_entity_in_one_query" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let map = for_entities(conn, .Task, [t1.clone(), t2.clone()])?
+
+        assert map.len() == 2
+        let t1_rels = map.get(t1)?
+        assert t1_rels.len() == 1
+        assert t1_rels[0].id == rel.id
+        let t2_rels = map.get(t2)?
+        assert t2_rels.len() == 1
+        assert t2_rels[0].id == rel.id
+    }
+}
+
+test "gest::store::repo::relationship::tests::for_entities_fn::it_returns_empty_map_for_empty_input" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (_t1, _t2) = two_tasks(conn, pid)?
+
+        let map = for_entities(conn, .Task, [])?
+
+        assert map.is_empty()
+    }
+}
+
+test "gest::store::repo::relationship::tests::for_entities_fn::it_omits_entities_with_no_relationships" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        // Create a lone task with no relationships; ensure it's absent from the map.
+        let project = gest.store.model.project.Model.new("/tmp/rel-test-2")
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            [project.id.to_value(), .Text(project.root.clone()), .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339())],
+        )?
+        let lonely = insert_task(conn, project.id, "Lonely")?
+
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let map = for_entities(conn, .Task, [t1.clone(), lonely.clone()])?
+
+        assert map.contains(t1)
+        assert !map.contains(lonely)
+    }
+}
+
+test "gest::store::repo::relationship::tests::for_entity_fn::it_returns_relationships_where_entity_is_source_or_target" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let rels_t1 = for_entity(conn, .Task, t1)?
+
+        assert rels_t1.len() == 1
+
+        let rels_t2 = for_entity(conn, .Task, t2)?
+
+        assert rels_t2.len() == 1
+    }
+}
+
+test "gest::store::repo::relationship::tests::relationship_audit_payload_fn::it_builds_an_object_matching_the_relationships_schema" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .Blocks, .Task, t1, .Task, t2)?
+
+        let payload = relationship_audit_payload(rel)
+
+        // `json!({..})` with the keys in the Rust test's order; the object sorts them.
+        let want = gest.store.json_object([
+            gest.store.json_entry("id", gest.store.json_str(rel.id.to_string())),
+            gest.store.json_entry("rel_type", gest.store.json_str(rel.rel_type.to_string())),
+            gest.store.json_entry("source_id", gest.store.json_str(rel.source_id.to_string())),
+            gest.store.json_entry("source_type", gest.store.json_str(rel.source_type.to_string())),
+            gest.store.json_entry("target_id", gest.store.json_str(rel.target_id.to_string())),
+            gest.store.json_entry("target_type", gest.store.json_str(rel.target_type.to_string())),
+            gest.store.json_entry("created_at", gest.store.json_str(rel.created_at.to_rfc3339())),
+            gest.store.json_entry("updated_at", gest.store.json_str(rel.updated_at.to_rfc3339())),
+        ])
+        assert payload == want
+    }
+}
+
+test "gest::store::repo::relationship::tests::relationship_audit_payload_fn::it_emits_a_json_object" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+
+        let rel = create(conn, .RelatesTo, .Task, t1, .Task, t2)?
+
+        let payload = relationship_audit_payload(rel)
+
+        assert payload.is_object()
+        let .Object { entries } = payload else {
+            assert false
+            return
+        }
+        let keys: Vec<str> = [e.key.clone() for e in entries]
+        keys.sort()
+
+        let want: Vec<str> = [
+            "created_at", "id", "rel_type", "source_id", "source_type", "target_id", "target_type", "updated_at",
+        ]
+        assert keys == want
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+test "extra::for_entities lists a self-link twice under its one id and keys each end" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+        let t3 = insert_task(conn, pid, "Task 3")?
+        let own = create(conn, .RelatesTo, .Task, t1, .Task, t1)?
+        let both = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let outside = create(conn, .Blocks, .Task, t2, .Task, t3)?
+        // Same ids under another entity type do not count.
+        let _ = create(conn, .RelatesTo, .Artifact, t1, .Artifact, t2)?
+
+        let map = for_entities(conn, .Task, [t1.clone(), t2.clone()])?
+
+        let ones: Vec<gest.store.model.primitives.id.Id> = [r.id.clone() for r in map.get(t1) ?? []]
+        assert ones.len() == 3
+        assert ones.contains(own.id) && ones.contains(both.id)
+        let twos: Vec<gest.store.model.primitives.id.Id> = [r.id.clone() for r in map.get(t2) ?? []]
+        assert twos.len() == 2 && twos.contains(both.id) && twos.contains(outside.id)
+        assert (map.get(t3) ?? []).is_empty() && map.len() == 2
+
+        // for_entity returns each row once.
+        assert for_entity(conn, .Task, t1)?.len() == 2
+    }
+}
+
+test "extra::find_by_endpoints is directional, filters by type and sorts by rel_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+        let _ = create(conn, .RelatesTo, .Task, t1, .Task, t2)?
+        let _ = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let _ = create(conn, .ChildOf, .Task, t1, .Task, t2)?
+
+        let found = find_by_endpoints(conn, .Task, t1, .Task, t2, .None)?
+        let kinds: Vec<str> = [r.rel_type.to_string() for r in found]
+        let want: Vec<str> = ["blocks", "child-of", "relates-to"]
+        assert kinds == want
+        assert find_by_endpoints(conn, .Task, t2, .Task, t1, .None)?.is_empty()
+        assert find_by_endpoints(conn, .Task, t1, .Artifact, t2, .None)?.is_empty()
+        let only = find_by_endpoints(conn, .Task, t1, .Task, t2, .Some(.Blocks))?
+        assert only.len() == 1 && only[0].rel_type == .Blocks
+    }
+}
+
+// for_entities looks each row's ends up in a set (Rust's `HashSet<&Id>`). A scan of the id list
+// per row added about 9 s at this size. SQLite itself spends seconds here (it looks up each `?NNN`
+// in a list while it compiles the `IN (..)` lists, in Rust too), so the test bounds what
+// for_entities adds to the bare query and row decoding, best of three runs each: under 1 s, or
+// under half the bare time when a loaded machine slows both (a scan per row adds about ten times
+// the bare time).
+@timeout(secs: 600)
+test "extra::for_entities with 10k ids and 20k relationships adds under a second to its query" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let ids: Vec<gest.store.model.primitives.id.Id> = []
+        for _i in 0..10000 {
+            ids.push(gest.store.model.primitives.id.Id.new())
+        }
+        conn.begin_write()?
+        for i in 0..20000 {
+            let rt = if i < 10000 { "blocks" } else { "relates-to" }
+            let _ = gest.store.repo.execute(
+                conn,
+                "INSERT INTO relationships (id, rel_type, source_id, source_type, target_id, target_type) VALUES (?1, ?2, ?3, 'task', ?4, 'task')",
+                [
+                    gest.store.model.primitives.id.Id.new().to_value(),
+                    .Text(rt),
+                    ids[i % 10000].to_value(),
+                    ids[(i * 7 + 1) % 10000].to_value(),
+                ],
+            )?
+        }
+        conn.commit()?
+        let marks: Vec<str> = []
+        for i in 2..ids.len() + 2 {
+            marks.push("?${i}")
+        }
+        let placeholders = std.text.join(marks, ", ")
+        let sql = "SELECT ${SELECT_COLUMNS} FROM relationships WHERE (source_type = ?1 AND source_id IN (${placeholders})) OR (target_type = ?1 AND target_id IN (${placeholders}))"
+        let params: Vec<gest.store.sqlite.Val> = [gest.store.repo.text("task")]
+        for id in ids {
+            params.push(id.to_value())
+        }
+        let bare: u64 = std.u64.MAX
+        let full: u64 = std.u64.MAX
+        let keyed: u64 = 0
+        let listed: u64 = 0
+        for _run in 0..3 {
+            let t0 = std.sys.Clock.now()
+            let rows = gest.store.repo.query(conn, sql, params.view_of())?
+            let decoded: u64 = 0
+            for row in rows {
+                let _ = gest.store.model.relationship.Model.try_from(row)?
+                decoded += 1
+            }
+            let t1 = std.sys.Clock.now()
+            assert decoded == 20000
+            let map = for_entities(conn, .Task, ids)?
+            let t2 = std.sys.Clock.now()
+            bare = std.num.min(bare, t1 - t0)
+            full = std.num.min(full, t2 - t1)
+            keyed = map.len()
+            listed = 0
+            map.for_each { _k, v => listed += v.len() }
+        }
+        // Every id is a source twice (once per rel type) and a target twice; each row is listed
+        // under both of its ends.
+        assert keyed == 10000
+        assert listed == 40000
+        assert full < bare + std.num.max(1000000000, bare / 2)
+    }
+}
+
+// The payload's `updated_at` is the row's own `updated_at`, not its `created_at`.
+test "extra::relationship_audit_payload carries updated_at apart from created_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (t1, t2) = two_tasks(conn, pid)?
+        let made = create(conn, .Blocks, .Task, t1, .Task, t2)?
+        let _ = gest.store.repo.execute(
+            conn,
+            "UPDATE relationships SET created_at = '2001-02-03T04:05:06Z', updated_at = '2011-12-13T14:15:16Z' WHERE id = ?1",
+            [made.id.to_value()],
+        )?
+        let found = find_by_id(conn, made.id)?
+        let .Some(rel) = found else {
+            assert false
+            return
+        }
+
+        let payload = relationship_audit_payload(rel)
+
+        assert payload.get("created_at") is .Some(c) && c.as_str() == .Some("2001-02-03T04:05:06+00:00")
+        assert payload.get("updated_at") is .Some(u) && u.as_str() == .Some("2011-12-13T14:15:16+00:00")
+    }
+}
+
+// With 32,766 ids the statement names `?32767`, which libsql's SQLite refuses: the oracle's
+// `task list` fails with this text from 32,766 tasks on.
+@timeout(secs: 300)
+test "extra::for_entities fails on 32766 ids as the oracle does" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-rel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let ids: Vec<gest.store.model.primitives.id.Id> = []
+        for _i in 0..32766 {
+            ids.push(gest.store.model.primitives.id.Id.new())
+        }
+        let r = try for_entities(conn, .Task, ids)
+        let .Err(e) = r else {
+            assert false
+            return
+        }
+        assert e.message() == "SQLite failure: `variable number must be between ?1 and ?32766`"
+    }
+}

@@ -1,0 +1,392 @@
+namespace gest_itest
+
+// Differential tests of the cross-package review fixes: Rust panics (exit 101 and the panic text),
+// the files SQLite leaves next to gest.db, and libsql's trace lines at -vvv. Each runs the port and
+// the oracle on the same argument list in sandboxes made like port/scripts/golden.sh's.
+
+priv fn xr_env(root: str) -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin", "HOME=${root}/home", "USER=golden", "LANG=C.UTF-8", "TZ=UTC", "TERM=dumb",
+        "XDG_CONFIG_HOME=${root}/home/.config", "XDG_DATA_HOME=${root}/home/.local/share",
+        "XDG_STATE_HOME=${root}/home/.local/state", "XDG_CACHE_HOME=${root}/home/.cache", "TMPDIR=${root}/tmp",
+        "HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+        "EDITOR=false", "NO_COLOR=1",
+    ]
+}
+
+/// Runs `bin args` in `root/proj` through `/bin/sh`, so `prefix` (shell words such as
+/// `X="$$(printf '\377')"`) can set variables whose bytes are not UTF-8.
+priv fn xr_run(bin: str, root: str, args: Vec<str>, prefix: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", "${prefix} exec \"$$@\" < /dev/null", "sh", bin.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.cwd = "${root}/proj"
+    cmd.env = .Some(xr_env(root))
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    let code: u8 = match o.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    Run { code, stdout: o.stdout, stderr: o.stderr }
+}
+
+priv fn xr_sh(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", script.clone(), "sh"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+/// A sandbox `base/name` with home, proj and tmp, its path resolved (`pwd -P`), as gest stores it.
+priv fn xr_fresh(base: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let root = "${base}/${name}"
+    for d in ["home", "proj", "tmp"] {
+        std.sys.Fs.make_dir_all("${root}/${d}")?
+    }
+    xr_sh("cd \"$$1\" && pwd -P", [root.clone()])?.trim()
+}
+
+/// Every file and directory under `root/home` and `root/proj`, SQLite's `-wal` and `-shm` included.
+priv fn xr_files(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    xr_sh("cd \"$$1\" && find home proj | sort", [root.clone()])?
+}
+
+/// The lines of `text`, sorted.
+priv fn xr_sorted(text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    xr_sh("printf %s \"$$1\" | sort", [text.clone()])?
+}
+
+/// `listing` with each 32-letter id as ID, sorted again.
+priv fn xr_ids(listing: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    xr_sh("printf %s \"$$1\" | sed -E 's/[k-z]{32}/ID/g' | sort", [listing.clone()])?
+}
+
+/// `text` with `root` as ROOT, timestamps as TS and the panic's thread id as TID.
+priv fn xr_mask(text: str, root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = "printf %s \"$$1\" | sed -E -e \"s#$$2#ROOT#g\" -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+]00:00)/TS/g' -e \"s/thread 'main' [(][0-9]+[)]/thread 'main' (TID)/\""
+    xr_sh(script, [text.clone(), root.clone()])?
+}
+
+/// The oracle through a link named `gest`, so clap prints `gest` in usage lines.
+priv fn xr_oracle(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let link = "${dir}/gest"
+    let _ = xr_sh("ln -s \"$$1\" \"$$2\"", [oracle_bin()?, link.clone()])?
+    link
+}
+
+/// A project made by the oracle (`init --local`, two tasks, a tag) in `seed`, copied to `a` and `b`
+/// with the stored root moved to each copy. Returns the first task's short id.
+priv fn xr_project(theirs: str, seed: str, a: str, b: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    assert xr_run(theirs, seed, ["init", "--local"], "")?.code == 0
+    let id = xr_run(theirs, seed, ["task", "create", "First", "-d", "x", "-q"], "")?.stdout.trim()
+    assert xr_run(theirs, seed, ["task", "tag", id.clone(), "keep"], "")?.code == 0
+    for c in [a.clone(), b.clone()] {
+        let _ = xr_sh("cp -R \"$$1/proj/.gest\" \"$$2/proj/.gest\" && sqlite3 \"$$2/proj/.gest/gest.db\" \"UPDATE projects SET root = '$$2/proj'\"", [seed.clone(), c.clone()])?
+    }
+    id
+}
+
+test "extra::cross::a_malformed_sidecar_id_panics_as_the_oracle_does" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        let seed = xr_fresh(t.path(), "s")?
+        let a = xr_fresh(t.path(), "a")?
+        let b = xr_fresh(t.path(), "b")?
+        let _ = xr_project(theirs, seed, a, b)?
+        // One id that is too short, then one of the right length with a letter outside k-z.
+        let bad_ids: Vec<str> = ["badid", "abcdefghabcdefghabcdefghabcdefgh"]
+        for bad in bad_ids {
+            for c in [a.clone(), b.clone()] {
+                let _ = xr_sh("for f in \"$$1\"/proj/.gest/task/*.yaml; do sed -i '' \"s/^id: .*/id: $$2/\" \"$$f\"; done", [c.clone(), bad.clone()])?
+            }
+            let xr_cmds1: Vec<Vec<str>> = [["task", "list"], ["-v", "tag", "list"]]
+            for args in xr_cmds1 {
+                let ra = xr_run(ours, a, args, "")?
+                let rb = xr_run(theirs, b, args, "")?
+                assert ra.code == 101
+                assert rb.code == 101
+                assert ra.stdout == rb.stdout
+                assert xr_mask(ra.stderr, a)? == xr_mask(rb.stderr, b)?
+                assert xr_files(a)? == xr_files(b)?
+            }
+        }
+        // The text, with the thread id masked.
+        let r = xr_run(ours, a, ["task", "list"], "")?
+        assert xr_mask(r.stderr, a)? == "\nthread 'main' (TID) panicked at src/store/model/primitives/id.rs:214:34:\ninvalid Id: Id must contain only characters k-z, found 'a'\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    }
+}
+
+test "extra::cross::an_environment_variable_that_is_not_utf8_panics_as_the_oracle_does" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxe")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        let prefixes: Vec<str> = [
+            "GEST_X=\"$$(printf 'a\\377')\"; export GEST_X;",
+            "OTHER=\"$$(printf '\\303(')\"; export OTHER;",
+            "OTHER=\"$$(printf '\\377')\" RUST_BACKTRACE=0; export OTHER RUST_BACKTRACE;",
+        ]
+        let n: u64 = 0
+        for prefix in prefixes {
+            let xr_cmds2: Vec<Vec<str>> = [["task", "list"], ["-vv", "version"]]
+            for args in xr_cmds2 {
+                let a = xr_fresh(t.path(), "a${n}")?
+                let b = xr_fresh(t.path(), "b${n}")?
+                n += 1
+                let ra = xr_run(ours, a, args, prefix)?
+                let rb = xr_run(theirs, b, args, prefix)?
+                assert ra.code == 101
+                assert ra.code == rb.code
+                assert ra.stdout == rb.stdout
+                assert xr_mask(ra.stderr, a)? == xr_mask(rb.stderr, b)?
+                assert xr_files(a)? == xr_files(b)?
+            }
+        }
+    }
+}
+
+// System SQLite keeps gest.db-wal and gest.db-shm after the last close unless told not to; libsql
+// removes them. The files on disk after each command must be the oracle's.
+test "extra::cross::the_files_next_to_gest_db_after_each_command_are_the_oracles" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        // The global database in the XDG data dir.
+        let ga = xr_fresh(t.path(), "ga")?
+        let gb = xr_fresh(t.path(), "gb")?
+        let xr_cmds3: Vec<Vec<str>> = [["task", "list"], ["-v", "tag", "add", "x", "y"], ["version"]]
+        for args in xr_cmds3 {
+            let _ = xr_run(ours, ga, args, "")?
+            let _ = xr_run(theirs, gb, args, "")?
+            let fa = xr_files(ga)?
+            assert fa.contains("gest.db\n")
+            assert !fa.contains("-wal") && !fa.contains("-shm")
+            assert fa == xr_files(gb)?
+        }
+        // A local project: commands that write, and the sync import and export.
+        let seed = xr_fresh(t.path(), "s")?
+        let a = xr_fresh(t.path(), "a")?
+        let b = xr_fresh(t.path(), "b")?
+        let id = xr_project(theirs, seed, a, b)?
+        // `sqlite3` above is the system tool: let one command of each side close the database first.
+        let lines: Vec<Vec<str>> = [["task", "tag", id.clone(), "x"], ["task", "untag", id.clone(), "x"], ["task", "cancel", id.clone()], ["task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]]
+        for args in lines {
+            let ra = xr_run(ours, a, args, "")?
+            let rb = xr_run(theirs, b, args, "")?
+            assert ra.code == rb.code
+            let fa = xr_files(a)?
+            assert !fa.contains("-wal") && !fa.contains("-shm")
+            // A new tag gets a random id on each side, so ids are masked.
+            assert xr_ids(fa)? == xr_ids(xr_files(b)?)?
+        }
+    }
+}
+
+// libsql logs each statement at TRACE (`executing`, `preparing`, `query for prepared statement`,
+// `executing batch`), and the oracle's logger prints those records at -vvv.
+test "extra::cross::sql_trace_lines_at_vvv_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        // A fresh global database: open, every migration, then the project lookup.
+        let n: u64 = 0
+        let xr_cmds4: Vec<Vec<str>> = [["-vvv", "task", "list"], ["-vvv", "tag", "add", "x", "y"]]
+        for args in xr_cmds4 {
+            let a = xr_fresh(t.path(), "fa${n}")?
+            let b = xr_fresh(t.path(), "fb${n}")?
+            n += 1
+            let ra = xr_run(ours, a, args, "")?
+            let rb = xr_run(theirs, b, args, "")?
+            assert ra.code == rb.code
+            assert xr_mask(ra.stderr, a)? == xr_mask(rb.stderr, b)?
+            assert ra.stderr.contains("TRACE executing batch `")
+        }
+        // A local project with the sync import and export around worked commands.
+        let seed = xr_fresh(t.path(), "s")?
+        let a = xr_fresh(t.path(), "a")?
+        let b = xr_fresh(t.path(), "b")?
+        let id = xr_project(theirs, seed, a, b)?
+        let lines: Vec<Vec<str>> = [["-vvv", "task", "tag", id.clone(), "bar"], ["-vvv", "task", "untag", id.clone(), "keep"], ["-vvv", "task", "cancel", id.clone()], ["-vvv", "--no-color", "task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]]
+        for args in lines {
+            let ra = xr_run(ours, a, args, "")?
+            let rb = xr_run(theirs, b, args, "")?
+            assert ra.code == rb.code
+            // The export's statements come in an order that depends on the clock (both binaries
+            // vary alike from one input), so the lines are compared as a sorted list.
+            assert xr_sorted(xr_mask(ra.stderr, a)?)? == xr_sorted(xr_mask(rb.stderr, b)?)?
+            assert ra.stderr.contains("TRACE preparing `")
+        }
+        // Below trace there is none.
+        let rv = xr_run(ours, a, ["-vv", "task", "tag", id.clone(), "z"], "")?
+        assert !rv.stderr.contains("TRACE")
+    }
+}
+
+// libsql's SQLite refuses a database whose full path name (symlinks resolved), plus 8 bytes for
+// the "-journal" suffix, is longer than its 512-byte limit, so 504 bytes is the longest path that
+// opens. Run as `sh -c XR_LONG_DB sh BIN ROOT L MODE`: it makes the directories so that the
+// database path is L bytes long, written from ROOT as given, then runs `init --local` (MODE
+// local, the project at that path) or `init` (MODE global, XDG_DATA_HOME at that path), and prints
+// the exit code, the output with the long directory as D, ROOT as ROOT and ids as ID, and the files under it.
+priv const XR_LONG_DB: str = r#"bin=$1; root=$2; L=$3; mode=$4
+mkdir -p "$root/home" "$root/tmp" || exit 9
+if [ "$mode" = local ]; then suffix=/.gest/gest.db; else suffix=/gest/gest.db; fi
+d="$root/long"
+need=$((L - ${#d} - ${#suffix}))
+while [ "$need" -gt 0 ]; do
+  if [ "$need" -eq 202 ]; then n=199; elif [ "$need" -gt 201 ]; then n=200; else n=$((need - 1)); fi
+  d="$d/$(printf "%${n}s" | tr ' ' a)"
+  need=$((need - n - 1))
+done
+mkdir -p "$d" || exit 9
+if [ "$mode" = local ]; then cwd=$d; data=$root/home/.local/share; set -- init --local
+else cwd=$root/home; data=$d; set -- init; fi
+cd "$cwd" || exit 9
+env -i PATH=/usr/bin:/bin HOME="$root/home" LANG=C.UTF-8 TZ=UTC TERM=dumb NO_COLOR=1 \
+  XDG_CONFIG_HOME="$root/home/.config" XDG_DATA_HOME="$data" XDG_STATE_HOME="$root/home/.local/state" \
+  XDG_CACHE_HOME="$root/home/.cache" TMPDIR="$root/tmp" HTTPS_PROXY=http://127.0.0.1:9 \
+  HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 "$bin" "$@" </dev/null >"$root/out" 2>"$root/err"
+echo "rc=$? len=$((${#d} + ${#suffix}))"
+real=$(cd "$root" && pwd -P)
+sed -E -e "s#$d#D#g" -e "s#$real#ROOT#g" -e "s#$root#ROOT#g" -e 's/[k-z]{8,}/ID/g' "$root/out" "$root/err"
+cd "$d" && find . | sort"#
+
+test "extra::cross::a_database_path_over_504_bytes_fails_as_the_oracle_does" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxl")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        // (mode, length, whether the root is written through the /tmp symlink, the oracle's code).
+        // Through /tmp (8 bytes shorter than /private/tmp), 496 bytes is the longest that opens.
+        let cases: Vec<(str, u64, bool, str)> = [
+            ("local", 503, false, "rc=0 "), ("local", 504, false, "rc=0 "), ("local", 505, false, "rc=74 "),
+            ("global", 504, false, "rc=0 "), ("global", 505, false, "rc=74 "),
+            ("global", 496, true, "rc=0 "), ("global", 497, true, "rc=74 "), ("local", 700, false, "rc=74 "),
+        ]
+        let n: u64 = 0
+        for c in cases {
+            let a = xr_fresh(t.path(), "a${n}")?
+            let b = xr_fresh(t.path(), "b${n}")?
+            n += 1
+            // xr_fresh resolves /tmp to /private/tmp; the symlinked cases give the path through /tmp.
+            let ra = if c.2 { a.replace("/private/tmp/", "/tmp/") } else { a.clone() }
+            let rb = if c.2 { b.replace("/private/tmp/", "/tmp/") } else { b.clone() }
+            let mine = xr_sh(XR_LONG_DB, [ours.clone(), ra, "${c.1}", c.0.clone()])?
+            let oracle = xr_sh(XR_LONG_DB, [theirs.clone(), rb, "${c.1}", c.0.clone()])?
+            assert oracle.starts_with("${c.3}len=${c.1}\n")
+            assert mine == oracle
+            if c.3 == "rc=74 " {
+                let dbname = if c.0 == "local" { "D/.gest/gest.db" } else { "D/gest/gest.db" }
+                assert oracle.contains("ERROR Failed to connect to database: `Unable to open connection to local database ${dbname}: 14`\n")
+            }
+        }
+    }
+}
+
+// Paths that SQLite's `unixFullPathname` resolves differently from the name as given. Run as
+// `sh -c XR_DB_LINKS sh BIN ROOT MODE L`, with `init` and XDG_DATA_HOME at ROOT/data or at a
+// long directory:
+// - `dangle`: `gest/gest.db` is a dangling symlink to `x.db` in a directory whose path, with
+//   `/x.db`, is L bytes long. It prints whether the target file exists afterwards.
+// - `loop`: `gest/gest.db` is one of two symlinks that point at each other (ELOOP).
+// - `nfd`: a directory named in NFD exists, and the data dir is given through its NFC name;
+//   `nfc` is the other way round. The data dir path, with `/gest/gest.db`, is L bytes long.
+// It prints the exit code, the output with the paths masked, and the files under ROOT.
+priv const XR_DB_LINKS: str = r#"bin=$1; root=$2; mode=$3; L=$4
+export LC_ALL=C
+mkdir -p "$root/home" "$root/tmp" || exit 9
+long() { # long BASE SUFFIX: a directory under BASE whose path with SUFFIX is L bytes long
+  d=$1; need=$((L - ${#1} - ${#2}))
+  while [ "$need" -gt 0 ]; do
+    if [ "$need" -eq 202 ]; then n=199; elif [ "$need" -gt 201 ]; then n=200; else n=$((need - 1)); fi
+    d="$d/$(printf "%${n}s" | tr ' ' a)"
+    need=$((need - n - 1))
+  done
+  printf %s "$d"
+}
+nfc=$(printf '\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251\303\251')
+nfd=$(printf 'e\314\201e\314\201e\314\201e\314\201e\314\201e\314\201e\314\201e\314\201e\314\201e\314\201')
+data=$root/data
+case $mode in
+  dangle) t=$(long "$root/t" /x.db); mkdir -p "$t" "$data/gest" && ln -s "$t/x.db" "$data/gest/gest.db" ;;
+  loop) mkdir -p "$data/gest" && ln -s "$data/gest/b" "$data/gest/gest.db" && ln -s "$data/gest/gest.db" "$data/gest/b" ;;
+  nfd) mkdir -p "$root/$nfd" && data=$(long "$root/$nfc" /gest/gest.db) && mkdir -p "$data" ;;
+  nfc) mkdir -p "$root/$nfc" && data=$(long "$root/$nfd" /gest/gest.db) && mkdir -p "$data" ;;
+esac
+cd "$root/home" || exit 9
+env -i PATH=/usr/bin:/bin HOME="$root/home" LANG=C.UTF-8 TZ=UTC TERM=dumb NO_COLOR=1 \
+  XDG_CONFIG_HOME="$root/home/.config" XDG_DATA_HOME="$data" XDG_STATE_HOME="$root/home/.local/state" \
+  XDG_CACHE_HOME="$root/home/.cache" TMPDIR="$root/tmp" HTTPS_PROXY=http://127.0.0.1:9 \
+  HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 "$bin" init </dev/null >"$root/out" 2>"$root/err"
+echo "rc=$?"
+real=$(cd "$root" && pwd -P)
+sed -E -e "s#$data#DATA#g" -e "s#$real#ROOT#g" -e "s#$root#ROOT#g" -e 's/[k-z]{8,}/ID/g' "$root/out" "$root/err"
+[ "$mode" = dangle ] && { [ -e "$t/x.db" ] && echo "target: created" || echo "target: absent"; }
+cd "$root" && find . -path ./tmp -prune -o -path ./home -prune -o -print | sed -E 's/a{20,}/A/g' | sort"#
+
+test "extra::cross::database_paths_through_symlinks_and_unicode_forms_open_as_the_oracle_opens_them" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gxk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = xr_oracle(t.path())?
+        // (mode, length, the oracle's exit code).
+        let cases: Vec<(str, u64, str)> = [
+            ("dangle", 504, "rc=0\n"), ("dangle", 505, "rc=74\n"), ("loop", 0, "rc=74\n"),
+            ("nfd", 503, "rc=0\n"), ("nfd", 504, "rc=0\n"), ("nfd", 505, "rc=74\n"),
+            ("nfc", 504, "rc=0\n"), ("nfc", 505, "rc=74\n"),
+        ]
+        let n: u64 = 0
+        for c in cases {
+            let a = xr_fresh(t.path(), "a${n}")?
+            let b = xr_fresh(t.path(), "b${n}")?
+            n += 1
+            let mine = xr_sh(XR_DB_LINKS, [ours.clone(), a, c.0.clone(), "${c.1}"])?
+            let oracle = xr_sh(XR_DB_LINKS, [theirs.clone(), b, c.0.clone(), "${c.1}"])?
+            assert oracle.starts_with(c.2)
+            assert mine == oracle
+            if c.0 == "dangle" {
+                // libsql refuses before SQLite creates the file the link points at.
+                let want = if c.2 == "rc=74\n" { "target: absent\n" } else { "target: created\n" }
+                assert mine.contains(want)
+            }
+        }
+    }
+}

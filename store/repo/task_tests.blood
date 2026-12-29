@@ -1,0 +1,616 @@
+namespace gest.store.repo.task
+
+// Port of the tests in src/store/repo/task.rs. Rust's `setup()` opens a temp store and inserts
+// a project rooted at `/tmp/task-test`; the port's `setup` takes the temp dir from the test.
+
+priv fn setup(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn, gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    errdefer gest.store.sqlite.Conn.close(move conn)
+    let project = gest.store.model.project.Model.new("/tmp/task-test")
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        [.Text(project.id.to_string()), .Text(project.root.clone()), .Text(project.created_at.to_rfc3339()), .Text(project.updated_at.to_rfc3339())],
+    )?
+    let pid = project.id.clone()
+    (store, conn, pid)
+}
+
+/// `(event_type, semantic_type, old_value, new_value)` of the one event of a transaction.
+priv fn semantic_row(conn: gest.store.sqlite.Conn, tx_id: gest.store.model.primitives.id.Id) -> (str, Option<str>, Option<str>, Option<str>)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(
+        conn,
+        "SELECT event_type, semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1",
+        [.Text(tx_id.to_string())],
+    )?
+    let row = rows[0].clone()
+    (gest.store.text_at(row, 0)?, gest.store.opt_text_at(row, 1), gest.store.opt_text_at(row, 2), gest.store.opt_text_at(row, 3))
+}
+
+// all
+
+test "gest::store::repo::task::tests::all::it_returns_all_tasks_when_all_flag_set" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Open" })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+
+        let tasks = all(conn, pid, gest.store.model.task.Filter { all: true })?
+        assert tasks.len() == 2
+    }
+}
+
+test "gest::store::repo::task::tests::all::it_returns_non_terminal_tasks_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Open task" })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Done task", status: .Some(.Done) })?
+
+        let tasks = all(conn, pid, gest.store.model.task.Filter {})?
+        assert tasks.len() == 1
+        assert tasks[0].title == "Open task"
+    }
+}
+
+// create
+
+test "gest::store::repo::task::tests::create_fn::it_creates_a_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let new = gest.store.model.task.New { title: "My task", description: "Do something", priority: .Some(1) }
+        let task = create(conn, pid, new)?
+
+        assert task.title == "My task"
+        assert task.description == "Do something"
+        assert task.priority == .Some(1)
+        assert task.status == .Open
+        assert task.resolved_at.is_none()
+    }
+}
+
+test "gest::store::repo::task::tests::create_fn::it_sets_resolved_at_for_terminal_status" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+
+        assert task.resolved_at.is_some()
+    }
+}
+
+// delete
+
+test "gest::store::repo::task::tests::delete_fn::it_deletes_a_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = create(conn, pid, gest.store.model.task.New { title: "Delete me" })?
+
+        let deleted = delete(conn, task.id)?
+        assert deleted
+
+        let found = find_by_id(conn, task.id)?
+        assert found.is_none()
+    }
+}
+
+test "gest::store::repo::task::tests::delete_fn::it_returns_false_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let deleted = delete(conn, gest.store.model.primitives.id.Id.new())?
+        assert !deleted
+    }
+}
+
+// find_by_id
+
+test "gest::store::repo::task::tests::find_by_id_fn::it_returns_none_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let found = find_by_id(conn, gest.store.model.primitives.id.Id.new())?
+        assert found == .None
+    }
+}
+
+// prefix_length_for_id
+
+test "gest::store::repo::task::tests::prefix_length_for_id_fn::it_matches_per_id_prefix_lengths_for_active_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let ids: Vec<str> = []
+        for i in 0..4 {
+            let t = create(conn, pid, gest.store.model.task.New { title: "Open ${i}" })?
+            ids.push(t.id.to_string())
+        }
+
+        let map = per_id_prefix_lengths(conn, pid)?
+        assert ids.len() == 4 && map.len() == 4
+        for id in ids {
+            let narrow = prefix_length_for_id(conn, pid, id)?
+            assert map.lookup(id) == .Some(narrow)
+        }
+    }
+}
+
+test "gest::store::repo::task::tests::prefix_length_for_id_fn::it_matches_per_id_prefix_lengths_for_terminal_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active = create(conn, pid, gest.store.model.task.New { title: "Active" })?
+        let done = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+
+        let map = per_id_prefix_lengths(conn, pid)?
+
+        let active_narrow = prefix_length_for_id(conn, pid, active.id.to_string())?
+        let done_narrow = prefix_length_for_id(conn, pid, done.id.to_string())?
+
+        assert map.lookup(active.id.to_string()) == .Some(active_narrow)
+        assert map.lookup(done.id.to_string()) == .Some(done_narrow)
+    }
+}
+
+test "gest::store::repo::task::tests::prefix_length_for_id_fn::it_returns_one_when_no_other_tasks_exist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task = create(conn, pid, gest.store.model.task.New { title: "Only" })?
+
+        let got = prefix_length_for_id(conn, pid, task.id.to_string())?
+
+        assert got == 1
+    }
+}
+
+// semantic events
+
+test "gest::store::repo::task::tests::semantic_events::it_records_a_created_event_when_creating_a_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task create")?
+        let task = create(conn, pid, gest.store.model.task.New { title: "Task" })?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+
+        let (event_type, semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert event_type == "created"
+        assert semantic == .Some("created")
+        assert old == .None
+        assert new == .None
+    }
+}
+
+test "gest::store::repo::task::tests::semantic_events::it_records_a_priority_change_event_when_updating_task_priority" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task = create(conn, pid, gest.store.model.task.New { title: "Task", priority: .Some(3) })?
+        let before = task.to_json()
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        let updated = update(conn, task.id, gest.store.model.task.Patch { priority: .Some(.Some(1)) })?
+        let .Some(old_p) = task.priority else {
+            assert false
+            return
+        }
+        let .Some(new_p) = updated.priority else {
+            assert false
+            return
+        }
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "modified", .Some(before), .Some("priority-change"), .Some("${old_p}"), .Some("${new_p}"))?
+
+        let (_event_type, semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert semantic == .Some("priority-change")
+        assert old == .Some("3")
+        assert new == .Some("1")
+    }
+}
+
+test "gest::store::repo::task::tests::semantic_events::it_records_a_status_change_event_when_updating_task_status" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let task = create(conn, pid, gest.store.model.task.New { title: "Task" })?
+        let before = task.to_json()
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task claim")?
+        let updated = update(conn, task.id, gest.store.model.task.Patch { status: .Some(.InProgress) })?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "modified", .Some(before), .Some("status-change"), .Some(task.status.to_string()), .Some(updated.status.to_string()))?
+
+        let (event_type, semantic, old, new) = semantic_row(conn, tx.id)?
+
+        assert event_type == "modified"
+        assert semantic == .Some("status-change")
+        assert old == .Some("open")
+        assert new == .Some("in-progress")
+    }
+}
+
+// shortest prefix
+
+test "gest::store::repo::task::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_active_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active_ids: Vec<str> = []
+        for i in 0..5 {
+            let t = create(conn, pid, gest.store.model.task.New { title: "Open ${i}" })?
+            active_ids.push(t.id.to_string())
+        }
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Cancelled", status: .Some(.Cancelled) })?
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(active_ids)
+        let got = shortest_active_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::task::tests::shortest_prefix_fns::it_matches_min_unique_prefix_over_all_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let all_ids: Vec<str> = []
+        for i in 0..3 {
+            let t = create(conn, pid, gest.store.model.task.New { title: "Open ${i}" })?
+            all_ids.push(t.id.to_string())
+        }
+        let done = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+        all_ids.push(done.id.to_string())
+
+        let expected = gest.ui.components.atoms.id.min_unique_prefix(all_ids)
+        let got = shortest_all_prefix(conn, pid)?
+
+        assert got == expected
+    }
+}
+
+test "gest::store::repo::task::tests::shortest_prefix_fns::it_returns_one_for_empty_population" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        assert shortest_active_prefix(conn, pid)? == 1
+        assert shortest_all_prefix(conn, pid)? == 1
+    }
+}
+
+// status_counts
+
+test "gest::store::repo::task::tests::status_counts_fn::it_groups_counts_by_status_in_one_query" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Open 1" })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Open 2" })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Done", status: .Some(.Done) })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Cancelled", status: .Some(.Cancelled) })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "In progress", status: .Some(.InProgress) })?
+
+        let counts = status_counts(conn, pid)?
+
+        assert counts.open == 2
+        assert counts.done == 1
+        assert counts.cancelled == 1
+        assert counts.in_progress == 1
+        assert counts.total == 5
+    }
+}
+
+test "gest::store::repo::task::tests::status_counts_fn::it_returns_zeros_for_empty_project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let counts = status_counts(conn, pid)?
+
+        assert counts.open == 0
+        assert counts.done == 0
+        assert counts.cancelled == 0
+        assert counts.in_progress == 0
+        assert counts.total == 0
+    }
+}
+
+// update
+
+test "gest::store::repo::task::tests::update_fn::it_sets_resolved_at_when_completing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = create(conn, pid, gest.store.model.task.New { title: "Task" })?
+
+        let updated = update(conn, task.id, gest.store.model.task.Patch { status: .Some(.Done) })?
+
+        assert updated.resolved_at.is_some()
+        assert updated.status == .Done
+    }
+}
+
+test "gest::store::repo::task::tests::update_fn::it_updates_title" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = create(conn, pid, gest.store.model.task.New { title: "Old" })?
+
+        let updated = update(conn, task.id, gest.store.model.task.Patch { title: .Some("New") })?
+
+        assert updated.title == "New"
+    }
+}
+
+// record_update
+
+/// The semantic type of each event recorded for the task, in insert order.
+priv fn semantic_types(conn: gest.store.sqlite.Conn, task: gest.store.model.task.Model) -> Vec<Option<str>>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let rows = gest.store.repo.query(conn, "SELECT semantic_type FROM transaction_events WHERE row_id = ?1 ORDER BY rowid", [.Text(task.id.to_string())])?
+    [gest.store.opt_text_at(r, 0) for r in rows]
+}
+
+test "gest::store::repo::task::tests::record_update_fn::it_records_the_same_events_as_the_cli_did" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let before = create(conn, pid, gest.store.model.task.New { title: "T", priority: .Some(1) })?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+
+        let done = update(conn, before.id, gest.store.model.task.Patch { status: .Some(.Done), priority: .Some(.Some(2)) })?
+        record_update(conn, tx.id, before, done)?
+        let renamed = update(conn, before.id, gest.store.model.task.Patch { title: .Some("U") })?
+        record_update(conn, tx.id, done, renamed)?
+
+        let want: Vec<Option<str>> = [.Some("completed"), .Some("priority-change"), .None]
+        assert semantic_types(conn, before)? == want
+    }
+}
+
+// Beyond the Rust suite.
+
+priv fn titles(tasks: Vec<gest.store.model.task.Model>) -> Vec<str> {
+    [t.title.clone() for t in tasks]
+}
+
+test "extra::all numbers the status, assignee and tag parameters in order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let ann = gest.store.repo.author.find_or_create(conn, "ann", .None, .Human)?
+        let bob = gest.store.repo.author.find_or_create(conn, "bob", .None, .Human)?
+
+        let hit = create(conn, pid, gest.store.model.task.New { assigned_to: .Some(ann.id.clone()), status: .Some(.InProgress), title: "Hit" })?
+        let untagged = create(conn, pid, gest.store.model.task.New { assigned_to: .Some(ann.id.clone()), status: .Some(.InProgress), title: "Untagged" })?
+        let open = create(conn, pid, gest.store.model.task.New { assigned_to: .Some(ann.id.clone()), title: "Open" })?
+        let other = create(conn, pid, gest.store.model.task.New { assigned_to: .Some(bob.id.clone()), status: .Some(.InProgress), title: "Bob's" })?
+        for t in [hit.id.clone(), open.id.clone(), other.id.clone()] {
+            let _ = gest.store.repo.tag.attach(conn, .Task, t, "x")?
+        }
+        assert untagged.title == "Untagged"
+
+        let filter = gest.store.model.task.Filter { assigned_to: .Some("ann"), status: .Some(.InProgress), tag: .Some("x") }
+        let want: Vec<str> = ["Hit"]
+        assert titles(all(conn, pid, filter)?) == want
+
+        let by_tag = gest.store.model.task.Filter { tag: .Some("x") }
+        assert all(conn, pid, by_tag)?.len() == 3
+        let by_assignee = gest.store.model.task.Filter { assigned_to: .Some("bob") }
+        let want_bob: Vec<str> = ["Bob's"]
+        assert titles(all(conn, pid, by_assignee)?) == want_bob
+    }
+}
+
+test "extra::all with a terminal status filter finds nothing unless all is set" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = create(conn, pid, gest.store.model.task.New { status: .Some(.Done), title: "Done" })?
+
+        assert all(conn, pid, gest.store.model.task.Filter { status: .Some(.Done) })?.is_empty()
+        assert all(conn, pid, gest.store.model.task.Filter { all: true, status: .Some(.Done) })?.len() == 1
+    }
+}
+
+test "extra::all leaves out the tasks of other projects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let other = gest.store.repo.project.create(conn, "/tmp/task-test-other")?
+        let _ = create(conn, other.id, gest.store.model.task.New { title: "Elsewhere" })?
+        let _ = create(conn, pid, gest.store.model.task.New { title: "Here" })?
+
+        let want: Vec<str> = ["Here"]
+        assert titles(all(conn, pid, gest.store.model.task.Filter { all: true })?) == want
+        assert status_counts(conn, pid)?.total == 1
+    }
+}
+
+test "extra::update of a missing task fails not found with its short id" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let missing = gest.store.model.primitives.id.Id.new()
+
+        let r = try update(conn, missing, gest.store.model.task.Patch { title: .Some("x") })
+        assert r is .Err(e) && e.message() == "not found: task ${missing.short()}"
+        let f = try find_required_by_id(conn, missing)
+        assert f is .Err(e2) && e2.message() == "not found: task ${missing.short()}"
+    }
+}
+
+test "extra::update sets resolved_at for a terminal status and clears it otherwise, and can clear priority and assignee" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let ann = gest.store.repo.author.find_or_create(conn, "ann", .None, .Human)?
+        let t = create(conn, pid, gest.store.model.task.New { assigned_to: .Some(ann.id.clone()), priority: .Some(2), title: "T" })?
+
+        let done = update(conn, t.id, gest.store.model.task.Patch { status: .Some(.Cancelled) })?
+        assert done.resolved_at.is_some()
+        let reopened = update(conn, t.id, gest.store.model.task.Patch { priority: .Some(.None), assigned_to: .Some(.None), status: .Some(.Open) })?
+        assert reopened.resolved_at.is_none()
+        assert reopened.priority.is_none()
+        assert reopened.assigned_to.is_none()
+
+        let rows = gest.store.repo.query(conn, "SELECT typeof(priority), typeof(assigned_to), typeof(resolved_at), metadata FROM tasks WHERE id = ?1", [.Text(t.id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "null"
+        assert gest.store.text_at(rows[0], 1)? == "null"
+        assert gest.store.text_at(rows[0], 2)? == "null"
+        assert gest.store.text_at(rows[0], 3)? == "{}"
+    }
+}
+
+test "extra::record_update records a status and a priority event together, and one modified event otherwise" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t = create(conn, pid, gest.store.model.task.New { title: "T" })?
+
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        let after = update(conn, t.id, gest.store.model.task.Patch { status: .Some(.Done), priority: .Some(.Some(0)) })?
+        record_update(conn, tx.id, t, after)?
+        let rows = gest.store.repo.query(conn, "SELECT semantic_type, old_value, new_value FROM transaction_events WHERE transaction_id = ?1 ORDER BY rowid", [.Text(tx.id.to_string())])?
+        assert rows.len() == 2
+        assert gest.store.opt_text_at(rows[0], 0) == .Some("completed")
+        assert gest.store.opt_text_at(rows[0], 1) == .Some("open")
+        assert gest.store.opt_text_at(rows[0], 2) == .Some("done")
+        assert gest.store.opt_text_at(rows[1], 0) == .Some("priority-change")
+        assert gest.store.opt_text_at(rows[1], 1) == .None
+        assert gest.store.opt_text_at(rows[1], 2) == .Some("0")
+
+        let tx2 = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        let again = update(conn, t.id, gest.store.model.task.Patch { title: .Some("T2") })?
+        record_update(conn, tx2.id, after, again)?
+        let (event, semantic, _, _) = semantic_row(conn, tx2.id)?
+        assert event == "modified" && semantic == .None
+    }
+}
+
+test "extra::prefix_length_for_id is 1 for an empty id" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = create(conn, pid, gest.store.model.task.New { title: "T" })?
+
+        assert prefix_length_for_id(conn, pid, "")? == 1
+        assert first_char("") == .None
+        assert first_char("é1") == .Some("é")
+    }
+}
+
+// WP06 review finding 3 (mutants M17 and M18): the default list hides cancelled tasks as well as
+// done ones, and lists the newest first.
+test "extra::all hides done and cancelled tasks by default and lists the newest first" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let rows: Vec<(str, str, str)> = [
+            ("Middle", "open", "2026-01-02T00:00:00+00:00"),
+            ("Oldest", "in-progress", "2026-01-01T00:00:00+00:00"),
+            ("Newest", "open", "2026-01-03T00:00:00+00:00"),
+            ("Done", "done", "2026-01-04T00:00:00+00:00"),
+            ("Cancelled", "cancelled", "2026-01-05T00:00:00+00:00"),
+        ]
+        for (title, status, at) in rows {
+            let id = gest.store.model.primitives.id.Id.new()
+            let _ = gest.store.repo.execute(
+                conn,
+                "INSERT INTO tasks (id, project_id, title, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                [.Text(id.to_string()), .Text(pid.to_string()), .Text(title.clone()), .Text(status.clone()), .Text(at.clone())],
+            )?
+        }
+        let shown: Vec<str> = [t.title.clone() for t in all(conn, pid, gest.store.model.task.Filter {})?]
+        assert shown == ["Newest", "Middle", "Oldest"]
+        let every: Vec<str> = [t.title.clone() for t in all(conn, pid, gest.store.model.task.Filter.all())?]
+        assert every == ["Cancelled", "Done", "Newest", "Middle", "Oldest"]
+    }
+}

@@ -1,0 +1,713 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/{search,tag,undo}/*.rs (WP08).
+
+/// `unique_prefix_lengths` of the Rust search test: for each id (cut to 8 characters), one more
+/// than its longest common prefix with any other, at least 1 and at most 8.
+pub fn w8_unique_prefix_lengths(ids: Vec<str>) -> Vec<u64> {
+    let shorts: Vec<str> = [w8_first_chars(id, 8) for id in ids]
+    let out: Vec<u64> = []
+    for i in 0..shorts.len() {
+        let len: u64 = 1
+        for j in 0..shorts.len() {
+            if i == j {
+                continue
+            }
+            let a = shorts[i]
+            let b = shorts[j]
+            let common: u64 = 0
+            while common < a.len() && common < b.len() && a.byte(common) == b.byte(common) {
+                common += 1
+            }
+            let cand = if common + 1 < 8 { common + 1 } else { 8 }
+            if cand > len {
+                len = cand
+            }
+        }
+        out.push(len)
+    }
+    out
+}
+
+/// The first `n` characters of `s` (ids are ASCII).
+pub fn w8_first_chars(s: str, n: u64) -> str {
+    if s.len() <= n { s.clone() } else { s[0..n].clone() }
+}
+
+/// Strip the key from the newest transaction's `entity_tags` created event, as gest recorded it
+/// before join-table events carried their key; that transaction's id (the Rust tests'
+/// `make_newest_tag_event_keyless`).
+pub fn w8_make_newest_tag_event_keyless(g: GestCmd) -> str needs { std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let tx = g.w8_sql("SELECT transaction_id FROM transaction_events WHERE table_name = 'entity_tags' AND event_type = 'created' ORDER BY rowid DESC LIMIT 1;")?
+    if tx.is_empty() {
+        fail StepFailed { what: "no entity_tags created event to strip", stderr: "" }
+    }
+    let _ = g.w8_sql("UPDATE transaction_events SET before_data = NULL WHERE transaction_id = '${tx}';")?
+    tx
+}
+
+@timeout(secs: 300)
+test "integration::commands::search::when_limiting::it_caps_each_entity_type_independently" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        for i in 0..4 {
+            let _ = g.create_task("findme task ${i}")?
+            let _ = g.w8_artifact("findme artifact ${i}", "body")?
+            let _ = g.w8_iteration("findme iteration ${i}")?
+        }
+        let r = g.run(["search", "findme", "--limit", "2", "--json"])?
+        assert r.code == 0
+        assert w8_json_len(r.stdout, ["tasks"]) == .Some(2)
+        assert w8_json_len(r.stdout, ["artifacts"]) == .Some(2)
+        assert w8_json_len(r.stdout, ["iterations"]) == .Some(2)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::search::when_prefix_highlighting::it_highlights_per_entity_pool_prefixes_in_search" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_ids: Vec<str> = []
+        for i in 0..6 {
+            task_ids.push(g.create_task("needle task ${i}")?)
+        }
+        let artifact_ids: Vec<str> = []
+        for i in 0..5 {
+            artifact_ids.push(g.w8_artifact("needle artifact ${i}", "body ${i}")?)
+        }
+        let iteration_ids: Vec<str> = []
+        for i in 0..4 {
+            iteration_ids.push(g.w8_iteration("needle iteration ${i}")?)
+        }
+        let r = g.w8_run_env(["search", "needle"], ["CLICOLOR_FORCE=1"], true)?
+        assert r.code == 0
+        let plain = strip_ansi(r.stdout)
+        for ids in [task_ids.clone(), artifact_ids.clone(), iteration_ids.clone()] {
+            let want = w8_unique_prefix_lengths(ids)
+            for i in 0..ids.len() {
+                let short = w8_first_chars(ids[i], 8)
+                assert plain.contains(short)
+                assert rendered_prefix_len(r.stdout, short) == .Some(want[i])
+            }
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::search::when_searching::it_finds_a_task_by_title" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("Searchable unicorn task")?
+        let r = g.run(["search", "unicorn"])?
+        assert r.code == 0
+        assert r.stdout.contains("Searchable unicorn task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::search::when_searching::it_respects_no_pager" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("Searchable narwhal task")?
+        let r = g.run(["--no-pager", "search", "narwhal"])?
+        assert r.code == 0
+        assert r.stdout.contains("Searchable narwhal task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::search::when_searching::it_returns_no_results_for_unmatched_query" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("Regular task")?
+        let r = g.run(["search", "zyxwvuts"])?
+        assert r.code == 0
+        assert r.stdout.contains("no results")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_adding::it_adds_tag_directly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("direct tag target")?
+        g.add_tag_direct(id, "direct")?
+        assert g.run(["tag", "list", "--task"])?.stdout.contains("direct")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_adding::it_rejects_duplicate_tag_add" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("duplicate tag")?
+        g.add_tag_direct(id, "dup")?
+        // A second add of the same label is accepted silently today; the Rust test pins that.
+        assert g.run(["tag", "add", id.clone(), "dup"])?.code == 0
+        assert w8_count(g.run(["tag", "list", "--task"])?.stdout, "dup") >= 1
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_adding::it_splits_comma_separated_positional_tags" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("comma tag add target")?
+        assert g.run(["tag", "add", id.clone(), "red, green,blue"])?.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("red")
+        assert out.contains("green")
+        assert out.contains("blue")
+        assert !out.contains("red, green")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_listing::it_lists_all_tags_without_filter" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_id = g.create_task("Tagged task")?
+        let artifact_id = g.w8_artifact("Tagged artifact", "body")?
+        g.w8_attach("task", task_id, "task-tag")?
+        g.w8_attach("artifact", artifact_id, "artifact-tag")?
+        let out = g.w8_out(["tag", "list"])?
+        assert out.contains("task-tag")
+        assert out.contains("artifact-tag")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_listing::it_filters_to_task_tags_only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_id = g.create_task("Tagged task")?
+        let artifact_id = g.w8_artifact("Tagged artifact", "body")?
+        g.w8_attach("task", task_id, "only-on-task")?
+        g.w8_attach("artifact", artifact_id, "only-on-artifact")?
+        let out = g.w8_out(["tag", "list", "--task"])?
+        assert out.contains("only-on-task")
+        assert !out.contains("only-on-artifact")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_listing::it_filters_to_artifact_tags_only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_id = g.create_task("Tagged task")?
+        let artifact_id = g.w8_artifact("Tagged artifact", "body")?
+        g.w8_attach("task", task_id, "only-on-task")?
+        g.w8_attach("artifact", artifact_id, "only-on-artifact")?
+        let out = g.w8_out(["tag", "list", "--artifact"])?
+        assert out.contains("only-on-artifact")
+        assert !out.contains("only-on-task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_listing::it_filters_to_iteration_tags_only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_id = g.create_task("Tagged task")?
+        let iteration_id = g.w8_iteration("Tagged iteration")?
+        g.w8_attach("task", task_id, "only-on-task")?
+        g.w8_attach("iteration", iteration_id, "only-on-iteration")?
+        let out = g.w8_out(["tag", "list", "--iteration"])?
+        assert out.contains("only-on-iteration")
+        assert !out.contains("only-on-task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_listing::it_rejects_combined_filters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        assert g.run(["tag", "list", "--task", "--artifact"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_removing::it_errors_on_unknown_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("no tags here")?
+        // Removing a label that was never attached is accepted today; the Rust test pins that.
+        assert g.run(["tag", "remove", id.clone(), "never-added"])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_removing::it_removes_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("tag removal target")?
+        g.add_tag_direct(id, "keep")?
+        g.add_tag_direct(id, "drop")?
+        assert g.run(["tag", "remove", id.clone(), "drop"])?.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("keep")
+        assert !out.contains("drop")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_removing::it_lists_only_the_tags_it_removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("partial removal")?
+        g.add_tag_direct(id, "present")?
+        let r = g.run(["tag", "remove", id.clone(), "present,absent"])?
+        assert r.code == 0
+        let out = strip_ansi(r.stdout)
+        let removed = ""
+        for line in rust_lines(out) {
+            if line.contains("tags") {
+                removed = line.clone()
+                break
+            }
+        }
+        assert removed.contains("present") && !removed.contains("absent")
+        assert out.contains("not tagged") && out.contains("absent")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::tag::when_removing::it_reports_a_repeated_label_once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("repeated label")?
+        g.add_tag_direct(id, "x")?
+        let r = g.run(["tag", "remove", id.clone(), "x,x"])?
+        assert r.code == 0
+        assert !strip_ansi(r.stdout).contains("not tagged")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_a_task_creation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Undoable task")?
+        let _ = g.w8_ok(["task", "show", id.clone()])?
+        let r = g.run(["undo"])?
+        assert r.code == 0
+        assert r.stdout.contains("undone")
+        assert g.run(["task", "show", id.clone()])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_errors_when_nothing_to_undo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["undo"])?
+        assert r.code != 0
+        assert std.text.ascii_lower_str(r.stderr).contains("nothing to undo")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_tagging_a_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Tagged task")?
+        g.add_tag_direct(id, "undo-me")?
+        let _ = g.w8_ok(["undo"])?
+        assert !g.w8_out(["task", "show", id.clone(), "--json"])?.contains("undo-me")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_adding_a_task_to_an_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let iteration = g.w8_iteration("Sprint")?
+        let task = g.create_task("Planned task")?
+        let _ = g.w8_out(["iteration", "add", iteration.clone(), task.clone()])?
+        let _ = g.w8_ok(["undo"])?
+        assert !g.w8_out(["iteration", "show", iteration.clone(), "--json"])?.contains(task)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_creating_a_task_into_an_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let iteration = g.w8_iteration("Sprint")?
+        let task = g.w8_out(["task", "create", "Born planned", "--iteration", iteration.clone(), "--quiet"])?.trim()
+        let _ = g.w8_ok(["undo"])?
+        assert !g.w8_out(["iteration", "show", iteration.clone(), "--json"])?.contains(task)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_restores_the_tags_a_task_update_replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_out(["task", "create", "Tagged", "--tag", "a", "--tag", "b", "--quiet"])?.trim()
+        let _ = g.w8_out(["task", "update", id.clone(), "--tag", "a", "--tag", "c"])?
+        assert g.w8_task_tags(id)? == ["a", "c"]
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(id)? == ["a", "b"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_restores_the_tags_an_artifact_update_replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_artifact("Spec", "body")?
+        g.add_tag_direct(id, "a")?
+        g.add_tag_direct(id, "b")?
+        let _ = g.w8_out(["artifact", "update", id.clone(), "--tag", "a", "--tag", "c"])?
+        let _ = g.w8_ok(["undo"])?
+        let tags = w8_json_strs(g.w8_out(["artifact", "show", id.clone(), "--json"])?, ["tags"])
+        tags.sort()
+        assert tags == ["a", "b"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_a_task_tag_command" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Tag me")?
+        g.attach_tag("task", id, "keep")?
+        g.attach_tag("task", id, "drop")?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(id)? == ["keep"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_leaves_no_tag_link_after_undoing_a_tagged_iteration_create" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_out(["iteration", "create", "Sprint", "--tag", "orphan", "--quiet"])?.trim()
+        assert g.w8_sql("SELECT COUNT(*) FROM entity_tags WHERE entity_id LIKE '${id}%';")? == "1"
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT COUNT(*) FROM entity_tags WHERE entity_id LIKE '${id}%';")? == "0"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_leaves_no_tag_link_after_undoing_a_tagged_artifact_create" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_out(["artifact", "create", "Spec", "--body", "x", "--tag", "t", "--quiet"])?.trim()
+        assert g.w8_sql("SELECT COUNT(*) FROM entity_tags WHERE entity_id LIKE '${id}%';")? == "1"
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT COUNT(*) FROM entity_tags WHERE entity_id LIKE '${id}%';")? == "0"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_restores_the_body_of_an_updated_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_artifact("Spec", "the old body")?
+        let _ = g.w8_out(["artifact", "update", id.clone(), "--body", "the new body"])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT body FROM artifacts WHERE id LIKE '${id}%';")? == "the old body"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_keeps_the_new_body_when_undoing_a_later_metadata_change" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.w8_artifact("Spec", "the old body")?
+        let _ = g.w8_out(["artifact", "update", id.clone(), "--body", "the new body"])?
+        let _ = g.w8_out(["artifact", "meta", "set", id.clone(), "owner", "ana"])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT body FROM artifacts WHERE id LIKE '${id}%';")? == "the new body"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_adds_no_tag_when_undoing_the_removal_of_a_tag_the_task_never_had" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Tagged")?
+        g.add_tag_direct(id, "a")?
+        let other = g.create_task("Other")?
+        g.add_tag_direct(other, "zzz")?
+        let _ = g.w8_out(["tag", "remove", id.clone(), "zzz"])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(id)? == ["a"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_adds_no_tag_when_undoing_a_task_untag_of_a_tag_the_task_never_had" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Tagged")?
+        g.add_tag_direct(id, "a")?
+        let other = g.create_task("Other")?
+        g.add_tag_direct(other, "zzz")?
+        let _ = g.w8_out(["task", "untag", id.clone(), "zzz"])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(id)? == ["a"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_puts_a_removed_task_back_in_its_phase" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let iteration = g.w8_iteration("Sprint")?
+        let task = g.create_task("Planned")?
+        let _ = g.w8_out(["iteration", "add", iteration.clone(), task.clone(), "--phase", "3"])?
+        let _ = g.w8_out(["iteration", "remove", iteration.clone(), task.clone()])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT phase, typeof(phase) FROM iteration_tasks WHERE iteration_id LIKE '${iteration}%' AND task_id LIKE '${task}%';")? == "3|integer"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_adds_no_task_when_undoing_the_removal_of_a_task_that_was_not_in_the_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let iteration = g.w8_iteration("Sprint")?
+        let task = g.create_task("Never planned")?
+        let _ = g.w8_out(["iteration", "remove", iteration.clone(), task.clone()])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT COUNT(*) FROM iteration_tasks WHERE task_id LIKE '${task}%';")? == "0"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_restores_only_the_tags_a_multi_label_remove_really_removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Tagged")?
+        g.add_tag_direct(id, "a")?
+        g.add_tag_direct(id, "b")?
+        let other = g.create_task("Other")?
+        g.add_tag_direct(other, "zzz")?
+        let _ = g.w8_out(["tag", "remove", id.clone(), "a", "zzz", "b", "nope"])?
+        assert g.w8_task_tags(id)?.is_empty()
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(id)? == ["a", "b"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_undoes_the_add_and_not_a_remove_from_the_wrong_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let planned = g.w8_iteration("Planned")?
+        let wrong = g.w8_iteration("Wrong")?
+        let task = g.create_task("Task")?
+        let _ = g.w8_out(["iteration", "add", planned.clone(), task.clone(), "--phase", "3"])?
+        let _ = g.w8_out(["iteration", "remove", wrong.clone(), task.clone()])?
+        let query = "SELECT iteration_id LIKE '${planned}%', phase FROM iteration_tasks WHERE task_id LIKE '${task}%';"
+        assert g.w8_sql(query)? == "1|3"
+        // The remove changed nothing, so it is not an undo step: undo takes back the add.
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql(query)? == ""
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_restores_the_phase_a_task_update_changed_in_every_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let first = g.w8_iteration("First")?
+        let second = g.w8_iteration("Second")?
+        let task = g.create_task("Planned")?
+        let _ = g.w8_out(["iteration", "add", first.clone(), task.clone(), "--phase", "2"])?
+        let _ = g.w8_out(["iteration", "add", second.clone(), task.clone(), "--phase", "4"])?
+        let _ = g.w8_out(["task", "update", task.clone(), "--phase", "7"])?
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_sql("SELECT i.title, it.phase FROM iteration_tasks it JOIN iterations i ON i.id = it.iteration_id WHERE it.task_id LIKE '${task}%' ORDER BY i.title;")? == "First|2\nSecond|4"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_skips_removals_that_removed_nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let task_id = g.create_task("noop removals")?
+        let iter_id = g.w8_iteration("noop sprint")?
+        g.attach_tag("task", task_id, "keep")?
+        let steps: Vec<Vec<str>> = [
+            ["tag", "remove", task_id.clone(), "never-added"],
+            ["task", "untag", task_id.clone(), "never-added"],
+            ["iteration", "remove", iter_id.clone(), task_id.clone()],
+        ]
+        for args in steps {
+            let _ = g.w8_ok(args.clone())?
+        }
+        let _ = g.w8_ok(["undo"])?
+        assert g.w8_task_tags(task_id)?.is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_skips_an_old_keyless_tag_event_with_a_warning_and_undoes_the_next_command" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Before")?
+        let _ = g.w8_out(["task", "update", id.clone(), "--title", "After"])?
+        g.attach_tag("task", id, "old-format")?
+        let skipped = w8_make_newest_tag_event_keyless(g)?
+        let r = g.run(["undo"])?
+        assert r.code == 0
+        assert r.stderr.contains("skipped")
+        assert r.stderr.contains(skipped[0..8])
+        assert r.stderr.contains("task tag")
+        assert g.w8_task_title(id)? == "Before"
+        assert g.w8_task_tags(id)? == ["old-format"]
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_does_not_offer_a_skipped_transaction_again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Before")?
+        let _ = g.w8_out(["task", "update", id.clone(), "--title", "After"])?
+        g.attach_tag("task", id, "old-format")?
+        let _ = w8_make_newest_tag_event_keyless(g)?
+        let _ = g.w8_ok(["undo"])?
+        let r = g.run(["undo"])?
+        assert r.code == 0
+        assert !r.stderr.contains("skipped")
+        assert g.run(["task", "show", id.clone()])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_does_not_count_a_skipped_transaction_as_one_of_the_steps" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Original")?
+        let _ = g.w8_out(["task", "update", id.clone(), "--title", "Second"])?
+        let _ = g.w8_out(["task", "update", id.clone(), "--title", "Third"])?
+        g.attach_tag("task", id, "old-format")?
+        let _ = w8_make_newest_tag_event_keyless(g)?
+        let r = g.run(["undo", "2"])?
+        assert r.code == 0
+        assert w8_count(r.stdout, "undone") == 2
+        assert g.w8_task_title(id)? == "Original"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_says_nothing_to_undo_when_only_a_skipped_transaction_is_left" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Only")?
+        g.attach_tag("task", id, "old-format")?
+        let _ = w8_make_newest_tag_event_keyless(g)?
+        // Mark every other transaction undone, so only the key-less tag transaction is left.
+        let _ = g.w8_sql("UPDATE transactions SET undone_at = '2026-01-01T00:00:00+00:00' WHERE command NOT LIKE '%tag%';")?
+        let r = g.run(["undo"])?
+        assert r.code != 0
+        assert r.stderr.contains("skipped")
+        assert std.text.ascii_lower_str(r.stderr).contains("nothing to undo")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::undo::when_undoing::it_still_stops_on_other_undo_failures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Before")?
+        let _ = g.w8_out(["task", "update", id.clone(), "--title", "After"])?
+        g.attach_tag("task", id, "broken")?
+        let tx = g.w8_sql("SELECT transaction_id FROM transaction_events ORDER BY rowid DESC LIMIT 1;")?
+        let _ = g.w8_sql("UPDATE transaction_events SET table_name = 'no_such_table' WHERE transaction_id = '${tx}';")?
+        let r = g.run(["undo"])?
+        assert r.code != 0
+        assert !r.stderr.contains("skipped")
+        assert g.w8_task_title(id)? == "After"
+    }
+}
+

@@ -1,0 +1,166 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/config/{when_getting,when_setting,when_showing}.rs. Rust
+// parses the written file with `toml::from_str` and checks typed values; these compare the file's
+// bytes with what the oracle writes, which pins the same values and their TOML types.
+
+test "integration::commands::config::when_getting::it_gets_a_config_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["config", "get", "log.level"])?
+        assert r.code == 0
+        assert r.stdout.contains("warn")
+    }
+}
+
+test "integration::commands::config::when_getting::it_gets_a_config_value_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["config", "get", "log.level", "--json"])?
+        assert r.code == 0
+        assert wp10_json(r.stdout)?.as_str() == .Some("warn")
+    }
+}
+
+test "integration::commands::config::when_setting::it_emits_a_success_message_with_the_resolved_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["config", "set", "log.level", "debug"])?
+        assert r.code == 0
+        let out = strip_ansi(r.stdout)
+        assert out.contains("project")
+        assert out.contains("${g.temp_dir_path()}/.gest.toml")
+    }
+}
+
+test "integration::commands::config::when_setting::it_infers_bool_int_and_string_value_types" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.step(["config", "set", "flags.enabled", "true"], "config set")?
+        let _ = g.step(["config", "set", "limits.count", "42"], "config set")?
+        let _ = g.step(["config", "set", "limits.ratio", "1.5"], "config set")?
+        let _ = g.step(["config", "set", "labels.name", "hello"], "config set")?
+        let content = std.sys.Fs.read_text("${g.temp_dir_path()}/.gest.toml")?
+        assert content == "[flags]\nenabled = true\n\n[labels]\nname = \"hello\"\n\n[limits]\ncount = 42\nratio = 1.5\n"
+    }
+}
+
+test "integration::commands::config::when_setting::it_round_trips_storage_cache_dir_through_set_and_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let cache_dir = "${g.temp_dir_path()}/custom-cache"
+        let _ = g.step(["config", "set", "storage.cache_dir", cache_dir.clone()], "config set")?
+        let content = std.sys.Fs.read_text("${g.temp_dir_path()}/.gest.toml")?
+        assert content == "[storage]\ncache_dir = \"${cache_dir}\"\n"
+        let r = g.run(["config", "get", "storage.cache_dir"])?
+        assert r.code == 0
+        assert r.stdout.contains(cache_dir)
+    }
+}
+
+test "integration::commands::config::when_setting::it_sets_a_nested_dot_path_key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.step(["config", "set", "a.b.c", "hello"], "config set")?
+        assert std.sys.Fs.read_text("${g.temp_dir_path()}/.gest.toml")? == "[a.b]\nc = \"hello\"\n"
+    }
+}
+
+test "integration::commands::config::when_setting::it_sets_a_project_scalar_and_creates_gest_toml" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let path = "${g.temp_dir_path()}/.gest.toml"
+        let _ = g.step(["config", "set", "log.level", "debug"], "config set")?
+        assert wp10_is_file(path)
+        assert std.sys.Fs.read_text(path)? == "[log]\nlevel = \"debug\"\n"
+    }
+}
+
+test "integration::commands::config::when_setting::it_updates_an_existing_key_without_clobbering_siblings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let path = "${g.temp_dir_path()}/.gest.toml"
+        wp10_write(path, "[log]\nlevel = \"warn\"\nformat = \"json\"\n\n[storage]\ndata_dir = \"/tmp/data\"\n")?
+        let _ = g.step(["config", "set", "log.level", "debug"], "config set")?
+        assert std.sys.Fs.read_text(path)? == "[log]\nformat = \"json\"\nlevel = \"debug\"\n\n[storage]\ndata_dir = \"/tmp/data\"\n"
+    }
+}
+
+test "integration::commands::config::when_setting::it_walks_ancestors_and_writes_to_the_most_local_project_config_file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let ancestor = "${g.temp_dir_path()}/.gest.toml"
+        wp10_write(ancestor, "[log]\nlevel = \"warn\"\n")?
+        let nested = "${g.temp_dir_path()}/sub/dir"
+        std.sys.Fs.make_dir_all(nested)?
+        wp10_ok(wp10_run_in(g, nested, ["config", "set", "log.level", "debug"])?, "config set")?
+        assert std.sys.Fs.read_text(ancestor)? == "[log]\nlevel = \"debug\"\n"
+        assert !wp10_exists("${nested}/.gest.toml")
+    }
+}
+
+test "integration::commands::config::when_setting::it_writes_to_the_global_config_path_when_global_flag_is_set" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let global = "${g.temp_dir_path()}/gest.toml"
+        let _ = g.step(["config", "set", "--global", "foo", "bar"], "config set")?
+        assert wp10_is_file(global)
+        assert std.sys.Fs.read_text(global)? == "foo = \"bar\"\n"
+    }
+}
+
+test "integration::commands::config::when_showing::it_shows_the_resolved_config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["config", "show"])?
+        assert r.code == 0
+        assert r.stdout.contains("[log]")
+    }
+}
+
+test "integration::commands::config::when_showing::it_shows_active_config_file_paths" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let project_config = "${g.temp_dir_path()}/.gest.toml"
+        wp10_write(project_config, "[log]\nlevel = \"info\"\n")?
+        let r = g.run(["config", "show"])?
+        assert r.code == 0
+        assert r.stdout.contains("project config")
+        assert r.stdout.contains(project_config)
+    }
+}
+
+test "integration::commands::config::when_showing::it_shows_config_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["config", "show", "--json"])?
+        assert r.code == 0
+        assert wp10_get(wp10_json(r.stdout)?, "log").is_object()
+    }
+}

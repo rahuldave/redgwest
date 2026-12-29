@@ -1,0 +1,13 @@
+cmd: gest iteration next <id33> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "id": "<ID37>",
+  "phase": 1,
+  "priority": 1,
+  "status": "open",
+  "title": "Phase one B"
+}
+--- stderr ---

@@ -1,0 +1,30 @@
+namespace gest.ui.components.views.iteration_graph
+
+// Extra tests: Rust has no unit tests for this view. The golden comes from the Rust oracle's
+// `gest iteration graph`, piped.
+
+priv fn gt(id: str, title: str, status: str, phase: u32, priority: Option<u8>, blocked_by: Vec<str>, is_blocking: bool) -> GraphTask {
+    GraphTask { blocked_by: blocked_by.clone(), id_short: id.clone(), is_blocking, phase, prefix_len: 1, priority, status: status.clone(), title: title.clone() }
+}
+
+priv fn plain(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "extra::iteration_graph::matches_oracle" {
+    // Phases arrive out of order and sort ascending, tasks keep their order within a phase.
+    let c = Component.new("Sprint one", [
+        gt("uouqsvuz", "Other", "in-progress", 2, .None, [], true),
+        gt("ysnnwrnq", "My task", "open", 1, .Some(2), ["uouqsvuz"], false),
+        gt("nrmpslrn", "Third", "open", 1, .None, [], false),
+    ])
+    assert plain(c) == "\n  Sprint one\n  2 phases · 3 tasks\n\n  ◆  Phase 1  ──\n  ├─╮\n  ⊗ │  ysnnwrnq  [P2]  My task                              ⊗ blocked  blocked-by uouqsvuz\n  │ ○  nrmpslrn        Third                                ○ open\n  ├─╯\n  │\n  ◆  Phase 2  ──\n  ◐  uouqsvuz  Other                                ◐ in progress  ! blocking\n"
+}
+
+test "extra::iteration_graph::empty_and_last_phase_branches" {
+    assert plain(Component.new("T", [])) == "\n  T\n\n  no tasks in this iteration\n"
+    let out = plain(Component.new("T", [gt("a", "x", "open", 5, .None, [], false), gt("b", "y", "done", 5, .None, [], false), gt("c", "z", "open", 5, .None, [], false)]))
+    assert out.contains("  1 phase · 3 tasks\n")
+    assert out.contains("  ├─╮─╮\n")
+    assert out.ends_with("  ╰─╯─╯\n")
+}

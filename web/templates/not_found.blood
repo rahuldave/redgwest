@@ -1,0 +1,34 @@
+namespace gest.web.templates.not_found
+
+/// Generated from templates/not_found.html by tools/askama_to_blood.py, then fixed by hand.
+/// Extends base.html: renders each block, then calls gest.web.templates.base.render_base.
+pub fn render_not_found(mut h: gest.web.templates.Html, ctx: gest.web.templates.not_found.Ctx) needs { gest.web.nonce.Markers } {
+    let b_title = gest.web.templates.Html {}
+    render_not_found_block_title(mut b_title, ctx)
+    let b_content = gest.web.templates.Html {}
+    render_not_found_block_content(mut b_content, ctx)
+    gest.web.templates.base.render_base(mut h, .Some(b_title.out), .None, .None, .None, .None, .None, .None, .None, .None, .Some(b_content.out))
+}
+
+priv fn render_not_found_block_title(mut h: gest.web.templates.Html, ctx: gest.web.templates.not_found.Ctx) {
+    h.raw(r#"404 — not found · gest"#)
+}
+
+priv fn render_not_found_block_content(mut h: gest.web.templates.Html, ctx: gest.web.templates.not_found.Ctx) {
+    h.raw(r#"
+<div class="term">
+  <div class="term-bar">
+    <span class="term-title">404</span>
+  </div>
+  <div class="term-body" style="text-align: center; padding: 48px 20px;">
+    <p class="section-heading" style="font-size: 2rem; margin-bottom: 8px;">404</p>
+    <p class="c-pewter" style="margin-bottom: 24px;">The page you requested could not be found.</p>
+    <a href="/" class="btn btn-primary">Back to dashboard</a>
+  </div>
+</div>
+"#)
+}
+
+/// The context of not_found.html (Rust: the unit struct `NotFoundTemplate`).
+@derive(Eq, Show)
+pub struct Ctx {}

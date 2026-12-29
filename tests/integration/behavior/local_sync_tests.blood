@@ -1,0 +1,111 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_local_sync.rs.
+
+/// `entity_file`: the regular file in `dir` with extension `ext` whose stem starts with `short_id`.
+priv fn wp10_entity_file(dir: str, short_id: str, ext: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        let path = "${dir}/${e.name}"
+        if !wp10_is_file(path) || !e.name.ends_with(".${ext}") {
+            continue
+        }
+        let stem = e.name[0..e.name.len() - ext.len() - 1].clone()
+        if stem.starts_with(short_id) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// `reset_db_and_reinit`: empty the data dir and run `gest init` again.
+priv fn wp10_reset_db_and_reinit(g: GestCmd) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let data_dir = "${g.temp_dir_path()}/.gest-data"
+    wp10_sh(["/bin/rm", "-rf", data_dir.clone()])?
+    std.sys.Fs.make_dir_all(data_dir)?
+    let _ = g.step(["init"], "init")?
+}
+
+/// An entity file the test needs; fails the test with `what` when it is missing.
+priv fn wp10_need_file(f: Option<str>, what: str) -> str fails { StepFailed } {
+    match f {
+        .Some(p) => p.clone(),
+        .None => fail StepFailed { what: what.clone(), stderr: "" },
+    }
+}
+
+test "integration::behavior::when_local_sync::it_round_trips_every_entity_type_through_disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("Round-trip task")?
+        g.attach_tag("task", task_id, "round-trip")?
+        let artifact_id = g.create_artifact("Round-trip artifact", "# Hello\n\nbody\n")?
+        let iter_id = g.create_iteration_with_phases("Round-trip sprint", [["Phase 1 task"]])?
+        let _ = g.run(["task", "note", "add", task_id.clone(), "--body", "first note"])?
+        wp10_reset_db_and_reinit(g)?
+        let task_show = g.run(["task", "show", task_id.clone()])?
+        assert task_show.code == 0
+        assert task_show.stdout.contains("Round-trip task")
+        assert task_show.stdout.contains("round-trip")
+        let notes = g.run(["task", "note", "list", task_id])?
+        assert notes.code == 0
+        assert notes.stdout.contains("first note")
+        let artifact_show = g.run(["artifact", "show", artifact_id])?
+        assert artifact_show.code == 0
+        assert artifact_show.stdout.contains("Hello")
+        let iter_show = g.run(["iteration", "show", iter_id])?
+        assert iter_show.code == 0
+        assert iter_show.stdout.contains("Round-trip sprint")
+    }
+}
+
+test "integration::behavior::when_local_sync::it_merges_concurrent_edits_to_different_tasks_without_conflict" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_a = g.create_task("Task A")?
+        let task_b = g.create_task("Task B")?
+        let task_dir = "${g.temp_dir_path()}/.gest/task"
+        let a_file = wp10_need_file(wp10_entity_file(task_dir, task_a, "yaml"), "Task A file should exist")?
+        let b_file = wp10_need_file(wp10_entity_file(task_dir, task_b, "yaml"), "Task B file should exist")?
+        let b_before = std.sys.Fs.read_text(b_file)?
+        let a_content = std.sys.Fs.read_text(a_file)?
+        wp10_write(a_file, "${a_content}description: edited from outside\n")?
+        assert g.run(["task", "list"])?.code == 0
+        assert std.sys.Fs.read_text(b_file)? == b_before
+    }
+}
+
+test "integration::behavior::when_local_sync::it_propagates_tombstones_to_a_fresh_database_on_import" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("To be tombstoned")?
+        let task_dir = "${g.temp_dir_path()}/.gest/task"
+        let file = wp10_need_file(wp10_entity_file(task_dir, task_id, "yaml"), "expected task file to be written")?
+        let original = std.sys.Fs.read_text(file)?
+        wp10_write(file, "deleted_at: 2026-04-08T12:00:00Z\n${original}")?
+        wp10_reset_db_and_reinit(g)?
+        assert g.run(["task", "show", task_id])?.code != 0
+    }
+}
+
+test "integration::behavior::when_local_sync::it_skips_writing_files_with_unchanged_digests" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.create_task("Cache hit task")?
+        let task_dir = "${g.temp_dir_path()}/.gest/task"
+        let file = wp10_need_file(wp10_entity_file(task_dir, task_id, "yaml"), "task file should exist")?
+        let first = std.sys.Fs.stat(file)?.modified
+        // Rust sleeps 20ms so that a rewrite would show a new mtime; the wait has no upper bound.
+        wp10_sh(["/bin/sleep", "0.05"])?
+        let _ = g.run(["task", "list"])?
+        assert std.sys.Fs.stat(file)?.modified == first
+    }
+}

@@ -1,0 +1,10 @@
+namespace gest.cmdline.commands.task.note.add
+
+// Port of src/cli/commands/task/note/add.rs: `gest task note add <id> --body <text> [--agent <name>]`.
+
+/// Add a note to the task, authored by `--agent` or the current git user.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("task note add: entry")
+    let args = m.leaf()
+    gest.actions.note.add(context, .Task, args.one("id") ?? "", args.one("body") ?? "", args.one("agent"), gest.ui.json_output.Flags.from_level(args))?
+}

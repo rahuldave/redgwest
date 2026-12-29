@@ -1,0 +1,88 @@
+namespace gest.cmdline.commands.migrate.discover
+
+// Port of src/cli/commands/migrate/discover.rs: find a v0.4 `.gest` directory, looking locally,
+// then in the ancestors of the current directory, then in the old global data directory keyed
+// by a hash of the path.
+
+/// The subdirectories that mark a v0.4 data directory.
+pub const LEGACY_SUBDIRS: [str; 3] = ["tasks", "artifacts", "iterations"]
+
+/// `find_legacy_dir`'s `io::Error` (`ErrorKind::NotFound`): its text.
+@derive(Eq, Show)
+pub struct NotFound {
+    pub msg: str
+}
+
+/// `find_legacy_dir`: `cwd/.gest` when it is a legacy dir, else the nearest legacy `.gest` above
+/// `cwd`, else `<data home>/gest/<path hash of cwd>`.
+pub fn find_legacy_dir(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    let local = gest.path_join(cwd, ".gest")
+    if is_legacy_dir(local) {
+        return local
+    }
+    if walk_ancestors(cwd) is .Some(found) {
+        return found
+    }
+    if global_hash_dir(cwd) is .Some(found) {
+        return found
+    }
+    fail NotFound { msg: "no legacy .gest/ directory found from ${cwd} (checked local, ancestors, and global data dir)" }
+}
+
+/// Whether `path` is a directory holding at least one of the legacy subdirectories.
+pub fn is_legacy_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !gest.is_dir(path) {
+        return false
+    }
+    for sub in LEGACY_SUBDIRS {
+        if gest.is_dir(gest.path_join(path, sub)) {
+            return true
+        }
+    }
+    false
+}
+
+/// The nearest legacy `.gest` in a proper ancestor of `cwd`.
+pub fn walk_ancestors(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let current = cwd.clone()
+    loop {
+        let .Some(up) = gest.path_parent(current) else {
+            return .None
+        }
+        current = up
+        let candidate = gest.path_join(current, ".gest")
+        if is_legacy_dir(candidate) {
+            return .Some(candidate)
+        }
+    }
+}
+
+/// `<data home>/gest/<path_hash(cwd)>` when it is a legacy dir.
+pub fn global_hash_dir(cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(data_home) = gest.config.dirs.data_home() else {
+        return .None
+    }
+    let candidate = gest.path_join(gest.path_join(data_home, "gest"), path_hash(cwd))
+    if is_legacy_dir(candidate) {
+        return .Some(candidate)
+    }
+    .None
+}
+
+/// The first 8 bytes of the SHA-256 of the canonical path (the path itself when it cannot be
+/// canonicalized), as 16 lowercase hex digits.
+pub fn path_hash(path: str) -> str needs { std.sys.Fs } {
+    let canonical: str = match (try std.sys.Fs.resolve(path)) {
+        .Ok(p) => p,
+        .Err(_) => path.clone(),
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical).view_of())
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..8 {
+        let b = digest[i]
+        out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}

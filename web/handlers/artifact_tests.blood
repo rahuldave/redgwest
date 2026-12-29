@@ -1,0 +1,268 @@
+namespace gest.web.handlers.artifact
+
+// Port of the tests in src/web/handlers/artifact.rs (`tests` and `web_undo_tests`). Requests are
+// built with gest.web.handlers.task.test_request.
+
+test "gest::web::handlers::artifact::tests::artifact_detail_timeline::it_merges_notes_and_semantic_events_in_chronological_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let art = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Spec" })?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "artifact create")?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "artifacts", art.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+        let _ = gest.store.repo.note.create(conn, .Artifact, art.id, gest.store.model.note.New { body: "note body", author_id: .None })?
+        let items = gest.web.timeline.build_timeline(conn, .Artifact, art.id)?
+        assert items.len() == 2
+        assert items[0].as_event().is_some()
+        assert items[1].as_note().is_some()
+    }
+}
+
+test "gest::web::handlers::artifact::tests::artifact_not_found_response::it_renders_404_when_the_artifact_prefix_does_not_resolve" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let err = try load_artifact_detail(state, "llllllll")
+            assert err is .Err(.NotFound)
+            let r = artifact_detail(state, gest.web.handlers.task.test_request("GET", "/artifacts/llllllll", .Some("llllllll"), ""))
+            assert r.status == 404
+        }
+    }
+}
+
+// --- web_undo_tests ----------------------------------------------------------------------------
+
+priv fn undo_last(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let .Some(tx) = gest.store.repo.transaction.latest_undoable(conn, pid)? else {
+        assert false
+        return
+    }
+    let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+}
+
+/// An artifact `Old` with body `old body` and the tag `old-tag`.
+priv fn seed(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let art = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Old", body: "old body" })?
+    let _ = gest.store.repo.tag.attach(conn, .Artifact, art.id, "old-tag")?
+    art
+}
+
+priv fn post(state: gest.web.state.AppState, id: gest.store.model.primitives.id.Id, suffix: str, body: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let s = id.to_string()
+    let req = gest.web.handlers.task.test_request("POST", "/artifacts/${s}${suffix}", .Some(s), body)
+    if suffix == "/archive" {
+        artifact_archive(state, req)
+    } else if suffix == "/notes" {
+        artifact_note_add(state, req)
+    } else {
+        artifact_update(state, req)
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_undoes_a_web_artifact_create" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let r = artifact_create_submit(state, gest.web.handlers.task.test_request("POST", "/artifacts", .None, "body=b&tags=t&title=Made+on+the+web"))
+            assert r.status == 303
+            assert gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter { all: true })?.len() == 1
+            undo_last(conn, pid)?
+            assert gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter { all: true })?.is_empty()
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_undoes_a_web_artifact_update_with_its_body_tags_and_links" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let art = seed(conn, pid)?
+            let other = seed(conn, pid)?
+            let r = post(state, art.id, "", "title=New&body=new+body&tags=new-tag&link_rel%5B%5D=relates-to&link_ref%5B%5D=artifacts%2F${other.id.to_string()}")
+            assert r.status == 303
+            assert gest.store.repo.artifact.find_required_by_id(conn, art.id)?.title == "New"
+            undo_last(conn, pid)?
+            let restored = gest.store.repo.artifact.find_required_by_id(conn, art.id)?
+            assert restored.title == "Old"
+            assert restored.body == "old body"
+            assert gest.store.repo.tag.for_entity(conn, .Artifact, art.id)? == ["old-tag"]
+            assert gest.store.repo.relationship.for_entity(conn, .Artifact, art.id)?.is_empty()
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_records_no_undo_step_for_an_artifact_save_that_changes_nothing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let art = seed(conn, pid)?
+            let r = post(state, art.id, "", "title=Old&body=old+body&tags=old-tag")
+            assert r.status == 303
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_undoes_a_web_artifact_archive" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let art = seed(conn, pid)?
+            let r = post(state, art.id, "/archive", "")
+            assert r.status == 303
+            assert r.headers.get_str("location") == .Some("/artifacts")
+            assert gest.store.repo.artifact.find_required_by_id(conn, art.id)?.is_archived()
+            undo_last(conn, pid)?
+            assert !gest.store.repo.artifact.find_required_by_id(conn, art.id)?.is_archived()
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_undoes_a_web_artifact_note" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let art = seed(conn, pid)?
+            let r = post(state, art.id, "/notes", "body=hi")
+            assert r.status == 303
+            assert gest.store.repo.note.for_entity(conn, .Artifact, art.id)?.len() == 1
+            undo_last(conn, pid)?
+            assert gest.store.repo.note.for_entity(conn, .Artifact, art.id)?.is_empty()
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_records_no_link_change_when_the_form_keeps_the_links" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let art = seed(conn, pid)?
+            let other = seed(conn, pid)?
+            let body = "title=Old&body=old+body&tags=old-tag&link_rel%5B%5D=relates-to&link_ref%5B%5D=artifacts%2F${other.id.to_string()}"
+            for _ in 0..2 {
+                let _ = post(state, art.id, "", body)
+            }
+            assert gest.store.repo.relationship.for_entity(conn, .Artifact, art.id)?.len() == 1
+            let rows = gest.store.repo.query(conn, "SELECT count(*) FROM transaction_events WHERE table_name = 'relationships'", [])?
+            assert gest.store.i64_at(rows[0], 0)? == 1
+        }
+    }
+}
+
+test "gest::web::handlers::artifact::web_undo_tests::it_keeps_an_incoming_link_as_it_is_when_the_form_is_saved_unchanged" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let child = seed(conn, pid)?
+            let parent = seed(conn, pid)?
+            let link = gest.store.repo.relationship.create(conn, .ParentOf, .Artifact, parent.id, .Artifact, child.id)?
+            let rels = gest.store.repo.relationship.for_entity(conn, .Artifact, child.id)?
+            let body = "title=Old&body=old+body&tags=old-tag"
+            for row in gest.web.forms.build_existing_links_for_entity(child.id, .Artifact, rels) {
+                body.push("&link_rel%5B%5D=${row.rel}&link_ref%5B%5D=${row.ref_.replace("/", "%2F")}")
+            }
+            assert body.contains("child-of")
+            let _ = post(state, child.id, "", body)
+            let links = gest.store.repo.relationship.for_entity(conn, .Artifact, child.id)?
+            assert links.len() == 1
+            assert links[0].id == link.id
+            assert links[0].source_id == parent.id
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+        }
+    }
+}
+
+// --- extra -------------------------------------------------------------------------------------
+
+test "extra::web::artifact::the_create_form_needs_a_title_and_takes_the_last_of_each_field_only_once" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let missing = artifact_create_submit(state, gest.web.handlers.task.test_request("POST", "/artifacts", .None, "body=b"))
+            assert missing.status == 422
+            assert gest.web.handlers.task.body_of(missing) == "Failed to deserialize form body: missing field `title`"
+            // serde_urlencoded refuses a repeated field.
+            let dup = artifact_create_submit(state, gest.web.handlers.task.test_request("POST", "/artifacts", .None, "title=a&title=b"))
+            assert dup.status == 422
+            assert gest.web.handlers.task.body_of(dup) == "Failed to deserialize form body: duplicate field `title`"
+            assert gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter { all: true })?.is_empty()
+            let ok = artifact_create_submit(state, gest.web.handlers.task.test_request("POST", "/artifacts", .None, "title=T&tags=b,+a,,b"))
+            assert ok.status == 303
+            let made = gest.store.repo.artifact.all(conn, pid, gest.store.model.artifact.Filter { all: true })?
+            assert made.len() == 1
+            assert ok.headers.get_str("location") == .Some("/artifacts/${made[0].id.to_string()}")
+            assert made[0].body == ""
+            assert gest.store.repo.tag.for_entity(conn, .Artifact, made[0].id)? == ["a", "b"]
+        }
+    }
+}
+
+test "extra::web::artifact::the_list_defaults_to_open_and_the_archived_filter_shows_only_archived" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-art")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let _ = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Live" })?
+            let gone = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "Gone" })?
+            let _ = gest.store.repo.artifact.archive(conn, gone.id)?
+            let open = load_artifact_list(state, .None)?
+            assert open.current_status == "open"
+            assert open.artifacts.len() == 1
+            assert open.artifacts[0].artifact.title == "Live"
+            let archived = load_artifact_list(state, .Some("archived"))?
+            assert archived.artifacts.len() == 1
+            assert archived.artifacts[0].artifact.title == "Gone"
+            assert load_artifact_list(state, .Some("all"))?.artifacts.len() == 2
+            assert (archived.open_count, archived.archived_count) == (1, 1)
+        }
+    }
+}

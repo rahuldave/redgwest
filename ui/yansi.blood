@@ -1,0 +1,205 @@
+namespace gest.ui.yansi
+
+// Port of the parts of the `yansi` 1.0.1 crate that gest uses: `Color`, `Style` with its
+// attributes, and painting text with the SGR prefix `\x1b[..m` and the suffix `\x1b[0m`.
+// yansi keeps one process-wide on/off switch; the port models it as the `Switch` service, which
+// a root wires (WP04 `ui::init` decides On or Off).
+
+/// A terminal color. Port of `yansi::Color`.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    /// The terminal's default color (SGR 39 / 49).
+    Primary,
+    /// A color from the 256-color table.
+    Fixed { n: u8 },
+    /// A 24-bit color.
+    Rgb { r: u8, g: u8, b: u8 },
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+}
+
+/// The SGR parameter of this color as a foreground (`fg_base` in yansi); a background adds 10.
+priv fn Color.fg_base(c: Color) -> u64 {
+    match c {
+        .Primary => 39,
+        .Fixed { .. } => 38,
+        .Rgb { .. } => 38,
+        .Black => 30,
+        .Red => 31,
+        .Green => 32,
+        .Yellow => 33,
+        .Blue => 34,
+        .Magenta => 35,
+        .Cyan => 36,
+        .White => 37,
+        .BrightBlack => 90,
+        .BrightRed => 91,
+        .BrightGreen => 92,
+        .BrightYellow => 93,
+        .BrightBlue => 94,
+        .BrightMagenta => 95,
+        .BrightCyan => 96,
+        .BrightWhite => 97,
+    }
+}
+
+/// The SGR parameters of this color, `38;2;r;g;b` for RGB. Port of `Color::fmt`.
+priv fn Color.sgr(c: Color, background: bool) -> str {
+    let base = c.fg_base() + if background { 10 } else { 0 }
+    match c {
+        .Fixed { n } => "${base};5;${n}",
+        .Rgb { r, g, b } => "${base};2;${r};${g};${b}",
+        _ => "${base}",
+    }
+}
+
+/// Bits of `Style.attrs`, in yansi's `Attribute` order (the order the prefix writes them).
+pub const BOLD: u16 = 1
+pub const DIM: u16 = 2
+pub const ITALIC: u16 = 4
+pub const UNDERLINE: u16 = 8
+pub const BLINK: u16 = 16
+pub const RAPID_BLINK: u16 = 32
+pub const INVERT: u16 = 64
+pub const CONCEAL: u16 = 128
+pub const STRIKE: u16 = 256
+
+/// A foreground, a background and a set of attributes. Port of `yansi::Style`; equality compares
+/// all three, as yansi's does.
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub fg: Option<Color> = .None
+    pub bg: Option<Color> = .None
+    pub attrs: u16 = 0
+}
+
+/// The empty style, `Style::new()` and `Style::default()`.
+pub fn Style.new() -> Style {
+    Style {}
+}
+
+/// This style with foreground `c`.
+pub fn Style.fg(s: Style, c: Color) -> Style {
+    Style { fg: .Some(c), bg: s.bg, attrs: s.attrs }
+}
+
+/// This style with background `c`.
+pub fn Style.bg(s: Style, c: Color) -> Style {
+    Style { fg: s.fg, bg: .Some(c), attrs: s.attrs }
+}
+
+/// This style with attribute bit `a` set.
+pub fn Style.attr(s: Style, a: u16) -> Style {
+    Style { fg: s.fg, bg: s.bg, attrs: s.attrs | a }
+}
+
+pub fn Style.bold(s: Style) -> Style {
+    s.attr(BOLD)
+}
+
+pub fn Style.dim(s: Style) -> Style {
+    s.attr(DIM)
+}
+
+pub fn Style.italic(s: Style) -> Style {
+    s.attr(ITALIC)
+}
+
+pub fn Style.underline(s: Style) -> Style {
+    s.attr(UNDERLINE)
+}
+
+pub fn Style.blink(s: Style) -> Style {
+    s.attr(BLINK)
+}
+
+pub fn Style.invert(s: Style) -> Style {
+    s.attr(INVERT)
+}
+
+pub fn Style.strike(s: Style) -> Style {
+    s.attr(STRIKE)
+}
+
+/// Whether attribute bit `a` is set.
+pub fn Style.has(s: Style, a: u16) -> bool {
+    (s.attrs & a) != 0
+}
+
+/// The SGR sequence that starts this style: attributes, then background, then foreground, joined
+/// by `;`. Empty for the empty style. Port of `Style::prefix`.
+pub fn Style.prefix(s: Style) -> str {
+    if s == Style.new() {
+        return ""
+    }
+    let parts: Vec<str> = []
+    let codes: Vec<u16> = [BOLD, DIM, ITALIC, UNDERLINE, BLINK, RAPID_BLINK, INVERT, CONCEAL, STRIKE]
+    for i in 0..codes.len() {
+        if s.has(codes[i]) {
+            parts.push("${i + 1}")
+        }
+    }
+    if s.bg is .Some(c) {
+        parts.push(c.sgr(true))
+    }
+    if s.fg is .Some(c) {
+        parts.push(c.sgr(false))
+    }
+    "\x1b[${std.text.join(parts, ";")}m"
+}
+
+/// The SGR reset that ends this style, `\x1b[0m`, or empty for the empty style. Port of `Style::suffix`.
+pub fn Style.suffix(s: Style) -> str {
+    if s == Style.new() { "" } else { "\x1b[0m" }
+}
+
+/// `text` wrapped in this style when `enabled`, else `text` unchanged.
+pub fn Style.render(s: Style, text: str, enabled: bool) -> str {
+    if enabled { "${s.prefix()}${text}${s.suffix()}" } else { text.clone() }
+}
+
+/// yansi's process-wide color switch (`yansi::enable`, `disable`, `whenever`).
+pub shareable service gest.ui.yansi.Switch {
+    /// Whether painting writes escape sequences.
+    fn enabled() -> bool;
+}
+
+/// Color on.
+pub layer Switch.On: Switch {
+    fn enabled() -> bool {
+        true
+    }
+}
+
+/// Color off.
+pub layer Switch.Off: Switch {
+    fn enabled() -> bool {
+        false
+    }
+}
+
+/// Color on when `on`.
+pub layer Switch.Fixed(on: bool): Switch {
+    fn enabled() -> bool {
+        on
+    }
+}
+
+/// `text.paint(style)` displayed: styled when the switch is on.
+pub fn paint(text: str, style: Style) -> str needs { Switch } {
+    style.render(text, Switch.enabled())
+}

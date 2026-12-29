@@ -1,0 +1,81 @@
+namespace gest.cmdline.commands.iteration.create
+
+// Port of src/cli/commands/iteration/create.rs: `gest iteration create <title> [-d DESC]
+// [-s STATUS] [-m K=V]... [--metadata-json J]... [-t TAG]...`.
+
+/// What the store part gives the printer.
+priv struct Done {
+    iteration: gest.store.model.iteration.Model
+    prefix_len: u64
+}
+
+/// Insert a new iteration, then apply an initial `--status` (not recorded as its own event) and
+/// the tags, in one transaction.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration create: entry")
+    let args = m.leaf()
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let metadata = gest.cmdline.meta_args.build_metadata(.None, args.many("metadata"), args.many("metadata_json"))?
+    let new = gest.store.model.iteration.New {
+        description: args.one("description") ?? "",
+        metadata,
+        title: args.one("title") ?? "",
+    }
+    let done = store_part(conn, project_id, new, args.one("status"), args.many("tag"))?
+
+    let short_id = done.iteration.id.short().clone()
+    gest.logging.info("created iteration ${short_id}")
+    // The model from before the status update, as Rust prints it.
+    let envelope = match (try gest.ui.envelope.load_one(conn, .Iteration, done.iteration.id, done.iteration.to_json(), true)) {
+        .Ok(e) => e,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+    output.print_envelope(envelope, short_id, { =>
+        gest.ui.components.molecules.success_message.Component.new("created iteration")
+            .id(short_id)
+            .prefix_len(done.prefix_len)
+            .field("title", done.iteration.title)
+            .to_string()
+    })?
+}
+
+priv fn store_part(
+    conn: gest.store.sqlite.Conn,
+    project_id: gest.store.model.primitives.id.Id,
+    new: gest.store.model.iteration.New,
+    status: Option<str>,
+    tags: Vec<str>,
+) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock } fails { gest.cmdline.Error } {
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "iteration create"))?
+    let iteration = st(try gest.store.repo.iteration.create(conn, project_id, new))?
+    st(try gest.store.repo.transaction.record_semantic_event(conn, tx.id, "iterations", iteration.id.to_string(), "created", .None, .Some("created"), .None, .None))?
+
+    // Apply initial status if provided
+    if status is .Some(status_str) {
+        let parsed = match (try gest.store.model.primitives.iteration_status.IterationStatus.parse(status_str)) {
+            .Ok(s) => s,
+            .Err(e) => fail gest.cmdline.Error.Argument { msg: e.msg },
+        }
+        let _ = st(try gest.store.repo.iteration.update(conn, iteration.id, gest.store.model.iteration.Patch { status: .Some(parsed) }))?
+    }
+
+    // Apply tags
+    for label in gest.cmdline.tag_arg.normalize_tags(tags) {
+        let _ = st(try gest.store.repo.tag.attach_recorded(conn, tx.id, .Iteration, iteration.id, label))?
+    }
+
+    let prefix_len = st(try gest.store.repo.iteration.prefix_length_for_id(conn, project_id, iteration.id.to_string()))?
+    Done { iteration, prefix_len }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}

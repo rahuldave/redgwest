@@ -1,0 +1,54 @@
+namespace gest.store.sync.digest
+
+// Port of the tests in src/store/sync/digest.rs.
+
+test "gest::store::sync::digest::tests::compute::it_returns_64_char_hex_string" {
+    let d = compute(std.bytes.of_str("test"))
+    assert d.len() == 64
+    for i in 0..d.len() {
+        let b = d.byte(i)
+        assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+    }
+}
+
+test "gest::store::sync::digest::tests::compute::it_returns_consistent_digest" {
+    let d1 = compute(std.bytes.of_str("hello world"))
+    let d2 = compute(std.bytes.of_str("hello world"))
+    assert d1 == d2
+}
+
+test "gest::store::sync::digest::tests::compute::it_returns_different_digest_for_different_content" {
+    let d1 = compute(std.bytes.of_str("hello"))
+    let d2 = compute(std.bytes.of_str("world"))
+    assert d1 != d2
+}
+
+test "extra::sync::digest::compute is lowercase sha256" {
+    assert compute(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert compute(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "extra::sync::digest::cache rows are keyed by project and path" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-digest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let other = gest.store.model.primitives.id.Id.from("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+        let _ = conn.execute("INSERT INTO projects (id, root, created_at, updated_at) VALUES (?1, '/tmp/other', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')", [.Text(other.to_string())])?
+
+        assert !is_unchanged(conn, pid, "task/a.yaml", "d1")?
+        record(conn, pid, "task/a.yaml", "d1")?
+        assert is_unchanged(conn, pid, "task/a.yaml", "d1")?
+        assert !is_unchanged(conn, pid, "task/a.yaml", "d2")?
+        assert !is_unchanged(conn, other, "task/a.yaml", "d1")?
+        record(conn, pid, "task/a.yaml", "d2")?
+        assert is_unchanged(conn, pid, "task/a.yaml", "d2")?
+        let rows = conn.query("SELECT count(*) FROM sync_digests", [])?
+        assert rows[0][0] == .Int(1)
+        invalidate(conn, other, "task/a.yaml")?
+        assert is_unchanged(conn, pid, "task/a.yaml", "d2")?
+        invalidate(conn, pid, "task/a.yaml")?
+        assert !is_unchanged(conn, pid, "task/a.yaml", "d2")?
+    }
+}

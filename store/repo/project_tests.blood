@@ -1,0 +1,692 @@
+namespace gest.store.repo.project
+
+// Port of the tests in src/store/repo/project.rs. Rust's `setup()` opens a temp store with no
+// project. Rust's `tempfile::tempdir()` gives an absolute directory; the port resolves the test's
+// `TempDir` path. Roots such as `/tmp/active` are looked up for a `.gest` directory on the real
+// filesystem, as in Rust; none exists in `/tmp/active`, `/tmp` or `/`.
+
+priv fn open(dir: str) -> (gest.store.Db, gest.store.sqlite.Conn)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let store = gest.store.open_temp(dir)?
+    let conn = store.connect()?
+    (store, conn)
+}
+
+priv fn mkdirs(path: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {},
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+/// A fresh absolute directory inside the test's temp dir, standing for a second
+/// `tempfile::tempdir()`.
+priv fn subdir(base: str, name: str) -> str needs { std.sys.Fs } fails { gest.store.Error } {
+    let p = "${base}/${name}"
+    mkdirs(p)?
+    match (try std.sys.Fs.resolve(p)) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.store.Error.from_io(e),
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    gest.store.sync.entities.testing.exists(path)
+}
+
+priv fn row_count(conn: gest.store.sqlite.Conn, sql: str, params: Vec<str>) -> i64
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let vals: Vec<gest.store.sqlite.Val> = [gest.store.sqlite.Val.Text(p.clone()) for p in params]
+    let rows = gest.store.repo.query(conn, sql, vals.view_of())?
+    gest.store.i64_at(rows[0], 0)?
+}
+
+// all
+
+test "gest::store::repo::project::tests::all::it_excludes_archived_projects_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, "/tmp/active")?
+        let archived = create(conn, "/tmp/archived")?
+        archive(conn, archived.id)?
+
+        let projects = all(conn, false)?
+
+        assert projects.len() == 1
+        assert projects[0].root == "/tmp/active"
+    }
+}
+
+test "gest::store::repo::project::tests::all::it_includes_archived_projects_when_requested" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, "/tmp/active")?
+        let archived = create(conn, "/tmp/archived")?
+        archive(conn, archived.id)?
+
+        let projects = all(conn, true)?
+
+        assert projects.len() == 2
+    }
+}
+
+test "gest::store::repo::project::tests::all::it_returns_an_empty_vec_when_empty" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let projects = all(conn, false)?
+        assert projects.len() == 0
+    }
+}
+
+test "gest::store::repo::project::tests::all::it_returns_projects_newest_first" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let p1 = create(conn, "/tmp/first")?
+        let p2 = create(conn, "/tmp/second")?
+
+        let projects = all(conn, false)?
+        assert projects.len() == 2
+        assert projects[0].id == p2.id
+        assert projects[1].id == p1.id
+    }
+}
+
+// archive
+
+test "gest::store::repo::project::tests::archive::it_deletes_associated_workspaces" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/archive-ws")?
+        let _ = attach_workspace(conn, project.id, "/tmp/ws1")?
+        let _ = attach_workspace(conn, project.id, "/tmp/ws2")?
+
+        archive(conn, project.id)?
+
+        let count = row_count(conn, "SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1", [project.id.to_string()])?
+        assert count == 0
+    }
+}
+
+test "gest::store::repo::project::tests::archive::it_sets_archived_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/archive-test")?
+
+        assert project.archived_at == .None
+
+        archive(conn, project.id)?
+
+        let found = find_by_id(conn, project.id)?
+        assert found is .Some(p) && p.archived_at.is_some()
+    }
+}
+
+// create
+
+test "gest::store::repo::project::tests::create::it_does_not_write_yaml_when_no_gest_dir" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = subdir(tmp.path(), "root")?
+
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = create(conn, root)?
+
+        assert !exists("${root}/.gest/project.yaml")
+    }
+}
+
+test "gest::store::repo::project::tests::create::it_persists_the_project" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let created = create(conn, "/tmp/created")?
+        assert created.root == "/tmp/created"
+    }
+}
+
+test "gest::store::repo::project::tests::create::it_reads_id_from_file_when_project_yaml_exists" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = subdir(tmp.path(), "root")?
+        mkdirs("${root}/.gest")?
+
+        let existing = gest.store.model.project.Model.new(root)
+        let stored = ProjectFile { id: existing.id.clone(), created_at: existing.created_at, updated_at: existing.updated_at, deleted_at: .None }
+        let yaml = stored.to_yaml()
+        gest.store.sync.entities.testing.write("${root}/.gest/project.yaml", yaml)?
+
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let created = create(conn, root)?
+
+        assert created.id == existing.id
+        assert created.root == existing.root
+    }
+}
+
+test "gest::store::repo::project::tests::create::it_rejects_duplicate_root" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let _ = create(conn, "/tmp/dup")?
+        let r = try create(conn, "/tmp/dup")
+        // expected unique constraint error
+        assert r is .Err(e) && e.message().contains("UNIQUE")
+    }
+}
+
+test "gest::store::repo::project::tests::create::it_writes_project_yaml_when_gest_dir_exists" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = subdir(tmp.path(), "root")?
+        mkdirs("${root}/.gest")?
+
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let created = create(conn, root)?
+
+        let yaml_path = "${root}/.gest/project.yaml"
+        assert exists(yaml_path)
+
+        let contents = gest.store.sync.entities.testing.read(yaml_path)?
+        assert contents.contains("id: ${created.id.to_string()}")
+    }
+}
+
+test "gest::store::repo::project::tests::create::it_writes_project_yaml_when_gest_dir_in_ancestor" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ancestor = subdir(tmp.path(), "root")?
+        mkdirs("${ancestor}/.gest")?
+        let child = "${ancestor}/sub/dir"
+        mkdirs(child)?
+
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = create(conn, child)?
+
+        assert exists("${ancestor}/.gest/project.yaml")
+    }
+}
+
+// delete
+
+priv fn sample_deleted_at() -> gest.chrono.DateTime {
+    gest.store.sync.entities.testing.utc(2026, 4, 8, 12, 0, 0)
+}
+
+priv fn make_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone() })?
+}
+
+priv fn make_iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.iteration.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: title.clone() })?
+}
+
+priv fn make_artifact(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.artifact.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: title.clone() })?
+}
+
+/// `fs::create_dir_all(path.parent())` then `fs::write(path, text)`.
+priv fn write_with_parent(path: str, text: str) needs { std.sys.Fs } fails { gest.store.Error } {
+    if gest.store.sync.paths.parent(path) is .Some(p) {
+        mkdirs(p)?
+    }
+    gest.store.sync.entities.testing.write(path, text)?
+}
+
+test "gest::store::repo::project::tests::delete_fn::it_cascades_all_owned_entities_and_their_children" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/del-cascade")?
+        let pid = project.id.clone()
+
+        // Create owned entities.
+        let task = make_task(conn, pid, "T")?
+        let iteration = make_iteration(conn, pid, "I")?
+        let artifact = make_artifact(conn, pid, "A")?
+
+        // Add children: notes, tags, relationships, iteration_tasks.
+        let _ = gest.store.repo.note.create(conn, .Task, task.id, gest.store.model.note.New { body: "note", author_id: .None })?
+        let _ = gest.store.repo.tag.attach(conn, .Task, task.id, "urgent")?
+        gest.store.repo.iteration.add_task(conn, iteration.id, task.id, 1)?
+        let _ = gest.store.repo.relationship.create(conn, .RelatesTo, .Task, task.id, .Artifact, artifact.id)?
+
+        // Create a transaction record so we can verify it gets cleaned up.
+        let _ = gest.store.repo.transaction.begin(conn, pid, "task create")?
+
+        let summary = delete(conn, pid, .None, sample_deleted_at())?
+
+        assert summary.tasks == 1
+        assert summary.iterations == 1
+        assert summary.artifacts == 1
+        assert summary.notes == 1
+        assert summary.tags == 1
+        assert summary.relationships == 1
+
+        // All rows gone.
+        let p = pid.to_string()
+        let t = task.id.to_string()
+        assert row_count(conn, "SELECT COUNT(*) FROM projects WHERE id = ?1", [p.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE project_id = ?1", [p.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM iterations WHERE project_id = ?1", [p.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM artifacts WHERE project_id = ?1", [p.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM transactions WHERE project_id = ?1", [p.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM notes WHERE entity_id = ?1", [t.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1", [t.clone()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM relationships WHERE source_id = ?1 OR target_id = ?1", [t.clone()])? == 0
+    }
+}
+
+test "gest::store::repo::project::tests::delete_fn::it_writes_tombstone_files_for_all_entities" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/del-tomb")?
+        let pid = project.id.clone()
+
+        let task = make_task(conn, pid, "T")?
+        let iteration = make_iteration(conn, pid, "I")?
+        let artifact = make_artifact(conn, pid, "A")?
+
+        // Create on-disk files in a temp gest_dir.
+        let gest_dir = subdir(tmp.path(), "gest")?
+
+        let task_path = gest.store.sync.paths.task_path(gest_dir, task.id)
+        write_with_parent(task_path, "id: placeholder\ntitle: T\n")?
+
+        let iteration_path = gest.store.sync.paths.iteration_path(gest_dir, iteration.id)
+        write_with_parent(iteration_path, "id: placeholder\ntitle: I\n")?
+
+        let artifact_path = gest.store.sync.paths.artifact_path(gest_dir, artifact.id)
+        write_with_parent(artifact_path, "---\nid: placeholder\ntitle: A\n---\nBody.\n")?
+
+        let project_path = gest.store.sync.paths.project_path(gest_dir)
+        gest.store.sync.entities.testing.write(project_path, "id: ${pid.to_string()}\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n")?
+
+        let _ = delete(conn, pid, .Some(gest_dir.clone()), sample_deleted_at())?
+
+        // All files should contain deleted_at.
+        assert gest.store.sync.entities.testing.read(task_path)?.contains("deleted_at:")
+        assert gest.store.sync.entities.testing.read(iteration_path)?.contains("deleted_at:")
+        assert gest.store.sync.entities.testing.read(artifact_path)?.contains("deleted_at:")
+        assert gest.store.sync.entities.testing.read(project_path)?.contains("deleted_at:")
+    }
+}
+
+test "gest::store::repo::project::tests::delete_fn::it_prevents_sync_resurrection_after_delete" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/del-no-resurrect")?
+        let pid = project.id.clone()
+
+        let task = make_task(conn, pid, "Ephemeral")?
+
+        // Set up a gest_dir with an on-disk task file.
+        let gest_dir = subdir(tmp.path(), "gest")?
+
+        let task_path = gest.store.sync.paths.task_path(gest_dir, task.id)
+        write_with_parent(task_path, "id: ${task.id.to_string()}\ntitle: Ephemeral\nstatus: open\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n")?
+
+        let project_path = gest.store.sync.paths.project_path(gest_dir)
+        gest.store.sync.entities.testing.write(project_path, "id: ${pid.to_string()}\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-01T00:00:00Z\n")?
+
+        let _ = delete(conn, pid, .Some(gest_dir.clone()), sample_deleted_at())?
+
+        // Now simulate a sync import; the tombstoned files should prevent resurrection.
+        gest.store.sync.import(conn, pid, gest_dir)?
+
+        // task must not be resurrected after tombstone
+        assert row_count(conn, "SELECT COUNT(*) FROM tasks WHERE id = ?1", [task.id.to_string()])? == 0
+        // project must not be resurrected after tombstone
+        assert row_count(conn, "SELECT COUNT(*) FROM projects WHERE id = ?1", [pid.to_string()])? == 0
+    }
+}
+
+// find_by_id
+
+test "gest::store::repo::project::tests::find_by_id::it_returns_none_when_project_does_not_exist" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let found = find_by_id(conn, gest.store.model.primitives.id.Id.new())?
+        assert found == .None
+    }
+}
+
+test "gest::store::repo::project::tests::find_by_id::it_returns_the_project_when_project_exists" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let created = create(conn, "/tmp/my-project")?
+
+        let found = find_by_id(conn, created.id)?
+        assert found is .Some(p) && p.id == created.id
+    }
+}
+
+// find_by_path
+
+test "gest::store::repo::project::tests::find_by_path::it_returns_none_when_no_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let found = find_by_path(conn, "/does/not/exist")?
+        assert found == .None
+    }
+}
+
+test "gest::store::repo::project::tests::find_by_path::it_returns_the_project_when_matching_root" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let created = create(conn, "/tmp/my-project")?
+
+        let found = find_by_path(conn, "/tmp/my-project")?
+        assert found is .Some(p) && p.id == created.id
+    }
+}
+
+test "gest::store::repo::project::tests::find_by_path::it_returns_the_project_when_matching_workspace_path" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/my-project")?
+
+        let ws = gest.store.model.project_workspace.Model.new("/tmp/my-workspace", project.id)
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO project_workspaces (id, project_id, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [.Text(ws.id.to_string()), .Text(ws.project_id.to_string()), .Text(ws.path.clone()), .Text(ws.created_at.to_rfc3339()), .Text(ws.updated_at.to_rfc3339())],
+        )?
+
+        let found = find_by_path(conn, "/tmp/my-workspace")?
+        assert found is .Some(p) && p.id == project.id
+    }
+}
+
+// find_gest_dir
+
+test "gest::store::repo::project::tests::find_gest_dir_fn::it_returns_it_when_gest_dir_at_start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = subdir(tmp.path(), "root")?
+        let gest_dir = "${root}/.gest"
+        mkdirs(gest_dir)?
+
+        assert find_gest_dir(root) == .Some(gest_dir)
+    }
+}
+
+test "gest::store::repo::project::tests::find_gest_dir_fn::it_returns_it_when_gest_dir_in_ancestor" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ancestor = subdir(tmp.path(), "root")?
+        let gest_dir = "${ancestor}/.gest"
+        mkdirs(gest_dir)?
+        let child = "${ancestor}/sub/dir"
+        mkdirs(child)?
+
+        assert find_gest_dir(child) == .Some(gest_dir)
+    }
+}
+
+test "gest::store::repo::project::tests::find_gest_dir_fn::it_returns_none_when_no_gest_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = subdir(tmp.path(), "root")?
+
+        assert find_gest_dir(root) == .None
+    }
+}
+
+// unarchive
+
+test "gest::store::repo::project::tests::unarchive::it_clears_archived_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let project = create(conn, "/tmp/unarchive-test")?
+        archive(conn, project.id)?
+
+        unarchive(conn, project.id)?
+
+        let found = find_by_id(conn, project.id)?
+        assert found is .Some(p) && p.archived_at == .None
+    }
+}
+
+// Beyond the Rust suite.
+
+priv fn project_yaml(id: str, deleted: bool) -> str {
+    let text = "id: ${id}\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-02T00:00:00Z\n"
+    if deleted {
+        return "${text}deleted_at: 2026-04-03T00:00:00Z\n"
+    }
+    text
+}
+
+test "extra::find_or_create_from_synced_project is None without project.yaml or with a tombstone" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let root = subdir(tmp.path(), "root")?
+        let gest_dir = "${root}/.gest"
+        mkdirs(gest_dir)?
+
+        assert find_or_create_from_synced_project(conn, root, gest_dir)? == .None
+        let id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.testing.write("${gest_dir}/project.yaml", project_yaml(id.to_string(), true))?
+        assert find_or_create_from_synced_project(conn, root, gest_dir)? == .None
+        assert all(conn, true)?.is_empty()
+    }
+}
+
+test "extra::find_or_create_from_synced_project returns the stored project or creates it with the file's id and times" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let root = subdir(tmp.path(), "root")?
+        let gest_dir = "${root}/.gest"
+        mkdirs(gest_dir)?
+        let id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.testing.write("${gest_dir}/project.yaml", project_yaml(id.to_string(), false))?
+
+        let created = find_or_create_from_synced_project(conn, root, gest_dir)?
+        assert created is .Some(p) && p.id == id && p.root == root
+        let rows = gest.store.repo.query(conn, "SELECT created_at, updated_at FROM projects WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "2026-04-01T00:00:00+00:00"
+        assert gest.store.text_at(rows[0], 1)? == "2026-04-02T00:00:00+00:00"
+        // create wrote the file back in the same form.
+        assert gest.store.sync.entities.testing.read("${gest_dir}/project.yaml")? == project_yaml(id.to_string(), false)
+
+        let again = find_or_create_from_synced_project(conn, "/elsewhere", gest_dir)?
+        assert again is .Some(p2) && p2.id == id && p2.root == root
+        assert all(conn, true)?.len() == 1
+    }
+}
+
+test "extra::find_or_create_from_synced_project creates from the root's own .gest, not from gest_dir" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let root = subdir(tmp.path(), "root")?
+        let elsewhere = subdir(tmp.path(), "mirror")?
+        let id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.testing.write("${elsewhere}/project.yaml", project_yaml(id.to_string(), false))?
+
+        let created = find_or_create_from_synced_project(conn, root, elsewhere)?
+
+        assert created is .Some(p) && p.id != id && p.root == root
+    }
+}
+
+test "extra::ProjectFile parses unknown fields, writes deleted_at only when set, and fails as a yaml error" {
+    let id = gest.store.model.primitives.id.Id.parse("zzzzzzzzkkkkkkkkzzzzzzzzkkkkkkkk")?
+    let text = "id: ${id.to_string()}\nroot: /ignored\ncreated_at: 2026-04-01T00:00:00Z\nupdated_at: 2026-04-02T00:00:00Z\n"
+    let r = try ProjectFile.parse(text)
+    assert r is .Ok(f) && f.id == id && f.deleted_at == .None
+    let .Ok(parsed) = r else {
+        return
+    }
+    assert parsed.to_yaml() == project_yaml(id.to_string(), false)
+    let tomb = ProjectFile { id: parsed.id.clone(), created_at: parsed.created_at, updated_at: parsed.updated_at, deleted_at: .Some(parsed.updated_at) }
+    assert tomb.to_yaml() == "${project_yaml(id.to_string(), false)}deleted_at: 2026-04-02T00:00:00Z\n"
+
+    let missing = try ProjectFile.parse("id: ${id.to_string()}\ncreated_at: 2026-04-01T00:00:00Z\n")
+    assert missing is .Err(e) && e is .Yaml { msg } && msg.contains("updated_at")
+}
+
+test "extra::archive and unarchive of a missing project succeed and change nothing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let kept = create(conn, "/tmp/kept")?
+
+        archive(conn, gest.store.model.primitives.id.Id.new())?
+        unarchive(conn, gest.store.model.primitives.id.Id.new())?
+
+        assert find_by_id(conn, kept.id)? is .Some(p) && p.archived_at == .None
+        assert !detach_workspace(conn, "/tmp/nowhere")?
+    }
+}
+
+test "extra::delete with no gest_dir removes the project's rows and leaves other projects alone" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let doomed = create(conn, "/tmp/doomed")?
+        let kept = create(conn, "/tmp/kept")?
+        let _ = attach_workspace(conn, doomed.id, "/tmp/doomed-ws")?
+        let _ = attach_workspace(conn, kept.id, "/tmp/kept-ws")?
+        let dt = make_task(conn, doomed.id, "D")?
+        let kt = make_task(conn, kept.id, "K")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, dt.id, "shared")?
+        let _ = gest.store.repo.tag.attach(conn, .Task, kt.id, "shared")?
+        let _ = gest.store.repo.relationship.create(conn, .RelatesTo, .Task, kt.id, .Task, dt.id)?
+        let _ = gest.store.repo.transaction.begin(conn, kept.id, "kept tx")?
+
+        let summary = delete(conn, doomed.id, .None, sample_deleted_at())?
+
+        assert summary == DeleteSummary { tasks: 1, tags: 1, relationships: 1 }
+        assert find_by_id(conn, doomed.id)? == .None
+        assert row_count(conn, "SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1", [kept.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM project_workspaces WHERE project_id = ?1", [doomed.id.to_string()])? == 0
+        assert row_count(conn, "SELECT COUNT(*) FROM entity_tags WHERE entity_id = ?1", [kt.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM transactions WHERE project_id = ?1", [kept.id.to_string()])? == 1
+        assert row_count(conn, "SELECT COUNT(*) FROM tags WHERE label = 'shared'", [])? == 1
+        assert entity_counts(conn, kept.id)? == EntityCounts { tasks: 1, workspaces: 1 }
+    }
+}
+
+// `std::fs::write(gest_dir.join("project.yaml"), yaml)` writes through a symlink and fails on a
+// read-only file, where an atomic replace would swap the link for a file and ignore the mode.
+test "extra::store::repo::project::create_writes_project_yaml_as_fs_write_does" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let yaml = "id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\ncreated_at: 2026-01-02T03:04:05Z\nupdated_at: 2026-01-02T03:04:05Z\n"
+        let a = subdir(tmp.path(), "a")?
+        mkdirs("${a}/.gest")?
+        let shared = "${tmp.path()}/shared.yaml"
+        std.sys.Fs.write(shared, std.bytes.of_str(yaml))?
+        std.sys.Fs.symlink(shared, "${a}/.gest/project.yaml")?
+        let b = subdir(tmp.path(), "b")?
+        mkdirs("${b}/.gest")?
+        std.sys.Fs.write("${b}/.gest/project.yaml", std.bytes.of_str(yaml.replace("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", "llllllllllllllllllllllllllllllll")))?
+        let ch = std.sys.command("/bin/chmod")
+        ch.args = ["444", "${b}/.gest/project.yaml"]
+        let _ = std.sys.Process.run_status(ch)?
+
+        let (_store, conn) = open(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let created = create(conn, a)?
+        assert created.id.to_string() == "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+        assert std.sys.Fs.stat("${a}/.gest/project.yaml")?.kind == .Symlink
+        assert std.sys.Fs.read_text(shared)?.starts_with("id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\n")
+
+        let r: Result<gest.store.model.project.Model, gest.store.Error> = try create(conn, b)
+        assert r.err() == .Some(gest.store.Error.Io { kind: .Denied, msg: "Permission denied (os error 13)" })
+    }
+}

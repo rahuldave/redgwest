@@ -1,0 +1,8 @@
+id: wrspnpnpovzrkwquklqlrrwkrqpylvmy
+title: confirm_prompt is_uppercase covers only ASCII and Latin-1
+status: done
+description: confirm_prompt.blood:213. Also yaml_serde.blood:1742 should use eq_ignore_ascii_case.
+metadata: {}
+created_at: 2026-12-28T09:50:32.271275Z
+updated_at: 2026-12-29T01:15:27.501426Z
+resolved_at: 2026-12-29T01:15:27.501426Z

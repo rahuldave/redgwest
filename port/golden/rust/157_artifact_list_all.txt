@@ -1,0 +1,96 @@
+cmd: gest artifact list --all --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "archived_at": null,
+    "created_at": "<TS1:T.6Z>",
+    "id": "<ID29>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "title": "Batch art 2",
+    "updated_at": "<TS1:T.6Z>",
+    "relationships": [],
+    "tags": [
+      "x"
+    ]
+  },
+  {
+    "archived_at": null,
+    "created_at": "<TS2:T.6Z>",
+    "id": "<ID30>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "title": "Batch art",
+    "updated_at": "<TS2:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "archived_at": null,
+    "created_at": "<TS3:T.6Z>",
+    "id": "<ID28>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "title": "Human artifact",
+    "updated_at": "<TS3:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "archived_at": null,
+    "created_at": "<TS4:T.6Z>",
+    "id": "<ID27>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "title": "JSON artifact",
+    "updated_at": "<TS4:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "archived_at": "<TS5:T.6Z>",
+    "created_at": "<TS6:T.6Z>",
+    "id": "<ID26>",
+    "metadata": {
+      "kind": "note"
+    },
+    "project_id": "<ID1>",
+    "title": "Stdin artifact",
+    "updated_at": "<TS5:T.6Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "archived_at": null,
+    "created_at": "<TS7:T.6Z>",
+    "id": "<ID25>",
+    "metadata": {
+      "status": "final"
+    },
+    "project_id": "<ID1>",
+    "title": "Spec from file v2",
+    "updated_at": "<TS8:T.6Z>",
+    "relationships": [],
+    "tags": [
+      "one",
+      "two"
+    ]
+  },
+  {
+    "archived_at": null,
+    "created_at": "<TS9:T.6Z>",
+    "id": "<ID24>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "title": "Architecture decision",
+    "updated_at": "<TS9:T.6Z>",
+    "relationships": [],
+    "tags": [
+      "adr",
+      "design"
+    ]
+  }
+]
+--- stderr ---

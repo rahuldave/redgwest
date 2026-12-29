@@ -1,0 +1,11 @@
+cmd: gest artifact delete <id25> --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  deleted artifact  <id25>
+
+  title          Spec from file v2
+  notes          0
+  tags           2
+  relationships  0
+--- stderr ---

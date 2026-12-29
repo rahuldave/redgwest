@@ -1,0 +1,444 @@
+namespace gest.store.repo.search
+
+// Port of the tests in src/store/repo/search.rs. Rust's `setup()` makes a temp store with one
+// project; `gest.store.testing.setup_project_db` does the same in a caller-owned temp dir.
+
+/// Insert a task.
+priv fn insert_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [id.to_value(), pid.to_value(), .Text(title.clone()), .Text(status.clone())],
+    )?
+    id
+}
+
+/// Insert an artifact.
+priv fn insert_artifact(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, body: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+        [id.to_value(), pid.to_value(), .Text(title.clone()), .Text(body.clone())],
+    )?
+    id
+}
+
+/// Insert an iteration.
+priv fn insert_iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: str) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [id.to_value(), pid.to_value(), .Text(title.clone()), .Text(status.clone())],
+    )?
+    id
+}
+
+/// Tag an entity.
+priv fn tag_entity(conn: gest.store.sqlite.Conn, entity_id: gest.store.model.primitives.id.Id, entity_type: str, label: str)
+    needs { gest.store.sqlite.Lite, std.sys.Random }
+    fails { gest.store.Error }
+{
+    let tag_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(conn, "INSERT OR IGNORE INTO tags (id, label) VALUES (?1, ?2)", [tag_id.to_value(), .Text(label.clone())])?
+    // Fetch the actual tag id (may already exist).
+    let rows = gest.store.repo.query(conn, "SELECT id FROM tags WHERE label = ?1", [.Text(label.clone())])?
+    let real_tag_id = gest.store.text_at(rows[0], 0)?
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO entity_tags (entity_id, entity_type, tag_id) VALUES (?1, ?2, ?3)",
+        [entity_id.to_value(), .Text(entity_type.clone()), .Text(real_tag_id)],
+    )?
+}
+
+priv fn insert_archived_artifact(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let archived_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO artifacts (id, project_id, title, body, archived_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [archived_id.to_value(), pid.to_value(), .Text("Archived"), .Text("body"), .Text("2024-01-01T00:00:00Z")],
+    )?
+}
+
+priv fn insert_resolved_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id) needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let done_id = gest.store.model.primitives.id.Id.new()
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status, resolved_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [done_id.to_value(), pid.to_value(), .Text("Done task"), .Text("done"), .Text("2024-01-01T00:00:00Z")],
+    )?
+}
+
+test "gest::store::repo::search::tests::query_fn::it_and_combines_across_filter_types" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = insert_task(conn, pid, "Tagged Open", "open")?
+        tag_entity(conn, t1, "task", "auth")?
+        let t2 = insert_task(conn, pid, "Tagged Done", "done")?
+        tag_entity(conn, t2, "task", "auth")?
+
+        let parsed = gest.store.search_query.parse("tag:auth status:open")
+        let results = query(conn, pid, parsed, true)?
+
+        assert results.tasks.len() == 1
+        assert results.tasks[0].title == "Tagged Open"
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_excludes_archived_artifacts_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_artifact(conn, pid, "Active", "body")?
+        insert_archived_artifact(conn, pid)?
+
+        let parsed = gest.store.search_query.parse("")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.artifacts.len() == 1
+        assert results.artifacts[0].title == "Active"
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_excludes_artifacts_when_status_filter_present" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Open task", "open")?
+        let _ = insert_artifact(conn, pid, "Some artifact", "body")?
+
+        let parsed = gest.store.search_query.parse("status:open")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.artifacts.len() == 0
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_excludes_done_with_negated_status" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Open task", "open")?
+        let _ = insert_task(conn, pid, "Done task", "done")?
+
+        let parsed = gest.store.search_query.parse("-status:done")
+        let results = query(conn, pid, parsed, true)?
+
+        assert results.tasks.len() == 1
+        assert results.tasks[0].title == "Open task"
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_excludes_entity_type_with_negated_is" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "My task", "open")?
+        let _ = insert_artifact(conn, pid, "My artifact", "body")?
+
+        let parsed = gest.store.search_query.parse("-is:artifact")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.artifacts.len() == 0
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_excludes_resolved_tasks_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Open task", "open")?
+        // Insert a resolved task (has resolved_at set).
+        insert_resolved_task(conn, pid)?
+
+        let parsed = gest.store.search_query.parse("")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.tasks[0].title == "Open task"
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_finds_tasks_by_title" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Fix login bug", "open")?
+        let _ = insert_task(conn, pid, "Add feature", "open")?
+
+        let parsed = gest.store.search_query.parse("login")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.artifacts.len() == 0
+        assert results.iterations.len() == 0
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_includes_archived_artifacts_with_show_all" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_artifact(conn, pid, "Active", "body")?
+        insert_archived_artifact(conn, pid)?
+
+        let parsed = gest.store.search_query.parse("")
+        let results = query(conn, pid, parsed, true)?
+
+        assert results.artifacts.len() == 2
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_includes_resolved_tasks_with_show_all" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Open task", "open")?
+        insert_resolved_task(conn, pid)?
+
+        let parsed = gest.store.search_query.parse("")
+        let results = query(conn, pid, parsed, true)?
+
+        assert results.tasks.len() == 2
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_or_combines_multiple_tag_filters" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = insert_task(conn, pid, "Task A", "open")?
+        tag_entity(conn, t1, "task", "auth")?
+        let t2 = insert_task(conn, pid, "Task B", "open")?
+        tag_entity(conn, t2, "task", "login")?
+        let _ = insert_task(conn, pid, "Task C", "open")?
+
+        let parsed = gest.store.search_query.parse("tag:auth tag:login")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 2
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_returns_only_entities_tagged_auth" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let t1 = insert_task(conn, pid, "Auth task", "open")?
+        tag_entity(conn, t1, "task", "auth")?
+        let _ = insert_task(conn, pid, "Other task", "open")?
+
+        let parsed = gest.store.search_query.parse("tag:auth")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.tasks[0].title == "Auth task"
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_returns_only_open_tasks_with_is_and_status" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "Open task", "open")?
+        let _ = insert_task(conn, pid, "In progress task", "in_progress")?
+        let _ = insert_artifact(conn, pid, "Some artifact", "body")?
+
+        let parsed = gest.store.search_query.parse("is:task status:open")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.tasks[0].title == "Open task"
+        assert results.artifacts.len() == 0
+        assert results.iterations.len() == 0
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_scopes_to_is_task_only" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "My task", "open")?
+        let _ = insert_artifact(conn, pid, "My artifact", "body")?
+        let _ = insert_iteration(conn, pid, "My iteration", "active")?
+
+        let parsed = gest.store.search_query.parse("is:task")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.artifacts.len() == 0
+        assert results.iterations.len() == 0
+    }
+}
+
+test "gest::store::repo::search::tests::query_fn::it_searches_across_entity_types" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "auth task", "open")?
+        let _ = insert_artifact(conn, pid, "auth spec", "body")?
+
+        let parsed = gest.store.search_query.parse("auth")
+        let results = query(conn, pid, parsed, false)?
+
+        assert results.tasks.len() == 1
+        assert results.artifacts.len() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+/// Set a row's created_at so ordering does not depend on the clock.
+priv fn set_created(conn: gest.store.sqlite.Conn, table: str, row: gest.store.model.primitives.id.Id, at: str)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let _ = gest.store.repo.execute(conn, "UPDATE ${table} SET created_at = ?1 WHERE id = ?2", [.Text(at.clone()), row.to_value()])?
+}
+
+test "extra::query orders each type newest first by created_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = insert_task(conn, pid, "A", "open")?
+        let b = insert_task(conn, pid, "B", "open")?
+        let c = insert_task(conn, pid, "C", "open")?
+        set_created(conn, "tasks", a, "2024-01-02T00:00:00Z")?
+        set_created(conn, "tasks", b, "2024-01-03T00:00:00Z")?
+        set_created(conn, "tasks", c, "2024-01-01T00:00:00Z")?
+        let x = insert_artifact(conn, pid, "X", "")?
+        let y = insert_artifact(conn, pid, "Y", "")?
+        set_created(conn, "artifacts", x, "2024-02-01T00:00:00Z")?
+        set_created(conn, "artifacts", y, "2023-02-01T00:00:00Z")?
+
+        let results = query(conn, pid, gest.store.search_query.parse(""), false)?
+
+        let titles: Vec<str> = [t.title.clone() for t in results.tasks]
+        let want: Vec<str> = ["B", "A", "C"]
+        assert titles == want
+        assert results.artifacts[0].title == "X" && results.artifacts[1].title == "Y"
+    }
+}
+
+test "extra::query numbers parameters across tag, status and text filters in order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let hit = insert_task(conn, pid, "Fix login bug", "in-progress")?
+        tag_entity(conn, hit, "task", "auth")?
+        let wrong_tag = insert_task(conn, pid, "Fix login bug too", "open")?
+        tag_entity(conn, wrong_tag, "task", "auth")?
+        tag_entity(conn, wrong_tag, "task", "wip")?
+        let wrong_status = insert_task(conn, pid, "Fix login bug again", "open")?
+        tag_entity(conn, wrong_status, "task", "ui")?
+        let _no_tag = insert_task(conn, pid, "Fix login bug", "open")?
+        let other_text = insert_task(conn, pid, "Logout", "open")?
+        tag_entity(conn, other_text, "task", "auth")?
+
+        let parsed = gest.store.search_query.parse("tag:auth tag:ui -tag:wip status:OPEN status:in-progress -status:done login   bug")
+        let results = query(conn, pid, parsed, true)?
+
+        let titles: Vec<str> = [t.title.clone() for t in results.tasks]
+        assert titles.len() == 2
+        assert titles.contains("Fix login bug") && titles.contains("Fix login bug again")
+    }
+}
+
+test "extra::query matches words of the text as one substring, case-insensitively for ASCII" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_task(conn, pid, "the LOGIN BUG", "open")?
+        let _ = insert_task(conn, pid, "bug login", "open")?
+        let _ = insert_artifact(conn, pid, "Spec", "has a login  bug inside")?
+
+        let results = query(conn, pid, gest.store.search_query.parse("login bug"), false)?
+
+        assert results.tasks.len() == 1 && results.tasks[0].title == "the LOGIN BUG"
+        // Two spaces in the body do not match the one space the words are joined with.
+        assert results.artifacts.len() == 0
+    }
+}
+
+test "extra::query keeps tag filters to the entity type of the row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let it = insert_iteration(conn, pid, "Sprint", "active")?
+        // A tag row that names the iteration's id under the wrong entity type.
+        tag_entity(conn, it, "task", "auth")?
+
+        let results = query(conn, pid, gest.store.search_query.parse("tag:auth"), false)?
+        assert results.iterations.len() == 0
+        let excluded = query(conn, pid, gest.store.search_query.parse("-tag:auth"), false)?
+        assert excluded.iterations.len() == 1
+    }
+}
+
+test "extra::query applies status excludes to iterations and ignores them for artifacts" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let _ = insert_iteration(conn, pid, "Active", "active")?
+        let _ = insert_iteration(conn, pid, "Cancelled", "cancelled")?
+        let _ = insert_artifact(conn, pid, "Doc", "")?
+
+        let results = query(conn, pid, gest.store.search_query.parse("-status:Active"), true)?
+
+        assert results.iterations.len() == 1 && results.iterations[0].title == "Cancelled"
+        assert results.artifacts.len() == 1
+    }
+}

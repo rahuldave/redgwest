@@ -1,0 +1,11 @@
+namespace gest.cmdline.commands.artifact.note.show
+
+// Port of src/cli/commands/artifact/note/show.rs: `gest artifact note show <id>`.
+
+/// Show the note `id` names, through the shared note action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("artifact note show: entry")
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    gest.actions.note.show(context, id, gest.ui.json_output.Flags.from_level(args))?
+}

@@ -1,0 +1,2600 @@
+
+use builtin;
+use str;
+
+set edit:completion:arg-completer[gest] = {|@words|
+    fn spaces {|n|
+        builtin:repeat $n ' ' | str:join ''
+    }
+    fn cand {|text desc|
+        edit:complex-candidate $text &display=$text' '(spaces (- 14 (wcswidth $text)))$desc
+    }
+    var command = 'gest'
+    for word $words[1..-1] {
+        if (str:has-prefix $word '-') {
+            break
+        }
+        set command = $command';'$word
+    }
+    var completions = [
+        &'gest'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -V 'Print the version and platform on one line. `gest version` also checks for updates'
+            cand --version 'Print the version and platform on one line. `gest version` also checks for updates'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+            cand artifact 'Manage artifacts'
+            cand config 'View or modify configuration'
+            cand generate 'Generate shell completions and man pages'
+            cand init 'Initialize gest for the current directory'
+            cand iteration 'Manage iterations'
+            cand migrate 'Import v0.4.x flat-file data into the current project store'
+            cand project 'Show or manage the current project'
+            cand p 'Show or manage the current project'
+            cand purge 'Purge terminal, archived, and orphaned data from the store'
+            cand search 'Search across all entity types'
+            cand self-update 'Download and install the latest release from GitHub'
+            cand serve 'Start the web dashboard server'
+            cand tag 'List all tags'
+            cand task 'Manage tasks'
+            cand undo 'Undo the last command'
+            cand version 'Print the current version, platform info, and check for available updates'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand archive 'Archive an artifact'
+            cand create 'Create a new artifact'
+            cand new 'Create a new artifact'
+            cand delete 'Delete an artifact and its dependent rows'
+            cand rm 'Delete an artifact and its dependent rows'
+            cand list 'List artifacts'
+            cand ls 'List artifacts'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on an artifact'
+            cand show 'Show an artifact'
+            cand view 'Show an artifact'
+            cand tag 'Add a tag to an artifact'
+            cand untag 'Remove a tag from an artifact'
+            cand update 'Update an artifact'
+            cand edit 'Update an artifact'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;archive'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;create'= {
+            cand -b 'The artifact body (markdown; opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand --body 'The artifact body (markdown; opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand -i 'Link the artifact to an iteration by ID or prefix'
+            cand --iteration 'Link the artifact to an iteration by ID or prefix'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -s 'Read the body from a file path instead of stdin or `$EDITOR`'
+            cand --source 'Read the body from a file path instead of stdin or `$EDITOR`'
+            cand -t 'Add a tag to the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Add a tag to the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --batch 'Read NDJSON artifacts from stdin (one JSON object per line)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;new'= {
+            cand -b 'The artifact body (markdown; opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand --body 'The artifact body (markdown; opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand -i 'Link the artifact to an iteration by ID or prefix'
+            cand --iteration 'Link the artifact to an iteration by ID or prefix'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -s 'Read the body from a file path instead of stdin or `$EDITOR`'
+            cand --source 'Read the body from a file path instead of stdin or `$EDITOR`'
+            cand -t 'Add a tag to the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Add a tag to the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --batch 'Read NDJSON artifacts from stdin (one JSON object per line)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;delete'= {
+            cand --force 'Reserved for future guards; accepted for UX consistency with other delete commands but currently has no effect — artifacts have no blocking guards'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;rm'= {
+            cand --force 'Reserved for future guards; accepted for UX consistency with other delete commands but currently has no effect — artifacts have no blocking guards'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all artifacts, including archived'
+            cand --all 'Show all artifacts, including archived'
+            cand --archived 'Show only archived artifacts'
+            cand --archived-only 'Show only archived artifacts'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;ls'= {
+            cand --limit 'Cap the number of items returned'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all artifacts, including archived'
+            cand --all 'Show all artifacts, including archived'
+            cand --archived 'Show only archived artifacts'
+            cand --archived-only 'Show only archived artifacts'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;meta'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;meta;get'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;meta;set'= {
+            cand --as-json 'Parse the value as a JSON literal instead of auto-detecting'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;meta;unset'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;meta;help'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;meta;help;get'= {
+        }
+        &'gest;artifact;meta;help;set'= {
+        }
+        &'gest;artifact;meta;help;unset'= {
+        }
+        &'gest;artifact;meta;help;help'= {
+        }
+        &'gest;artifact;note'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand add 'Add a note to an artifact'
+            cand delete 'Delete a note from an artifact'
+            cand list 'List notes on an artifact'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;note;add'= {
+            cand -b 'The note body (use `-` to open `$EDITOR`)'
+            cand --body 'The note body (use `-` to open `$EDITOR`)'
+            cand --agent 'Set the author (agent) identifier for this note'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;note;delete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;note;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;note;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;note;update'= {
+            cand -b 'The new body text (use `-` to open `$EDITOR`)'
+            cand --body 'The new body text (use `-` to open `$EDITOR`)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;note;help'= {
+            cand add 'Add a note to an artifact'
+            cand delete 'Delete a note from an artifact'
+            cand list 'List notes on an artifact'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;note;help;add'= {
+        }
+        &'gest;artifact;note;help;delete'= {
+        }
+        &'gest;artifact;note;help;list'= {
+        }
+        &'gest;artifact;note;help;show'= {
+        }
+        &'gest;artifact;note;help;update'= {
+        }
+        &'gest;artifact;note;help;help'= {
+        }
+        &'gest;artifact;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;view'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;tag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;untag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;update'= {
+            cand -b 'Set the artifact body (markdown)'
+            cand --body 'Set the artifact body (markdown)'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -t 'Replace all tags on the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Replace all tags on the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand -T 'Set the artifact title'
+            cand --title 'Set the artifact title'
+            cand -e 'Open `$EDITOR` pre-filled with the current body for editing'
+            cand --edit 'Open `$EDITOR` pre-filled with the current body for editing'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;edit'= {
+            cand -b 'Set the artifact body (markdown)'
+            cand --body 'Set the artifact body (markdown)'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -t 'Replace all tags on the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Replace all tags on the artifact (can be repeated; comma-separated values split into multiple tags)'
+            cand -T 'Set the artifact title'
+            cand --title 'Set the artifact title'
+            cand -e 'Open `$EDITOR` pre-filled with the current body for editing'
+            cand --edit 'Open `$EDITOR` pre-filled with the current body for editing'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;artifact;help'= {
+            cand archive 'Archive an artifact'
+            cand create 'Create a new artifact'
+            cand delete 'Delete an artifact and its dependent rows'
+            cand list 'List artifacts'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on an artifact'
+            cand show 'Show an artifact'
+            cand tag 'Add a tag to an artifact'
+            cand untag 'Remove a tag from an artifact'
+            cand update 'Update an artifact'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;artifact;help;archive'= {
+        }
+        &'gest;artifact;help;create'= {
+        }
+        &'gest;artifact;help;delete'= {
+        }
+        &'gest;artifact;help;list'= {
+        }
+        &'gest;artifact;help;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;artifact;help;meta;get'= {
+        }
+        &'gest;artifact;help;meta;set'= {
+        }
+        &'gest;artifact;help;meta;unset'= {
+        }
+        &'gest;artifact;help;note'= {
+            cand add 'Add a note to an artifact'
+            cand delete 'Delete a note from an artifact'
+            cand list 'List notes on an artifact'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+        }
+        &'gest;artifact;help;note;add'= {
+        }
+        &'gest;artifact;help;note;delete'= {
+        }
+        &'gest;artifact;help;note;list'= {
+        }
+        &'gest;artifact;help;note;show'= {
+        }
+        &'gest;artifact;help;note;update'= {
+        }
+        &'gest;artifact;help;show'= {
+        }
+        &'gest;artifact;help;tag'= {
+        }
+        &'gest;artifact;help;untag'= {
+        }
+        &'gest;artifact;help;update'= {
+        }
+        &'gest;artifact;help;help'= {
+        }
+        &'gest;config'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand get 'Get a configuration value'
+            cand set 'Set a configuration value'
+            cand show 'Show the current configuration'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;config;get'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;config;set'= {
+            cand -g 'Write to the global (user-level) config instead of the project config'
+            cand --global 'Write to the global (user-level) config instead of the project config'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;config;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;config;help'= {
+            cand get 'Get a configuration value'
+            cand set 'Set a configuration value'
+            cand show 'Show the current configuration'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;config;help;get'= {
+        }
+        &'gest;config;help;set'= {
+        }
+        &'gest;config;help;show'= {
+        }
+        &'gest;config;help;help'= {
+        }
+        &'gest;generate'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand completions 'Generate shell completions'
+            cand man-pages 'Generate man pages'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;generate;completions'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;generate;man-pages'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;generate;help'= {
+            cand completions 'Generate shell completions'
+            cand man-pages 'Generate man pages'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;generate;help;completions'= {
+        }
+        &'gest;generate;help;man-pages'= {
+        }
+        &'gest;generate;help;help'= {
+        }
+        &'gest;init'= {
+            cand --local 'Create a `.gest` directory in the current project with a local `project.json` instead of using the global data store'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand add 'Add a task to an iteration'
+            cand advance 'Validate active phase and advance to the next phase'
+            cand cancel 'Cancel an iteration'
+            cand complete 'Complete an iteration'
+            cand create 'Create a new iteration'
+            cand new 'Create a new iteration'
+            cand delete 'Delete an iteration and drop its task memberships'
+            cand graph 'Show phased task dependency graph'
+            cand link 'Link an iteration to another entity'
+            cand list 'List iterations'
+            cand ls 'List iterations'
+            cand meta 'Get or set custom metadata'
+            cand next 'Return the next available task in an iteration'
+            cand remove 'Remove a task from an iteration'
+            cand rm 'Remove a task from an iteration'
+            cand reopen 'Reopen a completed or cancelled iteration'
+            cand show 'Show an iteration'
+            cand view 'Show an iteration'
+            cand status 'Show iteration progress summary'
+            cand tag 'Add a tag to an iteration'
+            cand unlink 'Remove a relationship between an iteration and another entity'
+            cand untag 'Remove a tag from an iteration'
+            cand update 'Update an iteration'
+            cand edit 'Update an iteration'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;iteration;add'= {
+            cand -p 'The phase to add the task to (defaults to max existing + 1; conflicts with `--batch`)'
+            cand --phase 'The phase to add the task to (defaults to max existing + 1; conflicts with `--batch`)'
+            cand --batch 'Read NDJSON task records from stdin (one JSON object per line)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;advance'= {
+            cand --force 'Advance even if the current phase has non-terminal tasks'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;cancel'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;complete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;create'= {
+            cand -d 'The iteration description'
+            cand --description 'The iteration description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -s 'Set the initial status'
+            cand --status 'Set the initial status'
+            cand -t 'Add a tag (may be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Add a tag (may be repeated; comma-separated values split into multiple tags)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;new'= {
+            cand -d 'The iteration description'
+            cand --description 'The iteration description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -s 'Set the initial status'
+            cand --status 'Set the initial status'
+            cand -t 'Add a tag (may be repeated; comma-separated values split into multiple tags)'
+            cand --tag 'Add a tag (may be repeated; comma-separated values split into multiple tags)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;delete'= {
+            cand --force 'Reserved for future guards; accepted for UX consistency with other delete commands but currently has no effect'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;graph'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;link'= {
+            cand --rel 'The relationship type (e.g. blocks, blocked-by, relates-to)'
+            cand --artifact 'Target is an artifact instead of another iteration'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -s 'Filter by status'
+            cand --status 'Filter by status'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all iterations, including completed'
+            cand --all 'Show all iterations, including completed'
+            cand --has-available 'Only show iterations that have unclaimed (open) tasks'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;ls'= {
+            cand --limit 'Cap the number of items returned'
+            cand -s 'Filter by status'
+            cand --status 'Filter by status'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all iterations, including completed'
+            cand --all 'Show all iterations, including completed'
+            cand --has-available 'Only show iterations that have unclaimed (open) tasks'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;meta'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;iteration;meta;get'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;meta;set'= {
+            cand --as-json 'Parse the value as a JSON literal instead of auto-detecting'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;meta;unset'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;meta;help'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;iteration;meta;help;get'= {
+        }
+        &'gest;iteration;meta;help;set'= {
+        }
+        &'gest;iteration;meta;help;unset'= {
+        }
+        &'gest;iteration;meta;help;help'= {
+        }
+        &'gest;iteration;next'= {
+            cand --agent 'Agent name for assignment (requires --claim)'
+            cand --claim 'Claim the task (set to in-progress)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;remove'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;rm'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;reopen'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;view'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;status'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;tag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;unlink'= {
+            cand --rel 'The relationship type (e.g. blocks, blocked-by, relates-to). Required when multiple edges exist'
+            cand --artifact 'Target is an artifact instead of another iteration'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;untag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;update'= {
+            cand -d 'Set the iteration description'
+            cand --description 'Set the iteration description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -t 'Set the iteration title'
+            cand --title 'Set the iteration title'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;edit'= {
+            cand -d 'Set the iteration description'
+            cand --description 'Set the iteration description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand -t 'Set the iteration title'
+            cand --title 'Set the iteration title'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;iteration;help'= {
+            cand add 'Add a task to an iteration'
+            cand advance 'Validate active phase and advance to the next phase'
+            cand cancel 'Cancel an iteration'
+            cand complete 'Complete an iteration'
+            cand create 'Create a new iteration'
+            cand delete 'Delete an iteration and drop its task memberships'
+            cand graph 'Show phased task dependency graph'
+            cand link 'Link an iteration to another entity'
+            cand list 'List iterations'
+            cand meta 'Get or set custom metadata'
+            cand next 'Return the next available task in an iteration'
+            cand remove 'Remove a task from an iteration'
+            cand reopen 'Reopen a completed or cancelled iteration'
+            cand show 'Show an iteration'
+            cand status 'Show iteration progress summary'
+            cand tag 'Add a tag to an iteration'
+            cand unlink 'Remove a relationship between an iteration and another entity'
+            cand untag 'Remove a tag from an iteration'
+            cand update 'Update an iteration'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;iteration;help;add'= {
+        }
+        &'gest;iteration;help;advance'= {
+        }
+        &'gest;iteration;help;cancel'= {
+        }
+        &'gest;iteration;help;complete'= {
+        }
+        &'gest;iteration;help;create'= {
+        }
+        &'gest;iteration;help;delete'= {
+        }
+        &'gest;iteration;help;graph'= {
+        }
+        &'gest;iteration;help;link'= {
+        }
+        &'gest;iteration;help;list'= {
+        }
+        &'gest;iteration;help;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;iteration;help;meta;get'= {
+        }
+        &'gest;iteration;help;meta;set'= {
+        }
+        &'gest;iteration;help;meta;unset'= {
+        }
+        &'gest;iteration;help;next'= {
+        }
+        &'gest;iteration;help;remove'= {
+        }
+        &'gest;iteration;help;reopen'= {
+        }
+        &'gest;iteration;help;show'= {
+        }
+        &'gest;iteration;help;status'= {
+        }
+        &'gest;iteration;help;tag'= {
+        }
+        &'gest;iteration;help;unlink'= {
+        }
+        &'gest;iteration;help;untag'= {
+        }
+        &'gest;iteration;help;update'= {
+        }
+        &'gest;iteration;help;help'= {
+        }
+        &'gest;migrate'= {
+            cand --from 'The source format version to migrate from'
+            cand --path 'Path to the legacy data directory (defaults to auto-discovery)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'gest;project'= {
+            cand --json 'Emit output as JSON (only applies to the default show view)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand archive 'Soft-archive a project, hiding it and its entities from default list views'
+            cand attach 'Attach the current directory to an existing project as a workspace'
+            cand delete 'Delete a project and all of its owned entities'
+            cand rm 'Delete a project and all of its owned entities'
+            cand detach 'Detach the current directory from its project'
+            cand list 'List all known projects'
+            cand ls 'List all known projects'
+            cand unarchive 'Restore an archived project to active status'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;p'= {
+            cand --json 'Emit output as JSON (only applies to the default show view)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand archive 'Soft-archive a project, hiding it and its entities from default list views'
+            cand attach 'Attach the current directory to an existing project as a workspace'
+            cand delete 'Delete a project and all of its owned entities'
+            cand rm 'Delete a project and all of its owned entities'
+            cand detach 'Detach the current directory from its project'
+            cand list 'List all known projects'
+            cand ls 'List all known projects'
+            cand unarchive 'Restore an archived project to active status'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;project;archive'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;archive'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;attach'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;attach'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;delete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;rm'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;delete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;rm'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;detach'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;detach'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -a 'Show all projects, including archived'
+            cand --all 'Show all projects, including archived'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;ls'= {
+            cand --limit 'Cap the number of items returned'
+            cand -a 'Show all projects, including archived'
+            cand --all 'Show all projects, including archived'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -a 'Show all projects, including archived'
+            cand --all 'Show all projects, including archived'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;ls'= {
+            cand --limit 'Cap the number of items returned'
+            cand -a 'Show all projects, including archived'
+            cand --all 'Show all projects, including archived'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;unarchive'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;p;unarchive'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;project;help'= {
+            cand archive 'Soft-archive a project, hiding it and its entities from default list views'
+            cand attach 'Attach the current directory to an existing project as a workspace'
+            cand delete 'Delete a project and all of its owned entities'
+            cand detach 'Detach the current directory from its project'
+            cand list 'List all known projects'
+            cand unarchive 'Restore an archived project to active status'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;project;help;archive'= {
+        }
+        &'gest;project;help;attach'= {
+        }
+        &'gest;project;help;delete'= {
+        }
+        &'gest;project;help;detach'= {
+        }
+        &'gest;project;help;list'= {
+        }
+        &'gest;project;help;unarchive'= {
+        }
+        &'gest;project;help;help'= {
+        }
+        &'gest;p;help'= {
+            cand archive 'Soft-archive a project, hiding it and its entities from default list views'
+            cand attach 'Attach the current directory to an existing project as a workspace'
+            cand delete 'Delete a project and all of its owned entities'
+            cand detach 'Detach the current directory from its project'
+            cand list 'List all known projects'
+            cand unarchive 'Restore an archived project to active status'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;p;help;archive'= {
+        }
+        &'gest;p;help;attach'= {
+        }
+        &'gest;p;help;delete'= {
+        }
+        &'gest;p;help;detach'= {
+        }
+        &'gest;p;help;list'= {
+        }
+        &'gest;p;help;unarchive'= {
+        }
+        &'gest;p;help;help'= {
+        }
+        &'gest;purge'= {
+            cand --all-projects 'Operate across every project in the store instead of the current one'
+            cand --dry-run 'Show what would be purged without making any changes'
+            cand --artifacts 'Purge archived artifacts'
+            cand --iterations 'Purge archived iterations (terminal: completed/cancelled)'
+            cand --projects 'Purge archived projects (non-undoable)'
+            cand --relationships 'Purge dangling relationship rows'
+            cand --tasks 'Purge terminal tasks (done/cancelled)'
+            cand --tombstones 'Purge orphan tombstone files'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;search'= {
+            cand --limit 'Cap the number of items returned'
+            cand -e 'Show full content without truncation'
+            cand --expand 'Show full content without truncation'
+            cand -j 'Emit results as JSON'
+            cand --json 'Emit results as JSON'
+            cand -a 'Include resolved/archived entities'
+            cand --all 'Include resolved/archived entities'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;self-update'= {
+            cand --target 'Pin to a specific release version (e.g. `0.5.0`)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;serve'= {
+            cand -b 'Address to bind to (overrides `[serve].bind_address`)'
+            cand --bind 'Address to bind to (overrides `[serve].bind_address`)'
+            cand --debounce-ms 'File watcher debounce in milliseconds (overrides `[serve].debounce_ms`)'
+            cand -p 'Port to listen on (overrides `[serve].port`)'
+            cand --port 'Port to listen on (overrides `[serve].port`)'
+            cand --no-open 'Suppress automatic browser opening'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;tag'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand add 'Add tags to any entity (task, artifact, or iteration)'
+            cand list 'List all tags'
+            cand remove 'Remove tags from any entity (task, artifact, or iteration)'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;tag;add'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;tag;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand --artifact 'Show only tags attached to artifacts'
+            cand --iteration 'Show only tags attached to iterations'
+            cand --task 'Show only tags attached to tasks'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;tag;remove'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;tag;help'= {
+            cand add 'Add tags to any entity (task, artifact, or iteration)'
+            cand list 'List all tags'
+            cand remove 'Remove tags from any entity (task, artifact, or iteration)'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;tag;help;add'= {
+        }
+        &'gest;tag;help;list'= {
+        }
+        &'gest;tag;help;remove'= {
+        }
+        &'gest;tag;help;help'= {
+        }
+        &'gest;task'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand block 'Mark a task as blocking another task'
+            cand cancel 'Cancel a task'
+            cand claim 'Claim a task (assign and mark in-progress)'
+            cand complete 'Mark a task as done'
+            cand create 'Create a new task'
+            cand new 'Create a new task'
+            cand delete 'Delete a task and its dependent rows'
+            cand rm 'Delete a task and its dependent rows'
+            cand link 'Link a task to another entity'
+            cand list 'List tasks'
+            cand ls 'List tasks'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on a task'
+            cand show 'Show a task'
+            cand view 'Show a task'
+            cand tag 'Add a tag to a task'
+            cand unlink 'Remove a relationship from a task'
+            cand untag 'Remove a tag from a task'
+            cand update 'Update a task'
+            cand edit 'Update a task'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;block'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;cancel'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;claim'= {
+            cand --as 'Claim as a specific author name (defaults to git user)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;complete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;create'= {
+            cand --assign 'Assign the task to an author by name'
+            cand -d 'The task description (opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand --description 'The task description (opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand -i 'Add the task to an iteration (ID or prefix)'
+            cand --iteration 'Add the task to an iteration (ID or prefix)'
+            cand -l 'Link the task to another entity (format: `rel:target`). Repeatable'
+            cand --link 'Link the task to another entity (format: `rel:target`). Repeatable'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand --phase 'The phase within the iteration (defaults to max existing + 1). Requires `--iteration`'
+            cand -p 'The task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand --priority 'The task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand -s 'The initial task status'
+            cand --status 'The initial task status'
+            cand --tag 'Add a tag to the task. Repeatable; comma-separated values split into multiple tags'
+            cand --batch 'Read NDJSON task objects from stdin (one per line)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;new'= {
+            cand --assign 'Assign the task to an author by name'
+            cand -d 'The task description (opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand --description 'The task description (opens `$EDITOR` if omitted and stdin is a terminal)'
+            cand -i 'Add the task to an iteration (ID or prefix)'
+            cand --iteration 'Add the task to an iteration (ID or prefix)'
+            cand -l 'Link the task to another entity (format: `rel:target`). Repeatable'
+            cand --link 'Link the task to another entity (format: `rel:target`). Repeatable'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand --phase 'The phase within the iteration (defaults to max existing + 1). Requires `--iteration`'
+            cand -p 'The task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand --priority 'The task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand -s 'The initial task status'
+            cand --status 'The initial task status'
+            cand --tag 'Add a tag to the task. Repeatable; comma-separated values split into multiple tags'
+            cand --batch 'Read NDJSON task objects from stdin (one per line)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;delete'= {
+            cand --force 'Remove the task from every iteration it belongs to before deleting. Without this flag the command refuses to delete a task that is still a member of one or more iterations so members of an active sprint are not removed by accident'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;rm'= {
+            cand --force 'Remove the task from every iteration it belongs to before deleting. Without this flag the command refuses to delete a task that is still a member of one or more iterations so members of an active sprint are not removed by accident'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;link'= {
+            cand --rel 'The relationship type'
+            cand --target-type 'The target entity type'
+            cand --artifact 'Target is an artifact instead of a task'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;list'= {
+            cand --assigned-to 'Filter by assigned author name'
+            cand --limit 'Cap the number of items returned'
+            cand -s 'Filter by status'
+            cand --status 'Filter by status'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all tasks, including resolved'
+            cand --all 'Show all tasks, including resolved'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;ls'= {
+            cand --assigned-to 'Filter by assigned author name'
+            cand --limit 'Cap the number of items returned'
+            cand -s 'Filter by status'
+            cand --status 'Filter by status'
+            cand -t 'Filter by tag'
+            cand --tag 'Filter by tag'
+            cand -a 'Show all tasks, including resolved'
+            cand --all 'Show all tasks, including resolved'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;meta'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;meta;get'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;meta;set'= {
+            cand --as-json 'Parse the value as a JSON literal instead of auto-detecting'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;meta;unset'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;meta;help'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;meta;help;get'= {
+        }
+        &'gest;task;meta;help;set'= {
+        }
+        &'gest;task;meta;help;unset'= {
+        }
+        &'gest;task;meta;help;help'= {
+        }
+        &'gest;task;note'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+            cand add 'Add a note to a task'
+            cand delete 'Delete a note from a task'
+            cand list 'List notes on a task'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;note;add'= {
+            cand -b 'The note body (use `-` to open `$EDITOR`)'
+            cand --body 'The note body (use `-` to open `$EDITOR`)'
+            cand --agent 'Set the author (agent) identifier for this note'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;note;delete'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --yes 'Skip the interactive confirmation prompt'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;note;list'= {
+            cand --limit 'Cap the number of items returned'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;note;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;note;update'= {
+            cand -b 'The new body text (use `-` to open `$EDITOR`)'
+            cand --body 'The new body text (use `-` to open `$EDITOR`)'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;note;help'= {
+            cand add 'Add a note to a task'
+            cand delete 'Delete a note from a task'
+            cand list 'List notes on a task'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;note;help;add'= {
+        }
+        &'gest;task;note;help;delete'= {
+        }
+        &'gest;task;note;help;list'= {
+        }
+        &'gest;task;note;help;show'= {
+        }
+        &'gest;task;note;help;update'= {
+        }
+        &'gest;task;note;help;help'= {
+        }
+        &'gest;task;show'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;view'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;tag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;unlink'= {
+            cand --rel 'Filter to relationships of this type. Required when multiple relationships exist between the endpoints'
+            cand --target-type 'The target entity type'
+            cand --artifact 'Target is an artifact instead of a task'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;untag'= {
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;update'= {
+            cand --assigned-to 'Set the assigned author by name'
+            cand -d 'Set the task description'
+            cand --description 'Set the task description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand --phase 'Move the task to a phase within its iteration'
+            cand -p 'Set the task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand --priority 'Set the task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand -s 'Set the task status'
+            cand --status 'Set the task status'
+            cand --tag 'Replace all tags on the task. Repeatable; comma-separated values split into multiple tags'
+            cand -t 'Set the task title'
+            cand --title 'Set the task title'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;edit'= {
+            cand --assigned-to 'Set the assigned author by name'
+            cand -d 'Set the task description'
+            cand --description 'Set the task description'
+            cand -m 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata 'Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)'
+            cand --metadata-json 'Merge a JSON object into metadata (repeatable; applied after --metadata pairs)'
+            cand --phase 'Move the task to a phase within its iteration'
+            cand -p 'Set the task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand --priority 'Set the task priority; either 0-4 (lower is higher) or one of critical|high|medium|low|lowest'
+            cand -s 'Set the task status'
+            cand --status 'Set the task status'
+            cand --tag 'Replace all tags on the task. Repeatable; comma-separated values split into multiple tags'
+            cand -t 'Set the task title'
+            cand --title 'Set the task title'
+            cand -j 'Emit output as JSON'
+            cand --json 'Emit output as JSON'
+            cand -q 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand --quiet 'Suppress normal output: print at most a bare ID, label or value, for scripts'
+            cand -r 'Emit script-friendly plain output (no themed styling)'
+            cand --raw 'Emit script-friendly plain output (no themed styling)'
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;task;help'= {
+            cand block 'Mark a task as blocking another task'
+            cand cancel 'Cancel a task'
+            cand claim 'Claim a task (assign and mark in-progress)'
+            cand complete 'Mark a task as done'
+            cand create 'Create a new task'
+            cand delete 'Delete a task and its dependent rows'
+            cand link 'Link a task to another entity'
+            cand list 'List tasks'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on a task'
+            cand show 'Show a task'
+            cand tag 'Add a tag to a task'
+            cand unlink 'Remove a relationship from a task'
+            cand untag 'Remove a tag from a task'
+            cand update 'Update a task'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;task;help;block'= {
+        }
+        &'gest;task;help;cancel'= {
+        }
+        &'gest;task;help;claim'= {
+        }
+        &'gest;task;help;complete'= {
+        }
+        &'gest;task;help;create'= {
+        }
+        &'gest;task;help;delete'= {
+        }
+        &'gest;task;help;link'= {
+        }
+        &'gest;task;help;list'= {
+        }
+        &'gest;task;help;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;task;help;meta;get'= {
+        }
+        &'gest;task;help;meta;set'= {
+        }
+        &'gest;task;help;meta;unset'= {
+        }
+        &'gest;task;help;note'= {
+            cand add 'Add a note to a task'
+            cand delete 'Delete a note from a task'
+            cand list 'List notes on a task'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+        }
+        &'gest;task;help;note;add'= {
+        }
+        &'gest;task;help;note;delete'= {
+        }
+        &'gest;task;help;note;list'= {
+        }
+        &'gest;task;help;note;show'= {
+        }
+        &'gest;task;help;note;update'= {
+        }
+        &'gest;task;help;show'= {
+        }
+        &'gest;task;help;tag'= {
+        }
+        &'gest;task;help;unlink'= {
+        }
+        &'gest;task;help;untag'= {
+        }
+        &'gest;task;help;update'= {
+        }
+        &'gest;task;help;help'= {
+        }
+        &'gest;undo'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;version'= {
+            cand --no-color 'Disable ANSI color output'
+            cand --no-pager 'Disable paging of long command output'
+            cand -v 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand --verbose 'Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)'
+            cand -h 'Print help'
+            cand --help 'Print help'
+        }
+        &'gest;help'= {
+            cand artifact 'Manage artifacts'
+            cand config 'View or modify configuration'
+            cand generate 'Generate shell completions and man pages'
+            cand init 'Initialize gest for the current directory'
+            cand iteration 'Manage iterations'
+            cand migrate 'Import v0.4.x flat-file data into the current project store'
+            cand project 'Show or manage the current project'
+            cand purge 'Purge terminal, archived, and orphaned data from the store'
+            cand search 'Search across all entity types'
+            cand self-update 'Download and install the latest release from GitHub'
+            cand serve 'Start the web dashboard server'
+            cand tag 'List all tags'
+            cand task 'Manage tasks'
+            cand undo 'Undo the last command'
+            cand version 'Print the current version, platform info, and check for available updates'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'gest;help;artifact'= {
+            cand archive 'Archive an artifact'
+            cand create 'Create a new artifact'
+            cand delete 'Delete an artifact and its dependent rows'
+            cand list 'List artifacts'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on an artifact'
+            cand show 'Show an artifact'
+            cand tag 'Add a tag to an artifact'
+            cand untag 'Remove a tag from an artifact'
+            cand update 'Update an artifact'
+        }
+        &'gest;help;artifact;archive'= {
+        }
+        &'gest;help;artifact;create'= {
+        }
+        &'gest;help;artifact;delete'= {
+        }
+        &'gest;help;artifact;list'= {
+        }
+        &'gest;help;artifact;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;help;artifact;meta;get'= {
+        }
+        &'gest;help;artifact;meta;set'= {
+        }
+        &'gest;help;artifact;meta;unset'= {
+        }
+        &'gest;help;artifact;note'= {
+            cand add 'Add a note to an artifact'
+            cand delete 'Delete a note from an artifact'
+            cand list 'List notes on an artifact'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+        }
+        &'gest;help;artifact;note;add'= {
+        }
+        &'gest;help;artifact;note;delete'= {
+        }
+        &'gest;help;artifact;note;list'= {
+        }
+        &'gest;help;artifact;note;show'= {
+        }
+        &'gest;help;artifact;note;update'= {
+        }
+        &'gest;help;artifact;show'= {
+        }
+        &'gest;help;artifact;tag'= {
+        }
+        &'gest;help;artifact;untag'= {
+        }
+        &'gest;help;artifact;update'= {
+        }
+        &'gest;help;config'= {
+            cand get 'Get a configuration value'
+            cand set 'Set a configuration value'
+            cand show 'Show the current configuration'
+        }
+        &'gest;help;config;get'= {
+        }
+        &'gest;help;config;set'= {
+        }
+        &'gest;help;config;show'= {
+        }
+        &'gest;help;generate'= {
+            cand completions 'Generate shell completions'
+            cand man-pages 'Generate man pages'
+        }
+        &'gest;help;generate;completions'= {
+        }
+        &'gest;help;generate;man-pages'= {
+        }
+        &'gest;help;init'= {
+        }
+        &'gest;help;iteration'= {
+            cand add 'Add a task to an iteration'
+            cand advance 'Validate active phase and advance to the next phase'
+            cand cancel 'Cancel an iteration'
+            cand complete 'Complete an iteration'
+            cand create 'Create a new iteration'
+            cand delete 'Delete an iteration and drop its task memberships'
+            cand graph 'Show phased task dependency graph'
+            cand link 'Link an iteration to another entity'
+            cand list 'List iterations'
+            cand meta 'Get or set custom metadata'
+            cand next 'Return the next available task in an iteration'
+            cand remove 'Remove a task from an iteration'
+            cand reopen 'Reopen a completed or cancelled iteration'
+            cand show 'Show an iteration'
+            cand status 'Show iteration progress summary'
+            cand tag 'Add a tag to an iteration'
+            cand unlink 'Remove a relationship between an iteration and another entity'
+            cand untag 'Remove a tag from an iteration'
+            cand update 'Update an iteration'
+        }
+        &'gest;help;iteration;add'= {
+        }
+        &'gest;help;iteration;advance'= {
+        }
+        &'gest;help;iteration;cancel'= {
+        }
+        &'gest;help;iteration;complete'= {
+        }
+        &'gest;help;iteration;create'= {
+        }
+        &'gest;help;iteration;delete'= {
+        }
+        &'gest;help;iteration;graph'= {
+        }
+        &'gest;help;iteration;link'= {
+        }
+        &'gest;help;iteration;list'= {
+        }
+        &'gest;help;iteration;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;help;iteration;meta;get'= {
+        }
+        &'gest;help;iteration;meta;set'= {
+        }
+        &'gest;help;iteration;meta;unset'= {
+        }
+        &'gest;help;iteration;next'= {
+        }
+        &'gest;help;iteration;remove'= {
+        }
+        &'gest;help;iteration;reopen'= {
+        }
+        &'gest;help;iteration;show'= {
+        }
+        &'gest;help;iteration;status'= {
+        }
+        &'gest;help;iteration;tag'= {
+        }
+        &'gest;help;iteration;unlink'= {
+        }
+        &'gest;help;iteration;untag'= {
+        }
+        &'gest;help;iteration;update'= {
+        }
+        &'gest;help;migrate'= {
+        }
+        &'gest;help;project'= {
+            cand archive 'Soft-archive a project, hiding it and its entities from default list views'
+            cand attach 'Attach the current directory to an existing project as a workspace'
+            cand delete 'Delete a project and all of its owned entities'
+            cand detach 'Detach the current directory from its project'
+            cand list 'List all known projects'
+            cand unarchive 'Restore an archived project to active status'
+        }
+        &'gest;help;project;archive'= {
+        }
+        &'gest;help;project;attach'= {
+        }
+        &'gest;help;project;delete'= {
+        }
+        &'gest;help;project;detach'= {
+        }
+        &'gest;help;project;list'= {
+        }
+        &'gest;help;project;unarchive'= {
+        }
+        &'gest;help;purge'= {
+        }
+        &'gest;help;search'= {
+        }
+        &'gest;help;self-update'= {
+        }
+        &'gest;help;serve'= {
+        }
+        &'gest;help;tag'= {
+            cand add 'Add tags to any entity (task, artifact, or iteration)'
+            cand list 'List all tags'
+            cand remove 'Remove tags from any entity (task, artifact, or iteration)'
+        }
+        &'gest;help;tag;add'= {
+        }
+        &'gest;help;tag;list'= {
+        }
+        &'gest;help;tag;remove'= {
+        }
+        &'gest;help;task'= {
+            cand block 'Mark a task as blocking another task'
+            cand cancel 'Cancel a task'
+            cand claim 'Claim a task (assign and mark in-progress)'
+            cand complete 'Mark a task as done'
+            cand create 'Create a new task'
+            cand delete 'Delete a task and its dependent rows'
+            cand link 'Link a task to another entity'
+            cand list 'List tasks'
+            cand meta 'Get or set custom metadata'
+            cand note 'Manage notes on a task'
+            cand show 'Show a task'
+            cand tag 'Add a tag to a task'
+            cand unlink 'Remove a relationship from a task'
+            cand untag 'Remove a tag from a task'
+            cand update 'Update a task'
+        }
+        &'gest;help;task;block'= {
+        }
+        &'gest;help;task;cancel'= {
+        }
+        &'gest;help;task;claim'= {
+        }
+        &'gest;help;task;complete'= {
+        }
+        &'gest;help;task;create'= {
+        }
+        &'gest;help;task;delete'= {
+        }
+        &'gest;help;task;link'= {
+        }
+        &'gest;help;task;list'= {
+        }
+        &'gest;help;task;meta'= {
+            cand get 'Get a metadata value by dot-delimited path'
+            cand set 'Set a metadata value at a dot-delimited path'
+            cand unset 'Remove a metadata value at a dot-delimited path'
+        }
+        &'gest;help;task;meta;get'= {
+        }
+        &'gest;help;task;meta;set'= {
+        }
+        &'gest;help;task;meta;unset'= {
+        }
+        &'gest;help;task;note'= {
+            cand add 'Add a note to a task'
+            cand delete 'Delete a note from a task'
+            cand list 'List notes on a task'
+            cand show 'Show a single note'
+            cand update 'Update a note''s body'
+        }
+        &'gest;help;task;note;add'= {
+        }
+        &'gest;help;task;note;delete'= {
+        }
+        &'gest;help;task;note;list'= {
+        }
+        &'gest;help;task;note;show'= {
+        }
+        &'gest;help;task;note;update'= {
+        }
+        &'gest;help;task;show'= {
+        }
+        &'gest;help;task;tag'= {
+        }
+        &'gest;help;task;unlink'= {
+        }
+        &'gest;help;task;untag'= {
+        }
+        &'gest;help;task;update'= {
+        }
+        &'gest;help;undo'= {
+        }
+        &'gest;help;version'= {
+        }
+        &'gest;help;help'= {
+        }
+    ]
+    $completions[$command]
+}

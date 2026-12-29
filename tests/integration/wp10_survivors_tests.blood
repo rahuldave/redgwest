@@ -1,0 +1,146 @@
+namespace gest_itest
+
+// WP10 review round 2, finding 9: the planted bugs that the WP10 tests let through. Each line
+// below runs through the port and the oracle on two copies of one oracle-made seed whose counts
+// all differ (2 done tasks and 1 cancelled, 1 relationship and 1 dangling one, 3 notes against 5
+// tasks, 1 iteration), with a local-store project for tombstones. After each line the test compares the
+// exit code, stdout, stderr, the rows, the file tree, the text of every small file, and the
+// project of each transaction (by root, which `wp10_rows` hides behind `<ID>`).
+
+/// The text of every file under `root/home` and `root/proj`, but the database, by path.
+priv fn wp10s_contents(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "cd \"$$1\" && find home proj -type f ! -name 'gest.db*' | sort | while read -r f; do echo \"== $$f\"; cat \"$$f\"; done", "sh", root.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?.stdout
+}
+
+/// The root of the project of each transaction, in order.
+priv fn wp10s_tx_projects(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let db = "${root}/home/.local/share/gest/gest.db"
+    norm(wp10_sqlite(db, "SELECT p.root FROM transactions t LEFT JOIN projects p ON p.id = t.project_id ORDER BY t.rowid;")?, root)
+}
+
+/// `bin args` in `dir` with stdout closed (`>&-`): the exit code and stderr.
+/// The directory a step runs in: `root/proj`, `root` for `..`, else `root/proj/dir`.
+priv fn wp10s_cwd(root: str, dir: str) -> str {
+    if dir.is_empty() { "${root}/proj" } else if dir == ".." { root.clone() } else { "${root}/proj/${dir}" }
+}
+
+priv fn wp10s_closed_stdout(bin: str, dir: str, args: Vec<str>, env: Vec<str>) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["-c", "exec \"$$@\" >&-", "sh", bin.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    run_in("/bin/sh", dir, argv, env)?
+}
+
+@timeout(secs: 900)
+test "extra::wp10::review_survivors_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gws")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        for d in ["proj/local", "proj/other"] {
+            std.sys.Fs.make_dir_all("${seed}/${d}")?
+        }
+        let env = sandbox_env(seed)
+        assert run_at(theirs, seed, ["init"])?.code == 0
+        let ids: Vec<str> = []
+        for title in ["Done one", "Done two", "Cancelled", "Open one", "Open two"] {
+            ids.push(run_at(theirs, seed, ["task", "create", title.clone(), "-q"])?.stdout.trim())
+        }
+        assert run_at(theirs, seed, ["task", "complete", ids[0].clone()])?.code == 0
+        assert run_at(theirs, seed, ["task", "complete", ids[1].clone()])?.code == 0
+        assert run_at(theirs, seed, ["task", "cancel", ids[2].clone()])?.code == 0
+        assert run_at(theirs, seed, ["task", "link", ids[0].clone(), ids[3].clone(), "--rel", "blocks"])?.code == 0
+        for body in ["n1", "n2", "n3"] {
+            assert run_at(theirs, seed, ["task", "note", "add", ids[3].clone(), "--body", body.clone()])?.code == 0
+        }
+        // A dangling relationship: its target's row is gone, which no command leaves behind.
+        assert run_at(theirs, seed, ["task", "link", ids[3].clone(), ids[4].clone(), "--rel", "relates-to"])?.code == 0
+        let _ = wp10_sqlite("${seed}/home/.local/share/gest/gest.db", "DELETE FROM tasks WHERE id LIKE '${ids[4]}%';")?
+        let iter = run_at(theirs, seed, ["iteration", "create", "Sprint", "-q"])?.stdout.trim()
+        assert run_at(theirs, seed, ["iteration", "add", iter.clone(), ids[3].clone()])?.code == 0
+        assert run_in(theirs, "${seed}/proj/local", ["init", "--local"], env)?.code == 0
+        let lt = run_in(theirs, "${seed}/proj/local", ["task", "create", "Local done", "-q"], env)?.stdout.trim()
+        assert run_in(theirs, "${seed}/proj/local", ["task", "complete", lt], env)?.code == 0
+        let lc = run_in(theirs, "${seed}/proj/local", ["task", "create", "Local cancelled", "-q"], env)?.stdout.trim()
+        assert run_in(theirs, "${seed}/proj/local", ["task", "cancel", lc], env)?.code == 0
+        assert run_in(theirs, "${seed}/proj/other", ["init"], env)?.code == 0
+        let ot = run_in(theirs, "${seed}/proj/other", ["task", "create", "Other done", "-q"], env)?.stdout.trim()
+        assert run_in(theirs, "${seed}/proj/other", ["task", "complete", ot], env)?.code == 0
+
+        let list = wp10_items(wp10_json(run_at(theirs, seed, ["project", "list", "--all", "--json"])?.stdout)?)
+        let main_id = ""
+        for e in list {
+            if (wp10_str(e, "root") ?? "").ends_with("/proj") {
+                main_id = wp10_str(e, "id") ?? ""
+            }
+        }
+        // A local project lives in its own store, `.gest/` under its root.
+        let local_list = wp10_items(wp10_json(run_in(theirs, "${seed}/proj/local", ["project", "list", "--all", "--json"], env)?.stdout)?)
+        let local_id = ""
+        for e in local_list {
+            local_id = wp10_str(e, "id") ?? ""
+        }
+        assert main_id.len() == 32 && local_id.len() == 32
+
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        for c in [a.clone(), b.clone()] {
+            sh(["cp", "-R", seed.clone(), c.clone()])?
+            let db = "${c}/home/.local/share/gest/gest.db"
+            // The local store keeps its own project row, whose root says where its `.gest/` is.
+            for d in [db, "${c}/proj/local/.gest/gest.db"] {
+                let _ = wp10_sqlite(d, "UPDATE projects SET root = replace(root, '${seed}', '${c}'); UPDATE project_workspaces SET path = replace(path, '${seed}', '${c}');")?
+            }
+        }
+
+        // (directory under proj, `..` for the sandbox root outside any project; command line)
+        let lines: Vec<(str, Vec<str>)> = [
+            // purge: unequal done and cancelled counts, one relationship, the default selection.
+            ("", ["purge", "--dry-run"]), ("", ["purge", "--tasks", "--relationships", "--dry-run"]),
+            ("", ["purge", "--all-projects", "--dry-run"]), ("local", ["purge", "--dry-run"]),
+            // A local-store purge writes tombstones; the next purge removes the orphan files.
+            ("local", ["purge", "--yes"]), ("local", ["purge", "--tombstones", "--dry-run"]),
+            ("local", ["purge", "--yes"]),
+            // --all-projects outside a project: the transaction goes to the first project.
+            ("..", ["purge", "--all-projects", "--yes"]), ("", ["undo"]), ("other", ["undo"]),
+            // config set: values that are not floats in TOML.
+            ("", ["config", "set", "a.big", "1e400"]), ("", ["config", "set", "a.nan", "nan"]),
+            ("", ["config", "set", "a.inf", "inf"]), ("", ["config", "get", "a.big"]), ("", ["config", "show"]),
+            // generate: the default man-pages directory.
+            ("", ["generate", "man-pages"]),
+            // project: the archive and delete summaries count tasks, iterations and notes apart;
+            // a local project is deleted with its `.gest/` directory.
+            ("", ["project", "archive", main_id.clone(), "--yes"]), ("", ["project", "delete", main_id.clone(), "--yes"]),
+            ("local", ["project", "delete", local_id.clone(), "--yes"]),
+        ]
+        for (dir, args) in lines {
+            let cwd_a = wp10s_cwd(a, dir)
+            let cwd_b = wp10s_cwd(b, dir)
+            let ra = run_in(ours, cwd_a, args, sandbox_env(a))?
+            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?
+            std.r#test.expect("${args} ${ra.code}", "${args} ${rb.code}")
+            std.r#test.expect(wp10_norm(ra.stdout, a), wp10_norm(rb.stdout, b))
+            std.r#test.expect(wp10_norm(ra.stderr, a), wp10_norm(rb.stderr, b))
+            std.r#test.expect(wp10_rows(a)?, wp10_rows(b)?)
+            std.r#test.expect(tree(a)?, tree(b)?)
+            std.r#test.expect(wp10_norm(wp10s_contents(a)?, a), wp10_norm(wp10s_contents(b)?, b))
+            std.r#test.expect(wp10s_tx_projects(a)?, wp10s_tx_projects(b)?)
+        }
+        // generate completions with stdout closed: Rust's stdout counts EBADF as written.
+        for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+            let ra = wp10s_closed_stdout(ours, "${a}/proj", ["generate", "completions", shell.clone()], sandbox_env(a))?
+            let rb = wp10s_closed_stdout(theirs, "${b}/proj", ["generate", "completions", shell.clone()], sandbox_env(b))?
+            std.r#test.expect("${shell} ${ra.code} ${wp10_norm(ra.stderr, a)}", "${shell} ${rb.code} ${wp10_norm(rb.stderr, b)}")
+        }
+    }
+}

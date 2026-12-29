@@ -1,0 +1,1846 @@
+namespace gest.pulldown_cmark
+
+// Port of pulldown-cmark 0.13.6 src/firstpass.rs (the block pass) and `scan_containers` from
+// src/parse.rs. The options live in `fp.tree.options`.
+//
+// Rust's `LineStart` owns the slice it scans; here every `LineStart` call takes that slice, and
+// the code keeps the slice beside the cursor (`lb` for `line_start`).
+
+pub const MATH_BRACE_CONTEXT_MAX_NESTING: u64 = 25
+
+@derive(Copy, Eq, Show)
+pub enum TableParseMode {
+    Scan
+    Active
+    Disabled
+}
+
+pub struct FirstPass {
+    pub tree: Tree
+    pub begin_list_item: Option<u64> = .None
+    pub last_line_blank: bool = false
+    pub allocs: Allocs
+    pub brace_context_stack: Vec<u8> = []
+    pub brace_context_next: u64 = 0
+}
+
+/// `run_first_pass`.
+pub fn run_first_pass(text: str, options: u32) -> (Tree, Allocs) {
+    let all = std.bytes.of_str(text)
+    let bytes = all.view_of()
+    let tree = Tree.with_capacity(128)
+    tree.options = options
+    let fp = FirstPass { tree, begin_list_item: .None, last_line_blank: false, allocs: Allocs.new(), brace_context_stack: [], brace_context_next: 0 }
+    let ix: u64 = 0
+    while ix < text.len() {
+        ix = fp.parse_block(text, bytes, ix)
+    }
+    while fp.tree.spine_len() > 0 {
+        fp.pop(ix)
+    }
+    (fp.tree, fp.allocs)
+}
+
+/// `special_bytes(options)`: the bytes `parse_line` stops at.
+pub fn is_special_byte(b: u8, options: u32) -> bool {
+    if b == '\n' || b == '\r' || b == '*' || b == '_' || b == '&' || b == '\\' || b == '[' || b == ']' || b == '<' || b == '!' || b == '`' {
+        return true
+    }
+    if b == '|' {
+        return options_contain(options, ENABLE_TABLES)
+    }
+    if b == '~' {
+        return options_contain(options, ENABLE_STRIKETHROUGH) || options_contain(options, ENABLE_SUBSCRIPT)
+    }
+    if b == '^' {
+        return options_contain(options, ENABLE_SUPERSCRIPT)
+    }
+    if b == '$' || b == '{' || b == '}' {
+        return options_contain(options, ENABLE_MATH)
+    }
+    if b == '.' || b == '-' || b == '"' || b == '\'' {
+        return options_contain(options, ENABLE_SMART_PUNCTUATION)
+    }
+    false
+}
+
+/// `scan_containers`: how many open containers the line at `bytes` continues. It updates the
+/// lists' `LAST_LINE_EMPTY` flags, as the Rust `Cell`s do, even when `update_flags` is false
+/// (the second loop).
+pub fn scan_containers(mut tree: Tree, mut ls: LineStart, bytes: [u8], update_flags: bool) -> u64 {
+    let i: u64 = 0
+    let k: u64 = 0
+    let n = tree.spine.len()
+    while k < n {
+        let node_ix = tree.spine[k]
+        k += 1
+        let body = tree.nodes[node_ix].item.body
+        let broke = false
+        match body {
+            .List { flags, ch, start } if update_flags => {
+                if ls.is_at_eol(bytes) {
+                    if (flags & LAST_LINE_EMPTY) != 0 && ls.remaining_space() == 0 {
+                        return tree.spine_len()
+                    } else {
+                        tree.nodes[node_ix].item.body = .List { flags: flags | LAST_LINE_EMPTY, ch, start }
+                    }
+                } else {
+                    tree.nodes[node_ix].item.body = .List { flags: flags & (255 - LAST_LINE_EMPTY), ch, start }
+                }
+            },
+            .DefinitionList { flags } if update_flags => {
+                if ls.is_at_eol(bytes) {
+                    if (flags & LAST_LINE_EMPTY) != 0 && ls.remaining_space() == 0 {
+                        return tree.spine_len()
+                    } else {
+                        tree.nodes[node_ix].item.body = .DefinitionList { flags: flags | LAST_LINE_EMPTY }
+                    }
+                } else {
+                    tree.nodes[node_ix].item.body = .DefinitionList { flags: flags & (255 - LAST_LINE_EMPTY) }
+                }
+            },
+            .BlockQuote { .. } => {
+                let save = ls
+                let _ = ls.scan_space(bytes, 3)
+                if !ls.scan_blockquote_marker(bytes) {
+                    ls = save
+                    broke = true
+                }
+            },
+            .ListItem { indent } => {
+                let save = ls
+                if !ls.scan_space(bytes, indent) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    broke = true
+                }
+            },
+            .DefinitionListDefinition { indent } => {
+                let save = ls
+                if !ls.scan_space(bytes, indent) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    broke = true
+                }
+            },
+            .FootnoteDefinition { .. } if has_gfm_footnotes(tree.options) => {
+                let save = ls
+                if !ls.scan_space(bytes, 4) && !ls.is_at_eol(bytes) {
+                    ls = save
+                    broke = true
+                }
+            },
+            _ => {},
+        }
+        if broke {
+            break
+        }
+        i += 1
+    }
+    while k < n {
+        let node_ix = tree.spine[k]
+        k += 1
+        match tree.nodes[node_ix].item.body {
+            .List { flags, ch, start } => tree.nodes[node_ix].item.body = .List { flags: flags & (255 - LAST_LINE_EMPTY), ch, start },
+            .DefinitionList { flags } => tree.nodes[node_ix].item.body = .DefinitionList { flags: flags & (255 - LAST_LINE_EMPTY) },
+            _ => {},
+        }
+    }
+    i
+}
+
+/// `Tree::append_text`.
+pub fn Tree.append_text(mut t: Tree, start: u64, end: u64, backslash_escaped: bool) {
+    if end > start {
+        if t.cur != 0 {
+            let ix = t.cur
+            if t.nodes[ix].item.body is .Text { .. } && t.nodes[ix].item.end == start {
+                t.nodes[ix].item.end = end
+                return
+            }
+        }
+        let _ = t.append(Item { start, end, body: .Text { backslash_escaped } })
+    }
+}
+
+/// `Tree::is_in_table`.
+pub fn Tree.is_in_table(t: Tree) -> bool {
+    let k = t.spine.len()
+    while k > 0 {
+        k -= 1
+        let body = t.nodes[t.spine[k]].item.body
+        if body is .Table { .. } {
+            return true
+        }
+        let might = body.is_inline() || body is .TableHead || body is .TableRow || body is .TableCell
+        if !might {
+            return false
+        }
+    }
+    false
+}
+
+/// `scan_rev_while(bytes, is_ascii_whitespace_no_nl)`.
+pub fn scan_rev_ws_no_nl(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < bytes.len() && is_ascii_whitespace_no_nl(bytes[bytes.len() - 1 - n]) {
+        n += 1
+    }
+    n
+}
+
+/// `scan_rev_while(bytes, is_ascii_whitespace)`.
+pub fn scan_rev_ws(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < bytes.len() && is_ascii_whitespace(bytes[bytes.len() - 1 - n]) {
+        n += 1
+    }
+    n
+}
+
+/// `scan_rev_while(bytes, |b| b == c)`.
+pub fn scan_rev_ch(bytes: [u8], c: u8) -> u64 {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[bytes.len() - 1 - n] == c {
+        n += 1
+    }
+    n
+}
+
+priv fn FirstPass.parse_block(mut fp: FirstPass, text: str, bytes: [u8], start_ix0: u64) -> u64 {
+    let start_ix = start_ix0
+    let lb = bytes[start_ix..]
+    let ls = LineStart.new()
+    fp.brace_context_stack.clear()
+    fp.brace_context_next = 0
+    let i = scan_containers(mut fp.tree, mut ls, lb, true)
+    let spine = fp.tree.spine_len()
+    let k = i
+    while k < spine {
+        fp.pop(start_ix)
+        k += 1
+    }
+    let up = if fp.tree.has(ENABLE_OLD_FOOTNOTES) { fp.tree.peek_up() } else { 0 }
+    if up != 0 {
+        if fp.tree.nodes[up].item.body is .FootnoteDefinition { .. } {
+            if fp.last_line_blank {
+                fp.pop(start_ix)
+            }
+        }
+    }
+    loop {
+        let save = ls
+        let outer_indent = ls.scan_space_upto(lb, 4)
+        if outer_indent >= 4 {
+            ls = save
+            break
+        }
+        let container_start0 = start_ix + ls.bytes_scanned()
+        let footnote: Option<u64> = if fp.tree.has(ENABLE_FOOTNOTES) { fp.parse_footnote(text, bytes, container_start0) } else { .None }
+        if footnote is .Some(bytecount) {
+            start_ix = container_start0 + bytecount
+            if fp.tree.has(ENABLE_OLD_FOOTNOTES) {
+                start_ix += scan_blank_line(bytes[start_ix..]) ?? 0
+            }
+            lb = bytes[start_ix..]
+            ls = LineStart.new()
+            continue
+        }
+        let container_start = start_ix + ls.bytes_scanned()
+        if ls.scan_list_marker_with_indent(lb, outer_indent) is .Some((ch, index, indent)) {
+            let after_marker_index = start_ix + ls.bytes_scanned()
+            fp.continue_list(container_start - outer_indent, ch, index)
+            let _ = fp.tree.append(Item { start: container_start - outer_indent, end: after_marker_index, body: .ListItem { indent } })
+            let _ = fp.tree.push()
+            if scan_blank_line(bytes[after_marker_index..]) is .Some(n) {
+                fp.begin_list_item = .Some(after_marker_index + n)
+                return after_marker_index + n
+            }
+            let task: Option<bool> = if fp.tree.has(ENABLE_TASKLISTS) { ls.scan_task_list_marker(lb) } else { .None }
+            if task is .Some(is_checked) {
+                let marker = Item { start: after_marker_index, end: start_ix + ls.bytes_scanned(), body: .TaskListMarker { checked: is_checked } }
+                if scan_blank_line(bytes[marker.end..]) is .Some(n) {
+                    let end = marker.end
+                    let _ = fp.tree.append(marker)
+                    fp.begin_list_item = .Some(end + n)
+                    return end + n
+                } else {
+                    ls.scan_all_space(lb)
+                    let ix = start_ix + ls.bytes_scanned()
+                    return fp.parse_paragraph(text, bytes, ix, .Some(marker))
+                }
+            }
+        } else if fp.definition_marker(mut ls, lb, outer_indent) is .Some(indent) {
+            // ENABLE_DEFINITION_LIST: the current node is a paragraph, a maybe-title or a
+            // definition, and the line starts with a definition marker.
+            let cur = fp.tree.cur
+            let child = fp.tree.nodes[cur].child
+            match fp.tree.nodes[cur].item.body {
+                .Paragraph | .TightParagraph => {
+                    fp.tree.nodes[cur].item.body = .DefinitionList { flags: IS_TIGHT }
+                    let istart = fp.tree.nodes[cur].item.start
+                    let iend = fp.tree.nodes[cur].item.end
+                    let list_idx = fp.tree.cur
+                    let title_idx = fp.tree.create_node(Item { start: istart, end: iend, body: .DefinitionListTitle })
+                    fp.tree.nodes[title_idx].child = child
+                    fp.tree.nodes[list_idx].child = title_idx
+                    let _ = fp.tree.push()
+                },
+                .MaybeDefinitionListTitle => {
+                    fp.tree.nodes[cur].item.body = .DefinitionListTitle
+                },
+                _ => {},
+            }
+            let after_marker_index = start_ix + ls.bytes_scanned()
+            let _ = fp.tree.append(Item { start: start_ix + save.bytes_scanned(), end: after_marker_index, body: .DefinitionListDefinition { indent } })
+            let up2 = fp.tree.peek_up()
+            if up2 != 0 {
+                if fp.tree.nodes[up2].item.body is .DefinitionList { flags } {
+                    if fp.last_line_blank {
+                        fp.tree.nodes[up2].item.body = .DefinitionList { flags: flags & (255 - IS_TIGHT) }
+                        fp.last_line_blank = false
+                    }
+                }
+            }
+            let _ = fp.tree.push()
+            if scan_blank_line(bytes[after_marker_index..]) is .Some(n) {
+                fp.begin_list_item = .Some(after_marker_index + n)
+                return after_marker_index + n
+            }
+        } else if ls.scan_blockquote_marker(lb) {
+            let kind: Option<BlockQuoteKind> = if fp.tree.has(ENABLE_GFM) { ls.scan_blockquote_tag(lb) } else { .None }
+            fp.finish_list(start_ix)
+            let _ = fp.tree.append(Item { start: container_start, end: 0, body: .BlockQuote { kind } })
+            let _ = fp.tree.push()
+            if kind is .Some(_) {
+                let ix = start_ix + ls.bytes_scanned()
+                let llb = bytes[ix..]
+                let lazy = LineStart.new()
+                let tree_position = scan_containers(mut fp.tree, mut lazy, llb, false)
+                let current_container = tree_position == fp.tree.spine_len()
+                if !lazy.scan_space(llb, 4) && fp.scan_paragraph_interrupt(bytes[ix + lazy.bytes_scanned()..], current_container, tree_position) {
+                    return ix
+                } else {
+                    ls = lazy
+                    lb = llb
+                    ls.scan_all_space(lb)
+                    start_ix = ix
+                    break
+                }
+            }
+        } else {
+            ls = save
+            break
+        }
+    }
+    let ix = start_ix + ls.bytes_scanned()
+    if scan_blank_line(bytes[ix..]) is .Some(n) {
+        let up3 = fp.tree.peek_up()
+        if up3 != 0 {
+            match fp.tree.nodes[up3].item.body {
+                .BlockQuote { .. } => {},
+                .ListItem { .. } if fp.begin_list_item is .Some(_) => {
+                    fp.last_line_blank = true
+                    fp.tree.nodes[up3].item.body = .ListItem { indent: 0 }
+                },
+                .DefinitionListDefinition { .. } if fp.begin_list_item is .Some(_) => {
+                    fp.last_line_blank = true
+                    fp.tree.nodes[up3].item.body = .DefinitionListDefinition { indent: 0 }
+                },
+                _ => fp.last_line_blank = true,
+            }
+        } else {
+            fp.last_line_blank = true
+        }
+        return ix + n
+    }
+    let remaining_space = ls.remaining_space()
+    let indent = ls.scan_space_upto(lb, 4)
+    if indent == 4 {
+        fp.finish_list(start_ix)
+        let ix2 = start_ix + ls.bytes_scanned()
+        let rs = ls.remaining_space()
+        return fp.parse_indented_code_block(text, bytes, ix2, rs)
+    }
+    let ix = start_ix + ls.bytes_scanned()
+    if indent == 0 {
+        if scan_metadata_block(bytes[ix..], fp.tree.has(ENABLE_YAML_STYLE_METADATA_BLOCKS), fp.tree.has(ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS)) is .Some((_n, ch)) {
+            fp.finish_list(start_ix)
+            return fp.parse_metadata_block(text, bytes, ix, ch)
+        }
+    }
+    if bytes[ix] == '<' {
+        if get_html_end_tag(bytes[ix + 1..]) is .Some(end_tag) {
+            fp.finish_list(start_ix)
+            return fp.parse_html_block_type_1_to_5(text, bytes, ix, end_tag, remaining_space, indent)
+        }
+        if starts_html_block_type_6(bytes[ix + 1..]) {
+            fp.finish_list(start_ix)
+            return fp.parse_html_block_type_6_or_7(text, bytes, ix, remaining_space, indent)
+        }
+        if scan_html_type_7(bytes[ix..]) is .Some(_) {
+            fp.finish_list(start_ix)
+            return fp.parse_html_block_type_6_or_7(text, bytes, ix, remaining_space, indent)
+        }
+    }
+    if scan_hrule(bytes[ix..]) is .Ok(n) {
+        fp.finish_list(start_ix)
+        return fp.parse_hrule(n, ix)
+    }
+    if scan_atx_heading(bytes[ix..]) is .Some(level) {
+        fp.finish_list(start_ix)
+        return fp.parse_atx_heading(text, bytes, ix, level)
+    }
+    if scan_code_fence(bytes[ix..]) is .Some((n, fence_ch)) {
+        fp.finish_list(start_ix)
+        return fp.parse_fenced_code_block(text, bytes, ix, indent, fence_ch, n)
+    }
+    loop {
+        let .Some((bytecount, label, link_def)) = fp.parse_refdef_total(text, bytes, start_ix + ls.bytes_scanned()) else { break }
+        if !fp.allocs.refdefs.contains(label) {
+            let _ = fp.allocs.refdefs.put(label, link_def)
+        }
+        let container_start = start_ix + ls.bytes_scanned()
+        let ix2 = container_start + bytecount
+        if scan_blank_line(bytes[ix2..]) is .Some(nl) {
+            ix2 += nl
+        } else {
+            fp.finish_list(start_ix)
+            return ix2
+        }
+        if fp.scan_next_line_or_lazy_continuation(bytes, ix2) is .Some(lazy) {
+            ls = lazy
+            start_ix = ix2
+            lb = bytes[start_ix..]
+        } else {
+            fp.finish_list(start_ix)
+            return ix2
+        }
+    }
+    let ix3 = start_ix + ls.bytes_scanned()
+    fp.parse_paragraph(text, bytes, ix3, .None)
+}
+
+/// The definition-list branch of `parse_block`: when the current node is a paragraph, a
+/// maybe-title or a definition, scan a definition marker.
+priv fn FirstPass.definition_marker(fp: FirstPass, mut ls: LineStart, lb: [u8], outer_indent: u64) -> Option<u64> {
+    let cur = fp.tree.cur
+    if cur == 0 || !fp.tree.has(ENABLE_DEFINITION_LIST) {
+        return .None
+    }
+    match fp.tree.nodes[cur].item.body {
+        .Paragraph | .TightParagraph | .MaybeDefinitionListTitle | .DefinitionListDefinition { .. } => ls.scan_definition_list_definition_marker_with_indent(lb, outer_indent),
+        _ => .None,
+    }
+}
+
+/// `scan_next_line_or_lazy_continuation` for the line at `bytes[ix..]`.
+priv fn FirstPass.scan_next_line_or_lazy_continuation(mut fp: FirstPass, bytes: [u8], ix: u64) -> Option<LineStart> {
+    let lb = bytes[ix..]
+    let ls = LineStart.new()
+    let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+    let current_container = tree_position == fp.tree.spine_len()
+    if (!ls.scan_space(lb, 4) && fp.scan_paragraph_interrupt(bytes[ix + ls.bytes_scanned()..], current_container, tree_position)) || scan_blank_line(lb[ls.bytes_scanned()..]) is .Some(_) {
+        .None
+    } else {
+        ls.scan_all_space(lb)
+        .Some(ls)
+    }
+}
+
+priv fn FirstPass.parse_table(mut fp: FirstPass, text: str, bytes: [u8], table_cols: u64, head_start: u64, body_start: u64) -> Option<u64> {
+    let missing_empty_cells: u64 = 0
+    let .Some((_sep, thead_ix)) = fp.parse_table_row_inner(text, bytes, head_start, table_cols, mut missing_empty_cells) else { return .None }
+    fp.tree.nodes[thead_ix].item.body = .TableHead
+    let ix = body_start
+    loop {
+        let .Some((next_ix, _row)) = fp.parse_table_row(text, bytes, ix, table_cols, mut missing_empty_cells) else { break }
+        ix = next_ix
+    }
+    fp.pop(ix)
+    .Some(ix)
+}
+
+priv fn FirstPass.parse_table_row_inner(mut fp: FirstPass, text: str, bytes: [u8], ix0: u64, row_cells: u64, mut missing_empty_cells: u64) -> Option<(u64, u64)> {
+    let max_autocompleted: u64 = 262144
+    let ix = ix0
+    let cells: u64 = 0
+    let final_cell_ix: u64 = 0
+    let old_cur = fp.tree.cur
+    let row_ix = fp.tree.append(Item { start: ix, end: 0, body: .TableRow })
+    let _ = fp.tree.push()
+    loop {
+        ix += scan_ch(bytes[ix..], '|')
+        let start_ix = ix
+        ix += scan_whitespace_no_nl(bytes[ix..])
+        if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+            ix += eol_bytes
+            break
+        }
+        let cell_ix = fp.tree.append(Item { start: start_ix, end: ix, body: .TableCell })
+        let _ = fp.tree.push()
+        let (next_ix, _brk) = fp.parse_line(text, bytes, ix, .None, .Active)
+        fp.tree.nodes[cell_ix].item.end = next_ix
+        let _ = fp.tree.pop()
+        ix = next_ix
+        cells += 1
+        if cells == row_cells {
+            final_cell_ix = cell_ix
+        }
+    }
+    if old_cur != 0 && cells == 0 {
+        fp.pop(ix)
+        fp.tree.nodes[old_cur].next = 0
+        return .None
+    }
+    let c = cells
+    while c < row_cells {
+        if missing_empty_cells >= max_autocompleted {
+            return .None
+        }
+        missing_empty_cells += 1
+        let _ = fp.tree.append(Item { start: ix, end: ix, body: .TableCell })
+        c += 1
+    }
+    if final_cell_ix != 0 {
+        fp.tree.nodes[final_cell_ix].next = 0
+    }
+    fp.pop(ix)
+    .Some((ix, row_ix))
+}
+
+priv fn FirstPass.parse_table_row(mut fp: FirstPass, text: str, bytes: [u8], ix0: u64, row_cells: u64, mut missing_empty_cells: u64) -> Option<(u64, u64)> {
+    let ix = ix0
+    let lb = bytes[ix..]
+    let ls = LineStart.new()
+    let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+    let current_container = tree_position == fp.tree.spine_len()
+    if !current_container {
+        return .None
+    }
+    ls.scan_all_space(lb)
+    ix += ls.bytes_scanned()
+    if scan_paragraph_interrupt_no_table(bytes[ix..], current_container, fp.tree, tree_position) {
+        return .None
+    }
+    fp.parse_table_row_inner(text, bytes, ix, row_cells, mut missing_empty_cells)
+}
+
+priv fn FirstPass.parse_paragraph(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, tasklist_marker: Option<Item>) -> u64 {
+    let up = fp.tree.peek_up()
+    let in_def_list = up != 0 && fp.tree.nodes[up].item.body is .DefinitionList { .. }
+    let body: ItemBody = if in_def_list {
+        let cur = fp.tree.cur
+        if cur == 0 || fp.tree.nodes[cur].item.body is .DefinitionListDefinition { .. } {
+            fp.last_line_blank = false
+            .MaybeDefinitionListTitle
+        } else {
+            fp.finish_list(start_ix)
+            .Paragraph
+        }
+    } else {
+        fp.finish_list(start_ix)
+        .Paragraph
+    }
+    let node_ix = fp.tree.append(Item { start: start_ix, end: 0, body })
+    let _ = fp.tree.push()
+    if tasklist_marker is .Some(item) {
+        let _ = fp.tree.append(item)
+    }
+    let ix = start_ix
+    loop {
+        let scan_mode: TableParseMode = if fp.tree.has(ENABLE_TABLES) && ix == start_ix { .Scan } else { .Disabled }
+        let (next_ix, brk) = fp.parse_line(text, bytes, ix, .None, scan_mode)
+        if brk is .Some(Item { body: .Table { align }, .. }) {
+            let table_cols = fp.allocs.alignments[align].len()
+            fp.tree.nodes[node_ix].item.body = .Table { align }
+            fp.tree.nodes[node_ix].child = 0
+            let _ = fp.tree.pop()
+            if body is .MaybeDefinitionListTitle {
+                fp.finish_list(ix)
+            }
+            let _ = fp.tree.push()
+            if fp.parse_table(text, bytes, table_cols, ix, next_ix) is .Some(tix) {
+                return tix
+            }
+        }
+        ix = next_ix
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+        let current_container = tree_position == fp.tree.spine_len()
+        let trailing_backslash_pos: Option<u64> = match brk {
+            .Some(Item { start, body: .HardBreak { backslash: true }, .. }) if bytes[start] == '\\' => .Some(start),
+            _ => .None,
+        }
+        if !ls.scan_space(lb, 4) {
+            let ix_new = ix + ls.bytes_scanned()
+            if current_container {
+                if fp.parse_setext_heading(text, bytes, ix_new, node_ix, trailing_backslash_pos is .Some(_)) is .Some(ix_setext) {
+                    if trailing_backslash_pos is .Some(pos) {
+                        fp.tree.append_text(pos, pos + 1, false)
+                    }
+                    fp.pop(ix_setext)
+                    if body is .MaybeDefinitionListTitle {
+                        fp.finish_list(ix)
+                    }
+                    return ix_setext
+                }
+            }
+            if fp.scan_paragraph_interrupt(bytes[ix_new..], current_container, tree_position) {
+                if trailing_backslash_pos is .Some(pos) {
+                    fp.tree.append_text(pos, pos + 1, false)
+                }
+                break
+            }
+        }
+        ls.scan_all_space(lb)
+        if ls.is_at_eol(lb) {
+            if trailing_backslash_pos is .Some(pos) {
+                fp.tree.append_text(pos, pos + 1, false)
+            }
+            break
+        }
+        ix = next_ix + ls.bytes_scanned()
+        if brk is .Some(item) {
+            let _ = fp.tree.append(item)
+        }
+    }
+    fp.pop(ix)
+    ix
+}
+
+priv fn FirstPass.parse_setext_heading(mut fp: FirstPass, text: str, bytes: [u8], ix: u64, node_ix: u64, has_trailing_content: bool) -> Option<u64> {
+    let .Some((n, level)) = scan_setext_heading(bytes[ix..]) else { return .None }
+    let attrs: Option<HeadingAttributes> = .None
+    if fp.tree.cur != 0 {
+        let cur_ix = fp.tree.cur
+        let parent_ix = fp.tree.peek_up()
+        let header_start = fp.tree.nodes[parent_ix].item.start
+        let header_end = fp.tree.nodes[cur_ix].item.end
+        let (content_end, attrs_): (u64, Option<HeadingAttributes>) = if fp.tree.has(ENABLE_HEADING_ATTRIBUTES) { extract_and_parse_heading_attribute_block(text, bytes, header_start, header_end) } else { (header_end, .None) }
+        attrs = attrs_
+        let new_end = if has_trailing_content {
+            content_end
+        } else {
+            let last_line_start = header_start
+            if attrs is .Some(_) {
+                loop {
+                    let next_line_start = last_line_start + scan_nextline(bytes[last_line_start..content_end])
+                    if next_line_start >= content_end {
+                        break
+                    }
+                    let llb = bytes[next_line_start..content_end]
+                    let ls = LineStart.new()
+                    if scan_containers(mut fp.tree, mut ls, llb, false) != fp.tree.spine_len() {
+                        break
+                    }
+                    last_line_start = next_line_start + ls.bytes_scanned()
+                }
+            }
+            let trailing_ws = scan_rev_ws_no_nl(bytes[last_line_start..content_end])
+            content_end - trailing_ws
+        }
+        if attrs is .Some(_) {
+            fp.tree.truncate_siblings(new_end)
+        }
+        if fp.tree.cur != 0 {
+            let c2 = fp.tree.cur
+            fp.tree.nodes[c2].item.end = new_end
+        }
+    }
+    let attrs_ix: u64 = match attrs {
+        .Some(a) => fp.allocs.allocate_heading(a),
+        .None => 0,
+    }
+    fp.tree.nodes[node_ix].item.body = .Heading { level, attrs: attrs_ix }
+    .Some(ix + n)
+}
+
+/// `delim_run_can_open`. `s` is the line from its start, `ix` the run's offset in it.
+priv fn delim_run_can_open(s: [u8], suffix: [u8], run_len: u64, ix: u64, mode: TableParseMode) -> bool {
+    if run_len >= suffix.len() {
+        return false
+    }
+    let next_char = decode_at(suffix, run_len)
+    if gest.store.search_query.is_rust_whitespace(next_char) {
+        return false
+    }
+    if ix == 0 {
+        return true
+    }
+    if mode == .Active {
+        if s[ix - 1] == '|' && !(ix >= 2 && s[ix - 2] == '\\') {
+            return true
+        }
+        if next_char == '|' {
+            return false
+        }
+    }
+    let delim = suffix[0]
+    if delim == '*' && !is_punctuation(next_char) {
+        return true
+    }
+    if delim == '~' && run_len > 1 {
+        return true
+    }
+    let prev_char = decode_before(s, ix)
+    if delim == '~' && prev_char == '~' && !is_punctuation(next_char) {
+        return true
+    }
+    gest.store.search_query.is_rust_whitespace(prev_char) || (is_punctuation(prev_char) && (delim != '\'' || !(prev_char == ']' || prev_char == ')')))
+}
+
+priv fn delim_run_can_close(s: [u8], suffix: [u8], run_len: u64, ix: u64, mode: TableParseMode) -> bool {
+    if ix == 0 {
+        return false
+    }
+    let prev_char = decode_before(s, ix)
+    if gest.store.search_query.is_rust_whitespace(prev_char) {
+        return false
+    }
+    if run_len >= suffix.len() {
+        return true
+    }
+    let next_char = decode_at(suffix, run_len)
+    if mode == .Active {
+        if s[ix - 1] == '|' && !(ix >= 2 && s[ix - 2] == '\\') {
+            return false
+        }
+        if next_char == '|' {
+            return true
+        }
+    }
+    let delim = suffix[0]
+    if (delim == '*' || (delim == '~' && run_len > 1)) && !is_punctuation(prev_char) {
+        return true
+    }
+    if delim == '~' && prev_char == '~' {
+        return true
+    }
+    gest.store.search_query.is_rust_whitespace(next_char) || is_punctuation(next_char)
+}
+
+/// The scalar value starting at `bytes[i]` (the input is valid UTF-8).
+pub fn decode_at(bytes: [u8], i: u64) -> u32 {
+    let b0: u32 = bytes[i].to_u32()
+    if b0 < 0x80 {
+        return b0
+    }
+    if b0 < 0xE0 {
+        return ((b0 & 0x1F) << 6) | (bytes[i + 1].to_u32() & 0x3F)
+    }
+    if b0 < 0xF0 {
+        return ((b0 & 0x0F) << 12) | ((bytes[i + 1].to_u32() & 0x3F) << 6) | (bytes[i + 2].to_u32() & 0x3F)
+    }
+    ((b0 & 0x07) << 18) | ((bytes[i + 1].to_u32() & 0x3F) << 12) | ((bytes[i + 2].to_u32() & 0x3F) << 6) | (bytes[i + 3].to_u32() & 0x3F)
+}
+
+/// The scalar value that ends at `bytes[ix]` (exclusive).
+pub fn decode_before(bytes: [u8], ix: u64) -> u32 {
+    let j = ix - 1
+    while j > 0 && (bytes[j] & 0xC0) == 0x80 {
+        j -= 1
+    }
+    decode_at(bytes, j)
+}
+
+/// `parse_line`: scan one line of inline content from `start`, appending text and
+/// maybe-inline items. `end` limits the bytes scanned. Returns the index after the line and
+/// the break item that ended it.
+priv fn FirstPass.parse_line(mut fp: FirstPass, text: str, all: [u8], start: u64, end: Option<u64>, mode: TableParseMode) -> (u64, Option<Item>) {
+    let _ = text
+    let bytes = match end {
+        .Some(e) => all[0..e],
+        .None => all,
+    }
+    let bytes_len = bytes.len()
+    let pipes: u64 = 0
+    let last_pipe_ix = start
+    let begin_text = start
+    let backslash_escaped = false
+    let ix = start
+    let brk: Option<Item> = .None
+    let final_ix: u64 = 0
+    let stopped = false
+    while ix < bytes_len {
+        let byte = bytes[ix]
+        if !is_special_byte(byte, fp.tree.options) {
+            ix += 1
+            continue
+        }
+        // The callback: `skip` is `ContinueAndSkip(skip)`; `stop` is `BreakAtWith`.
+        let skip: u64 = 0
+        if byte == '\n' || byte == '\r' {
+            if mode == .Active {
+                final_ix = ix
+                brk = .None
+                stopped = true
+                break
+            }
+            let i = ix
+            let eol_bytes = scan_eol(bytes[ix..]) ?? 0
+            let end_ix = ix + eol_bytes
+            let trailing_backslashes = scan_rev_ch(bytes[0..ix], '\\')
+            if trailing_backslashes % 2 == 1 && end_ix < bytes_len {
+                i -= 1
+                fp.tree.append_text(begin_text, i, backslash_escaped)
+                backslash_escaped = false
+                final_ix = end_ix
+                brk = .Some(Item { start: i, end: end_ix, body: .HardBreak { backslash: true } })
+                stopped = true
+                break
+            }
+            if mode == .Scan && pipes > 0 {
+                let next_line_ix = ix + eol_bytes
+                let nlb = bytes[next_line_ix..]
+                let ls = LineStart.new()
+                if scan_containers(mut fp.tree, mut ls, nlb, false) == fp.tree.spine_len() {
+                    let table_head_ix = next_line_ix + ls.bytes_scanned()
+                    let (table_head_bytes, alignment) = scan_table_head(bytes[table_head_ix..])
+                    if table_head_bytes > 0 {
+                        let header_count = count_header_cols(bytes, pipes, start, last_pipe_ix)
+                        if alignment.len() == header_count {
+                            let alignment_ix = fp.allocs.allocate_alignment(alignment)
+                            let tend = table_head_ix + table_head_bytes
+                            final_ix = tend
+                            brk = .Some(Item { start: i, end: tend, body: .Table { align: alignment_ix } })
+                            stopped = true
+                            break
+                        }
+                    }
+                }
+            }
+            let trailing_whitespace = scan_rev_ws_no_nl(bytes[0..ix])
+            if trailing_whitespace >= 2 {
+                i -= trailing_whitespace
+                fp.tree.append_text(begin_text, i, backslash_escaped)
+                backslash_escaped = false
+                final_ix = end_ix
+                brk = .Some(Item { start: i, end: end_ix, body: .HardBreak { backslash: false } })
+                stopped = true
+                break
+            }
+            fp.tree.append_text(begin_text, ix - trailing_whitespace, backslash_escaped)
+            backslash_escaped = false
+            final_ix = end_ix
+            brk = .Some(Item { start: i, end: end_ix, body: .SoftBreak })
+            stopped = true
+            break
+        } else if byte == '\\' {
+            if ix + 1 < bytes_len && is_ascii_punctuation(bytes[ix + 1]) {
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                if bytes[ix + 1] == '`' {
+                    let count = 1 + scan_ch_repeat(bytes[ix + 2..], '`')
+                    let _ = fp.tree.append(Item { start: ix + 1, end: ix + count + 1, body: .MaybeCode { count, preceded_by_backslash: true } })
+                    begin_text = ix + 1 + count
+                    backslash_escaped = false
+                    skip = count
+                } else if bytes[ix + 1] == '|' && mode == .Active {
+                    begin_text = ix + 1
+                    backslash_escaped = false
+                    skip = 1
+                } else if ix + 2 < bytes_len && bytes[ix + 1] == '\\' && bytes[ix + 2] == '|' && mode == .Active {
+                    begin_text = ix + 2
+                    backslash_escaped = true
+                    skip = 2
+                } else {
+                    begin_text = ix + 1
+                    backslash_escaped = true
+                    skip = 1
+                }
+            }
+        } else if byte == '*' || byte == '_' || byte == '~' || byte == '^' {
+            let c = byte
+            let suffix = all[ix..]
+            let count = 1 + scan_ch_repeat(suffix[1..], c)
+            let line = all[start..]
+            let can_open = delim_run_can_open(line, suffix, count, ix - start, mode)
+            let can_close = delim_run_can_close(line, suffix, count, ix - start, mode)
+            let is_valid_seq = (c != '~' || count <= 2) || (c == '~' && count == 2)
+            if (can_open || can_close) && is_valid_seq {
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                for k in 0..count {
+                    let _ = fp.tree.append(Item { start: ix + k, end: ix + k + 1, body: .MaybeEmphasis { count: count - k, can_open, can_close } })
+                }
+                begin_text = ix + count
+            }
+            skip = count - 1
+        } else if byte == '$' {
+            let can_open = if ix + 1 < bytes.len() { !is_ascii_whitespace(bytes[ix + 1]) } else { false }
+            let can_close = ix > start && !(if ix > 0 { is_ascii_whitespace(bytes[ix - 1]) } else { true })
+            let brace_context: u8 = if fp.brace_context_stack.len() > MATH_BRACE_CONTEXT_MAX_NESTING {
+                (fp.brace_context_next % 256).to_u8()
+            } else if fp.brace_context_stack.is_empty() {
+                fp.brace_context_stack.push(255)
+                255
+            } else {
+                fp.brace_context_stack[fp.brace_context_stack.len() - 1]
+            }
+            fp.tree.append_text(begin_text, ix, backslash_escaped)
+            let _ = fp.tree.append(Item { start: ix, end: ix + 1, body: .MaybeMath { can_open, can_close, brace_context } })
+            begin_text = ix + 1
+        } else if byte == '{' {
+            let n = fp.brace_context_stack.len()
+            if n == MATH_BRACE_CONTEXT_MAX_NESTING {
+                fp.brace_context_stack.push((fp.brace_context_next % 256).to_u8())
+                fp.brace_context_next = MATH_BRACE_CONTEXT_MAX_NESTING
+            } else if n > MATH_BRACE_CONTEXT_MAX_NESTING {
+                fp.brace_context_next += 1
+            } else if n > 0 {
+                fp.brace_context_stack.push((fp.brace_context_next % 256).to_u8())
+                fp.brace_context_next += 1
+            }
+        } else if byte == '}' {
+            let n = fp.brace_context_stack.len()
+            if n == 1 {
+                let top = fp.brace_context_stack[0]
+                fp.brace_context_stack[0] = if top == 0 { 255 } else { top - 1 }
+            } else if n > MATH_BRACE_CONTEXT_MAX_NESTING {
+                if fp.brace_context_next <= MATH_BRACE_CONTEXT_MAX_NESTING {
+                    fp.brace_context_stack.truncate(n - 1)
+                } else {
+                    fp.brace_context_next -= 1
+                }
+            } else if n > 0 {
+                fp.brace_context_stack.truncate(n - 1)
+            }
+        } else if byte == '`' {
+            fp.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let count = 1 + scan_ch_repeat(bytes[ix + 1..], '`')
+            let _ = fp.tree.append(Item { start: ix, end: ix + count, body: .MaybeCode { count, preceded_by_backslash: false } })
+            begin_text = ix + count
+            skip = count - 1
+        } else if byte == '<' {
+            if !byte_is(bytes, ix + 1, '\\') {
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let _ = fp.tree.append(Item { start: ix, end: ix + 1, body: .MaybeHtml })
+                begin_text = ix + 1
+            }
+        } else if byte == '!' {
+            if ix + 1 < bytes_len && bytes[ix + 1] == '[' {
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let _ = fp.tree.append(Item { start: ix, end: ix + 2, body: .MaybeImage })
+                begin_text = ix + 2
+                skip = 1
+            }
+        } else if byte == '[' {
+            fp.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let _ = fp.tree.append(Item { start: ix, end: ix + 1, body: .MaybeLinkOpen })
+            begin_text = ix + 1
+        } else if byte == ']' {
+            fp.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let _ = fp.tree.append(Item { start: ix, end: ix + 1, body: .MaybeLinkClose { could_be_ref: true } })
+            begin_text = ix + 1
+        } else if byte == '&' {
+            match scan_entity(bytes[ix..]) {
+                (n, .Some(value)) => {
+                    fp.tree.append_text(begin_text, ix, backslash_escaped)
+                    backslash_escaped = false
+                    let cow = fp.allocs.allocate_cow(value)
+                    let _ = fp.tree.append(Item { start: ix, end: ix + n, body: .SynthesizeText { cow } })
+                    begin_text = ix + n
+                    skip = n - 1
+                },
+                _ => {},
+            }
+        } else if byte == '|' {
+            if ix != 0 && bytes[ix - 1] == '\\' {
+            } else if mode == .Active {
+                final_ix = ix
+                brk = .None
+                stopped = true
+                break
+            } else {
+                last_pipe_ix = ix
+                pipes += 1
+            }
+        } else if byte == '.' {
+            if ix + 2 < bytes.len() && bytes[ix + 1] == '.' && bytes[ix + 2] == '.' {
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let _ = fp.tree.append(Item { start: ix, end: ix + 3, body: .SynthesizeChar { c: 0x2026 } })
+                begin_text = ix + 3
+                skip = 2
+            }
+        } else if byte == '-' {
+            let count = 1 + scan_ch_repeat(bytes[ix + 1..], '-')
+            if count > 1 {
+                let itembody: ItemBody = if count == 2 {
+                    .SynthesizeChar { c: 0x2013 }
+                } else if count == 3 {
+                    .SynthesizeChar { c: 0x2014 }
+                } else {
+                    let m = count % 6
+                    let ems: u64 = 0
+                    let ens: u64 = 0
+                    if m == 0 || m == 3 {
+                        ems = count / 3
+                    } else if m == 2 || m == 4 {
+                        ens = count / 2
+                    } else if m == 1 {
+                        ems = count / 3 - 1
+                        ens = 2
+                    } else {
+                        ems = count / 3
+                        ens = 1
+                    }
+                    let buf = ""
+                    for _e in 0..ems {
+                        buf.push("\u{2014}")
+                    }
+                    for _n in 0..ens {
+                        buf.push("\u{2013}")
+                    }
+                    .SynthesizeText { cow: fp.allocs.allocate_cow(buf) }
+                }
+                fp.tree.append_text(begin_text, ix, backslash_escaped)
+                backslash_escaped = false
+                let _ = fp.tree.append(Item { start: ix, end: ix + count, body: itembody })
+                begin_text = ix + count
+                skip = count - 1
+            }
+        } else if byte == '\'' || byte == '"' {
+            let suffix = all[ix..]
+            let line = all[start..]
+            let can_open = delim_run_can_open(line, suffix, 1, ix - start, mode)
+            let can_close = delim_run_can_close(line, suffix, 1, ix - start, mode)
+            fp.tree.append_text(begin_text, ix, backslash_escaped)
+            backslash_escaped = false
+            let _ = fp.tree.append(Item { start: ix, end: ix + 1, body: .MaybeSmartQuote { c: byte, can_open, can_close } })
+            begin_text = ix + 1
+        }
+        ix += skip
+        ix += 1
+    }
+    if !stopped {
+        final_ix = ix
+    }
+    if brk is .None {
+        let tw = scan_rev_ws_no_nl(bytes[begin_text..final_ix])
+        fp.tree.append_text(begin_text, final_ix - tw, backslash_escaped)
+    }
+    (final_ix, brk)
+}
+
+priv fn FirstPass.parse_html_block_type_1_to_5(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, html_end_tag: str, remaining_space0: u64, indent0: u64) -> u64 {
+    let remaining_space = remaining_space0
+    let indent = indent0
+    let _ = fp.tree.append(Item { start: start_ix, end: 0, body: .HtmlBlock })
+    let _ = fp.tree.push()
+    let ix = start_ix
+    let end_ix: u64 = 0
+    loop {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        fp.append_html_line(bytes, std.num.max(remaining_space, indent), line_start_ix, ix)
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let n_containers = scan_containers(mut fp.tree, mut ls, lb, false)
+        if n_containers < fp.tree.spine_len() {
+            end_ix = ix
+            break
+        }
+        if contains_bytes(bytes[line_start_ix..ix], html_end_tag) {
+            end_ix = ix
+            break
+        }
+        let next_line_ix = ix + ls.bytes_scanned()
+        if next_line_ix == text.len() {
+            end_ix = next_line_ix
+            break
+        }
+        ix = next_line_ix
+        remaining_space = ls.remaining_space()
+        indent = 0
+    }
+    fp.pop(end_ix)
+    ix
+}
+
+/// `str::contains` for an ASCII needle.
+pub fn contains_bytes(hay: [u8], needle: str) -> bool {
+    let n = needle.len()
+    if n > hay.len() {
+        return false
+    }
+    for i in 0..hay.len() - n + 1 {
+        if starts_with(hay[i..], needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn FirstPass.parse_html_block_type_6_or_7(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, remaining_space0: u64, indent0: u64) -> u64 {
+    let remaining_space = remaining_space0
+    let indent = indent0
+    let _ = fp.tree.append(Item { start: start_ix, end: 0, body: .HtmlBlock })
+    let _ = fp.tree.push()
+    let ix = start_ix
+    let end_ix: u64 = 0
+    loop {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        fp.append_html_line(bytes, std.num.max(remaining_space, indent), line_start_ix, ix)
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let n_containers = scan_containers(mut fp.tree, mut ls, lb, false)
+        if n_containers < fp.tree.spine_len() || ls.is_at_eol(lb) {
+            end_ix = ix
+            break
+        }
+        let next_line_ix = ix + ls.bytes_scanned()
+        if next_line_ix == text.len() || scan_blank_line(bytes[next_line_ix..]) is .Some(_) {
+            end_ix = next_line_ix
+            break
+        }
+        ix = next_line_ix
+        remaining_space = ls.remaining_space()
+        indent = 0
+    }
+    fp.pop(end_ix)
+    ix
+}
+
+priv fn FirstPass.parse_indented_code_block(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, remaining_space0: u64) -> u64 {
+    let remaining_space = remaining_space0
+    let _ = fp.tree.append(Item { start: start_ix, end: 0, body: .IndentCodeBlock })
+    let _ = fp.tree.push()
+    let last_nonblank_child: u64 = 0
+    let last_nonblank_ix: u64 = 0
+    let end_ix: u64 = 0
+    fp.last_line_blank = false
+    let ix = start_ix
+    loop {
+        let line_start_ix = ix
+        ix += scan_nextline(bytes[ix..])
+        fp.append_code_text(bytes, remaining_space, line_start_ix, ix)
+        if !fp.last_line_blank {
+            last_nonblank_child = fp.tree.cur
+            last_nonblank_ix = ix
+            end_ix = ix
+        }
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let n_containers = scan_containers(mut fp.tree, mut ls, lb, false)
+        if n_containers < fp.tree.spine_len() || !(ls.scan_space(lb, 4) || ls.is_at_eol(lb)) {
+            break
+        }
+        let next_line_ix = ix + ls.bytes_scanned()
+        if next_line_ix == text.len() {
+            break
+        }
+        ix = next_line_ix
+        remaining_space = ls.remaining_space()
+        fp.last_line_blank = scan_blank_line(bytes[ix..]) is .Some(_)
+    }
+    if last_nonblank_child != 0 {
+        fp.tree.nodes[last_nonblank_child].next = 0
+        fp.tree.nodes[last_nonblank_child].item.end = last_nonblank_ix
+    }
+    fp.pop(end_ix)
+    ix
+}
+
+priv fn FirstPass.parse_fenced_code_block(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, indent: u64, fence_ch: u8, n_fence_char: u64) -> u64 {
+    let info_start = start_ix + n_fence_char
+    info_start += scan_whitespace_no_nl(bytes[info_start..])
+    let ix = info_start + scan_nextline(bytes[info_start..])
+    let info_end = ix - scan_rev_ws(bytes[info_start..ix])
+    let info_raw = text[info_start..info_end].clone()
+    let info_string = unescape(info_raw, fp.tree.is_in_table())
+    let cow = fp.allocs.allocate_cow(info_string)
+    let _ = fp.tree.append(Item { start: start_ix, end: 0, body: .FencedCodeBlock { cow } })
+    let _ = fp.tree.push()
+    loop {
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let n_containers = scan_containers(mut fp.tree, mut ls, lb, false)
+        if n_containers < fp.tree.spine_len() {
+            fp.pop(ix)
+            return ix
+        }
+        let _ = ls.scan_space(lb, indent)
+        let close_ls = ls
+        if !close_ls.scan_space(lb, 4 - indent) {
+            let close_ix = ix + close_ls.bytes_scanned()
+            if scan_closing_code_fence(bytes[close_ix..], fence_ch, n_fence_char) is .Some(n) {
+                ix = close_ix + n
+                fp.pop(ix)
+                return ix + (scan_blank_line(bytes[ix..]) ?? 0)
+            }
+        }
+        let remaining_space = ls.remaining_space()
+        ix += ls.bytes_scanned()
+        let next_ix = ix + scan_nextline(bytes[ix..])
+        fp.append_code_text(bytes, remaining_space, ix, next_ix)
+        ix = next_ix
+    }
+}
+
+priv fn FirstPass.parse_metadata_block(mut fp: FirstPass, text: str, bytes: [u8], start_ix: u64, ch: u8) -> u64 {
+    let _ = text
+    let kind: MetadataBlockKind = if ch == '-' { .YamlStyle } else { .PlusesStyle }
+    let ix = start_ix + 3 + scan_nextline(bytes[start_ix + 3..])
+    let _ = fp.tree.append(Item { start: start_ix, end: 0, body: .MetadataBlock { kind } })
+    let _ = fp.tree.push()
+    loop {
+        let lb = bytes[ix..]
+        let ls = LineStart.new()
+        let n_containers = scan_containers(mut fp.tree, mut ls, lb, false)
+        if n_containers < fp.tree.spine_len() {
+            break
+        }
+        let (_o, spaces) = calc_indent(bytes[ix..], 4)
+        if spaces == 0 {
+            if scan_closing_metadata_block(bytes[ix..], ch) is .Some(n) {
+                ix += n
+                break
+            }
+        }
+        let remaining_space = ls.remaining_space()
+        ix += ls.bytes_scanned()
+        let next_ix = ix + scan_nextline(bytes[ix..])
+        fp.append_code_text(bytes, remaining_space, ix, next_ix)
+        ix = next_ix
+    }
+    fp.pop(ix)
+    ix + (scan_blank_line(bytes[ix..]) ?? 0)
+}
+
+priv fn FirstPass.append_code_text(mut fp: FirstPass, bytes: [u8], remaining_space: u64, start: u64, end: u64) {
+    if remaining_space > 0 {
+        let cow = fp.allocs.allocate_cow("   "[0..remaining_space])
+        let _ = fp.tree.append(Item { start, end: start, body: .SynthesizeText { cow } })
+    }
+    if bytes[end - 2] == '\r' {
+        fp.tree.append_text(start, end - 2, false)
+        fp.tree.append_text(end - 1, end, false)
+    } else {
+        fp.tree.append_text(start, end, false)
+    }
+}
+
+priv fn FirstPass.append_html_line(mut fp: FirstPass, bytes: [u8], remaining_space: u64, start: u64, end: u64) {
+    if remaining_space > 0 {
+        let cow = fp.allocs.allocate_cow("   "[0..remaining_space])
+        let _ = fp.tree.append(Item { start, end: start, body: .SynthesizeText { cow } })
+    }
+    if bytes[end - 2] == '\r' {
+        let _ = fp.tree.append(Item { start, end: end - 2, body: .Html })
+        let _ = fp.tree.append(Item { start: end - 1, end, body: .Html })
+    } else {
+        let _ = fp.tree.append(Item { start, end, body: .Html })
+    }
+}
+
+priv fn FirstPass.pop(mut fp: FirstPass, ix: u64) {
+    let cur_ix = fp.tree.pop()
+    fp.tree.nodes[cur_ix].item.end = ix
+    if fp.tree.nodes[cur_ix].item.body is .DefinitionList { .. } {
+        fixup_end_of_definition_list(mut fp.tree, cur_ix)
+        fp.begin_list_item = .None
+    }
+    let tight = match fp.tree.nodes[cur_ix].item.body {
+        .List { flags, .. } => (flags & IS_TIGHT) != 0,
+        .DefinitionList { flags } => (flags & IS_TIGHT) != 0,
+        _ => false,
+    }
+    if tight {
+        surgerize_tight_list(mut fp.tree, cur_ix)
+        fp.begin_list_item = .None
+    }
+}
+
+priv fn FirstPass.finish_list(mut fp: FirstPass, ix: u64) {
+    fp.finish_empty_list_item()
+    let up = fp.tree.peek_up()
+    if up != 0 {
+        if fp.tree.nodes[up].item.body is .List { .. } || fp.tree.nodes[up].item.body is .DefinitionList { .. } {
+            fp.pop(ix)
+        }
+    }
+    if fp.last_line_blank {
+        let gp = fp.tree.peek_grandparent()
+        if gp != 0 {
+            match fp.tree.nodes[gp].item.body {
+                .List { flags, ch, start } => fp.tree.nodes[gp].item.body = .List { flags: flags & (255 - IS_TIGHT), ch, start },
+                .DefinitionList { flags } => fp.tree.nodes[gp].item.body = .DefinitionList { flags: flags & (255 - IS_TIGHT) },
+                _ => {},
+            }
+        }
+        fp.last_line_blank = false
+    }
+}
+
+priv fn FirstPass.finish_empty_list_item(mut fp: FirstPass) {
+    if fp.begin_list_item is .Some(begin) {
+        if fp.last_line_blank {
+            let up = fp.tree.peek_up()
+            if up != 0 {
+                if fp.tree.nodes[up].item.body is .ListItem { .. } || fp.tree.nodes[up].item.body is .DefinitionListDefinition { .. } {
+                    fp.pop(begin)
+                }
+            }
+        }
+    }
+    fp.begin_list_item = .None
+}
+
+priv fn FirstPass.continue_list(mut fp: FirstPass, start: u64, ch: u8, index: u64) {
+    fp.finish_empty_list_item()
+    let up = fp.tree.peek_up()
+    if up != 0 {
+        if fp.tree.nodes[up].item.body is .List { flags, ch: existing_ch, start: lstart } {
+            if existing_ch == ch {
+                if fp.last_line_blank {
+                    fp.tree.nodes[up].item.body = .List { flags: flags & (255 - IS_TIGHT), ch: existing_ch, start: lstart }
+                    fp.last_line_blank = false
+                }
+                return
+            }
+        }
+        fp.finish_list(start)
+    }
+    let _ = fp.tree.append(Item { start, end: 0, body: .List { flags: IS_TIGHT, ch, start: index } })
+    let _ = fp.tree.push()
+    fp.last_line_blank = false
+}
+
+priv fn FirstPass.parse_hrule(mut fp: FirstPass, hrule_size: u64, ix: u64) -> u64 {
+    let _ = fp.tree.append(Item { start: ix, end: ix + hrule_size, body: .Rule })
+    ix + hrule_size
+}
+
+priv fn FirstPass.parse_atx_heading(mut fp: FirstPass, text: str, bytes: [u8], start: u64, level: u8) -> u64 {
+    let ix = start
+    let heading_ix = fp.tree.append(Item { start, end: 0, body: .Root })
+    ix += level.to_u64()
+    if scan_eol(bytes[ix..]) is .Some(eol_bytes) {
+        fp.tree.nodes[heading_ix].item.end = ix + eol_bytes
+        fp.tree.nodes[heading_ix].item.body = .Heading { level, attrs: 0 }
+        return ix + eol_bytes
+    }
+    let skip_spaces = scan_whitespace_no_nl(bytes[ix..])
+    ix += skip_spaces
+    let header_start = ix
+    let header_node_idx = fp.tree.push()
+    let (end, content_end, attrs): (u64, u64, Option<HeadingAttributes>) = if fp.tree.has(ENABLE_HEADING_ATTRIBUTES) {
+        let header_end = header_start + scan_nextline(bytes[header_start..])
+        let (content_end, attrs) = extract_and_parse_heading_attribute_block(text, bytes, header_start, header_end)
+        let _ = fp.parse_line(text, bytes, ix, .Some(content_end), .Disabled)
+        (header_end, content_end, attrs)
+    } else {
+        let (line_ix, line_brk) = fp.parse_line(text, bytes, ix, .None, .Disabled)
+        // A backslash at the end is a hard break here, kept as text.
+        if line_brk is .Some(Item { start: bs, end: be, body: .HardBreak { backslash: true } }) {
+            fp.tree.append_text(bs, be, false)
+        }
+        (line_ix, line_ix, .None)
+    }
+    fp.tree.nodes[header_node_idx].item.end = end
+    let empty_text_node = false
+    if fp.tree.cur != 0 {
+        let cur_ix = fp.tree.cur
+        let header_text = bytes[header_start..content_end]
+        let limit: u64 = 0
+        let k = header_text.len()
+        while k > 0 {
+            let b = header_text[k - 1]
+            if !(b == '\n' || b == '\r' || b == ' ') {
+                limit = k
+                break
+            }
+            k -= 1
+        }
+        let closer: u64 = 0
+        let k2 = limit
+        while k2 > 0 {
+            if header_text[k2 - 1] != '#' {
+                closer = k2
+                break
+            }
+            k2 -= 1
+        }
+        if closer == 0 {
+            limit = closer
+        } else {
+            let spaces = scan_rev_ch(header_text[0..closer], ' ')
+            if spaces > 0 {
+                limit = closer - spaces
+            }
+        }
+        fp.tree.nodes[cur_ix].item.end = limit + header_start
+        if limit == 0 {
+            empty_text_node = true
+        }
+    }
+    if empty_text_node {
+        let _ = fp.tree.remove_node()
+    } else {
+        let _ = fp.tree.pop()
+    }
+    let attrs_ix: u64 = match attrs {
+        .Some(a) => fp.allocs.allocate_heading(a),
+        .None => 0,
+    }
+    fp.tree.nodes[heading_ix].item.body = .Heading { level, attrs: attrs_ix }
+    end
+}
+
+priv fn FirstPass.parse_footnote(mut fp: FirstPass, text: str, bytes: [u8], start: u64) -> Option<u64> {
+    let fb = bytes[start..]
+    if !starts_with(fb, "[^") {
+        return .None
+    }
+    let gfm = has_gfm_footnotes(fp.tree.options)
+    // GitHub does not allow a line break in a footnote definition label.
+    let scanned: Option<(u64, str)> = if gfm { scan_link_label_rest(bytes[start + 2..], { _b => .None }, fp.tree.is_in_table()) } else { fp.parse_refdef_label(text, bytes, start + 2) }
+    let .Some((i0, label)) = scanned else { return .None }
+    if gfm && (label.contains("\r") || label.contains("\n")) {
+        return .None
+    }
+    let i = i0 + 2
+    if !byte_is(fb, i, ':') {
+        return .None
+    }
+    i += 1
+    fp.finish_list(start)
+    let up = fp.tree.peek_up()
+    if up != 0 {
+        if fp.tree.nodes[up].item.body is .FootnoteDefinition { .. } {
+            fp.pop(start)
+        }
+    }
+    if gfm {
+        i += scan_whitespace_no_nl(fb[i..])
+    }
+    let _ = fp.allocs.footdefs.insert(fold_label(label))
+    let cow = fp.allocs.allocate_cow(label)
+    let _ = fp.tree.append(Item { start, end: 0, body: .FootnoteDefinition { cow } })
+    let _ = fp.tree.push()
+    .Some(i)
+}
+
+priv fn FirstPass.parse_refdef_label(mut fp: FirstPass, text: str, bytes: [u8], start: u64) -> Option<(u64, str)> {
+    let in_table = fp.tree.is_in_table()
+    let text_len = text.len()
+    scan_link_label_rest(bytes[start..], { lb =>
+        let ls = LineStart.new()
+        let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+        let current_container = tree_position == fp.tree.spine_len()
+        if ls.scan_space(lb, 4) {
+            .Some(ls.bytes_scanned())
+        } else {
+            let bytes_scanned = ls.bytes_scanned()
+            let off = text_len - lb.len() + bytes_scanned
+            let suffix = bytes[off..]
+            if fp.scan_paragraph_interrupt(suffix, current_container, tree_position) || (current_container && scan_setext_heading(suffix) is .Some(_)) {
+                .None
+            } else {
+                .Some(bytes_scanned)
+            }
+        }
+    }, in_table)
+}
+
+priv fn FirstPass.parse_refdef_total(mut fp: FirstPass, text: str, bytes: [u8], start: u64) -> Option<(u64, str, LinkDef)> {
+    if !byte_is(bytes, start, '[') {
+        return .None
+    }
+    let .Some((i0, label)) = fp.parse_refdef_label(text, bytes, start + 1) else { return .None }
+    let i = i0 + 1
+    if !byte_is(bytes, start + i, ':') {
+        return .None
+    }
+    i += 1
+    let .Some((bytecount, link_def)) = fp.scan_refdef(text, bytes, start, start + i) else { return .None }
+    .Some((bytecount + i, fold_label(label), link_def))
+}
+
+priv fn FirstPass.scan_refdef_space(mut fp: FirstPass, bytes: [u8], i0: u64) -> Option<(u64, u64)> {
+    let i = i0
+    let newlines: u64 = 0
+    loop {
+        i += scan_whitespace_no_nl(bytes[i..])
+        if scan_eol(bytes[i..]) is .Some(eol_bytes) {
+            i += eol_bytes
+            newlines += 1
+            if newlines > 1 {
+                return .None
+            }
+        } else {
+            break
+        }
+        let lb = bytes[i..]
+        let ls = LineStart.new()
+        let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+        let current_container = tree_position == fp.tree.spine_len()
+        if !ls.scan_space(lb, 4) {
+            let suffix = bytes[i + ls.bytes_scanned()..]
+            if fp.scan_paragraph_interrupt(suffix, current_container, tree_position) || scan_setext_heading(suffix) is .Some(_) {
+                return .None
+            }
+        }
+        i += ls.bytes_scanned()
+    }
+    .Some((i, newlines))
+}
+
+/// `scan_refdef_title` on `bytes[base..]`.
+priv fn FirstPass.scan_refdef_title(mut fp: FirstPass, text: str, bytes: [u8], base: u64) -> Option<(u64, str)> {
+    let tb = bytes[base..]
+    if tb.is_empty() {
+        return .None
+    }
+    let first = tb[0]
+    let closing_delim: u8 = if first == '\'' { '\'' } else if first == '"' { '"' } else if first == '(' { ')' } else { return .None }
+    let bytecount: u64 = 1
+    let linestart: u64 = 1
+    let linebuf: Option<str> = .None
+    while bytecount < tb.len() {
+        let c = tb[bytecount]
+        if c == '(' && closing_delim == ')' {
+            return .None
+        } else if c == '\n' || c == '\r' {
+            let lbuf = linebuf ?? ""
+            lbuf.push(text[base + linestart..base + bytecount])
+            lbuf.push("\n")
+            linebuf = .Some(lbuf)
+            bytecount += 1
+            if c == '\r' && byte_is(tb, bytecount, '\n') {
+                bytecount += 1
+            }
+            let lb = tb[bytecount..]
+            let ls = LineStart.new()
+            let tree_position = scan_containers(mut fp.tree, mut ls, lb, false)
+            let current_container = tree_position == fp.tree.spine_len()
+            if !ls.scan_space(lb, 4) {
+                let suffix = tb[bytecount + ls.bytes_scanned()..]
+                if fp.scan_paragraph_interrupt(suffix, current_container, tree_position) || scan_setext_heading(suffix) is .Some(_) {
+                    return .None
+                }
+            }
+            ls.scan_all_space(lb)
+            bytecount += ls.bytes_scanned()
+            linestart = bytecount
+            if scan_blank_line(tb[bytecount..]) is .Some(_) {
+                return .None
+            }
+        } else if c == '\\' {
+            bytecount += 1
+            if bytecount < tb.len() {
+                let c2 = tb[bytecount]
+                if c2 != '\r' && c2 != '\n' {
+                    bytecount += 1
+                }
+            }
+        } else if c == closing_delim {
+            let cow = match linebuf {
+                .Some(lbuf) => {
+                    let s = lbuf
+                    s.push(text[base + linestart..base + bytecount])
+                    s
+                },
+                .None => text[base + linestart..base + bytecount].clone(),
+            }
+            return .Some((bytecount + 1, cow))
+        } else {
+            bytecount += 1
+        }
+    }
+    .None
+}
+
+priv fn FirstPass.scan_refdef(mut fp: FirstPass, text: str, bytes: [u8], span_start: u64, start: u64) -> Option<(u64, LinkDef)> {
+    let _ = span_start
+    let .Some((i0, _newlines)) = fp.scan_refdef_space(bytes, start) else { return .None }
+    let i = i0
+    let .Some((dest_length, dest0)) = scan_link_dest(text, bytes, i, LINK_MAX_NESTED_PARENS) else { return .None }
+    if dest_length == 0 {
+        return .None
+    }
+    let dest = unescape(dest0, fp.tree.is_in_table())
+    i += dest_length
+    let backup_len = i - start
+    let backup_def = LinkDef { dest: dest.clone(), title: .None }
+    let newlines: u64 = 0
+    match fp.scan_refdef_space(bytes, i) {
+        .Some((new_i, nl)) => {
+            let nls = nl
+            if i == text.len() {
+                nls += 1
+            }
+            if new_i == i && nls == 0 {
+                return .None
+            }
+            if nls > 1 {
+                return .Some((backup_len, backup_def))
+            }
+            i = new_i
+            newlines = nls
+        },
+        .None => return .Some((backup_len, backup_def)),
+    }
+    if fp.scan_refdef_title(text, bytes, i) is .Some((title_length, title)) {
+        i += title_length
+        if scan_blank_line(bytes[i..]) is .Some(_) {
+            let t = unescape(title, fp.tree.is_in_table())
+            return .Some((i - start, LinkDef { dest, title: .Some(t) }))
+        }
+    }
+    if newlines > 0 {
+        .Some((backup_len, backup_def))
+    } else {
+        .None
+    }
+}
+
+/// `scan_paragraph_interrupt` on the bytes from the line's content.
+priv fn FirstPass.scan_paragraph_interrupt(mut fp: FirstPass, bytes: [u8], current_container: bool, tree_position: u64) -> bool {
+    if scan_paragraph_interrupt_no_table(bytes, current_container, fp.tree, tree_position) {
+        return true
+    }
+    if !fp.tree.has(ENABLE_TABLES) || !starts_with(bytes, "|") {
+        return false
+    }
+    let pipes: u64 = 0
+    let next_line_ix: u64 = 0
+    let bsesc = false
+    let last_pipe_ix: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte == '\\' {
+            bsesc = true
+            continue
+        }
+        if byte == '|' && !bsesc {
+            pipes += 1
+            last_pipe_ix = i
+        } else if byte == '\r' || byte == '\n' {
+            next_line_ix = i + (scan_eol(bytes[i..]) ?? 0)
+            break
+        }
+        bsesc = false
+    }
+    if next_line_ix == 0 {
+        return false
+    }
+    let lb = bytes[next_line_ix..]
+    let ls = LineStart.new()
+    if scan_containers(mut fp.tree, mut ls, lb, false) != fp.tree.spine_len() {
+        return false
+    }
+    let table_head_ix = next_line_ix + ls.bytes_scanned()
+    let (table_head_bytes, alignment) = scan_table_head(bytes[table_head_ix..])
+    if table_head_bytes == 0 {
+        return false
+    }
+    let header_count = count_header_cols(bytes, pipes, 0, last_pipe_ix)
+    alignment.len() == header_count
+}
+
+priv fn count_header_cols(bytes: [u8], pipes0: u64, start0: u64, last_pipe_ix: u64) -> u64 {
+    let pipes = pipes0
+    let start = start0 + scan_whitespace_no_nl(bytes[start0..])
+    if bytes[start] == '|' {
+        pipes -= 1
+    }
+    if scan_blank_line(bytes[last_pipe_ix + 1..]) is .Some(_) {
+        pipes
+    } else {
+        pipes + 1
+    }
+}
+
+priv fn scan_paragraph_interrupt_no_table(bytes: [u8], current_container: bool, tree: Tree, tree_position: u64) -> bool {
+    if scan_eol(bytes) is .Some(_) || scan_hrule(bytes) is .Ok(_) || scan_atx_heading(bytes) is .Some(_) || scan_code_fence(bytes) is .Some(_) || scan_blockquote_start(bytes) is .Some(_) {
+        return true
+    }
+    if scan_listitem(bytes) is .Some((ix, delim, index, _ind)) {
+        if !current_container || tree.is_in_table() || ((delim == '*' || delim == '-' || delim == '+' || index == 1) && scan_blank_line(bytes[ix..]) is .None) {
+            return true
+        }
+    }
+    if starts_with(bytes, "<") && (get_html_end_tag(bytes[1..]) is .Some(_) || starts_html_block_type_6(bytes[1..])) {
+        return true
+    }
+    let up = tree.peek_up()
+    let def_a = current_container && up != 0 && (tree.nodes[up].item.body is .Paragraph || tree.nodes[up].item.body is .TightParagraph || tree.nodes[up].item.body is .MaybeDefinitionListTitle)
+    let def_b = tree_position < tree.spine.len() && tree.nodes[tree.spine[tree_position]].item.body is .DefinitionListDefinition { .. }
+    if tree.has(ENABLE_DEFINITION_LIST) && (def_a || def_b) && starts_with(bytes, ":") {
+        return true
+    }
+    if tree.has(ENABLE_FOOTNOTES) && starts_with(bytes, "[^") {
+        if scan_link_label_rest(bytes[2..], { _b => .None }, tree.is_in_table()) is .Some((len, _l)) {
+            if byte_is(bytes, 2 + len, ':') {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `get_html_end_tag`.
+pub fn get_html_end_tag(text_bytes: [u8]) -> Option<str> {
+    let begin: [str; 4] = ["pre", "style", "script", "textarea"]
+    let ends: [str; 4] = ["</pre>", "</style>", "</script>", "</textarea>"]
+    for k in 0..4 {
+        let tag = begin[k]
+        let tag_len = tag.len()
+        if text_bytes.len() < tag_len {
+            break
+        }
+        let eq = true
+        for j in 0..tag_len {
+            if ascii_lower(text_bytes[j]) != tag.byte(j) {
+                eq = false
+                break
+            }
+        }
+        if !eq {
+            continue
+        }
+        if text_bytes.len() == tag_len {
+            return .Some(ends[k].clone())
+        }
+        let s = text_bytes[tag_len]
+        if is_ascii_whitespace(s) || s == '>' {
+            return .Some(ends[k].clone())
+        }
+    }
+    if starts_with(text_bytes, "!--") {
+        return .Some("-->")
+    }
+    if starts_with(text_bytes, "?") {
+        return .Some("?>")
+    }
+    if starts_with(text_bytes, "![CDATA[") {
+        return .Some("]]>")
+    }
+    if text_bytes.len() > 1 && text_bytes[0] == '!' && is_ascii_alpha(text_bytes[1]) {
+        .Some(">")
+    } else {
+        .None
+    }
+}
+
+priv fn surgerize_tight_list(mut tree: Tree, list_ix: u64) {
+    let list_item = tree.nodes[list_ix].child
+    while list_item != 0 {
+        let node_ix = tree.nodes[list_item].child
+        while node_ix != 0 {
+            if tree.nodes[node_ix].item.body is .Paragraph {
+                tree.nodes[node_ix].item.body = .TightParagraph
+            }
+            node_ix = tree.nodes[node_ix].next
+        }
+        list_item = tree.nodes[list_item].next
+    }
+}
+
+priv fn fixup_end_of_definition_list(mut tree: Tree, list_ix: u64) {
+    let list_item = tree.nodes[list_ix].child
+    let previous: u64 = 0
+    while list_item != 0 {
+        match tree.nodes[list_item].item.body {
+            .DefinitionListTitle | .DefinitionListDefinition { .. } => {
+                previous = list_item
+                list_item = tree.nodes[list_item].next
+            },
+            .MaybeDefinitionListTitle => {
+                tree.nodes[list_item].item.body = .Paragraph
+                break
+            },
+            _ => break,
+        }
+    }
+    if previous != 0 {
+        tree.truncate_to_parent(previous)
+    }
+}
+
+/// `extract_and_parse_heading_attribute_block`: `(content end, attributes)`.
+priv fn extract_and_parse_heading_attribute_block(text: str, bytes: [u8], header_start: u64, header_end: u64) -> (u64, Option<HeadingAttributes>) {
+    let heading = bytes[header_start..header_end]
+    let heading_len = heading.len()
+    let ix = heading_len
+    let k: u64 = 0
+    while k < ix && (heading[ix - 1 - k] == '\n' || heading[ix - 1 - k] == '\r' || heading[ix - 1 - k] == ' ' || heading[ix - 1 - k] == '\t') {
+        k += 1
+    }
+    ix -= k
+    if ix == 0 {
+        return (header_end, .None)
+    }
+    let attr_block_close = ix - 1
+    if heading[attr_block_close] != '}' {
+        return (header_end, .None)
+    }
+    ix -= 1
+    let k2: u64 = 0
+    while k2 < ix {
+        let b = heading[ix - 1 - k2]
+        if b == '{' || b == '}' || b == '<' || b == '>' || b == '\\' || b == '\n' || b == '\r' {
+            break
+        }
+        k2 += 1
+    }
+    ix -= k2
+    if ix == 0 {
+        return (header_end, .None)
+    }
+    let attr_block_open = ix - 1
+    if heading[attr_block_open] != '{' {
+        return (header_end, .None)
+    }
+    let inside = text[header_start + ix..header_start + attr_block_close].clone()
+    (header_start + attr_block_open, .Some(parse_inside_attribute_block(inside)))
+}
+
+priv fn parse_inside_attribute_block(inside: str) -> HeadingAttributes {
+    let id: Option<str> = .None
+    let classes: Vec<str> = []
+    let attrs: Vec<HeadingAttr> = []
+    let i: u64 = 0
+    let n = inside.len()
+    while i < n {
+        while i < n && is_ascii_whitespace_rust(inside.byte(i)) {
+            i += 1
+        }
+        let s = i
+        while i < n && !is_ascii_whitespace_rust(inside.byte(i)) {
+            i += 1
+        }
+        if i == s {
+            break
+        }
+        let attr = inside[s..i]
+        if attr.len() > 1 {
+            let first = attr.byte(0)
+            if first == '#' {
+                id = .Some(attr[1..].clone())
+            } else if first == '.' {
+                classes.push(attr[1..].clone())
+            } else {
+                let eq: Option<u64> = .None
+                for j in 0..attr.len() {
+                    if attr.byte(j) == '=' {
+                        eq = .Some(j)
+                        break
+                    }
+                }
+                match eq {
+                    .Some(j) => attrs.push(HeadingAttr { key: attr[0..j].clone(), value: .Some(attr[j + 1..].clone()) }),
+                    .None => attrs.push(HeadingAttr { key: attr.clone(), value: .None }),
+                }
+            }
+        }
+    }
+    HeadingAttributes { id, classes, attrs }
+}

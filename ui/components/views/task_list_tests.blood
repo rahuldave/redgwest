@@ -1,0 +1,42 @@
+namespace gest.ui.components.views.task_list
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle's
+// `gest task list`, piped, without its final newline.
+
+priv fn entry(id: str, title: str, status: str, priority: Option<u8>, tags: Vec<str>) -> TaskEntry {
+    TaskEntry { blocked_by: .None, blocked_by_prefix_len: .None, blocking: false, id: id.clone(), prefix_len: 1, priority, status: status.clone(), tags: tags.clone(), title: title.clone() }
+}
+
+priv fn plain(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { c.to_string() }
+}
+
+test "extra::task_list::matches_oracle" {
+    let c = Component.new([
+        entry("nrmpslrn", "Third", "open", .None, []),
+        entry("uouqsvuz", "Other", "in-progress", .None, []),
+        entry("ysnnwrnq", "My task", "open", .Some(2), ["core", "ui"]),
+    ])
+    assert plain(c) == "tasks  3 tasks\n\n○  nrmpslrn        Third    ○ open       \n◐  uouqsvuz        Other    ◐ in progress\n○  ysnnwrnq  [P2]  My task  ○ open         #core  #ui"
+}
+
+test "extra::task_list::blocked_and_cancelled_and_empty" {
+    let blocked = TaskEntry { blocked_by: .Some("abcdefgh"), blocked_by_prefix_len: .Some(3), blocking: true, id: "zzzzzzzz", prefix_len: 1, priority: .None, status: "open", tags: [], title: "B" }
+    let out = plain(Component.new([blocked, entry("cccccccc", "C", "cancelled", .None, [])]))
+    assert out == "tasks  2 tasks\n\n⊗  zzzzzzzz    B  ⊗ blocked    ! blocking  blocked-by abcdefgh\n⊘  cccccccc    C  ⊘ cancelled"
+    assert plain(Component.new([])) == provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } { gest.ui.components.molecules.empty_list.Component.new("tasks").to_string() }
+    assert plain(Component.new([entry("a", "x", "done", .None, [])])).starts_with("tasks  1 task\n")
+}
+
+priv fn colored(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.On, gest.ui.Terminal.None } { c.to_string() }
+}
+
+// The blocked-by id is highlighted with `blocked_by_prefix_len` when it is set, and with the
+// entry's own `prefix_len` otherwise. Goldens from gest's own `TaskListView` with yansi on.
+test "extra::task_list::blocked_by_prefix_len_sets_the_highlight" {
+    let own = TaskEntry { blocked_by: .Some("abcdefgh"), blocked_by_prefix_len: .Some(5), blocking: false, id: "zzzzzzzz", prefix_len: 1, priority: .None, status: "open", tags: [], title: "B" }
+    assert colored(Component.new([own])) == "\x1b[1;4;38;2;78;168;224mtasks\x1b[0m  \x1b[38;2;124;130;148m1 task\x1b[0m\n\n\x1b[1;38;2;208;56;56m⊗\x1b[0m  \x1b[1;38;2;78;168;224mz\x1b[0m\x1b[38;2;124;130;148mzzzzzzz\x1b[0m    \x1b[38;2;196;200;212mB\x1b[0m  \x1b[1;38;2;208;56;56m⊗\x1b[0m \x1b[1;38;2;208;56;56mblocked\x1b[0m  \x1b[38;2;124;130;148mblocked-by\x1b[0m \x1b[1;38;2;78;168;224mabcde\x1b[0m\x1b[38;2;124;130;148mfgh\x1b[0m"
+    let fallback = TaskEntry { blocked_by: .Some("abcdefgh"), blocked_by_prefix_len: .None, blocking: false, id: "zzzzzzzz", prefix_len: 2, priority: .None, status: "open", tags: [], title: "B" }
+    assert colored(Component.new([fallback])) == "\x1b[1;4;38;2;78;168;224mtasks\x1b[0m  \x1b[38;2;124;130;148m1 task\x1b[0m\n\n\x1b[1;38;2;208;56;56m⊗\x1b[0m  \x1b[1;38;2;78;168;224mzz\x1b[0m\x1b[38;2;124;130;148mzzzzzz\x1b[0m    \x1b[38;2;196;200;212mB\x1b[0m  \x1b[1;38;2;208;56;56m⊗\x1b[0m \x1b[1;38;2;208;56;56mblocked\x1b[0m  \x1b[38;2;124;130;148mblocked-by\x1b[0m \x1b[1;38;2;78;168;224mab\x1b[0m\x1b[38;2;124;130;148mcdefgh\x1b[0m"
+}

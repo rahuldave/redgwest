@@ -1,0 +1,761 @@
+namespace gest.web.handlers.task
+
+// Port of the tests in src/web/handlers/task.rs (`tests` and `web_undo_tests`). Rust calls each
+// handler with its extractors; the port builds the `Request` the router would pass (the `id` path
+// parameter and the raw body) and reads the `Response`.
+
+/// The request the router passes for `METHOD uri` with the `id` path parameter and `body`.
+pub fn test_request(method: str, uri: str, id: Option<str>, body: str) -> gest.web.axum.Request {
+    let r = gest.web.axum.Request.new(method, uri)
+    if id is .Some(i) {
+        r.params = [gest.web.axum.Param { name: "id", raw: i.clone() }]
+    }
+    r.headers.insert("content-type", "application/x-www-form-urlencoded")
+    r.body = std.bytes.of_str(body)
+    r
+}
+
+pub fn body_of(r: gest.web.axum.Response) -> str {
+    std.text.from_utf8_lossy(r.body_bytes().view_of())
+}
+
+pub fn count_of(hay: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let n: u64 = 0
+    let rest = hay.clone()
+    while (try rest.find(needle)) is .Ok(i) {
+        n += 1
+        rest = rest[i + needle.len()..].clone()
+    }
+    n
+}
+
+/// Rust's `setup`: a project with one task per status (two open).
+priv fn seed_statuses(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let rows: Vec<(str, gest.store.model.primitives.task_status.TaskStatus)> = [
+        ("Open A", .Open), ("Open B", .Open), ("In progress", .InProgress), ("Done", .Done), ("Cancelled", .Cancelled),
+    ]
+    for (title, status) in rows {
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone(), status: .Some(status) })?
+    }
+}
+
+priv fn seed_status_tasks(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str, status: gest.store.model.primitives.task_status.TaskStatus, count: u64)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    for i in 0..count {
+        let _ = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "${title} ${i}", status: .Some(status) })?
+    }
+}
+
+// --- build_priority_options --------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::build_priority_options::it_emits_a_leading_none_option_followed_by_every_priority_variant" {
+    let options = build_priority_options(.None)
+    let all = gest.store.model.primitives.priority.Priority.all()
+    assert options.len() == all.len() + 1
+    assert options[0].value == ""
+    assert options[0].label == "— none —"
+    assert options[0].selected
+    let i: u64 = 0
+    for p in all {
+        let option = options[i + 1].clone()
+        assert option.value == "${p.to_u8()}"
+        assert option.label == p.to_string()
+        assert !option.selected
+        i += 1
+    }
+}
+
+test "gest::web::handlers::task::tests::build_priority_options::it_selects_the_matching_option_when_a_current_priority_is_given" {
+    let options = build_priority_options(.Some(2))
+    let selected: Vec<PriorityOption> = []
+    for o in options {
+        if o.selected {
+            selected.push(o.clone())
+        }
+    }
+    assert selected.len() == 1
+    assert selected[0].value == "2"
+    assert selected[0].label == "medium"
+}
+
+// --- parse_priority_byte -----------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::parse_priority_byte::it_accepts_numeric_bytes_in_range" {
+    assert parse_priority_byte("0") == .Some(0)
+    assert parse_priority_byte("2") == .Some(2)
+    assert parse_priority_byte("4") == .Some(4)
+}
+
+test "gest::web::handlers::task::tests::parse_priority_byte::it_accepts_labels_case_insensitively" {
+    assert parse_priority_byte("critical") == .Some(0)
+    assert parse_priority_byte("Medium") == .Some(2)
+    assert parse_priority_byte("LOWEST") == .Some(4)
+}
+
+test "gest::web::handlers::task::tests::parse_priority_byte::it_rejects_out_of_range_bytes" {
+    assert parse_priority_byte("9") == .None
+    assert parse_priority_byte("255") == .None
+}
+
+test "gest::web::handlers::task::tests::parse_priority_byte::it_rejects_unknown_labels" {
+    assert parse_priority_byte("urgent") == .None
+    assert parse_priority_byte("") == .None
+}
+
+test "extra::web::task::parse_priority_byte_takes_rust_u8_syntax_then_labels" {
+    // `str::parse::<u8>`: an optional `+`, digits only, at most 255; then the label.
+    assert parse_priority_byte("+3") == .Some(3)
+    assert parse_priority_byte("03") == .Some(3)
+    assert parse_priority_byte(" 3") == .None
+    assert parse_priority_byte("-0") == .None
+    assert parse_priority_byte("256") == .None
+    assert parse_priority_byte("+") == .None
+    assert parse_priority_byte("High") == .Some(1)
+    assert parse_priority_byte("low") == .Some(3)
+}
+
+// --- parse_task_update_fields ------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::parse_task_update_fields::it_collects_scalars_and_link_pairs_in_a_single_pass" {
+    let body = std.bytes.of_str("title=Refactor&description=body&status=in-progress&priority=high&tags=a,b&link_rel[]=blocks&link_ref[]=tasks/abc&link_rel[]=blocked-by&link_ref[]=tasks/def")
+    let fields = parse_task_update_fields(body.view_of())
+    assert fields.title == "Refactor"
+    assert fields.description == "body"
+    assert fields.status == "in-progress"
+    assert fields.priority == "high"
+    assert fields.tags == "a,b"
+    assert fields.link_rels == ["blocks", "blocked-by"]
+    assert fields.link_refs == ["tasks/abc", "tasks/def"]
+}
+
+test "gest::web::handlers::task::tests::parse_task_update_fields::it_returns_empty_defaults_when_no_known_keys_are_present" {
+    let fields = parse_task_update_fields(std.bytes.of_str("unrelated=value").view_of())
+    assert fields.title.is_empty()
+    assert fields.link_rels.is_empty()
+    assert fields.link_refs.is_empty()
+}
+
+test "extra::web::task::parse_task_update_fields_keeps_the_last_scalar_and_every_link_value" {
+    let fields = parse_task_update_fields(std.bytes.of_str("title=a&title=b+c&link_ref%5B%5D=x%2Fy&link_rel%5B%5D=&tags=%2C").view_of())
+    assert fields.title == "b c"
+    assert fields.link_rels == [""]
+    assert fields.link_refs == ["x/y"]
+    assert fields.tags == ","
+}
+
+// --- task_create_submit ------------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::task_create_submit::it_re_renders_the_create_form_with_preserved_input_when_priority_is_out_of_range" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let response = task_create_submit(state, test_request("POST", "/tasks", .None, "title=bad-priority&description=keep+this&priority=9"))
+            let html = body_of(response)
+            assert response.status == 200
+            assert html.contains("invalid priority")
+            assert html.contains("value=\"bad-priority\"")
+            assert html.contains("keep this")
+            assert html.contains("md-preview-toggle")
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::task_create_submit::it_treats_an_empty_priority_as_no_priority_and_redirects" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let response = task_create_submit(state, test_request("POST", "/tasks", .None, "title=no-priority&description=&priority="))
+            assert response.status == 303
+            assert response.reload
+            let made = gest.store.repo.task.all(conn, pid, gest.store.model.task.Filter.all())?
+            assert made.len() == 6
+        }
+    }
+}
+
+// --- task_detail_error_response ----------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::task_detail_error_response::it_renders_html_404_when_a_well_formed_prefix_matches_no_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let response = task_detail(state, test_request("GET", "/tasks/zzzzzzzz", .Some("zzzzzzzz"), ""))
+            let body = body_of(response)
+            assert response.status == 404
+            assert body.contains("<html")
+            assert body.contains("404")
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::task_detail_error_response::it_renders_html_500_when_the_id_prefix_is_malformed" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let response = task_detail(state, test_request("GET", "/tasks/x", .Some("!!!-not-a-valid-prefix"), ""))
+            let body = body_of(response)
+            assert response.status == 500
+            assert body.contains("<html")
+            assert body.contains("500")
+        }
+    }
+}
+
+// --- load_task_board ---------------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::load_task_board::it_buckets_tasks_by_status_across_all_projects_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_task_board(gest.web.state.AppState.new(store, pid), .None, .None)?
+            assert data.open_tasks.len() == 2
+            assert data.in_progress_tasks.len() == 1
+            assert data.done_tasks.len() == 1
+            assert data.cancelled_tasks.len() == 1
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_board::it_caps_done_and_cancelled_at_ten_by_default" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_status_tasks(conn, pid, "Done", .Done, 15)?
+            seed_status_tasks(conn, pid, "Cancelled", .Cancelled, 15)?
+            let data = load_task_board(gest.web.state.AppState.new(store, pid), .None, .None)?
+            assert data.done_limit == 10
+            assert data.cancelled_limit == 10
+            assert data.done_tasks.len() == 10
+            assert data.cancelled_tasks.len() == 10
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_board::it_honors_overrides_to_twenty_and_fifty" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_status_tasks(conn, pid, "Done", .Done, 60)?
+            seed_status_tasks(conn, pid, "Cancelled", .Cancelled, 60)?
+            let data = load_task_board(gest.web.state.AppState.new(store, pid), .Some("20"), .Some("50"))?
+            assert data.done_limit == 20
+            assert data.cancelled_limit == 50
+            assert data.done_tasks.len() == 20
+            assert data.cancelled_tasks.len() == 50
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_board::it_falls_back_to_default_when_a_query_param_is_invalid" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_task_board(gest.web.state.AppState.new(store, pid), .Some("99"), .Some("abc"))?
+            assert data.done_limit == 10
+            assert data.cancelled_limit == 10
+        }
+    }
+}
+
+// --- parse_board_limit -------------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::parse_board_limit::it_accepts_ten_twenty_and_fifty" {
+    assert parse_board_limit(.Some("10")) == 10
+    assert parse_board_limit(.Some("20")) == 20
+    assert parse_board_limit(.Some("50")) == 50
+}
+
+test "gest::web::handlers::task::tests::parse_board_limit::it_defaults_to_ten_when_missing" {
+    assert parse_board_limit(.None) == 10
+}
+
+test "gest::web::handlers::task::tests::parse_board_limit::it_defaults_to_ten_when_value_is_not_allowed" {
+    assert parse_board_limit(.Some("")) == 10
+    assert parse_board_limit(.Some("99")) == 10
+    assert parse_board_limit(.Some("abc")) == 10
+}
+
+test "extra::web::task::parse_board_limit_takes_only_the_exact_text_twenty_or_fifty" {
+    // Rust matches the raw text (`Some("20")`, `Some("50")`), not a parsed number.
+    assert parse_board_limit(.Some("+20")) == 10
+    assert parse_board_limit(.Some("050")) == 10
+    assert parse_board_limit(.Some(" 20")) == 10
+    assert parse_board_limit(.Some("10")) == 10
+}
+
+// --- load_task_list ----------------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::load_task_list::it_defaults_to_all_when_no_status_given" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_task_list(gest.web.state.AppState.new(store, pid), .None)?
+            assert data.current_status == "all"
+            assert data.rows.len() == 5
+            assert (data.open_count, data.in_progress_count, data.done_count, data.cancelled_count) == (2, 1, 1, 1)
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_list::it_filters_to_a_specific_status_at_the_db_layer" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_task_list(gest.web.state.AppState.new(store, pid), .Some("done"))?
+            assert data.current_status == "done"
+            assert data.rows.len() == 1
+            assert data.rows[0].task.status == .Done
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_list::it_reports_counts_across_every_status_regardless_of_filter" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let all_data = load_task_list(state, .None)?
+            let done_data = load_task_list(state, .Some("done"))?
+            assert (all_data.open_count, all_data.in_progress_count, all_data.done_count, all_data.cancelled_count) == (2, 1, 1, 1)
+            assert (done_data.open_count, done_data.in_progress_count, done_data.done_count, done_data.cancelled_count) == (2, 1, 1, 1)
+        }
+    }
+}
+
+test "gest::web::handlers::task::tests::load_task_list::it_returns_every_task_when_status_is_all" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let data = load_task_list(gest.web.state.AppState.new(store, pid), .Some("all"))?
+            assert data.current_status == "all"
+            assert data.rows.len() == 5
+            assert (data.open_count, data.in_progress_count, data.done_count, data.cancelled_count) == (2, 1, 1, 1)
+        }
+    }
+}
+
+test "extra::web::task::load_task_list_shows_every_task_for_an_unknown_status_but_echoes_it" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let state = gest.web.state.AppState.new(store, pid)
+            let data = load_task_list(state, .Some("bogus"))?
+            assert data.current_status == "bogus"
+            // `Filter { status: None, ..Filter::all() }`: every task.
+            assert data.rows.len() == 5
+            let upper = load_task_list(state, .Some("DONE"))?
+            assert upper.rows.len() == 1
+        }
+    }
+}
+
+// --- task_detail_timeline ----------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::task_detail_timeline::it_filters_out_events_with_null_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Task" })?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task update")?
+        gest.store.repo.transaction.record_event(conn, tx.id, "tasks", task.id.to_string(), "modified", .None)?
+        let items = gest.web.timeline.build_timeline(conn, .Task, task.id)?
+        assert items.is_empty()
+    }
+}
+
+test "gest::web::handlers::task::tests::task_detail_timeline::it_merges_notes_and_semantic_events_for_a_task_in_chronological_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let task = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "Task" })?
+        let tx = gest.store.repo.transaction.begin(conn, pid, "task create")?
+        gest.store.repo.transaction.record_semantic_event(conn, tx.id, "tasks", task.id.to_string(), "created", .None, .Some("created"), .None, .None)?
+        let _ = gest.store.repo.note.create(conn, .Task, task.id, gest.store.model.note.New { body: "first note", author_id: .None })?
+        let tx2 = gest.store.repo.transaction.begin(conn, pid, "task claim")?
+        let _ = gest.store.repo.task.update(conn, task.id, gest.store.model.task.Patch { status: .Some(.InProgress) })?
+        gest.store.repo.transaction.record_semantic_event(conn, tx2.id, "tasks", task.id.to_string(), "modified", .None, .Some("status-change"), .Some("open"), .Some("in-progress"))?
+        let items = gest.web.timeline.build_timeline(conn, .Task, task.id)?
+        assert items.len() == 3
+        assert items[0].as_event().is_some()
+        assert items[1].as_note().is_some()
+        let .Some(ev) = items[2].as_event() else {
+            assert false
+            return
+        }
+        assert ev.display_text == "someone changed status from open to in-progress"
+    }
+}
+
+// --- task_edit_placeholders --------------------------------------------------------------------
+
+test "gest::web::handlers::task::tests::task_edit_placeholders::it_writes_the_csrf_placeholder_only_where_the_template_puts_it" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            seed_statuses(conn, pid)?
+            let hostile = "__CSRF_TOKEN__ __CSP_NONCE__"
+            let created = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: hostile.clone(), description: hostile.clone() })?
+            let id = created.id.to_string()
+            let response = task_edit_form(gest.web.state.AppState.new(store, pid), test_request("GET", "/tasks/${id}/edit", .Some(id), ""))
+            assert response.status == 200
+            let page = body_of(response)
+            // The meta tag in base.html and the hidden form field; the title and body add none.
+            assert count_of(page, gest.web.csrf.csrf_token_placeholder()) == 2
+            assert count_of(page, gest.web.nonce.nonce_placeholder()) == 2
+        }
+    }
+}
+
+// --- web_undo_tests ----------------------------------------------------------------------------
+
+priv fn undo_last(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let .Some(tx) = gest.store.repo.transaction.latest_undoable(conn, pid)? else {
+        assert false
+        return
+    }
+    let _ = gest.store.repo.transaction.undo(conn, tx.id)?
+}
+
+/// A task with priority 2 and the tag `old-tag`.
+priv fn seed(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, title: str) -> gest.store.model.task.Model
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let created = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: title.clone(), priority: .Some(2) })?
+    let _ = gest.store.repo.tag.attach(conn, .Task, created.id, "old-tag")?
+    created
+}
+
+priv fn update(state: gest.web.state.AppState, id: gest.store.model.primitives.id.Id, body: str) -> gest.web.axum.Response
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, gest.web.nonce.Markers }
+{
+    let s = id.to_string()
+    task_update(state, test_request("POST", "/tasks/${s}", .Some(s), body))
+}
+
+/// The edit-form body for `task`, with its link rows exactly as the edit page renders them.
+priv fn rendered_form(conn: gest.store.sqlite.Conn, task: gest.store.model.task.Model) -> str
+    needs { gest.store.sqlite.Lite, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let rels = gest.store.repo.relationship.for_entity(conn, .Task, task.id)?
+    let body = "title=${task.title}&description=&status=&priority=2&tags=old-tag"
+    for link in gest.web.forms.build_existing_links_for_entity(task.id, .Task, rels) {
+        body.push("&link_rel%5B%5D=${link.rel}&link_ref%5B%5D=${link.ref_.replace("/", "%2F")}")
+    }
+    body
+}
+
+priv fn link(conn: gest.store.sqlite.Conn, rel: gest.store.model.primitives.relationship_type.RelationshipType, source: gest.store.model.task.Model, target: gest.store.model.task.Model) -> gest.store.model.primitives.id.Id
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.repo.relationship.create(conn, rel, .Task, source.id, .Task, target.id)?.id.clone()
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_undoes_a_web_task_update_with_its_status_tags_and_links" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let target = seed(conn, pid, "Old")?
+            let other = seed(conn, pid, "Other")?
+            let r = update(state, target.id, "title=New&description=d&status=done&priority=&tags=new-tag&link_rel%5B%5D=blocks&link_ref%5B%5D=tasks%2F${other.id.to_string()}")
+            assert r.status == 303
+            let changed = gest.store.repo.task.find_required_by_id(conn, target.id)?
+            assert changed.title == "New"
+            assert changed.status == .Done
+            undo_last(conn, pid)?
+            let restored = gest.store.repo.task.find_required_by_id(conn, target.id)?
+            assert restored.title == "Old"
+            assert restored.status == .Open
+            assert restored.priority == .Some(2)
+            assert gest.store.repo.tag.for_entity(conn, .Task, target.id)? == ["old-tag"]
+            assert gest.store.repo.relationship.for_entity(conn, .Task, target.id)?.is_empty()
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_records_no_undo_step_for_a_save_that_changes_nothing" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let target = seed(conn, pid, "Same")?
+            let r = update(state, target.id, "title=Same&description=&status=open&priority=2&tags=old-tag")
+            assert r.status == 303
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_records_the_server_author_on_a_web_transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let author = gest.store.repo.author.find_or_create(conn, "Web User", .None, .Human)?
+            let state = gest.web.state.AppState.new(store, pid).with_author_id(author.id.clone())
+            let target = seed(conn, pid, "Before")?
+            let _ = update(state, target.id, "title=After&description=&status=&priority=2&tags=old-tag")
+            let .Some(tx) = gest.store.repo.transaction.latest_undoable(conn, pid)? else {
+                assert false
+                return
+            }
+            assert tx.author_id == .Some(author.id)
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_keeps_an_incoming_link_as_it_is_when_the_form_is_saved_unchanged" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let blocker = seed(conn, pid, "Blocker")?
+            let blocked = seed(conn, pid, "Blocked")?
+            let link_id = link(conn, .Blocks, blocker, blocked)?
+            let body = rendered_form(conn, blocked)?
+            assert body.contains("blocked-by")
+            let _ = update(state, blocked.id, body)
+            let links = gest.store.repo.relationship.for_entity(conn, .Task, blocked.id)?
+            assert links.len() == 1
+            assert links[0].id == link_id
+            assert links[0].source_id == blocker.id
+            assert links[0].target_id == blocked.id
+            assert links[0].rel_type == .Blocks
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_deletes_an_incoming_link_whose_row_is_removed_and_undo_restores_it" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let blocker = seed(conn, pid, "Blocker")?
+            let blocked = seed(conn, pid, "Blocked")?
+            let link_id = link(conn, .Blocks, blocker, blocked)?
+            let _ = update(state, blocked.id, "title=Blocked&description=&status=&priority=2&tags=old-tag")
+            assert gest.store.repo.relationship.for_entity(conn, .Task, blocker.id)?.is_empty()
+            undo_last(conn, pid)?
+            let links = gest.store.repo.relationship.for_entity(conn, .Task, blocked.id)?
+            assert links.len() == 1
+            assert links[0].id == link_id
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_keeps_links_in_both_directions_between_the_same_two_tasks" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let a = seed(conn, pid, "A")?
+            let b = seed(conn, pid, "B")?
+            let _ = link(conn, .RelatesTo, a, b)?
+            let _ = link(conn, .RelatesTo, b, a)?
+            let body = rendered_form(conn, a)?
+            let _ = update(state, a.id, body)
+            assert gest.store.repo.relationship.for_entity(conn, .Task, a.id)?.len() == 2
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_restores_every_link_after_a_save_with_no_link_rows" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let target = seed(conn, pid, "Linked")?
+            let other = seed(conn, pid, "Other")?
+            let o = other.id.to_string()
+            let _ = update(state, target.id, "title=Linked&description=&status=&priority=2&tags=old-tag&link_rel%5B%5D=blocks&link_ref%5B%5D=tasks%2F${o}&link_rel%5B%5D=blocks&link_ref%5B%5D=tasks%2F${o}")
+            assert gest.store.repo.relationship.for_entity(conn, .Task, target.id)?.len() == 1
+            let _ = update(state, target.id, "title=Linked&description=&status=&priority=2&tags=old-tag")
+            assert gest.store.repo.relationship.for_entity(conn, .Task, target.id)?.is_empty()
+            undo_last(conn, pid)?
+            assert gest.store.repo.relationship.for_entity(conn, .Task, target.id)?.len() == 1
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_undoes_a_web_task_create" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let r = task_create_submit(state, test_request("POST", "/tasks", .None, "title=Made+on+the+web&description=&priority="))
+            assert r.status == 303
+            assert gest.store.repo.task.all(conn, pid, gest.store.model.task.Filter.all())?.len() == 1
+            undo_last(conn, pid)?
+            assert gest.store.repo.task.all(conn, pid, gest.store.model.task.Filter.all())?.is_empty()
+        }
+    }
+}
+
+test "gest::web::handlers::task::web_undo_tests::it_undoes_a_web_task_note" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let target = seed(conn, pid, "Noted")?
+            let s = target.id.to_string()
+            let r = note_add(state, test_request("POST", "/tasks/${s}/notes", .Some(s), "body=hi"))
+            assert r.status == 303
+            assert gest.store.repo.note.for_entity(conn, .Task, target.id)?.len() == 1
+            undo_last(conn, pid)?
+            assert gest.store.repo.note.for_entity(conn, .Task, target.id)?.is_empty()
+        }
+    }
+}
+
+// --- extra -------------------------------------------------------------------------------------
+
+test "extra::web::task::task_update_checks_status_before_priority_and_both_before_the_lookup_of_the_row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?), gest.web.nonce.Markers.Fixed("N", "C") } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let state = gest.web.state.AppState.new(store, pid)
+            let t = seed(conn, pid, "T")?
+            let both = update(state, t.id, "title=T&status=bogus&priority=99")
+            assert both.status == 400
+            assert body_of(both).contains("invalid status: ")
+            let prio = update(state, t.id, "title=T&status=open&priority=99")
+            assert prio.status == 400
+            assert body_of(prio).contains("invalid priority")
+            // A rejected write changes nothing.
+            assert gest.store.repo.transaction.latest_undoable(conn, pid)?.is_none()
+            let unknown = task_update(state, test_request("POST", "/tasks/zzzzzzzz", .Some("zzzzzzzz"), "title=x&status=bogus"))
+            assert unknown.status == 404
+        }
+    }
+}
+
+test "extra::web::task::compute_blocking_reads_both_directions" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-task")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let a = seed(conn, pid, "A")?
+        let b = seed(conn, pid, "B")?
+        let c = seed(conn, pid, "C")?
+        let _ = link(conn, .Blocks, a, b)?
+        let _ = link(conn, .BlockedBy, b, c)?
+        let rels_b = gest.store.repo.relationship.for_entity(conn, .Task, b.id)?
+        // (is_blocked, blocking, display): only an outgoing `blocked-by` or `blocks` counts.
+        let (blocked_b, blocking_b, shown_b) = compute_blocking(b.id, rels_b)
+        assert blocked_b
+        assert !blocking_b
+        assert shown_b == "blocked by ${c.id.short()}"
+        let rels_a = gest.store.repo.relationship.for_entity(conn, .Task, a.id)?
+        let (blocked_a, blocking_a, shown_a) = compute_blocking(a.id, rels_a)
+        assert !blocked_a
+        assert blocking_a
+        assert shown_a == ""
+    }
+}

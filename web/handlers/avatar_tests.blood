@@ -1,0 +1,117 @@
+namespace gest.web.handlers.avatar
+
+// Port of the tests in src/web/handlers/avatar.rs. Rust's `setup_with_cache` gives the state a
+// cache rooted at the test's temp dir; the miss test blocks the network with proxy variables
+// pointing at a closed port, so its fetch fails and the error branch of the Rust test runs.
+
+priv fn state_with_cache(tmp: str, cache: gest.store.avatar_cache.AvatarCache) -> gest.web.state.AppState
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { gest.store.Error }
+{
+    let db_dir = "${tmp}/db"
+    let _ = try std.sys.Fs.make_dir_all(db_dir)
+    let (store, conn, pid) = gest.store.testing.setup_project_db(db_dir)?
+    gest.store.sqlite.Conn.close(move conn)
+    gest.web.state.AppState.new(store, pid).with_avatar_cache(cache)
+}
+
+priv fn offline() -> std.sys.EnvPatch fails { std.Malformed } {
+    let p = std.sys.EnvPatch.new()
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+        p = p.set(name, "http://127.0.0.1:9")?
+    }
+    p
+}
+
+test "gest::web::handlers::avatar::tests::avatar_get::it_rejects_a_non_hex_hash_with_bad_request" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            provide { std.sys.Env.Overlay(offline()?) } {
+                let state = state_with_cache(tmp.path(), gest.store.avatar_cache.AvatarCache.new(tmp.path()))?
+                let result = try avatar_get(state, "../escape")
+                let .Err(err) = result else {
+                    assert false
+                    return
+                }
+                assert err is .BadRequest { .. }
+            }
+        }
+    }
+}
+
+test "gest::web::handlers::avatar::tests::avatar_get::it_serves_cached_bytes_on_a_cache_hit" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let hash = "d41d8cd98f00b204e9800998ecf8427e"
+        std.sys.Fs.make_dir_all("${tmp.path()}/avatars")?
+        std.sys.Fs.write("${tmp.path()}/avatars/${hash}", std.bytes.of_str("cached-bytes"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            provide { std.sys.Env.Overlay(offline()?) } {
+                let state = state_with_cache(tmp.path(), gest.store.avatar_cache.AvatarCache.new(tmp.path()))?
+                let response = avatar_get(state, hash)?
+                assert response.status == 200
+                assert response.headers.get_str("content-type") == .Some("image/jpeg")
+                assert response.headers.get_str("cache-control") == .Some("public, max-age=604800")
+                assert response.body_text() == .Some("cached-bytes")
+            }
+        }
+    }
+}
+
+test "gest::web::handlers::avatar::tests::avatar_get::it_takes_the_miss_path_when_the_cached_entry_is_expired" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let hash = "d41d8cd98f00b204e9800998ecf8427e"
+        let entry = "${tmp.path()}/avatars/${hash}"
+        std.sys.Fs.make_dir_all("${tmp.path()}/avatars")?
+        std.sys.Fs.write(entry, std.bytes.of_str("stale"))?
+        let f = std.sync.WaitFlag.new()
+        let _ = f.wait_timeout(5_000_000)
+        f.close()
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            provide { std.sys.Env.Overlay(offline()?) } {
+                let state = state_with_cache(tmp.path(), gest.store.avatar_cache.AvatarCache.with_ttl(tmp.path(), 1))?
+                // Rust's test takes either branch, as its network may answer. Here the proxies
+                // point at a closed port, so the fetch fails: the expired entry is gone and the
+                // error comes back (Rust's `Err` branch).
+                let result = try avatar_get(state, hash)
+                assert result is .Err(_)
+                assert !std.sys.Fs.exists(entry)?
+            }
+        }
+    }
+}
+
+priv fn message_of(r: Result<gest.web.axum.Response, gest.web.Error>) -> str {
+    match r {
+        .Err(.BadRequest { msg }) => msg.clone(),
+        _ => "not a bad request",
+    }
+}
+
+test "extra::web::avatar::hash_length_bounds_and_the_debug_quoted_message" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-avatar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let long = ""
+        for _ in 0..65 {
+            long.push("a")
+        }
+        std.sys.Fs.make_dir_all("${tmp.path()}/avatars")?
+        std.sys.Fs.write("${tmp.path()}/avatars/${long[0..64]}", std.bytes.of_str("x"))?
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            provide { std.sys.Env.Overlay(offline()?) } {
+                let state = state_with_cache(tmp.path(), gest.store.avatar_cache.AvatarCache.new(tmp.path()))?
+                assert message_of(try avatar_get(state, long)) == "invalid avatar hash: \"${long}\""
+                assert message_of(try avatar_get(state, "")) == "invalid avatar hash: \"\""
+                assert message_of(try avatar_get(state, "a\"b")) == "invalid avatar hash: \"a\\\"b\""
+                let r64 = avatar_get(state, long[0..64].clone())?
+                assert r64.body_text() == .Some("x")
+            }
+        }
+    }
+}

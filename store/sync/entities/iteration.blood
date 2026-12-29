@@ -1,0 +1,386 @@
+namespace gest.store.sync.entities.iteration
+
+// Port of src/store/sync/entities/iteration.rs: the iteration sync adapter, which writes
+// `.gest/iteration/<id>.yaml` and iteration notes under `.gest/iteration/notes/<note_id>.yaml`.
+//
+// Each iteration file embeds its phase/task graph inline as a list of `{phase, tasks}` groups. On
+// import, the existing `iteration_tasks` rows are replaced by the file's groups.
+
+const UPSERT_ITERATION_SQL: str = "INSERT INTO iterations (id, project_id, completed_at, created_at, description, metadata, status, title, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET completed_at = ?3, description = ?5, metadata = ?6, status = ?7, title = ?8, updated_at = ?9"
+
+/// The on-disk shape of an iteration file (`IterationFile`).
+@derive(Eq, Show)
+pub struct IterationFile {
+    pub deleted_at: Option<gest.chrono.DateTime>
+    pub id: gest.store.model.primitives.id.Id
+    pub title: str
+    pub status: str
+    pub description: str
+    pub tags: Vec<str>
+    pub phases: Vec<PhaseGroup>
+    pub metadata: gest.serde_json.Value
+    pub created_at: gest.chrono.DateTime
+    pub updated_at: gest.chrono.DateTime
+    pub completed_at: Option<gest.chrono.DateTime>
+}
+
+/// One phase and the tasks in it (`PhaseGroup`).
+@derive(Eq, Show)
+pub struct PhaseGroup {
+    pub phase: u32
+    pub tasks: Vec<gest.store.model.primitives.id.Id>
+}
+
+/// `Serialize` for `PhaseGroup`.
+pub fn PhaseGroup.to_node(g: PhaseGroup) -> gest.yaml_serde.Node {
+    gest.yaml_serde.struct_node([
+        gest.yaml_serde.field("phase", gest.yaml_serde.u64_node(g.phase.to_u64())),
+        gest.yaml_serde.field("tasks", gest.yaml_serde.Node.Seq { items: [gest.store.sync.entities.id_node(t) for t in g.tasks] }),
+    ])
+}
+
+/// `Deserialize` for `PhaseGroup`, read where the reader stands (`phases[0]`).
+pub fn PhaseGroup.from_de(mut de: gest.yaml_serde.De) -> PhaseGroup fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct PhaseGroup")?
+    let r: Result<PhaseGroup, gest.yaml_serde.Error> = try PhaseGroup.visit(mut de, mut c)
+    let g = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    g
+}
+
+/// The derived visitor's `visit_map` for `PhaseGroup`.
+priv fn PhaseGroup.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> PhaseGroup fails { gest.yaml_serde.Error } {
+    let known = ["phase", "tasks"]
+    let seen: Vec<str> = []
+    let g = PhaseGroup { phase: 0, tasks: [] }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "phase" {
+            g.phase = de.de_unsigned("u32", 4294967295)?.to_u32()
+        } else if k == "tasks" {
+            g.tasks = gest.store.sync.entities.de_id_vec(mut de)?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "phase")?
+    gest.store.sync.entities.require(seen, "tasks")?
+    g
+}
+
+/// `Vec<PhaseGroup>`.
+priv fn de_phases(mut de: gest.yaml_serde.De) -> Vec<PhaseGroup> fails { gest.yaml_serde.Error } {
+    let c = de.seq_begin("a sequence")?
+    let out: Vec<PhaseGroup> = []
+    loop {
+        let r: Result<Option<gest.yaml_serde.Saved>, gest.yaml_serde.Error> = try de.next_elem(mut c)
+        let s = match r {
+            .Ok(.Some(x)) => x,
+            .Ok(.None) => break,
+            .Err(e) => fail c.fail(e),
+        }
+        let v: Result<PhaseGroup, gest.yaml_serde.Error> = try PhaseGroup.from_de(mut de)
+        match v {
+            .Ok(x) => out.push(x),
+            .Err(e) => fail c.fail(e),
+        }
+        de.leave(s)
+    }
+    de.seq_end(c)?
+    out
+}
+
+/// `Serialize` for `IterationFile`.
+pub fn IterationFile.to_node(f: IterationFile) -> gest.yaml_serde.Node {
+    let fields: Vec<gest.yaml_serde.NodeEntry> = []
+    gest.store.sync.entities.push_opt_dt(mut fields, "deleted_at", f.deleted_at)
+    fields.push(gest.yaml_serde.field("id", gest.store.sync.entities.id_node(f.id)))
+    fields.push(gest.yaml_serde.field("title", gest.yaml_serde.str_node(f.title)))
+    fields.push(gest.yaml_serde.field("status", gest.yaml_serde.str_node(f.status)))
+    if !f.description.is_empty() {
+        fields.push(gest.yaml_serde.field("description", gest.yaml_serde.str_node(f.description)))
+    }
+    if !f.tags.is_empty() {
+        fields.push(gest.yaml_serde.field("tags", gest.store.sync.entities.str_seq(f.tags)))
+    }
+    if !f.phases.is_empty() {
+        fields.push(gest.yaml_serde.field("phases", gest.yaml_serde.Node.Seq { items: [g.to_node() for g in f.phases] }))
+    }
+    gest.store.sync.entities.push_json(mut fields, "metadata", f.metadata)
+    fields.push(gest.yaml_serde.field("created_at", gest.store.sync.entities.dt_node(f.created_at)))
+    fields.push(gest.yaml_serde.field("updated_at", gest.store.sync.entities.dt_node(f.updated_at)))
+    gest.store.sync.entities.push_opt_dt(mut fields, "completed_at", f.completed_at)
+    gest.yaml_serde.struct_node(fields)
+}
+
+/// `Deserialize` for `IterationFile`.
+pub fn IterationFile.from_de(mut de: gest.yaml_serde.De) -> IterationFile fails { gest.yaml_serde.Error } {
+    let c = de.map_begin("struct IterationFile")?
+    let r: Result<IterationFile, gest.yaml_serde.Error> = try IterationFile.visit(mut de, mut c)
+    let f = match r {
+        .Ok(x) => x,
+        .Err(e) => fail c.fail(e),
+    }
+    de.map_end(c)?
+    f
+}
+
+/// `yaml_serde::from_str::<IterationFile>` on a loaded document.
+pub fn IterationFile.decode(mut de: gest.yaml_serde.De) -> IterationFile fails { gest.yaml_serde.Error } {
+    let f = IterationFile.from_de(mut de)?
+    de.finish()?
+    f
+}
+
+/// The derived visitor's `visit_map` for `IterationFile`.
+priv fn IterationFile.visit(mut de: gest.yaml_serde.De, mut c: gest.yaml_serde.Coll) -> IterationFile fails { gest.yaml_serde.Error } {
+    let known = ["deleted_at", "id", "title", "status", "description", "tags", "phases", "metadata", "created_at", "updated_at", "completed_at"]
+    let seen: Vec<str> = []
+    let f = IterationFile {
+        deleted_at: .None,
+        id: gest.store.sync.entities.zero_id(),
+        title: "",
+        status: "",
+        description: "",
+        tags: [],
+        phases: [],
+        metadata: gest.serde_json.Value.Null,
+        created_at: gest.store.sync.entities.zero_time(),
+        updated_at: gest.store.sync.entities.zero_time(),
+        completed_at: .None,
+    }
+    loop {
+        let .Some(key) = de.next_key(mut c)? else {
+            break
+        }
+        let k = key.name
+        let known_k = gest.store.sync.entities.known_field(k, mut seen, known)?
+        let saved = de.enter_key(key.key)
+        if !known_k {
+            de.skip_value()?
+        } else if k == "deleted_at" {
+            f.deleted_at = de.de_opt_datetime()?
+        } else if k == "id" {
+            f.id = gest.store.sync.entities.de_id(mut de)?
+        } else if k == "title" {
+            f.title = de.de_string()?
+        } else if k == "status" {
+            f.status = de.de_string()?
+        } else if k == "description" {
+            f.description = de.de_string()?
+        } else if k == "tags" {
+            f.tags = de.de_string_vec()?
+        } else if k == "phases" {
+            f.phases = de_phases(mut de)?
+        } else if k == "metadata" {
+            f.metadata = de.de_json()?
+        } else if k == "created_at" {
+            f.created_at = de.de_datetime()?
+        } else if k == "updated_at" {
+            f.updated_at = de.de_datetime()?
+        } else if k == "completed_at" {
+            f.completed_at = de.de_opt_datetime()?
+        }
+        de.leave(saved)
+    }
+    gest.store.sync.entities.require(seen, "id")?
+    gest.store.sync.entities.require(seen, "title")?
+    gest.store.sync.entities.require(seen, "status")?
+    gest.store.sync.entities.require(seen, "created_at")?
+    gest.store.sync.entities.require(seen, "updated_at")?
+    f
+}
+
+/// `yaml::read::<IterationFile>`.
+pub fn read_file(path: str) -> Option<IterationFile> needs { std.sys.Fs } fails { gest.store.Error } {
+    let .Some(de) = gest.store.sync.yaml_file.read(path)? else {
+        return .None
+    }
+    match (try IterationFile.decode(mut de)) {
+        .Ok(f) => .Some(f),
+        .Err(e) => fail gest.store.sync.entities.yaml_error(e),
+    }
+}
+
+/// Import every iteration file (excluding notes) and every iteration note file into SQLite.
+/// Tombstoned files hard-delete the row (and its phase rows).
+pub fn read_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    let iteration_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ITERATION_DIR)
+    let notes_dir = gest.store.sync.paths.join(iteration_dir, gest.store.sync.paths.NOTES_DIR)
+    for path in gest.store.sync.yaml_file.walk_files(iteration_dir, "yaml")? {
+        if gest.store.sync.paths.path_starts_with(path, notes_dir) {
+            continue
+        }
+        let .Some(file) = read_file(path)? else {
+            continue
+        }
+        if file.deleted_at.is_some() {
+            gest.logging.info("sync import: tombstone for iteration ${file.id.short()}")
+            gest.store.sync.entities.execute(conn, "DELETE FROM iteration_tasks WHERE iteration_id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            gest.store.sync.entities.execute(conn, "DELETE FROM iterations WHERE id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+            continue
+        }
+        upsert_iteration(conn, project_id, file)?
+        gest.store.sync.entities.sync_tags(
+            conn,
+            "DELETE FROM entity_tags WHERE entity_type = 'iteration' AND entity_id = ?1",
+            "INSERT OR IGNORE INTO entity_tags (entity_type, entity_id, tag_id) VALUES ('iteration', ?1, ?2)",
+            file.id,
+            file.tags,
+        )?
+        sync_phases(conn, file)?
+    }
+    gest.store.sync.entities.read_notes(
+        conn,
+        notes_dir,
+        "IterationNoteFile",
+        "iteration note",
+        "INSERT INTO notes (id, entity_id, entity_type, author_id, body, created_at, updated_at) VALUES (?1, ?2, 'iteration', ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET body = ?4, updated_at = ?6",
+    )?
+}
+
+/// Export every iteration and iteration note for `project_id` to disk.
+pub fn write_all(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    let alive_iterations: Vec<str> = []
+    let rows = gest.store.sync.entities.open_rows(
+        conn,
+        "SELECT id, completed_at, created_at, description, metadata, status, title, updated_at FROM iterations WHERE project_id = ?1 ORDER BY id",
+        [gest.store.sync.entities.text(project_id.to_string())],
+    )?
+    defer gest.store.sqlite.Rows.close(move rows)
+    loop {
+        let .Some(row) = gest.store.sync.entities.next_row(mut rows)? else {
+            break
+        }
+        let id_str = gest.store.text_at(row, 0)?
+        let completed_at = gest.store.opt_text_at(row, 1)
+        let created_at = gest.store.text_at(row, 2)?
+        let description = gest.store.text_at(row, 3)?
+        let metadata_str = gest.store.sync.entities.text_or_empty_object(row, 4)
+        let status = gest.store.text_at(row, 5)?
+        let title = gest.store.text_at(row, 6)?
+        let updated_at = gest.store.text_at(row, 7)?
+        let id = gest.store.sync.entities.parse_id(id_str)?
+        let metadata = gest.store.sync.entities.json_or_null(metadata_str)
+        let tags = gest.store.sync.entities.tag_labels(
+            conn,
+            "SELECT t.label FROM entity_tags et JOIN tags t ON t.id = et.tag_id WHERE et.entity_type = 'iteration' AND et.entity_id = ?1 ORDER BY t.label",
+            id,
+        )?
+        let phases = load_phases(conn, id)?
+        let file = IterationFile {
+            deleted_at: .None,
+            id: id.clone(),
+            title,
+            status,
+            description,
+            tags,
+            phases,
+            metadata,
+            created_at: gest.store.sync.entities.parse_dt(created_at)?,
+            updated_at: gest.store.sync.entities.parse_dt(updated_at)?,
+            completed_at: gest.store.sync.entities.parse_opt_dt(completed_at)?,
+        }
+        let path = gest.store.sync.paths.iteration_path(gest_dir, id)
+        gest.store.sync.yaml_file.write_cached(conn, project_id, gest_dir, path, file.to_node())?
+        alive_iterations.push(id.to_string())
+    }
+    // Iteration notes
+    let alive_notes = gest.store.sync.entities.write_notes(
+        conn,
+        project_id,
+        gest_dir,
+        "SELECT n.id, n.entity_id, n.author_id, n.body, n.created_at, n.updated_at FROM notes n WHERE n.entity_type = 'iteration' AND n.entity_id IN (SELECT id FROM iterations WHERE project_id = ?1) ORDER BY n.id",
+        gest.store.sync.paths.ITERATION_DIR,
+    )?
+    // Clean up orphaned iteration and iteration-note files. Tombstoned files (YAML with a
+    // `deleted_at` key) are preserved so downstream clones can pick up the deletion on their next
+    // import.
+    let iteration_dir = gest.store.sync.paths.join(gest_dir, gest.store.sync.paths.ITERATION_DIR)
+    let notes_dir = gest.store.sync.paths.join(iteration_dir, gest.store.sync.paths.NOTES_DIR)
+    gest.store.sync.yaml_file.cleanup_orphans(conn, project_id, gest_dir, notes_dir, "yaml", alive_notes)?
+    gest.store.sync.entities.prune_direct_children(conn, project_id, gest_dir, iteration_dir, "yaml", alive_iterations, false)?
+}
+
+/// `phase as u32`: the low 32 bits of the column value.
+pub fn phase_u32(phase: i64) -> u32 {
+    let m: i64 = 4294967296
+    let r = phase % m
+    let v = if r < 0 { r + m } else { r }
+    v.to_u32()
+}
+
+/// The phase groups of an iteration: rows in `(phase, task_id)` order, grouped by `phase as u32`
+/// in ascending order (`BTreeMap`).
+pub fn load_phases(conn: gest.store.sqlite.Conn, iteration_id: gest.store.model.primitives.id.Id) -> Vec<PhaseGroup> needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let rows = gest.store.sync.entities.query(
+        conn,
+        "SELECT phase, task_id FROM iteration_tasks WHERE iteration_id = ?1 ORDER BY phase, task_id",
+        [gest.store.sync.entities.text(iteration_id.to_string())],
+    )?
+    let grouped: Vec<PhaseGroup> = []
+    for row in rows {
+        let phase = gest.store.i64_at(row, 0)?
+        let task_id_str = gest.store.text_at(row, 1)?
+        let task_id = gest.store.sync.entities.parse_id(task_id_str)?
+        let key = phase_u32(phase)
+        let i: u64 = 0
+        while i < grouped.len() && grouped[i].phase < key {
+            i += 1
+        }
+        if i < grouped.len() && grouped[i].phase == key {
+            grouped[i].tasks.push(task_id)
+        } else {
+            let r: Option<()> = try grouped.insert(i, PhaseGroup { phase: key, tasks: [task_id] })
+            let _ = r
+        }
+    }
+    grouped
+}
+
+priv fn sync_phases(conn: gest.store.sqlite.Conn, file: IterationFile) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    gest.store.sync.entities.execute(conn, "DELETE FROM iteration_tasks WHERE iteration_id = ?1", [gest.store.sync.entities.text(file.id.to_string())])?
+    for group in file.phases {
+        for task_id in group.tasks {
+            gest.store.sync.entities.execute(
+                conn,
+                "INSERT OR IGNORE INTO iteration_tasks (iteration_id, task_id, phase) VALUES (?1, ?2, ?3)",
+                [gest.store.sync.entities.text(file.id.to_string()), gest.store.sync.entities.text(task_id.to_string()), gest.store.sqlite.Val.Int(group.phase.to_i64())],
+            )?
+        }
+    }
+}
+
+priv fn upsert_iteration(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, file: IterationFile) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let metadata_str = gest.serde_json.to_string(file.metadata)
+    gest.store.sync.entities.execute(
+        conn,
+        UPSERT_ITERATION_SQL,
+        [
+            gest.store.sync.entities.text(file.id.to_string()),
+            gest.store.sync.entities.text(project_id.to_string()),
+            gest.store.sync.entities.opt_time(file.completed_at),
+            gest.store.sync.entities.text(file.created_at.to_rfc3339()),
+            gest.store.sync.entities.text(file.description),
+            gest.store.sync.entities.text(metadata_str),
+            gest.store.sync.entities.text(file.status),
+            gest.store.sync.entities.text(file.title),
+            gest.store.sync.entities.text(file.updated_at.to_rfc3339()),
+        ],
+    )?
+}

@@ -1,0 +1,195 @@
+namespace gest_itest
+
+// WP10 differential tests: every flag of init, project, config, generate, purge, migrate and
+// self-update, run by the port and by the oracle on two copies of one oracle-made seed, with
+// the exit code, stdout, stderr, database rows and file tree compared after each line, and the
+// databases read across (the oracle reads the port's, the port reads the oracle's). Built on the
+// WP07 helpers in cli_framework_tests.blood (`sandbox_env`, `run_in`, `norm`, `tree`, `fresh`,
+// `oracle_link`, `sh`).
+
+/// Whether byte `c` can be part of a gest ID (the alphabet `k`..`z`).
+priv fn wp10_id_byte(c: u8) -> bool {
+    c >= 'k' && c <= 'z'
+}
+
+priv fn wp10_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// `norm`, then each run of 32 ID letters replaced by `<ID>` and each run of exactly 8 by
+/// `<SHORT>`: entities made during the run get random IDs on each side.
+priv fn wp10_norm(s: str, root: str) -> str {
+    let t = norm(s, root)
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if wp10_id_byte(t.byte(i)) && (i == 0 || !wp10_alnum(t.byte(i - 1))) {
+            let j = i
+            while j < t.len() && wp10_id_byte(t.byte(j)) {
+                j += 1
+            }
+            let bounded = j == t.len() || !wp10_alnum(t.byte(j))
+            if bounded && (j - i == 32 || j - i == 8) {
+                out.push(if j - i == 32 { "<ID>" } else { "<SHORT>" })
+                i = j
+                continue
+            }
+        }
+        let d = std.text.decode_char(t, i)
+        out.push(t[i..i + d.len].clone())
+        i += d.len
+    }
+    out
+}
+
+/// The rows of every table, normalized and sorted, for comparing two databases.
+priv fn wp10_rows(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError, StepFailed } {
+    let db = "${root}/home/.local/share/gest/gest.db"
+    let out = ""
+    for table in ["projects", "project_workspaces", "tasks", "iterations", "iteration_tasks", "artifacts", "tags", "entity_tags", "notes", "relationships", "authors", "transactions", "transaction_events", "sync_digests"] {
+        let lines = rust_lines(wp10_norm(wp10_sqlite(db, "SELECT * FROM ${table};")?, root))
+        lines.sort()
+        out.push("== ${table}\n${std.text.join(lines, "\n")}\n")
+    }
+    out
+}
+
+/// The legacy v0.4 directory `migrate` imports: tasks with notes, links, tags and metadata, one
+/// bad file, artifacts (one archived) and an iteration.
+priv fn wp10_legacy(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["tasks/resolved", "artifacts/archive", "iterations"] {
+        std.sys.Fs.make_dir_all("${dir}/${d}")?
+    }
+    wp10_write("${dir}/tasks/aaaa.toml", "id = \"aaaa\"\ntitle = \"First\"\nstatus = \"in-progress\"\npriority = 2\nassigned_to = \"agent-1\"\ntags = [\"bug\", \"ui\"]\n[metadata]\nz = 1\na = { b = [1979-05-27T07:32:00Z, 2.5] }\n[[notes]]\nauthor = \"alice\"\nauthor_email = \"a@x\"\nauthor_type = \"agent\"\nbody = \"note one\"\n[[links]]\nref = \"tasks/bbbb\"\nrel = \"blocks\"\n[[links]]\nref = \"artifacts/spec\"\nrel = \"relates-to\"\n[[links]]\nref = \"tasks/none\"\nrel = \"blocks\"\n[[links]]\nref = \"tasks/bbbb\"\nrel = \"bogus\"\n")?
+    wp10_write("${dir}/tasks/resolved/bbbb.toml", "id = \"bbbb\"\ntitle = \"Second\"\nstatus = \"done\"\nresolved_at = \"2026-01-02T00:00:00Z\"\n[[links]]\nref = \"tasks/aaaa\"\nrel = \"blocked-by\"\n")?
+    wp10_write("${dir}/tasks/bad.toml", "id = \"x\"\ntitle = 1\n")?
+    wp10_write("${dir}/artifacts/spec.md", "---\ntitle: Spec\ntype: adr\ntags:\n  - design\ncreated_at: \"2026-01-01T00:00:00Z\"\nupdated_at: \"2026-01-02T00:00:00Z\"\n---\n\n# Spec\n\nbody\n")?
+    wp10_write("${dir}/artifacts/archive/old.md", "---\nid: old\ntitle: Old\ncreated_at: 1\nupdated_at: 2\n---\nold body\n")?
+    wp10_write("${dir}/artifacts/broken.md", "no frontmatter\n")?
+    wp10_write("${dir}/iterations/sprint.toml", "title = \"Sprint\"\ndescription = \"d\"\ntags = [\"s\"]\ntasks = [\"tasks/aaaa\", \"artifacts/spec\", \"tasks/missing\"]\n[[notes]]\nbody = \"iteration note\"\n")?
+}
+
+@timeout(secs: 900)
+test "extra::wp10::admin_commands_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gwx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let seed = fresh(t.path(), "s")?
+        for d in ["proj/sub1", "proj/sub2", "proj/newsub", "proj/localsub", "proj/ws", "proj/ws2"] {
+            std.sys.Fs.make_dir_all("${seed}/${d}")?
+        }
+        wp10_legacy("${seed}/proj/legacy")?
+        assert run_at(theirs, seed, ["init"])?.code == 0
+        assert run_in(theirs, "${seed}/proj/sub1", ["init"], sandbox_env(seed))?.code == 0
+        assert run_in(theirs, "${seed}/proj/sub2", ["init"], sandbox_env(seed))?.code == 0
+        let done = run_at(theirs, seed, ["task", "create", "Done task", "-q"])?.stdout.trim()
+        let cancelled = run_at(theirs, seed, ["task", "create", "Cancelled task", "-q"])?.stdout.trim()
+        let _ = run_at(theirs, seed, ["task", "create", "Open task", "-q"])?
+        assert run_at(theirs, seed, ["task", "complete", done.clone()])?.code == 0
+        assert run_at(theirs, seed, ["task", "cancel", cancelled.clone()])?.code == 0
+        assert run_at(theirs, seed, ["task", "link", done.clone(), cancelled.clone(), "--rel", "blocks"])?.code == 0
+        let iter = run_at(theirs, seed, ["iteration", "create", "Old sprint", "-q"])?.stdout.trim()
+        assert run_at(theirs, seed, ["iteration", "complete", iter])?.code == 0
+        let art = run_at(theirs, seed, ["artifact", "create", "Old spec", "--body", "x", "-q"])?.stdout.trim()
+        assert run_at(theirs, seed, ["artifact", "archive", art])?.code == 0
+        let sub_task = run_in(theirs, "${seed}/proj/sub1", ["task", "create", "Sub task", "-q"], sandbox_env(seed))?.stdout.trim()
+        assert run_in(theirs, "${seed}/proj/sub1", ["task", "complete", sub_task], sandbox_env(seed))?.code == 0
+        let list = wp10_items(wp10_json(run_at(theirs, seed, ["project", "list", "--all", "--json"])?.stdout)?)
+        let p1 = ""
+        let p2 = ""
+        for e in list {
+            let root = wp10_str(e, "root") ?? ""
+            if root.ends_with("/sub1") {
+                p1 = wp10_str(e, "id") ?? ""
+            }
+            if root.ends_with("/sub2") {
+                p2 = wp10_str(e, "id") ?? ""
+            }
+        }
+        assert p1.len() == 32 && p2.len() == 32
+
+        let a = "${t.path()}/a"
+        let b = "${t.path()}/b"
+        for c in [a.clone(), b.clone()] {
+            sh(["cp", "-R", seed.clone(), c.clone()])?
+            let db = "${c}/home/.local/share/gest/gest.db"
+            let _ = wp10_sqlite(db, "UPDATE projects SET root = replace(root, '${seed}', '${c}'); UPDATE project_workspaces SET path = replace(path, '${seed}', '${c}');")?
+        }
+
+        // (directory under proj, command line)
+        let lines: Vec<(str, Vec<str>)> = [
+            ("", ["project"]), ("", ["project", "--json"]), ("", ["-vv", "project"]), ("sub1", ["project"]),
+            ("", ["project", "list"]), ("", ["project", "list", "--all"]), ("", ["project", "list", "-a", "--json"]),
+            ("", ["project", "list", "-q"]), ("", ["project", "list", "-r"]), ("", ["project", "list", "--limit", "1"]),
+            ("", ["project", "list", "--limit", "0", "--json"]), ("", ["-v", "project", "list", "-j"]),
+            ("", ["project", "archive", p1.clone()]), ("", ["project", "archive", p1.clone(), "--yes", "-q"]),
+            ("", ["project", "list", "--all", "-r"]), ("", ["project", "unarchive", p1.clone(), "--json"]),
+            ("", ["project", "unarchive", p1.clone()]), ("", ["project", "archive", p2.clone(), "--yes", "--json"]),
+            ("", ["project", "archive", p2.clone(), "--yes", "-r"]), ("", ["project", "unarchive", p2.clone(), "-r"]),
+            ("", ["project", "unarchive", p2.clone(), "-q"]), ("", ["project", "archive", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "--yes"]),
+            ("ws", ["project", "attach", p1[0..8].clone()]), ("ws", ["project", "attach", p1.clone()]),
+            ("ws", ["project", "attach", p1.clone(), "--json"]), ("ws2", ["project", "attach", p2.clone(), "--json"]),
+            ("ws", ["project"]), ("ws", ["-vv", "project", "detach"]), ("ws", ["project", "detach"]),
+            ("ws2", ["project", "archive", p2.clone(), "--yes"]), ("", ["project", "archive", p2.clone(), "--yes"]),
+            ("", ["project", "delete", p2.clone()]), ("", ["project", "delete", p2.clone(), "--yes", "-r"]),
+            ("", ["project", "delete", "nope", "--yes"]), ("", ["project", "delete", p1.clone(), "--yes", "--json"]),
+            ("newsub", ["init"]), ("newsub", ["init"]), ("localsub", ["init", "--local"]), ("", ["-vv", "init"]),
+            ("", ["config", "show"]), ("", ["config", "show", "--json"]), ("", ["config", "show", "-q"]), ("", ["config", "show", "-r"]),
+            ("", ["config", "get", "log.level"]), ("", ["config", "get", "log.level", "--json"]), ("", ["config", "get", "nope", "-q"]),
+            ("", ["config", "get", "nope", "-r"]), ("", ["config", "get", "nope", "--json"]), ("", ["config", "get", "log", "--json"]),
+            ("", ["config", "get", "log"]), ("", ["config", "set", "log.level", "debug"]), ("sub1", ["config", "set", "a.b", "1.5"]),
+            ("", ["config", "set", "-g", "pager.enabled", "false"]), ("", ["config", "set", "--global", "colors.palette.bogus", "red"]),
+            ("", ["config", "show"]), ("", ["config", "set", "x.y", "true"]), ("", ["config", "set", "x.y.z", "-7"]),
+            ("", ["config", "show", "--json"]),
+            ("", ["generate", "completions", "bash"]), ("", ["generate", "completions", "elvish"]), ("", ["generate", "completions", "fish"]),
+            ("", ["generate", "completions", "powershell"]), ("", ["generate", "completions", "zsh"]), ("", ["generate", "completions", "nu"]),
+            ("", ["generate", "man-pages", "manout"]), ("", ["generate", "man-pages"]), ("", ["-v", "generate", "man-pages", "manout/"]),
+            ("", ["purge", "--dry-run"]), ("", ["purge", "--tasks", "--dry-run"]), ("", ["purge", "--all-projects", "--dry-run"]),
+            ("", ["purge", "--projects", "--relationships", "--tombstones", "--dry-run"]), ("", ["purge", "--iterations", "--artifacts"]),
+            ("", ["-vv", "purge", "--tasks", "--yes"]), ("", ["purge", "--all-projects", "--yes"]), ("", ["purge", "--yes"]),
+            ("", ["migrate", "--from", "v0.4", "--path", "/nonexistent"]), ("", ["migrate", "--from", "v0.4"]),
+            ("", ["migrate", "--from", "v0.5", "--path", "legacy"]), ("", ["-v", "migrate", "--from", "v0.4", "--path", "legacy"]),
+            ("", ["self-update", "--target", "9.9.9"]), ("", ["self-update"]),
+            // Last: Rust accepts a level of 6 in `config set` and refuses it at the next load,
+            // so every later command fails with 78 until the file is mended below.
+            ("", ["config", "set", "log.level", "6"]), ("", ["config", "get", "log.level"]),
+            ("", ["config", "set", "log.level", "warn"]),
+        ]
+        for (dir, args) in lines {
+            let cwd_a = if dir.is_empty() { "${a}/proj" } else { "${a}/proj/${dir}" }
+            let cwd_b = if dir.is_empty() { "${b}/proj" } else { "${b}/proj/${dir}" }
+            let ra = run_in(ours, cwd_a, args, sandbox_env(a))?
+            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?
+            std.r#test.expect("${args} ${ra.code}", "${args} ${rb.code}")
+            std.r#test.expect(wp10_norm(ra.stdout, a), wp10_norm(rb.stdout, b))
+            std.r#test.expect(wp10_norm(ra.stderr, a), wp10_norm(rb.stderr, b))
+            std.r#test.expect(wp10_rows(a)?, wp10_rows(b)?)
+            std.r#test.expect(tree(a)?, tree(b)?)
+        }
+        for c in [a.clone(), b.clone()] {
+            let path = "${c}/proj/.gest.toml"
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("level = 6")
+            wp10_write(path, text.replace("level = 6", "level = \"warn\""))?
+        }
+        // Interchange: the oracle reads the port's database and files, the port reads the
+        // oracle's.
+        let reads: Vec<Vec<str>> = [["project", "list", "--all", "--json"], ["task", "list", "--all", "--json"], ["artifact", "list", "--all"], ["iteration", "list", "--all"]]
+        for args in reads {
+            let x = run_at(theirs, a, args)?
+            let y = run_at(ours, b, args)?
+            let z = run_at(theirs, b, args)?
+            std.r#test.expect("${args} ${x.code}", "${args} 0")
+            std.r#test.expect(wp10_norm(x.stderr, a), wp10_norm(z.stderr, b))
+            std.r#test.expect(wp10_norm(x.stdout, a), wp10_norm(z.stdout, b))
+            if args[0] == "project" {
+                std.r#test.expect(wp10_norm(y.stdout, b), wp10_norm(z.stdout, b))
+            }
+        }
+    }
+}

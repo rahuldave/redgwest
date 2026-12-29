@@ -1,0 +1,12 @@
+cmd: gest task delete <id9> --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  deleted task  <id9>
+
+  title                  Child task
+  notes                  0
+  tags                   0
+  relationships          3
+  iteration_memberships  0
+--- stderr ---

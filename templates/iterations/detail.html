@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+
+{% block title %}{{ iteration.title() }} -- gest{% endblock %}
+{% block nav_iterations %}class="active"{% endblock %}
+{% block body_attrs %}data-live-reload{% endblock %}
+
+{% block content %}
+{% include "iterations/detail_content.html" %}
+{% endblock %}

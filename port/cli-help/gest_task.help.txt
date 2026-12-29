@@ -1,0 +1,27 @@
+Manage tasks
+
+Usage: gest task [OPTIONS] <COMMAND>
+
+Commands:
+  block     Mark a task as blocking another task
+  cancel    Cancel a task
+  claim     Claim a task (assign and mark in-progress)
+  complete  Mark a task as done
+  create    Create a new task [alias: new]
+  delete    Delete a task and its dependent rows [alias: rm]
+  link      Link a task to another entity
+  list      List tasks [alias: ls]
+  meta      Get or set custom metadata
+  note      Manage notes on a task
+  show      Show a task [alias: view]
+  tag       Add a tag to a task
+  unlink    Remove a relationship from a task
+  untag     Remove a tag from a task
+  update    Update a task [alias: edit]
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

@@ -1,0 +1,547 @@
+namespace gest.store.repo.resolve
+
+// Port of the tests in src/store/repo/resolve.rs. Rust's `setup()` makes a temp store with one
+// project; `gest.store.testing.setup_project_db` does the same in a caller-owned temp dir.
+
+/// Insert a task with the given id and status.
+priv fn insert_task(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, id: gest.store.model.primitives.id.Id, status: str)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO tasks (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [id.to_value(), pid.to_value(), .Text("Task"), .Text(status.clone())],
+    )?
+}
+
+/// Insert an artifact with the given id and archived state.
+priv fn insert_artifact(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, id: gest.store.model.primitives.id.Id, archived: bool)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    if archived {
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO artifacts (id, project_id, title, body, archived_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [id.to_value(), pid.to_value(), .Text("Artifact"), .Text("body"), .Text("2025-01-01T00:00:00Z")],
+        )?
+    } else {
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO artifacts (id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+            [id.to_value(), pid.to_value(), .Text("Artifact"), .Text("body")],
+        )?
+    }
+}
+
+/// Build an Id from a fixed 32-character string in the `[k-z]` alphabet.
+priv fn id(s: str) -> gest.store.model.primitives.id.Id {
+    gest.store.model.primitives.id.Id.from(s)
+}
+
+priv fn all_tables() -> Vec<Table> {
+    [
+        Table.Artifacts, Table.EntityTags, Table.IterationTasks, Table.Iterations, Table.Notes, Table.Projects,
+        Table.Relationships, Table.Tasks,
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// table
+
+test "gest::store::repo::resolve::tests::table::it_returns_active_filter_for_artifacts" {
+    assert Table.Artifacts.active_filter() == .Some("archived_at IS NULL")
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_active_filter_for_projects" {
+    assert Table.Projects.active_filter() == .Some("archived_at IS NULL")
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_key_columns_that_are_all_real_columns" {
+    for table in all_tables() {
+        for column in table.key_columns() {
+            assert table.has_column(column)
+        }
+    }
+    let et: Vec<str> = ["entity_type", "entity_id", "tag_id"]
+    let it: Vec<str> = ["iteration_id", "task_id"]
+    let tk: Vec<str> = ["id"]
+    assert Table.EntityTags.key_columns() == et
+    assert Table.IterationTasks.key_columns() == it
+    assert Table.Tasks.key_columns() == tk
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_active_filter_for_iterations" {
+    assert Table.Iterations.active_filter() == .Some("status NOT IN ('completed', 'cancelled')")
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_active_filter_for_tasks" {
+    assert Table.Tasks.active_filter() == .Some("status NOT IN ('done', 'cancelled')")
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_canonical_sql_ident_for_each_variant" {
+    assert Table.Artifacts.as_sql_ident() == "artifacts"
+    assert Table.EntityTags.as_sql_ident() == "entity_tags"
+    assert Table.IterationTasks.as_sql_ident() == "iteration_tasks"
+    assert Table.Iterations.as_sql_ident() == "iterations"
+    assert Table.Notes.as_sql_ident() == "notes"
+    assert Table.Projects.as_sql_ident() == "projects"
+    assert Table.Relationships.as_sql_ident() == "relationships"
+    assert Table.Tasks.as_sql_ident() == "tasks"
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_no_active_filter_for_audit_only_tables" {
+    assert Table.EntityTags.active_filter() == .None
+    assert Table.IterationTasks.active_filter() == .None
+    assert Table.Notes.active_filter() == .None
+    assert Table.Relationships.active_filter() == .None
+}
+
+test "gest::store::repo::resolve::tests::table::it_round_trips_every_variant_through_from_sql_ident" {
+    assert all_tables().len() == 8
+    for t in all_tables() {
+        assert Table.from_sql_ident(t.as_sql_ident()) == .Some(t)
+    }
+}
+
+test "gest::store::repo::resolve::tests::table::it_returns_none_from_sql_ident_for_unknown_identifier" {
+    assert Table.from_sql_ident("") == .None
+    assert Table.from_sql_ident("transactions") == .None
+    assert Table.from_sql_ident("transaction_events") == .None
+    assert Table.from_sql_ident("Artifacts") == .None
+    assert Table.from_sql_ident("artifacts;--") == .None
+    assert Table.from_sql_ident("unknown_table") == .None
+}
+
+test "gest::store::repo::resolve::tests::table::it_lists_relationships_columns_matching_schema" {
+    let want: Vec<str> = [
+        "created_at", "id", "rel_type", "source_id", "source_type", "target_id", "target_type", "updated_at",
+    ]
+    assert Table.Relationships.columns() == want
+}
+
+test "gest::store::repo::resolve::tests::table::it_lists_tasks_columns_matching_schema" {
+    let want: Vec<str> = [
+        "assigned_to", "created_at", "description", "id", "metadata", "priority", "project_id", "resolved_at",
+        "status", "title", "updated_at",
+    ]
+    assert Table.Tasks.columns() == want
+}
+
+test "gest::store::repo::resolve::tests::table::it_reports_has_column_true_for_known_columns" {
+    assert Table.Tasks.has_column("status")
+    assert Table.Tasks.has_column("id")
+    assert Table.Relationships.has_column("rel_type")
+    assert Table.EntityTags.has_column("tag_id")
+    assert Table.IterationTasks.has_column("phase")
+}
+
+test "gest::store::repo::resolve::tests::table::it_reports_has_column_false_for_unknown_or_injection_attempts" {
+    assert !Table.Tasks.has_column("drop_table")
+    assert !Table.Tasks.has_column("")
+    assert !Table.Tasks.has_column("status; DROP TABLE tasks;--")
+    // entity_tags has a composite primary key, no `id`
+    assert !Table.EntityTags.has_column("id")
+    assert !Table.IterationTasks.has_column("id")
+}
+
+// ---------------------------------------------------------------------------------------------
+// resolve_entity
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_falls_back_across_types_to_archived_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let archived = gest.store.model.primitives.id.Id.new()
+        insert_artifact(conn, pid, archived, true)?
+
+        let (entity_type, resolved) = resolve_entity(conn, archived.short().clone())?
+        assert entity_type == .Artifact
+        assert resolved == archived
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_prefers_active_over_terminal_silently_across_types" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let prefix = "klmn"
+        let active_task = id("klmnopqrstuvwxyzkkkkkkkkkkkkkkkk")
+        let archived_artifact = id("klmnopqrstuvwxyzllllllllllllllll")
+        insert_task(conn, pid, active_task, "open")?
+        insert_artifact(conn, pid, archived_artifact, true)?
+
+        let (entity_type, resolved) = resolve_entity(conn, prefix)?
+        assert entity_type == .Task
+        assert resolved == active_task
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_resolves_a_task" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let id = gest.store.model.primitives.id.Id.new()
+        insert_task(conn, pid, id, "open")?
+
+        let (entity_type, resolved) = resolve_entity(conn, id.short().clone())?
+
+        assert entity_type == .Task
+        assert resolved == id
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_resolves_an_artifact" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let id = gest.store.model.primitives.id.Id.new()
+        insert_artifact(conn, pid, id, false)?
+
+        let (entity_type, resolved) = resolve_entity(conn, id.short().clone())?
+
+        assert entity_type == .Artifact
+        assert resolved == id
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_resolves_an_iteration" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let id = gest.store.model.primitives.id.Id.new()
+        let _ = gest.store.repo.execute(
+            conn,
+            "INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+            [id.to_value(), pid.to_value(), .Text("Iteration"), .Text("open")],
+        )?
+
+        let (entity_type, resolved) = resolve_entity(conn, id.short().clone())?
+
+        assert entity_type == .Iteration
+        assert resolved == id
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_returns_error_when_invalid_prefix" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let result = try resolve_entity(conn, "invalid!")
+
+        assert result is .Err(gest.store.Error.InvalidPrefix { .. })
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_entity_fn::it_returns_error_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let result = try resolve_entity(conn, "kkkkkkkk")
+
+        assert result is .Err(gest.store.Error.NotFound { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// resolve_id
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_falls_back_to_archived_artifact_when_no_active_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let archived = gest.store.model.primitives.id.Id.new()
+        insert_artifact(conn, pid, archived, true)?
+
+        let resolved = resolve_id(conn, Table.Artifacts, archived.short().clone())?
+        assert resolved == archived
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_falls_back_to_terminal_when_no_active_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let done = gest.store.model.primitives.id.Id.new()
+        insert_task(conn, pid, done, "done")?
+
+        let resolved = resolve_id(conn, Table.Tasks, done.short().clone())?
+        assert resolved == done
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_prefers_active_over_archived_silently_on_collision" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        // Two artifacts with a shared 4-char prefix: one active, one archived.
+        let prefix = "klmn"
+        let active = id("klmnopqrstuvwxyzkkkkkkkkkkkkkkkk")
+        let archived = id("klmnopqrstuvwxyzllllllllllllllll")
+        insert_artifact(conn, pid, active, false)?
+        insert_artifact(conn, pid, archived, true)?
+
+        let resolved = resolve_id(conn, Table.Artifacts, prefix)?
+        assert resolved == active
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_resolves_a_full_id" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let id = gest.store.model.primitives.id.Id.new()
+        insert_task(conn, pid, id, "open")?
+
+        let resolved = resolve_id(conn, Table.Tasks, id.to_string())?
+        assert resolved == id
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_resolves_a_prefix" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let id = gest.store.model.primitives.id.Id.new()
+        insert_task(conn, pid, id, "open")?
+
+        let resolved = resolve_id(conn, Table.Tasks, id.short().clone())?
+        assert resolved == id
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_returns_ambiguous_within_active_set" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let prefix = "klmn"
+        let a = id("klmnopqrstuvwxyzkkkkkkkkkkkkkkkk")
+        let b = id("klmnopqrstuvwxyzllllllllllllllll")
+        insert_task(conn, pid, a, "open")?
+        insert_task(conn, pid, b, "open")?
+
+        let result = try resolve_id(conn, Table.Tasks, prefix)
+        assert result is .Err(gest.store.Error.Ambiguous { count: 2, .. })
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_returns_ambiguous_within_terminal_when_zero_active" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let prefix = "klmn"
+        let a = id("klmnopqrstuvwxyzkkkkkkkkkkkkkkkk")
+        let b = id("klmnopqrstuvwxyzllllllllllllllll")
+        insert_task(conn, pid, a, "done")?
+        insert_task(conn, pid, b, "cancelled")?
+
+        let result = try resolve_id(conn, Table.Tasks, prefix)
+        assert result is .Err(gest.store.Error.Ambiguous { count: 2, .. })
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_returns_error_when_invalid_prefix" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let result = try resolve_id(conn, Table.Tasks, "invalid!")
+        assert result is .Err(gest.store.Error.InvalidPrefix { .. })
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_returns_error_when_not_found" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, _pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let result = try resolve_id(conn, Table.Tasks, "kkkkkkkk")
+        assert result is .Err(gest.store.Error.NotFound { .. })
+    }
+}
+
+test "gest::store::repo::resolve::tests::resolve_id_fn::it_returns_unique_active_match" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        let active = gest.store.model.primitives.id.Id.new()
+        insert_task(conn, pid, active, "open")?
+
+        let resolved = resolve_id(conn, Table.Tasks, active.short().clone())?
+        assert resolved == active
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Beyond the Rust suite.
+
+/// Insert an iteration with the given id and status.
+priv fn insert_iteration(conn: gest.store.sqlite.Conn, pid: gest.store.model.primitives.id.Id, id: gest.store.model.primitives.id.Id, status: str)
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    let _ = gest.store.repo.execute(
+        conn,
+        "INSERT INTO iterations (id, project_id, title, status) VALUES (?1, ?2, ?3, ?4)",
+        [id.to_value(), pid.to_value(), .Text("Iteration"), .Text(status.clone())],
+    )?
+}
+
+test "extra::resolve_entity counts matches across all three tables and names them in the message" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        insert_artifact(conn, pid, id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), false)?
+        insert_iteration(conn, pid, id("kkkkllllllllllllllllllllllllllll"), "active")?
+        insert_task(conn, pid, id("kkkmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"), "open")?
+
+        let err = try resolve_entity(conn, "kkk")
+
+        assert err is .Err(e) && e.message() == "ambiguous id prefix 'kkk': matches 3 entities"
+    }
+}
+
+test "extra::resolve_entity prefers the one active entity over terminal ones in other tables" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        insert_artifact(conn, pid, id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), true)?
+        insert_iteration(conn, pid, id("kkkkllllllllllllllllllllllllllll"), "completed")?
+        insert_iteration(conn, pid, id("kkkkmmmmmmmmmmmmmmmmmmmmmmmmmmmm"), "cancelled")?
+        insert_task(conn, pid, id("kkkmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"), "cancelled")?
+        insert_task(conn, pid, id("kkknnnnnnnnnnnnnnnnnnnnnnnnnnnnn"), "in-progress")?
+
+        let (kind, found) = resolve_entity(conn, "kkk")?
+        assert kind == .Task
+        assert found.to_string() == "kkknnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+
+        // Without an active match, the fallback over all rows counts them all.
+        let err = try resolve_entity(conn, "kkkk")
+        assert err is .Err(e) && e.message() == "ambiguous id prefix 'kkkk': matches 3 entities"
+        // One terminal entity alone resolves.
+        let (k2, f2) = resolve_entity(conn, "kkkkl")?
+        assert k2 == .Iteration && f2.to_string() == "kkkkllllllllllllllllllllllllllll"
+    }
+}
+
+test "extra::resolve_id reports a prefix that matches nothing with its text" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        insert_task(conn, pid, id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), "open")?
+
+        let err = try resolve_id(conn, .Tasks, "zz")
+        assert err is .Err(e) && e.message() == "not found: id prefix 'zz'"
+        // A task prefix is not searched in other tables.
+        let other = try resolve_id(conn, .Artifacts, "kk")
+        assert other is .Err(gest.store.Error.NotFound { .. })
+        let ent = try resolve_entity(conn, "zz")
+        assert ent is .Err(e) && e.message() == "not found: id prefix 'zz'"
+    }
+}
+
+test "extra::resolve_id treats LIKE wildcards in a prefix as invalid, not as patterns" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        insert_task(conn, pid, id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), "open")?
+
+        let bad: Vec<str> = ["%", "k_k", "", "kK"]
+        for p in bad {
+            let err = try resolve_id(conn, .Tasks, p)
+            assert err is .Err(gest.store.Error.InvalidPrefix { .. })
+            let ent = try resolve_entity(conn, p)
+            assert ent is .Err(gest.store.Error.InvalidPrefix { .. })
+        }
+    }
+}
+
+test "extra::resolve_id on projects uses archived_at and on notes searches every row" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let archived = id("${pid.to_string()[0..4]}zzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+        let _ = gest.store.repo.execute(conn, "INSERT INTO projects (id, root, archived_at) VALUES (?1, '/tmp/arch', '2024-01-01T00:00:00Z')", [archived.to_value()])?
+
+        assert resolve_id(conn, .Projects, pid.to_string()[0..4].clone())? == pid
+        assert resolve_id(conn, .Projects, archived.to_string()[0..6].clone())? == archived
+    }
+}
+
+// Two active matches are ambiguous in the active phase, with count 2; the archived third match
+// is not counted, because the fallback phase never runs.
+test "extra::resolve_id counts only the active matches when two are active and one is done" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+
+        insert_task(conn, pid, id("klmnopqrstuvwxyzkkkkkkkkkkkkkkkk"), "open")?
+        insert_task(conn, pid, id("klmnopqrstuvwxyzllllllllllllllll"), "inprogress")?
+        insert_task(conn, pid, id("klmnopqrstuvwxyzmmmmmmmmmmmmmmmm"), "done")?
+
+        let result = try resolve_id(conn, Table.Tasks, "klmn")
+        assert result is .Err(gest.store.Error.Ambiguous { count: 2, .. })
+    }
+}

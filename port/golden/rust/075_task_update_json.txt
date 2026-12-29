@@ -1,0 +1,35 @@
+cmd: gest task update <id2> -s open --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "created_at": "<TS1:T.6Z>",
+  "description": "New description",
+  "id": "<ID2>",
+  "metadata": {
+    "reviewer": "ana"
+  },
+  "priority": 3,
+  "project_id": "<ID1>",
+  "resolved_at": null,
+  "status": "open",
+  "title": "Write the parser v2",
+  "updated_at": "<TS2:T.6Z>",
+  "notes": [],
+  "relationships": [
+    {
+      "created_at": "<TS3:T.6Z>",
+      "id": "<ID14>",
+      "rel_type": "child-of",
+      "source_id": "<ID9>",
+      "target_id": "<ID2>",
+      "target_type": "task",
+      "updated_at": "<TS3:T.6Z>"
+    }
+  ],
+  "tags": [
+    "parser"
+  ]
+}
+--- stderr ---

@@ -1,0 +1,1113 @@
+namespace gest_itest
+
+// Port of tests/integration/commands/iteration/*.rs (WP09), with the insta snapshots of
+// when_graphing inlined. Commands of other packages run through `run_ported` (wp09_support.blood).
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_adding::it_appends_to_next_phase_when_phase_omitted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("phase defaulting")?
+        let task_a = g.w9_create_task("first task")?
+        let task_b = g.w9_create_task("second task")?
+        let a = g.run(["iteration", "add", iter_id.clone(), task_a.clone(), "--json"])?
+        assert a.code == 0
+        assert a.stdout.contains("\"phase\": 1") || a.stdout.contains("\"phase\":1")
+        let b = g.run(["iteration", "add", iter_id.clone(), task_b.clone(), "--json"])?
+        assert b.code == 0
+        assert b.stdout.contains("\"phase\": 2") || b.stdout.contains("\"phase\":2")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_adding::it_uses_explicit_phase_when_provided" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("explicit phase")?
+        let task_id = g.w9_create_task("only task")?
+        let r = g.run(["iteration", "add", iter_id.clone(), task_id.clone(), "--phase", "5", "--json"])?
+        assert r.code == 0
+        assert r.stdout.contains("\"phase\": 5") || r.stdout.contains("\"phase\":5")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_advancing::it_advances_to_next_phase" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("advance sprint", [["phase one a", "phase one b"], ["phase two task"]])?
+        let r = g.run(["iteration", "advance", iter_id.clone(), "--force"])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_advancing::it_rejects_advance_when_tasks_incomplete" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("stuck sprint", [["still open task"], ["future"]])?
+        let r = g.run(["iteration", "advance", iter_id.clone()])?
+        assert r.code != 0
+        let e = w9_lower(r.stderr)
+        assert e.contains("non-terminal") || e.contains("incomplete")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_advancing::it_exits_with_ex_unavailable_when_iteration_not_active" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("done sprint", [["only task"]])?
+        let claim = g.run(["iteration", "next", iter_id.clone(), "--claim", "--agent", "test", "-q"])?
+        assert claim.code == 0
+        g.w9_complete_task(trim_ws(claim.stdout))?
+        let r = g.run(["iteration", "advance", iter_id.clone()])?
+        assert r.code == 69
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_advancing::it_advances_past_last_phase" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("final sprint", [["only task"]])?
+        let claim = g.run(["iteration", "next", iter_id.clone(), "--claim", "--agent", "test", "-q"])?
+        assert claim.code == 0
+        g.w9_complete_task(trim_ws(claim.stdout))?
+        let r = g.run(["iteration", "advance", iter_id.clone()])?
+        assert r.code != 0
+        assert w9_lower(r.stderr).contains("complete")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_adds_tasks_with_explicit_phases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("explicit phase batch")?
+        let task_a = g.w9_create_task("batch task a")?
+        let task_b = g.w9_create_task("batch task b")?
+        let r = g.run_stdin(["iteration", "add", iter_id.clone(), "--batch", "--json"], w9_ndjson([(task_a, 3), (task_b, 5)]))?
+        assert r.code == 0
+        assert r.stdout.contains("\"count\": 2") || r.stdout.contains("\"count\":2")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_adds_tasks_with_mixed_explicit_and_auto_phases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("mixed phase batch")?
+        let task_a = g.w9_create_task("mixed explicit task")?
+        let task_b = g.w9_create_task("mixed auto task")?
+        let input = "{\"task\":\"${task_a}\",\"phase\":2}\n{\"task\":\"${task_b}\"}\n"
+        let r = g.run_stdin(["iteration", "add", iter_id.clone(), "--batch", "--json"], input)?
+        assert r.code == 0
+        assert r.stdout.contains("\"count\": 2") || r.stdout.contains("\"count\":2")
+        let task_c = g.w9_create_task("phase probe task")?
+        let probe = g.run(["iteration", "add", iter_id.clone(), task_c.clone(), "--json"])?
+        assert probe.code == 0
+        assert probe.stdout.contains("\"phase\": 3") || probe.stdout.contains("\"phase\":3")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_auto_increments_phases_when_phase_is_omitted" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("auto-phase batch")?
+        let task_a = g.w9_create_task("auto phase task a")?
+        let task_b = g.w9_create_task("auto phase task b")?
+        let r = g.run_stdin(["iteration", "add", iter_id.clone(), "--batch", "--json"], w9_ndjson([(task_a, 0), (task_b, 0)]))?
+        assert r.code == 0
+        assert r.stdout.contains("\"count\": 2") || r.stdout.contains("\"count\":2")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_rejects_batch_flag_combined_with_phase_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("conflict test batch+phase")?
+        let r = g.run(["iteration", "add", iter_id.clone(), "--batch", "--phase", "1"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_rejects_batch_flag_combined_with_positional_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("conflict test batch+task")?
+        let task_id = g.w9_create_task("conflicting task")?
+        let r = g.run(["iteration", "add", iter_id.clone(), task_id.clone(), "--batch"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_prints_iteration_short_id_in_quiet_mode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("quiet batch iteration")?
+        let task_a = g.w9_create_task("quiet batch task")?
+        let r = g.run_stdin(["iteration", "add", iter_id.clone(), "--batch", "-q"], w9_ndjson([(task_a, 1)]))?
+        assert r.code == 0
+        let lines: Vec<str> = []
+        for l in rust_lines(r.stdout) {
+            if !l.is_empty() {
+                lines.push(l.clone())
+            }
+        }
+        assert lines.len() == 1
+        assert iter_id.starts_with(lines[0])
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_batch_adding::it_rolls_back_entire_batch_on_invalid_task_reference" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("rollback batch")?
+        let task_a = g.w9_create_task("valid task for rollback test")?
+        let input = "{\"task\":\"${task_a}\",\"phase\":1}\n{\"task\":\"zzzzzzzzzz\",\"phase\":2}\n"
+        let r = g.run_stdin(["iteration", "add", iter_id.clone(), "--batch"], input)?
+        assert r.code != 0
+        let probe = g.run(["iteration", "add", iter_id.clone(), task_a.clone(), "--json"])?
+        assert probe.code == 0
+        assert probe.stdout.contains("\"phase\": 1") || probe.stdout.contains("\"phase\":1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_creating::it_aliases_create_to_new" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["iteration", "new", "Aliased sprint"])?
+        assert r.code == 0
+        assert r.stdout.contains("Aliased sprint")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_creating::it_creates_an_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["iteration", "create", "Sprint 1"])?
+        assert r.code == 0
+        assert r.stdout.contains("created iteration")
+        assert r.stdout.contains("Sprint 1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_deleting::it_deletes_an_iteration_preserving_member_tasks_and_writing_a_tombstone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_a = g.w9_create_task("task a")?
+        let task_b = g.w9_create_task("task b")?
+        let iteration_id = g.w9_create_iteration_with_phases("Sprint", [[task_a.clone()], [task_b.clone()]])?
+        let r = g.run(["iteration", "delete", iteration_id.clone(), "--yes"])?
+        assert r.code == 0
+        assert r.stdout.contains("deleted iteration")
+        let show = g.run(["iteration", "show", iteration_id.clone()])?
+        assert show.code != 0
+        for task_id in [task_a, task_b] {
+            let show_task = g.run_ported(["task", "show", task_id.clone()])?
+            assert show_task.code == 0
+        }
+        let tombstone = w9_find_file("${g.temp_dir_path()}/.gest/iteration", iteration_id, ".yaml")?
+        assert tombstone.is_some()
+        let raw = std.sys.Fs.read_text(tombstone ?? "")?
+        assert raw.contains("deleted_at:")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_deleting::it_is_undoable_and_restores_iteration_and_task_memberships" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let task_id = g.w9_create_task("member")?
+        let iteration_id = g.w9_create_iteration_with_phases("Sprint", [[task_id]])?
+        let del = g.run(["iteration", "delete", iteration_id.clone(), "--yes"])?
+        assert del.code == 0
+        let undo = g.run_ported(["undo"])?
+        assert undo.code == 0
+        let show = g.run(["iteration", "show", iteration_id.clone()])?
+        assert show.code == 0
+        assert show.stdout.contains("Sprint")
+        let status = g.run(["iteration", "status", iteration_id.clone(), "--json"])?
+        assert status.code == 0
+        assert status.stdout.contains("\"total_tasks\": 1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_a_blocked_task_with_blocked_and_blocking_indicators" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Sprint")?
+        let blocker = g.w9_create_task("blocker task")?
+        let blocked = g.w9_create_task("blocked task")?
+        let _ = g.ok(["task", "block", blocker.clone(), blocked.clone()])?
+        let _ = g.ok(["iteration", "add", iter_id.clone(), blocker.clone()])?
+        let _ = g.ok(["iteration", "add", iter_id.clone(), blocked.clone()])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  2 phases \u{b7} 2 tasks\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  blocker task                         \u{25cb} open  ! blocking\n  \u{2502}\n  \u{25c6}  Phase 2  \u{2500}\u{2500}\n  \u{2297}  [ID]  blocked task                         \u{2297} blocked  blocked-by [ID]\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_a_single_task_phase_without_branches" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("Sprint", [["solo task"]])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  1 phase \u{b7} 1 task\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  solo task                            \u{25cb} open\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_branch_connectors_for_multi_task_phases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("Sprint", [["first task", "second task", "third task"]])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  1 phase \u{b7} 3 tasks\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{251c}\u{2500}\u{256e}\u{2500}\u{256e}\n  \u{25cb} \u{2502} \u{2502}  [ID]  first task                           \u{25cb} open\n  \u{2502} \u{25cb} \u{2502}  [ID]  second task                          \u{25cb} open\n  \u{2502} \u{2502} \u{25cb}  [ID]  third task                           \u{25cb} open\n  \u{2570}\u{2500}\u{256f}\u{2500}\u{256f}\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_continuation_lines_between_phases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("Sprint", [["phase one task"], ["phase two task"], ["phase three task"]])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  3 phases \u{b7} 3 tasks\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  phase one task                       \u{25cb} open\n  \u{2502}\n  \u{25c6}  Phase 2  \u{2500}\u{2500}\n  \u{25cb}  [ID]  phase two task                       \u{25cb} open\n  \u{2502}\n  \u{25c6}  Phase 3  \u{2500}\u{2500}\n  \u{25cb}  [ID]  phase three task                     \u{25cb} open\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_phase_header_and_summary_line" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("Sprint", [["a task"]])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  1 phase \u{b7} 1 task\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  a task                               \u{25cb} open\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_priority_badge_when_task_has_priority" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Sprint")?
+        let task_id = g.w9_create_task("priority task")?
+        let _ = g.ok(["task", "update", task_id.clone(), "--priority", "1"])?
+        let _ = g.ok(["iteration", "add", iter_id.clone(), task_id.clone()])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  1 phase \u{b7} 1 task\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  [P1]  priority task                        \u{25cb} open\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_graphing::it_renders_without_priority_column_when_absent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("Sprint", [["no priority"]])?
+        assert w9_snapshot_matches(w9_graph(g, iter_id)?, "\n  Sprint\n  1 phase \u{b7} 1 task\n\n  \u{25c6}  Phase 1  \u{2500}\u{2500}\n  \u{25cb}  [ID]  no priority                          \u{25cb} open\n")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_json_envelope::it_emits_relationships_tags_and_notes_on_iteration_show_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Envelope sprint")?
+        let iter_id2 = g.create_iteration("Related sprint")?
+        g.attach_tag("iteration", iter_id, "urgent")?
+        let link = g.run(["iteration", "link", iter_id.clone(), "relates-to", iter_id2.clone()])?
+        assert link.code == 0
+        let r = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert r.code == 0
+        assert w9_get(r.stdout, "title")?.is_some()
+        assert w9_get(r.stdout, "relationships")?.is_some()
+        assert w9_get(r.stdout, "tags")?.is_some()
+        assert w9_get(r.stdout, "notes")?.is_some()
+        let tags = w9_elements(w9_get(r.stdout, "tags")? ?? "")?
+        assert tags.contains("\"urgent\"")
+        assert !w9_elements(w9_get(r.stdout, "relationships")? ?? "")?.is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_json_envelope::it_omits_notes_from_iteration_list_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_iteration("List envelope sprint")?
+        let r = g.run(["iteration", "list", "--json"])?
+        assert r.code == 0
+        let arr = w9_elements(r.stdout)?
+        assert !arr.is_empty()
+        for entry in arr {
+            assert w9_get(entry, "notes")?.is_none()
+            assert w9_get(entry, "tags")?.is_some()
+            assert w9_get(entry, "relationships")?.is_some()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_json_envelope::it_relationship_entries_omit_source_type" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Rel source type sprint")?
+        let iter_id2 = g.create_iteration("Other rel sprint")?
+        let link = g.run(["iteration", "link", iter_id.clone(), "relates-to", iter_id2.clone()])?
+        assert link.code == 0
+        let r = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert r.code == 0
+        for rel in w9_elements(w9_get(r.stdout, "relationships")? ?? "")? {
+            assert w9_get(rel, "source_type")?.is_none()
+            assert w9_get(rel, "rel_type")?.is_some()
+            assert w9_get(rel, "source_id")?.is_some()
+            assert w9_get(rel, "target_id")?.is_some()
+            assert w9_get(rel, "target_type")?.is_some()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_json_envelope::it_serializes_empty_sidecars_as_arrays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Empty sidecars sprint")?
+        let r = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert r.code == 0
+        for key in ["tags", "relationships", "notes"] {
+            let raw = w9_get(r.stdout, key)? ?? ""
+            assert w9_kind(raw)? == .Array
+            assert w9_elements(raw)?.is_empty()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_json_envelope::it_preserves_human_output_for_iteration_show" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Human output sprint")?
+        let r = g.run(["iteration", "show", iter_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Human output sprint")
+        assert !r.stdout.contains("\"relationships\"")
+        assert !r.stdout.contains("\"tags\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_limiting::it_caps_json_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        for i in 0..4 {
+            let _ = g.create_iteration("JSON iteration ${i}")?
+        }
+        let r = g.run(["iteration", "list", "--limit", "1", "--json"])?
+        assert r.code == 0
+        assert w9_elements(r.stdout)?.len() == 1
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_limiting::it_caps_table_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        for i in 0..4 {
+            let _ = g.create_iteration("Iteration ${i}")?
+        }
+        let r = g.run(["iteration", "list", "--limit", "2"])?
+        assert r.code == 0
+        let n: u64 = 0
+        for l in rust_lines(r.stdout) {
+            if l.contains("Iteration ") {
+                n += 1
+            }
+        }
+        assert n == 2
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_linking::it_accepts_positional_rel_for_iteration_link_with_deprecation_warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source = g.create_iteration("legacy-src")?
+        let target = g.create_iteration("legacy-dst")?
+        let r = g.run(["iteration", "link", source.clone(), "blocks", target.clone()])?
+        assert r.code == 0
+        assert r.stderr.contains("passing <rel> as a positional argument is deprecated")
+        assert r.stderr.contains("use --rel <type>")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_linking::it_accepts_rel_flag_for_iteration_link" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source = g.create_iteration("blocker-sprint")?
+        let target = g.create_iteration("blocked-sprint")?
+        let r = g.run(["iteration", "link", source.clone(), target.clone(), "--rel", "blocks"])?
+        assert r.code == 0
+        let show = g.run(["iteration", "show", source.clone()])?
+        assert show.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_linking::it_errors_when_both_positional_rel_and_rel_flag_are_given" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source = g.create_iteration("conflict-src")?
+        let target = g.create_iteration("conflict-dst")?
+        let r = g.run(["iteration", "link", source.clone(), "blocks", target.clone(), "--rel", "relates-to"])?
+        assert r.code != 0
+        assert r.stderr.contains("cannot specify rel both as a positional argument and via --rel")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_linking::it_links_iteration_to_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("link-sprint")?
+        let artifact_id = g.create_artifact("Linked spec", "body")?
+        let r = g.run(["iteration", "link", iter_id.clone(), "relates-to", artifact_id.clone(), "--artifact"])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_listing::it_aliases_list_to_ls" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_iteration("Aliased listable")?
+        let r = g.run(["iteration", "ls"])?
+        assert r.code == 0
+        assert r.stdout.contains("Aliased listable")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_listing::it_lists_iterations" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_iteration("Listable sprint")?
+        let r = g.run(["iteration", "list"])?
+        assert r.stdout.contains("Listable sprint")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_sets_and_gets_a_nested_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta nested iter")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "outer.inner"])?
+        assert r.code == 0
+        assert r.stdout.contains("deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_infers_scalar_types" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta scalar inference")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "flag", "true"])?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "count", "42"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "count", "--json"])?
+        assert r.stdout.contains("42")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_parses_value_as_json_with_as_json_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta as-json")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "tags", "[\"a\",\"b\"]", "--as-json"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "tags", "--json"])?
+        assert r.stdout.contains("\"a\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_unsets_an_existing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta unset")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "k", "v"])?
+        let _ = g.ok(["iteration", "meta", "unset", id.clone(), "k"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "k"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_errors_on_unset_missing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta unset missing")?
+        let r = g.run(["iteration", "meta", "unset", id.clone(), "missing"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_supports_delete_alias" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta delete alias")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "k", "v"])?
+        let deleted = g.ok(["iteration", "meta", "delete", id.clone(), "k"])?
+        assert deleted.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_dumps_flat_pairs_with_raw_on_bare" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta raw bare")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["iteration", "meta", id.clone(), "--raw"])?
+        assert r.code == 0
+        assert r.stdout.contains("outer.inner=deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_prints_bare_scalar_with_raw_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta raw get")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "k", "hello"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "k", "--raw"])?
+        assert r.code == 0
+        assert trim_ws(r.stdout) == "hello"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_prints_wrapped_json_shape_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Meta wrapped json")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["iteration", "meta", "get", id.clone(), "outer.inner", "--json"])?
+        assert r.code == 0
+        assert w9_get(r.stdout, "outer.inner")? == .Some("\"deep\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_creates_iteration_with_scalar_pairs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["iteration", "create", "Title", "-m", "count=42", "-m", "name=alice"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "iteration", id, "count")? == "42"
+        assert w9_read_meta(g, "iteration", id, "name")? == "alice"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_creates_iteration_with_dot_path_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["iteration", "create", "Title", "--metadata", "outer.inner=deep"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "iteration", id, "outer.inner")? == "deep"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_creates_iteration_with_metadata_json_merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let r = g.run(["iteration", "create", "Title", "-m", "k=1", "--metadata-json", "{\"k\":2,\"extra\":true}"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert w9_read_meta(g, "iteration", id, "k")? == "2"
+        assert w9_read_meta(g, "iteration", id, "extra")? == "true"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_managing_metadata::it_updates_iteration_preserving_unrelated_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Title")?
+        let _ = g.ok(["iteration", "meta", "set", id.clone(), "keep", "yes"])?
+        let _ = g.ok(["iteration", "update", id.clone(), "-m", "added=new"])?
+        assert w9_read_meta(g, "iteration", id, "keep")? == "yes"
+        assert w9_read_meta(g, "iteration", id, "added")? == "new"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_next::it_shows_next_unblocked_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("next sprint", [["first task", "second task"]])?
+        let r = g.run(["iteration", "next", iter_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("first task") || r.stdout.contains("second task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_next::it_returns_none_when_no_tasks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("empty sprint")?
+        let r = g.run(["iteration", "next", iter_id.clone()])?
+        assert r.code != 0
+        assert r.code == 75
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_next::it_skips_blocked_tasks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("blocked sprint", [["blocker task", "blocked task"]])?
+        let graph = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert graph.code == 0
+        let claim = g.run(["iteration", "next", iter_id.clone(), "--claim", "--agent", "test", "-q"])?
+        assert claim.code == 0
+        let second = g.run(["iteration", "next", iter_id.clone()])?
+        assert second.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_next::it_rejects_agent_without_claim" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("agent sprint", [["some task"]])?
+        let r = g.run(["iteration", "next", iter_id.clone(), "--agent", "foo"])?
+        assert r.code != 0
+        assert r.stderr.contains("--agent requires --claim")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_next::it_supports_raw_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.w9_create_iteration_with_phases("raw sprint", [["raw task"]])?
+        let r = g.run(["iteration", "next", iter_id.clone(), "--raw"])?
+        assert r.code == 0
+        assert !trim_ws(r.stdout).is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_prefix_highlighting::it_highlights_active_pool_prefix_in_list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let ids = w9_create_iterations(g, 3)?
+        let _ = g.ok(["iteration", "complete", ids[0].clone()])?
+        let raw = w9_list_raw(g, false)?
+        let plain = strip_ansi(raw)
+        assert plain.contains(ids[1])
+        assert plain.contains(ids[2])
+        let len_a = rendered_prefix_len(raw, ids[1]) ?? 0
+        let len_b = rendered_prefix_len(raw, ids[2]) ?? 0
+        assert len_a == len_b
+        assert len_a >= 1 && len_a <= 8
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_prefix_highlighting::it_highlights_all_pool_prefix_with_all_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let ids = w9_create_iterations(g, 3)?
+        let _ = g.ok(["iteration", "complete", ids[0].clone()])?
+        let raw_active = w9_list_raw(g, false)?
+        let raw_all = w9_list_raw(g, true)?
+        let plain_all = strip_ansi(raw_all)
+        for id in ids {
+            assert plain_all.contains(id)
+        }
+        let active_len = rendered_prefix_len(raw_active, ids[1])
+        let all_len = rendered_prefix_len(raw_all, ids[1])
+        assert active_len.is_some() && all_len.is_some()
+        assert (all_len ?? 0) >= (active_len ?? 0)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_prefix_highlighting::it_resolves_active_match_over_completed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let ids = w9_create_iterations(g, 2)?
+        let _ = g.ok(["iteration", "cancel", ids[0].clone()])?
+        let r = g.run(["iteration", "show", ids[1][0..2].clone()])?
+        assert r.code == 0
+        assert r.stdout.contains(ids[1])
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_prefix_highlighting::it_graph_highlights_task_ids_through_id_component" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("Graph sprint")?
+        let tasks: Vec<str> = []
+        for i in 0..3 {
+            tasks.push(g.w9_create_task("task ${i}")?)
+        }
+        let k: u64 = 0
+        for tid in tasks {
+            let phase = if k == 0 { "1" } else { "2" }
+            let _ = g.ok(["iteration", "add", iter_id.clone(), tid.clone(), "--phase", phase.clone()])?
+            k += 1
+        }
+        let r = g.run_raw_env(["iteration", "graph", iter_id.clone()], ["CLICOLOR_FORCE=1"])?
+        assert r.code == 0
+        let plain = strip_ansi(r.stdout)
+        for tid in tasks {
+            assert plain.contains(tid)
+        }
+        for tid in tasks {
+            let len = rendered_prefix_len(r.stdout, tid) ?? 0
+            assert len >= 1 && len <= 8
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_removing::it_aliases_remove_to_rm" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("rm sprint")?
+        let task_id = g.w9_create_task("rm target")?
+        let _ = g.ok(["iteration", "add", iter_id.clone(), task_id.clone()])?
+        let r = g.run(["iteration", "rm", iter_id.clone(), task_id.clone()])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_removing::it_removes_task_from_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("remove sprint")?
+        let task_id = g.w9_create_task("attachable task")?
+        let _ = g.ok(["iteration", "add", iter_id.clone(), task_id.clone()])?
+        let r = g.run(["iteration", "remove", iter_id.clone(), task_id.clone()])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_removing::it_errors_on_unattached_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("empty sprint")?
+        let r = g.run(["iteration", "remove", iter_id.clone(), "zzzzzzzz"])?
+        assert r.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_removing::it_says_when_the_task_was_not_in_the_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("other sprint")?
+        let task_id = g.w9_create_task("never added")?
+        let r = g.run(["iteration", "remove", iter_id.clone(), task_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("task was not in iteration")
+        assert !r.stdout.contains("removed task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_reopening::it_reopens_cancelled_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("reopen-me")?
+        g.cancel_iteration(iter_id)?
+        g.reopen_iteration(iter_id)?
+        let show = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert show.code == 0
+        assert w9_get_str(show.stdout, "status")? == .Some("active")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_reopening::it_reopens_completed_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("done-sprint")?
+        g.complete_iteration(iter_id)?
+        g.reopen_iteration(iter_id)?
+        let show = g.run(["iteration", "show", iter_id.clone(), "--json"])?
+        assert show.code == 0
+        assert w9_get_str(show.stdout, "status")? == .Some("active")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_showing::it_aliases_show_to_view" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Viewable sprint")?
+        let r = g.run(["iteration", "view", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Viewable sprint")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_showing::it_respects_no_pager" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Pager-bypassed sprint")?
+        let r = g.run(["--no-pager", "iteration", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Pager-bypassed sprint")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_showing::it_shows_iteration_status_for_new_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("Status sprint")?
+        let r = g.run(["iteration", "status", id.clone()])?
+        assert r.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_untagging::it_removes_tag_from_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("tagged sprint")?
+        g.attach_tag("iteration", iter_id, "urgent")?
+        let r = g.run(["iteration", "untag", iter_id.clone(), "urgent"])?
+        assert r.code == 0
+        let list = g.run_ported(["tag", "list", "--iteration"])?
+        assert list.code == 0
+        assert !list.stdout.contains("urgent")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_updating::it_aliases_update_to_edit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let id = g.create_iteration("editable sprint")?
+        let r = g.run(["iteration", "edit", id.clone(), "--title", "renamed sprint"])?
+        assert r.code == 0
+        let show = g.run(["iteration", "show", id.clone()])?
+        assert show.stdout.contains("renamed sprint")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_unlinking::it_is_reversible_via_undo_for_iteration_to_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source = g.create_iteration("undo-src")?
+        let target = g.create_iteration("undo-dst")?
+        let link = g.run(["iteration", "link", source.clone(), target.clone(), "--rel", "blocks"])?
+        assert link.code == 0
+        let unlink = g.run(["iteration", "unlink", source.clone(), target.clone(), "--rel", "blocks"])?
+        assert unlink.code == 0
+        let undo = g.run_ported(["undo"])?
+        assert undo.code == 0
+        assert w9_has_rel(w9_relationships_for(g, source)?, "blocks", target)?
+        assert w9_has_rel(w9_relationships_for(g, target)?, "blocked-by", source)?
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_unlinking::it_removes_an_iteration_to_artifact_relationship" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let iter_id = g.create_iteration("artifact-unlink-sprint")?
+        let artifact_id = g.create_artifact("Linked spec", "body")?
+        let link = g.run(["iteration", "link", iter_id.clone(), artifact_id.clone(), "--artifact", "--rel", "relates-to"])?
+        assert link.code == 0
+        let unlink = g.run(["iteration", "unlink", iter_id.clone(), artifact_id.clone(), "--artifact", "--rel", "relates-to"])?
+        assert unlink.code == 0
+        assert w9_relationships_for(g, iter_id)?.is_empty()
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::iteration::when_unlinking::it_removes_both_halves_of_an_iteration_to_iteration_relationship" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let source = g.create_iteration("unlink-src")?
+        let target = g.create_iteration("unlink-dst")?
+        let link = g.run(["iteration", "link", source.clone(), target.clone(), "--rel", "blocks"])?
+        assert link.code == 0
+        let unlink = g.run(["iteration", "unlink", source.clone(), target.clone(), "--rel", "blocks"])?
+        assert unlink.code == 0
+        assert w9_relationships_for(g, source)?.is_empty()
+        assert w9_relationships_for(g, target)?.is_empty()
+    }
+}

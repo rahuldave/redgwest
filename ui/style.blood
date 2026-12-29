@@ -1,0 +1,1280 @@
+namespace gest.ui.style
+
+// Port of src/ui/style.rs: semantic style tokens and theme resolution.
+//
+// A `Theme` holds one `gest.ui.yansi.Style` per UI token. Tokens are resolved in three layers:
+// built-in defaults, palette overrides, and per-token overrides from the user's configuration.
+//
+// Rust keeps one field per token and a process-wide `OnceLock<Theme>`. The port keeps the styles
+// in a `Vec` in `ALL_TOKENS` order, with one getter per token (`theme.log_debug()`), and replaces
+// the `OnceLock` with the `Themes` service (see `global`).
+
+/// Semantic palette slots that style tokens can reference.
+@derive(Copy, Eq, Show)
+pub enum Palette {
+    /// Attention-grabbing highlight color used for emphasis and brand accents.
+    Accent,
+    /// Subtle color used for rules, separators, and box borders.
+    Border,
+    /// Color reserved for error states and destructive actions.
+    Error,
+    /// The dominant brand color used for headings, links, and primary UI chrome.
+    Primary,
+    /// A darker shade of `Primary` for borders and inset surfaces.
+    PrimaryDark,
+    /// A lighter shade of `Primary` for debug-level accents.
+    PrimaryLight,
+    /// Color for success states and positive confirmations.
+    Success,
+    /// Default foreground color for body text.
+    Text,
+    /// A dimmer text shade used for inactive or deprioritized content.
+    TextDim,
+    /// A muted text shade used for labels, hints, and secondary content.
+    TextMuted,
+    /// Color reserved for warning states and in-progress indicators.
+    Warning,
+}
+
+/// All palette variants in definition order (`Palette::ALL`).
+pub fn Palette.all() -> Vec<Palette> {
+    [.Accent, .Border, .Error, .Primary, .PrimaryDark, .PrimaryLight, .Success, .Text, .TextDim, .TextMuted, .Warning]
+}
+
+/// The built-in default color for this palette slot: the slot's brand RGB color, used when
+/// `[colors.palette]` does not override it.
+pub fn Palette.default_color(p: Palette) -> gest.ui.yansi.Color {
+    match p {
+        .Accent => .Rgb { r: 208, g: 88, b: 48 },
+        .Border => .Rgb { r: 48, g: 50, b: 58 },
+        .Error => .Rgb { r: 208, g: 56, b: 56 },
+        .Primary => .Rgb { r: 78, g: 168, b: 224 },
+        .PrimaryDark => .Rgb { r: 50, g: 120, b: 176 },
+        .PrimaryLight => .Rgb { r: 124, g: 196, b: 240 },
+        .Success => .Rgb { r: 54, g: 190, b: 120 },
+        .Text => .Rgb { r: 196, g: 200, b: 212 },
+        .TextDim => .Rgb { r: 88, g: 94, b: 110 },
+        .TextMuted => .Rgb { r: 124, g: 130, b: 148 },
+        .Warning => .Rgb { r: 204, g: 152, b: 32 },
+    }
+}
+
+/// The config key used in `[colors.palette]` for this slot, such as `primary.dark` for `PrimaryDark`.
+pub fn Palette.key(p: Palette) -> str {
+    match p {
+        .Accent => "accent",
+        .Border => "border",
+        .Error => "error",
+        .Primary => "primary",
+        .PrimaryDark => "primary.dark",
+        .PrimaryLight => "primary.light",
+        .Success => "success",
+        .Text => "text",
+        .TextDim => "text.dim",
+        .TextMuted => "text.muted",
+        .Warning => "warning",
+    }
+}
+
+/// Semantic style tokens for all UI elements: one style per entry of `ALL_TOKENS`, in that order.
+@derive(Eq, Show)
+pub struct Theme {
+    priv styles: Vec<gest.ui.yansi.Style>
+}
+
+/// The theme built from the brand palette (`impl Default for Theme`).
+pub fn Theme.default() -> Theme {
+    Theme { styles: default_styles() }
+}
+
+/// Build a theme by applying palette cascades and token overrides from config.
+///
+/// Resolution order:
+/// 1. Built-in defaults
+/// 2. Palette colors: cascade to all tokens referencing the slot (fg only, modifiers preserved)
+/// 3. Token overrides: most specific, the full `ColorValue` wins
+pub fn Theme.from_config(settings: gest.config.Settings) -> Theme needs { gest.logging.Logger } {
+    let theme = Theme.default()
+    theme.apply_palette(settings.colors)
+    theme.apply_overrides(settings.colors)
+    theme
+}
+
+/// Merge user color overrides into this theme, matching dot-separated keys to tokens. An unknown
+/// key logs a warning and is skipped.
+priv fn Theme.apply_overrides(mut t: Theme, colors: gest.config.colors.Settings) needs { gest.logging.Logger } {
+    for (key, value) in colors.iter() {
+        if t.style_mut(key) is .Some(i) {
+            t.styles[i] = value.apply_to(t.styles[i])
+        } else {
+            gest.logging.warn("unknown color token `${gest.io.debug_str(key)}`")
+        }
+    }
+}
+
+/// Cascade palette color overrides to all tokens referencing each slot. Palette values are
+/// color-only: they replace the fg color but keep per-token modifiers (bold, italic, etc.).
+priv fn Theme.apply_palette(mut t: Theme, colors: gest.config.colors.Settings) {
+    if colors.palette.len() == 0 {
+        return
+    }
+    for key in ALL_TOKENS {
+        if palette_for_token(key) is .Some(slot) {
+            if colors.palette.lookup(slot.key()) is .Some(color) {
+                if t.style_mut(key) is .Some(i) {
+                    t.styles[i] = t.styles[i].fg(color)
+                }
+            }
+        }
+    }
+}
+
+/// The slot of the style for the given token key (Rust returns `&mut Style`; the port returns its
+/// index into the theme), or `None` when the key names no token. Accepts the `md.` aliases.
+pub fn Theme.style_mut(t: Theme, key: str) -> Option<u64> {
+    token_index(key)
+}
+
+/// The style for token `key` (or its `md.` alias), or `None` when the key names no token.
+pub fn Theme.style(t: Theme, key: str) -> Option<gest.ui.yansi.Style> {
+    let .Some(i) = token_index(key) else { return .None }
+    .Some(t.styles[i])
+}
+
+/// The process-wide resolved theme (Rust's `static THEME: OnceLock<Theme>`).
+///
+/// Rust's `global()` returns the stored theme, fixing it to `Theme::default()` on first use, and
+/// `set_global` stores a theme only when none is stored yet. In gest 0.6.0, `App::parse` reads
+/// `global()` (for the long help) before `main` calls `set_global(Theme::from_config(..))`, so the
+/// configured theme never takes effect. WP07 must keep that: wire `Themes.Default`.
+pub shareable service gest.ui.style.Themes {
+    fn theme() -> Theme;
+}
+
+/// The default theme, what `global()` gives before `set_global`.
+pub layer Themes.Default: Themes {
+    fn theme() -> Theme {
+        Theme.default()
+    }
+}
+
+/// A fixed theme, what `global()` gives after `set_global(theme)` won.
+pub layer Themes.Fixed(move stored: Theme): Themes {
+    fn theme() -> Theme {
+        stored.clone()
+    }
+}
+
+/// Return the global theme.
+pub fn global() -> Theme needs { Themes } {
+    Themes.theme()
+}
+
+/// Every known token key, used to drive palette cascading.
+pub const ALL_TOKENS: [str; 120] = [
+    "artifact.detail.label",
+    "artifact.detail.separator",
+    "artifact.detail.value",
+    "artifact.list.archived.badge",
+    "artifact.list.tag.archived",
+    "artifact.list.title",
+    "artifact.list.title.archived",
+    "banner.author",
+    "banner.gradient.end",
+    "banner.gradient.start",
+    "banner.shadow",
+    "banner.update.command",
+    "banner.update.hint",
+    "banner.update.message",
+    "banner.update.version",
+    "banner.version",
+    "banner.version.date",
+    "banner.version.revision",
+    "border",
+    "config.heading",
+    "config.label",
+    "config.no_overrides",
+    "config.value",
+    "confirm.description",
+    "confirm.indicator",
+    "confirm.selected",
+    "confirm.unselected",
+    "emphasis",
+    "error",
+    "id.prefix",
+    "id.rest",
+    "indicator.blocked",
+    "indicator.blocked_by.id",
+    "indicator.blocked_by.label",
+    "indicator.blocking",
+    "init.command.prefix",
+    "init.label",
+    "init.section",
+    "init.value",
+    "iteration.detail.count.blocked",
+    "iteration.detail.count.done",
+    "iteration.detail.count.in_progress",
+    "iteration.detail.count.open",
+    "iteration.detail.label",
+    "iteration.detail.value",
+    "iteration.graph.branch",
+    "iteration.graph.phase.icon",
+    "iteration.graph.phase.label",
+    "iteration.graph.phase.name",
+    "iteration.graph.separator",
+    "iteration.graph.title",
+    "iteration.list.summary",
+    "iteration.list.title",
+    "iteration.status.label",
+    "iteration.status.progress",
+    "iteration.status.value",
+    "list.heading",
+    "list.summary",
+    "log.debug",
+    "log.error",
+    "log.info",
+    "log.timestamp",
+    "log.trace",
+    "log.warn",
+    "markdown.alert.caution.border",
+    "markdown.alert.important.border",
+    "markdown.alert.note.border",
+    "markdown.alert.tip.border",
+    "markdown.alert.warning.border",
+    "markdown.blockquote",
+    "markdown.blockquote.border",
+    "markdown.code.block",
+    "markdown.code.border",
+    "markdown.code.inline",
+    "markdown.emphasis",
+    "markdown.heading",
+    "markdown.link",
+    "markdown.rule",
+    "markdown.strong",
+    "meta.not_set",
+    "meta.value",
+    "message.created.label",
+    "message.success.icon",
+    "message.updated.label",
+    "migrate.count",
+    "muted",
+    "note.detail.label",
+    "note.detail.separator",
+    "note.detail.value",
+    "note.list.body",
+    "note.list.id",
+    "project.list.archived.badge",
+    "project.list.root",
+    "project.list.root.archived",
+    "project.show.value",
+    "search.expand.separator",
+    "search.no_results.hint",
+    "search.query",
+    "search.summary",
+    "search.type.label",
+    "serve.url",
+    "status.cancelled",
+    "status.done",
+    "status.in_progress",
+    "status.open",
+    "success",
+    "tag",
+    "tag.list.count",
+    "tag.list.heading",
+    "task.detail.label",
+    "task.detail.separator",
+    "task.detail.title",
+    "task.detail.value",
+    "task.list.icon.cancelled",
+    "task.list.icon.done",
+    "task.list.icon.in_progress",
+    "task.list.icon.open",
+    "task.list.priority",
+    "task.list.title",
+    "task.list.title.cancelled",
+]
+
+/// The built-in default style of each token, in `ALL_TOKENS` order (Rust `impl Default for Theme`).
+priv fn default_styles() -> Vec<gest.ui.yansi.Style> {
+    [
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Accent.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(gest.ui.yansi.Color.Rgb { r: 68, g: 169, b: 211 }),
+        gest.ui.yansi.Style.new().fg(gest.ui.yansi.Color.Rgb { r: 24, g: 178, b: 155 }),
+        gest.ui.yansi.Style.new().fg(gest.ui.yansi.Color.Rgb { r: 14, g: 130, b: 112 }),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold().underline(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Error.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Error.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Error.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold().underline(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold().underline(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.PrimaryLight.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Error.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Error.default_color()),
+        gest.ui.yansi.Style.new().fg(gest.ui.yansi.Color.Rgb { r: 155, g: 89, b: 182 }),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()).italic(),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.PrimaryDark.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Accent.default_color()),
+        gest.ui.yansi.Style.new().italic(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold().underline(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).underline(),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().bold(),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()).italic(),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).underline(),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()).bold(),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).italic(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Primary.default_color()).bold().underline(),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Border.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Success.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Warning.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextMuted.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.Text.default_color()),
+        gest.ui.yansi.Style.new().fg(Palette.TextDim.default_color()),
+    ]
+}
+
+/// The index into `ALL_TOKENS` of the field that `key` names, or `None` when the key names no token.
+/// Accepts the `md.` aliases of the markdown tokens (`md.code` for `markdown.code.inline`).
+/// Port of the key match in `Theme::style_mut`.
+priv fn token_index(key: str) -> Option<u64> {
+    match key {
+        "artifact.detail.label" => .Some(0),
+        "artifact.detail.separator" => .Some(1),
+        "artifact.detail.value" => .Some(2),
+        "artifact.list.archived.badge" => .Some(3),
+        "artifact.list.tag.archived" => .Some(4),
+        "artifact.list.title" => .Some(5),
+        "artifact.list.title.archived" => .Some(6),
+        "banner.author" => .Some(7),
+        "banner.gradient.end" => .Some(8),
+        "banner.gradient.start" => .Some(9),
+        "banner.shadow" => .Some(10),
+        "banner.update.command" => .Some(11),
+        "banner.update.hint" => .Some(12),
+        "banner.update.message" => .Some(13),
+        "banner.update.version" => .Some(14),
+        "banner.version" => .Some(15),
+        "banner.version.date" => .Some(16),
+        "banner.version.revision" => .Some(17),
+        "border" => .Some(18),
+        "config.heading" => .Some(19),
+        "config.label" => .Some(20),
+        "config.no_overrides" => .Some(21),
+        "config.value" => .Some(22),
+        "confirm.description" => .Some(23),
+        "confirm.indicator" => .Some(24),
+        "confirm.selected" => .Some(25),
+        "confirm.unselected" => .Some(26),
+        "emphasis" => .Some(27),
+        "error" => .Some(28),
+        "id.prefix" => .Some(29),
+        "id.rest" => .Some(30),
+        "indicator.blocked" => .Some(31),
+        "indicator.blocked_by.id" => .Some(32),
+        "indicator.blocked_by.label" => .Some(33),
+        "indicator.blocking" => .Some(34),
+        "init.command.prefix" => .Some(35),
+        "init.label" => .Some(36),
+        "init.section" => .Some(37),
+        "init.value" => .Some(38),
+        "iteration.detail.count.blocked" => .Some(39),
+        "iteration.detail.count.done" => .Some(40),
+        "iteration.detail.count.in_progress" => .Some(41),
+        "iteration.detail.count.open" => .Some(42),
+        "iteration.detail.label" => .Some(43),
+        "iteration.detail.value" => .Some(44),
+        "iteration.graph.branch" => .Some(45),
+        "iteration.graph.phase.icon" => .Some(46),
+        "iteration.graph.phase.label" => .Some(47),
+        "iteration.graph.phase.name" => .Some(48),
+        "iteration.graph.separator" => .Some(49),
+        "iteration.graph.title" => .Some(50),
+        "iteration.list.summary" => .Some(51),
+        "iteration.list.title" => .Some(52),
+        "iteration.status.label" => .Some(53),
+        "iteration.status.progress" => .Some(54),
+        "iteration.status.value" => .Some(55),
+        "list.heading" => .Some(56),
+        "list.summary" => .Some(57),
+        "log.debug" => .Some(58),
+        "log.error" => .Some(59),
+        "log.info" => .Some(60),
+        "log.timestamp" => .Some(61),
+        "log.trace" => .Some(62),
+        "log.warn" => .Some(63),
+        "markdown.alert.caution.border" | "md.alert.caution.border" => .Some(64),
+        "markdown.alert.important.border" | "md.alert.important.border" => .Some(65),
+        "markdown.alert.note.border" | "md.alert.note.border" => .Some(66),
+        "markdown.alert.tip.border" | "md.alert.tip.border" => .Some(67),
+        "markdown.alert.warning.border" | "md.alert.warning.border" => .Some(68),
+        "markdown.blockquote" | "md.blockquote" => .Some(69),
+        "markdown.blockquote.border" | "md.blockquote.border" => .Some(70),
+        "markdown.code.block" | "md.code.block" => .Some(71),
+        "markdown.code.border" | "md.code.border" => .Some(72),
+        "markdown.code.inline" | "md.code" => .Some(73),
+        "markdown.emphasis" | "md.emphasis" => .Some(74),
+        "markdown.heading" | "md.heading" => .Some(75),
+        "markdown.link" | "md.link" => .Some(76),
+        "markdown.rule" | "md.rule" => .Some(77),
+        "markdown.strong" | "md.strong" => .Some(78),
+        "meta.not_set" => .Some(79),
+        "meta.value" => .Some(80),
+        "message.created.label" => .Some(81),
+        "message.success.icon" => .Some(82),
+        "message.updated.label" => .Some(83),
+        "migrate.count" => .Some(84),
+        "muted" => .Some(85),
+        "note.detail.label" => .Some(86),
+        "note.detail.separator" => .Some(87),
+        "note.detail.value" => .Some(88),
+        "note.list.body" => .Some(89),
+        "note.list.id" => .Some(90),
+        "project.list.archived.badge" => .Some(91),
+        "project.list.root" => .Some(92),
+        "project.list.root.archived" => .Some(93),
+        "project.show.value" => .Some(94),
+        "search.expand.separator" => .Some(95),
+        "search.no_results.hint" => .Some(96),
+        "search.query" => .Some(97),
+        "search.summary" => .Some(98),
+        "search.type.label" => .Some(99),
+        "serve.url" => .Some(100),
+        "status.cancelled" => .Some(101),
+        "status.done" => .Some(102),
+        "status.in_progress" => .Some(103),
+        "status.open" => .Some(104),
+        "success" => .Some(105),
+        "tag" => .Some(106),
+        "tag.list.count" => .Some(107),
+        "tag.list.heading" => .Some(108),
+        "task.detail.label" => .Some(109),
+        "task.detail.separator" => .Some(110),
+        "task.detail.title" => .Some(111),
+        "task.detail.value" => .Some(112),
+        "task.list.icon.cancelled" => .Some(113),
+        "task.list.icon.done" => .Some(114),
+        "task.list.icon.in_progress" => .Some(115),
+        "task.list.icon.open" => .Some(116),
+        "task.list.priority" => .Some(117),
+        "task.list.title" => .Some(118),
+        "task.list.title.cancelled" => .Some(119),
+        _ => .None,
+    }
+}
+
+/// Returns the [[Palette]] slot that a given token key draws its default color from.
+///
+/// The slot, or `None` for tokens that palette overrides leave alone, such as the banner gradient.
+pub fn palette_for_token(key: str) -> Option<Palette> {
+    match key {
+        "artifact.detail.label" => .Some(.TextMuted),
+        "artifact.detail.separator" => .Some(.Border),
+        "artifact.detail.value" => .Some(.Text),
+        "artifact.list.archived.badge" => .Some(.TextDim),
+        "artifact.list.tag.archived" => .Some(.TextDim),
+        "artifact.list.title" => .Some(.Text),
+        "artifact.list.title.archived" => .Some(.TextDim),
+        "banner.author" => .Some(.Accent),
+        "banner.gradient.end" => .None,
+        "banner.gradient.start" => .None,
+        "banner.shadow" => .None,
+        "banner.update.command" => .Some(.Text),
+        "banner.update.hint" => .Some(.TextMuted),
+        "banner.update.message" => .Some(.Warning),
+        "banner.update.version" => .Some(.Warning),
+        "banner.version" => .Some(.Text),
+        "banner.version.date" => .Some(.Primary),
+        "banner.version.revision" => .Some(.Success),
+        "border" => .Some(.Border),
+        "config.heading" => .Some(.Primary),
+        "config.label" => .Some(.TextMuted),
+        "config.no_overrides" => .Some(.TextDim),
+        "config.value" => .Some(.Text),
+        "confirm.description" => .Some(.TextMuted),
+        "confirm.indicator" => .Some(.Primary),
+        "confirm.selected" => .Some(.Primary),
+        "confirm.unselected" => .Some(.TextDim),
+        "emphasis" => .Some(.Primary),
+        "error" => .Some(.Error),
+        "id.prefix" => .Some(.Primary),
+        "id.rest" => .Some(.TextMuted),
+        "indicator.blocked" => .Some(.Error),
+        "indicator.blocked_by.id" => .Some(.Primary),
+        "indicator.blocked_by.label" => .Some(.TextMuted),
+        "indicator.blocking" => .Some(.Warning),
+        "init.command.prefix" => .Some(.Border),
+        "init.label" => .Some(.TextMuted),
+        "init.section" => .Some(.TextMuted),
+        "init.value" => .Some(.Text),
+        "iteration.detail.count.blocked" => .Some(.Error),
+        "iteration.detail.count.done" => .Some(.Success),
+        "iteration.detail.count.in_progress" => .Some(.Warning),
+        "iteration.detail.count.open" => .Some(.Text),
+        "iteration.detail.label" => .Some(.TextMuted),
+        "iteration.detail.value" => .Some(.Text),
+        "iteration.graph.branch" => .Some(.Border),
+        "iteration.graph.phase.icon" => .Some(.Primary),
+        "iteration.graph.phase.label" => .Some(.Primary),
+        "iteration.graph.phase.name" => .Some(.TextMuted),
+        "iteration.graph.separator" => .Some(.Border),
+        "iteration.graph.title" => .Some(.Text),
+        "iteration.list.summary" => .Some(.TextMuted),
+        "iteration.list.title" => .Some(.Text),
+        "iteration.status.label" => .Some(.TextMuted),
+        "iteration.status.progress" => .Some(.Primary),
+        "iteration.status.value" => .Some(.Text),
+        "list.heading" => .Some(.Primary),
+        "list.summary" => .Some(.TextMuted),
+        "log.debug" => .Some(.PrimaryLight),
+        "log.error" => .Some(.Error),
+        "log.info" => .Some(.Primary),
+        "log.timestamp" => .Some(.TextDim),
+        "log.trace" => .Some(.TextDim),
+        "log.warn" => .Some(.Warning),
+        "markdown.alert.caution.border" => .Some(.Error),
+        "markdown.alert.important.border" => .None,
+        "markdown.alert.note.border" => .Some(.Primary),
+        "markdown.alert.tip.border" => .Some(.Success),
+        "markdown.alert.warning.border" => .Some(.Warning),
+        "markdown.blockquote" => .Some(.TextMuted),
+        "markdown.blockquote.border" => .Some(.TextDim),
+        "markdown.code.block" => .Some(.Text),
+        "markdown.code.border" => .Some(.PrimaryDark),
+        "markdown.code.inline" => .Some(.Accent),
+        "markdown.emphasis" => .None,
+        "markdown.heading" => .Some(.Primary),
+        "markdown.link" => .Some(.Primary),
+        "markdown.rule" => .Some(.Border),
+        "markdown.strong" => .None,
+        "meta.not_set" => .Some(.TextDim),
+        "meta.value" => .Some(.Text),
+        "message.created.label" => .Some(.Text),
+        "message.success.icon" => .Some(.Success),
+        "message.updated.label" => .Some(.Text),
+        "migrate.count" => .Some(.Primary),
+        "muted" => .Some(.TextMuted),
+        "note.detail.label" => .Some(.TextMuted),
+        "note.detail.separator" => .Some(.Border),
+        "note.detail.value" => .Some(.Text),
+        "note.list.body" => .Some(.TextMuted),
+        "note.list.id" => .Some(.Primary),
+        "project.list.archived.badge" => .Some(.TextDim),
+        "project.list.root" => .Some(.Text),
+        "project.list.root.archived" => .Some(.TextDim),
+        "project.show.value" => .Some(.Text),
+        "search.expand.separator" => .Some(.Border),
+        "search.no_results.hint" => .Some(.TextDim),
+        "search.query" => .Some(.Text),
+        "search.summary" => .Some(.TextMuted),
+        "search.type.label" => .Some(.TextMuted),
+        "serve.url" => .Some(.Primary),
+        "status.cancelled" => .Some(.TextDim),
+        "status.done" => .Some(.Success),
+        "status.in_progress" => .Some(.Warning),
+        "status.open" => .Some(.Text),
+        "success" => .Some(.Success),
+        "tag" => .Some(.Primary),
+        "tag.list.count" => .Some(.TextMuted),
+        "tag.list.heading" => .Some(.Primary),
+        "task.detail.label" => .Some(.TextMuted),
+        "task.detail.separator" => .Some(.Border),
+        "task.detail.title" => .Some(.Text),
+        "task.detail.value" => .Some(.Text),
+        "task.list.icon.cancelled" => .Some(.TextDim),
+        "task.list.icon.done" => .Some(.Success),
+        "task.list.icon.in_progress" => .Some(.Warning),
+        "task.list.icon.open" => .Some(.Text),
+        "task.list.priority" => .Some(.TextMuted),
+        "task.list.title" => .Some(.Text),
+        "task.list.title.cancelled" => .Some(.TextDim),
+        _ => .None,
+    }
+}
+
+/// Style of the `artifact.detail.label` token.
+pub fn Theme.artifact_detail_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[0]
+}
+
+/// Style of the `artifact.detail.separator` token.
+pub fn Theme.artifact_detail_separator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[1]
+}
+
+/// Style of the `artifact.detail.value` token.
+pub fn Theme.artifact_detail_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[2]
+}
+
+/// Style of the `artifact.list.archived.badge` token.
+pub fn Theme.artifact_list_archived_badge(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[3]
+}
+
+/// Style of the `artifact.list.tag.archived` token.
+pub fn Theme.artifact_list_tag_archived(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[4]
+}
+
+/// Style of the `artifact.list.title` token.
+pub fn Theme.artifact_list_title(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[5]
+}
+
+/// Style of the `artifact.list.title.archived` token.
+pub fn Theme.artifact_list_title_archived(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[6]
+}
+
+/// Style of the `banner.author` token.
+pub fn Theme.banner_author(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[7]
+}
+
+/// Style of the `banner.gradient.end` token.
+pub fn Theme.banner_gradient_end(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[8]
+}
+
+/// Style of the `banner.gradient.start` token.
+pub fn Theme.banner_gradient_start(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[9]
+}
+
+/// Style of the `banner.shadow` token.
+pub fn Theme.banner_shadow(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[10]
+}
+
+/// Style of the `banner.update.command` token.
+pub fn Theme.banner_update_command(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[11]
+}
+
+/// Style of the `banner.update.hint` token.
+pub fn Theme.banner_update_hint(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[12]
+}
+
+/// Style of the `banner.update.message` token.
+pub fn Theme.banner_update_message(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[13]
+}
+
+/// Style of the `banner.update.version` token.
+pub fn Theme.banner_update_version(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[14]
+}
+
+/// Style of the `banner.version` token.
+pub fn Theme.banner_version(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[15]
+}
+
+/// Style of the `banner.version.date` token.
+pub fn Theme.banner_version_date(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[16]
+}
+
+/// Style of the `banner.version.revision` token.
+pub fn Theme.banner_version_revision(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[17]
+}
+
+/// Style of the `border` token.
+pub fn Theme.border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[18]
+}
+
+/// Style of the `config.heading` token.
+pub fn Theme.config_heading(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[19]
+}
+
+/// Style of the `config.label` token.
+pub fn Theme.config_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[20]
+}
+
+/// Style of the `config.no_overrides` token.
+pub fn Theme.config_no_overrides(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[21]
+}
+
+/// Style of the `config.value` token.
+pub fn Theme.config_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[22]
+}
+
+/// Style of the `confirm.description` token.
+pub fn Theme.confirm_description(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[23]
+}
+
+/// Style of the `confirm.indicator` token.
+pub fn Theme.confirm_indicator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[24]
+}
+
+/// Style of the `confirm.selected` token.
+pub fn Theme.confirm_selected(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[25]
+}
+
+/// Style of the `confirm.unselected` token.
+pub fn Theme.confirm_unselected(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[26]
+}
+
+/// Style of the `emphasis` token.
+pub fn Theme.emphasis(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[27]
+}
+
+/// Style of the `error` token.
+pub fn Theme.error(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[28]
+}
+
+/// Style of the `id.prefix` token.
+pub fn Theme.id_prefix(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[29]
+}
+
+/// Style of the `id.rest` token.
+pub fn Theme.id_rest(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[30]
+}
+
+/// Style of the `indicator.blocked` token.
+pub fn Theme.indicator_blocked(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[31]
+}
+
+/// Style of the `indicator.blocked_by.id` token.
+pub fn Theme.indicator_blocked_by_id(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[32]
+}
+
+/// Style of the `indicator.blocked_by.label` token.
+pub fn Theme.indicator_blocked_by_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[33]
+}
+
+/// Style of the `indicator.blocking` token.
+pub fn Theme.indicator_blocking(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[34]
+}
+
+/// Style of the `init.command.prefix` token.
+pub fn Theme.init_command_prefix(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[35]
+}
+
+/// Style of the `init.label` token.
+pub fn Theme.init_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[36]
+}
+
+/// Style of the `init.section` token.
+pub fn Theme.init_section(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[37]
+}
+
+/// Style of the `init.value` token.
+pub fn Theme.init_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[38]
+}
+
+/// Style of the `iteration.detail.count.blocked` token.
+pub fn Theme.iteration_detail_count_blocked(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[39]
+}
+
+/// Style of the `iteration.detail.count.done` token.
+pub fn Theme.iteration_detail_count_done(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[40]
+}
+
+/// Style of the `iteration.detail.count.in_progress` token.
+pub fn Theme.iteration_detail_count_in_progress(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[41]
+}
+
+/// Style of the `iteration.detail.count.open` token.
+pub fn Theme.iteration_detail_count_open(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[42]
+}
+
+/// Style of the `iteration.detail.label` token.
+pub fn Theme.iteration_detail_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[43]
+}
+
+/// Style of the `iteration.detail.value` token.
+pub fn Theme.iteration_detail_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[44]
+}
+
+/// Style of the `iteration.graph.branch` token.
+pub fn Theme.iteration_graph_branch(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[45]
+}
+
+/// Style of the `iteration.graph.phase.icon` token.
+pub fn Theme.iteration_graph_phase_icon(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[46]
+}
+
+/// Style of the `iteration.graph.phase.label` token.
+pub fn Theme.iteration_graph_phase_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[47]
+}
+
+/// Style of the `iteration.graph.phase.name` token.
+pub fn Theme.iteration_graph_phase_name(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[48]
+}
+
+/// Style of the `iteration.graph.separator` token.
+pub fn Theme.iteration_graph_separator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[49]
+}
+
+/// Style of the `iteration.graph.title` token.
+pub fn Theme.iteration_graph_title(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[50]
+}
+
+/// Style of the `iteration.list.summary` token.
+pub fn Theme.iteration_list_summary(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[51]
+}
+
+/// Style of the `iteration.list.title` token.
+pub fn Theme.iteration_list_title(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[52]
+}
+
+/// Style of the `iteration.status.label` token.
+pub fn Theme.iteration_status_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[53]
+}
+
+/// Style of the `iteration.status.progress` token.
+pub fn Theme.iteration_status_progress(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[54]
+}
+
+/// Style of the `iteration.status.value` token.
+pub fn Theme.iteration_status_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[55]
+}
+
+/// Style of the `list.heading` token.
+pub fn Theme.list_heading(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[56]
+}
+
+/// Style of the `list.summary` token.
+pub fn Theme.list_summary(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[57]
+}
+
+/// Style of the `log.debug` token.
+pub fn Theme.log_debug(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[58]
+}
+
+/// Style of the `log.error` token.
+pub fn Theme.log_error(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[59]
+}
+
+/// Style of the `log.info` token.
+pub fn Theme.log_info(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[60]
+}
+
+/// Style of the `log.timestamp` token.
+pub fn Theme.log_timestamp(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[61]
+}
+
+/// Style of the `log.trace` token.
+pub fn Theme.log_trace(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[62]
+}
+
+/// Style of the `log.warn` token.
+pub fn Theme.log_warn(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[63]
+}
+
+/// Style of the `markdown.alert.caution.border` token.
+pub fn Theme.markdown_alert_caution_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[64]
+}
+
+/// Style of the `markdown.alert.important.border` token.
+pub fn Theme.markdown_alert_important_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[65]
+}
+
+/// Style of the `markdown.alert.note.border` token.
+pub fn Theme.markdown_alert_note_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[66]
+}
+
+/// Style of the `markdown.alert.tip.border` token.
+pub fn Theme.markdown_alert_tip_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[67]
+}
+
+/// Style of the `markdown.alert.warning.border` token.
+pub fn Theme.markdown_alert_warning_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[68]
+}
+
+/// Style of the `markdown.blockquote` token.
+pub fn Theme.markdown_blockquote(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[69]
+}
+
+/// Style of the `markdown.blockquote.border` token.
+pub fn Theme.markdown_blockquote_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[70]
+}
+
+/// Style of the `markdown.code.block` token.
+pub fn Theme.markdown_code_block(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[71]
+}
+
+/// Style of the `markdown.code.border` token.
+pub fn Theme.markdown_code_border(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[72]
+}
+
+/// Style of the `markdown.code.inline` token.
+pub fn Theme.markdown_code_inline(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[73]
+}
+
+/// Style of the `markdown.emphasis` token.
+pub fn Theme.markdown_emphasis(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[74]
+}
+
+/// Style of the `markdown.heading` token.
+pub fn Theme.markdown_heading(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[75]
+}
+
+/// Style of the `markdown.link` token.
+pub fn Theme.markdown_link(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[76]
+}
+
+/// Style of the `markdown.rule` token.
+pub fn Theme.markdown_rule(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[77]
+}
+
+/// Style of the `markdown.strong` token.
+pub fn Theme.markdown_strong(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[78]
+}
+
+/// Style of the `meta.not_set` token.
+pub fn Theme.meta_not_set(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[79]
+}
+
+/// Style of the `meta.value` token.
+pub fn Theme.meta_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[80]
+}
+
+/// Style of the `message.created.label` token.
+pub fn Theme.message_created_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[81]
+}
+
+/// Style of the `message.success.icon` token.
+pub fn Theme.message_success_icon(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[82]
+}
+
+/// Style of the `message.updated.label` token.
+pub fn Theme.message_updated_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[83]
+}
+
+/// Style of the `migrate.count` token.
+pub fn Theme.migrate_count(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[84]
+}
+
+/// Style of the `muted` token.
+pub fn Theme.muted(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[85]
+}
+
+/// Style of the `note.detail.label` token.
+pub fn Theme.note_detail_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[86]
+}
+
+/// Style of the `note.detail.separator` token.
+pub fn Theme.note_detail_separator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[87]
+}
+
+/// Style of the `note.detail.value` token.
+pub fn Theme.note_detail_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[88]
+}
+
+/// Style of the `note.list.body` token.
+pub fn Theme.note_list_body(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[89]
+}
+
+/// Style of the `note.list.id` token.
+pub fn Theme.note_list_id(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[90]
+}
+
+/// Style of the `project.list.archived.badge` token.
+pub fn Theme.project_list_archived_badge(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[91]
+}
+
+/// Style of the `project.list.root` token.
+pub fn Theme.project_list_root(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[92]
+}
+
+/// Style of the `project.list.root.archived` token.
+pub fn Theme.project_list_root_archived(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[93]
+}
+
+/// Style of the `project.show.value` token.
+pub fn Theme.project_show_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[94]
+}
+
+/// Style of the `search.expand.separator` token.
+pub fn Theme.search_expand_separator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[95]
+}
+
+/// Style of the `search.no_results.hint` token.
+pub fn Theme.search_no_results_hint(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[96]
+}
+
+/// Style of the `search.query` token.
+pub fn Theme.search_query(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[97]
+}
+
+/// Style of the `search.summary` token.
+pub fn Theme.search_summary(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[98]
+}
+
+/// Style of the `search.type.label` token.
+pub fn Theme.search_type_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[99]
+}
+
+/// Style of the `serve.url` token.
+pub fn Theme.serve_url(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[100]
+}
+
+/// Style of the `status.cancelled` token.
+pub fn Theme.status_cancelled(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[101]
+}
+
+/// Style of the `status.done` token.
+pub fn Theme.status_done(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[102]
+}
+
+/// Style of the `status.in_progress` token.
+pub fn Theme.status_in_progress(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[103]
+}
+
+/// Style of the `status.open` token.
+pub fn Theme.status_open(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[104]
+}
+
+/// Style of the `success` token.
+pub fn Theme.success(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[105]
+}
+
+/// Style of the `tag` token.
+pub fn Theme.tag(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[106]
+}
+
+/// Style of the `tag.list.count` token.
+pub fn Theme.tag_list_count(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[107]
+}
+
+/// Style of the `tag.list.heading` token.
+pub fn Theme.tag_list_heading(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[108]
+}
+
+/// Style of the `task.detail.label` token.
+pub fn Theme.task_detail_label(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[109]
+}
+
+/// Style of the `task.detail.separator` token.
+pub fn Theme.task_detail_separator(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[110]
+}
+
+/// Style of the `task.detail.title` token.
+pub fn Theme.task_detail_title(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[111]
+}
+
+/// Style of the `task.detail.value` token.
+pub fn Theme.task_detail_value(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[112]
+}
+
+/// Style of the `task.list.icon.cancelled` token.
+pub fn Theme.task_list_icon_cancelled(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[113]
+}
+
+/// Style of the `task.list.icon.done` token.
+pub fn Theme.task_list_icon_done(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[114]
+}
+
+/// Style of the `task.list.icon.in_progress` token.
+pub fn Theme.task_list_icon_in_progress(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[115]
+}
+
+/// Style of the `task.list.icon.open` token.
+pub fn Theme.task_list_icon_open(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[116]
+}
+
+/// Style of the `task.list.priority` token.
+pub fn Theme.task_list_priority(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[117]
+}
+
+/// Style of the `task.list.title` token.
+pub fn Theme.task_list_title(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[118]
+}
+
+/// Style of the `task.list.title.cancelled` token.
+pub fn Theme.task_list_title_cancelled(t: Theme) -> gest.ui.yansi.Style {
+    t.styles[119]
+}
+

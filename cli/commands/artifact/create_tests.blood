@@ -1,0 +1,32 @@
+namespace gest.cmdline.commands.artifact.create
+
+// Tests of the artifact create port that need no project: the NDJSON batch record decoder.
+
+/// The decoded record, or serde_json's error, as the reference program prints it:
+/// `{"ok":{...}}` with every field (absent ones `null`), or `{"err":"<message>"}`.
+pub fn describe_batch_case(src: str) -> str {
+    match (try decode_batch_record(src)) {
+        .Ok(r) => {
+            let tags: gest.serde_json.Value = match r.tags {
+                .Some(t) => gest.serde_json.Value.Array { items: [gest.store.json_str(x) for x in t] },
+                .None => gest.serde_json.Value.Null,
+            }
+            let ok = gest.store.json_object([
+                gest.store.json_entry("body", gest.store.json_opt_str(r.body)),
+                gest.store.json_entry("iteration", gest.store.json_opt_str(r.iteration)),
+                gest.store.json_entry("metadata", r.metadata ?? gest.serde_json.Value.Null),
+                gest.store.json_entry("tags", tags),
+                gest.store.json_entry("title", gest.store.json_str(r.title)),
+            ])
+            gest.serde_json.to_string(gest.store.json_object([gest.store.json_entry("ok", ok)]))
+        },
+        .Err(e) => gest.serde_json.to_string(gest.store.json_object([gest.store.json_entry("err", gest.store.json_str(e.message()))])),
+    }
+}
+
+test "extra::artifact::create::batch records decode by key or by position" {
+    assert describe_batch_case(r#"{"title":"t"}"#) == r#"{"ok":{"body":null,"iteration":null,"metadata":null,"tags":null,"title":"t"}}"#
+    assert describe_batch_case(r#"[null,"i",{"a":1},["x"],"t"]"#) == r#"{"ok":{"body":null,"iteration":"i","metadata":{"a":1},"tags":["x"],"title":"t"}}"#
+    assert describe_batch_case(r#"{"body":"b"}"#) == r#"{"err":"missing field `title` at line 1 column 12"}"#
+    assert describe_batch_case(r#"[null,null,null,null]"#) == r#"{"err":"invalid length 4, expected struct BatchRecord with 5 elements at line 1 column 21"}"#
+}

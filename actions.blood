@@ -1,0 +1,160 @@
+namespace gest.actions
+
+// Port of src/actions.rs: the actions that several commands share, written once over the entity
+// kinds.
+//
+// Rust states what an entity can do with traits (`Findable`, `HasMetadata`, `HasNotes`,
+// `Prefixable`, `Taggable`, and `transition::HasStatus`) and binds them to the store with the
+// unit structs `Artifact`, `Iteration` and `Task`; the generic actions take the struct as a type
+// parameter, such as `actions::tag::tag::<actions::Task>(..)`. The port passes the kind as a value
+// of the enum `Entity` instead, and the trait methods become functions that match on it. A model
+// of any kind travels as `Model`. Which kinds an action accepts is a convention here, as the
+// traits enforce it in Rust:
+//
+// | Rust trait   | Kinds                       |
+// |--------------|-----------------------------|
+// | `Findable`, `HasMetadata`, `Prefixable`, `Taggable` | `Artifact`, `Iteration`, `Task` |
+// | `HasNotes`   | `Artifact`, `Task`          |
+// | `HasStatus`  | `Iteration`, `Task`         |
+
+/// The entity kinds the actions bind (`actions::Artifact`, `actions::Iteration`, `actions::Task`).
+@derive(Copy, Eq, Show)
+pub enum Entity {
+    Artifact
+    Iteration
+    Task
+}
+
+/// A domain model of one of the kinds (`Findable::Model`).
+@derive(Eq, Show)
+pub enum Model {
+    Artifact { m: gest.store.model.artifact.Model }
+    Iteration { m: gest.store.model.iteration.Model }
+    Task { m: gest.store.model.task.Model }
+}
+
+/// A status of a kind that has one (`HasStatus::Status`).
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Iteration { s: gest.store.model.primitives.iteration_status.IterationStatus }
+    Task { s: gest.store.model.primitives.task_status.TaskStatus }
+}
+
+/// The status's `Display` text, such as `in-progress`.
+pub fn Status.to_string(status: Status) -> str {
+    match status {
+        .Iteration { s } => s.to_string(),
+        .Task { s } => s.to_string(),
+    }
+}
+
+/// `Findable::entity_type`: the entity type for envelope and sidecar loading.
+pub fn Entity.entity_type(e: Entity) -> gest.store.model.primitives.entity_type.EntityType {
+    match e {
+        .Artifact => .Artifact,
+        .Iteration => .Iteration,
+        .Task => .Task,
+    }
+}
+
+/// `Findable::table`: the `resolve` table used for prefix resolution.
+pub fn Entity.table(e: Entity) -> gest.store.repo.resolve.Table {
+    match e {
+        .Artifact => .Artifacts,
+        .Iteration => .Iterations,
+        .Task => .Tasks,
+    }
+}
+
+/// `HasMetadata::event_table`: the table name used when recording transaction events.
+pub fn Entity.event_table(e: Entity) -> str {
+    match e {
+        .Artifact => "artifacts",
+        .Iteration => "iterations",
+        .Task => "tasks",
+    }
+}
+
+/// `Findable::find_by_id`: fetch the entity by its full resolved ID; a store error (`NotFound`)
+/// when no entity has that ID.
+pub fn Entity.find_by_id(e: Entity, conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id) -> Model needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    match e {
+        .Artifact => Model.Artifact { m: gest.store.repo.artifact.find_required_by_id(conn, id)? },
+        .Iteration => Model.Iteration { m: gest.store.repo.iteration.find_required_by_id(conn, id)? },
+        .Task => Model.Task { m: gest.store.repo.task.find_required_by_id(conn, id)? },
+    }
+}
+
+/// `Prefixable::prefix_length`: how many leading characters of `id` to highlight so it stands
+/// apart from the project's other entities of the same kind.
+pub fn Entity.prefix_length(e: Entity, conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, id: str) -> u64 needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    match e {
+        .Artifact => gest.store.repo.artifact.prefix_length_for_id(conn, project_id, id)?,
+        .Iteration => gest.store.repo.iteration.prefix_length_for_id(conn, project_id, id)?,
+        .Task => gest.store.repo.task.prefix_length_for_id(conn, project_id, id)?,
+    }
+}
+
+/// `HasMetadata::metadata_patch` then `HasMetadata::update`: replace the metadata of the entity
+/// `id` with `metadata` and return the model as stored.
+pub fn Entity.update_metadata(e: Entity, conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, metadata: gest.serde_json.Value) -> Model needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock } fails { gest.store.Error } {
+    match e {
+        .Artifact => Model.Artifact { m: gest.store.repo.artifact.update(conn, id, gest.store.model.artifact.Patch { metadata: .Some(metadata.clone()) })? },
+        .Iteration => Model.Iteration { m: gest.store.repo.iteration.update(conn, id, gest.store.model.iteration.Patch { metadata: .Some(metadata.clone()) })? },
+        .Task => Model.Task { m: gest.store.repo.task.update(conn, id, gest.store.model.task.Patch { metadata: .Some(metadata.clone()) })? },
+    }
+}
+
+/// `HasStatus::status_patch` then `HasMetadata::update`: set the status of the entity `id`.
+/// A status of the other kind is a caller bug (Rust's types rule it out); it traps.
+pub fn Entity.update_status(e: Entity, conn: gest.store.sqlite.Conn, id: gest.store.model.primitives.id.Id, status: Status) -> Model needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Clock } fails { gest.store.Error } {
+    match status {
+        .Iteration { s } => {
+            assert e == .Iteration
+            Model.Iteration { m: gest.store.repo.iteration.update(conn, id, gest.store.model.iteration.Patch { status: .Some(s) })? }
+        },
+        .Task { s } => {
+            assert e == .Task
+            Model.Task { m: gest.store.repo.task.update(conn, id, gest.store.model.task.Patch { status: .Some(s) })? }
+        },
+    }
+}
+
+/// `serde_json::to_value(&model)`.
+pub fn Model.to_json(model: Model) -> gest.serde_json.Value {
+    match model {
+        .Artifact { m } => m.to_json(),
+        .Iteration { m } => m.to_json(),
+        .Task { m } => m.to_json(),
+    }
+}
+
+/// `HasMetadata::metadata`: the entity's metadata, a JSON value.
+pub fn Model.metadata(model: Model) -> gest.serde_json.Value {
+    match model {
+        .Artifact { m } => m.metadata.clone(),
+        .Iteration { m } => m.metadata.clone(),
+        .Task { m } => m.metadata.clone(),
+    }
+}
+
+/// `HasStatus::status`. An artifact has no status (no `HasStatus`); it traps.
+pub fn Model.status(model: Model) -> Status {
+    match model {
+        .Iteration { m } => Status.Iteration { s: m.status },
+        .Task { m } => Status.Task { s: m.status },
+        .Artifact { .. } => {
+            assert false
+            Status.Task { s: .Open }
+        },
+    }
+}
+
+/// `HasStatus::title`: the entity's title, used by success messages.
+pub fn Model.title(model: Model) -> str {
+    match model {
+        .Artifact { m } => m.title.clone(),
+        .Iteration { m } => m.title.clone(),
+        .Task { m } => m.title.clone(),
+    }
+}

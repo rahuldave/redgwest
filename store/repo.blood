@@ -1,0 +1,70 @@
+namespace gest.store.repo
+
+// Port of src/store/repo.rs: data-access repositories for domain models.
+//
+// Each child namespace (`gest.store.repo.task`, `.tag`, `.transaction` and so on) wraps a single
+// table, or a tightly coupled set of tables, and exposes free functions that take a
+// `gest.store.sqlite.Conn` so the caller controls transaction boundaries. Rust's `pub mod` lines
+// have no Blood form: a namespace exists once a file declares it.
+//
+// The two helpers below stand in for libsql's `conn.query(..).await?` and `conn.execute(..).await?`
+// with `impl From<libsql::Error> for store::Error`: they run the call and turn a failure into
+// `Error::Database`. They add no behaviour of their own.
+
+/// `conn.query(sql, params).await?`, kept open as libsql's `Rows` until the caller closes it, for
+/// the places where Rust writes while its statement is still on a row.
+pub fn open_rows(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> gest.store.sqlite.Rows
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    match (try conn.rows(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `rows.next().await?`.
+pub fn next_row(mut rows: gest.store.sqlite.Rows) -> Option<Vec<gest.store.sqlite.Val>>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    match (try rows.next()) {
+        .Ok(r) => r,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `conn.query(sql, params).await?`, collecting every row.
+pub fn query(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> Vec<Vec<gest.store.sqlite.Val>>
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    match (try conn.query(sql, params)) {
+        .Ok(rows) => rows,
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `conn.execute(sql, params).await?`: the number of rows changed.
+pub fn execute(conn: gest.store.sqlite.Conn, sql: str, params: [gest.store.sqlite.Val]) -> u64
+    needs { gest.store.sqlite.Lite }
+    fails { gest.store.Error }
+{
+    match (try conn.execute(sql, params)) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => fail gest.store.Error.from_sql(e),
+    }
+}
+
+/// `Value::from(s)`: a TEXT parameter.
+pub fn text(s: str) -> gest.store.sqlite.Val {
+    gest.store.sqlite.Val.Text(s.clone())
+}
+
+/// An `Option<String>` parameter: TEXT, or NULL for `None`.
+pub fn opt_text(s: Option<str>) -> gest.store.sqlite.Val {
+    match s {
+        .Some(x) => gest.store.sqlite.Val.Text(x.clone()),
+        .None => gest.store.sqlite.Val.Null,
+    }
+}

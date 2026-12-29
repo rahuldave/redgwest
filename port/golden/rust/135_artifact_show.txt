@@ -1,0 +1,23 @@
+cmd: gest artifact show <id24>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id24>
+
+  title    Architecture decision
+  tags     #adr  #design
+
+  ────────────────────────────────── content ───────────────────────────────────
+
+  ## Context
+  
+  
+  We need a store.
+  
+  | quoted
+  
+  1. one
+  2. two
+
+  ──────────────────────────────────────────────────────────────────────────────
+--- stderr ---

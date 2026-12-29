@@ -1,0 +1,55 @@
+namespace gest.cmdline.meta_args
+
+// Port of src/cli/meta_args.rs: the shared `--metadata` / `--metadata-json` parsing of the
+// create and update commands.
+
+/// Build a metadata object from repeated `--metadata key=value` pairs and `--metadata-json
+/// '<json-object>'` strings, layered on top of an optional `base`.
+///
+/// With no pairs and no blobs, `base` comes back unchanged. Otherwise `base` (or `{}` when it is
+/// absent or not an object) gets each pair, split at the first `=`, its value inferred by
+/// `parse_scalar` and stored at its dot path; then each blob's members are merged on top
+/// (shallow), so they can override. Fails with `Error::Argument` for a pair with no `=`, a key path
+/// that is too deep, or a blob that is not JSON or not an object.
+pub fn build_metadata(base: Option<gest.serde_json.Value>, pairs: Vec<str>, json_blobs: Vec<str>) -> Option<gest.serde_json.Value> fails { gest.cmdline.Error } {
+    if pairs.is_empty() && json_blobs.is_empty() {
+        return base.clone()
+    }
+
+    let metadata: gest.serde_json.Value = match base {
+        .Some(v) => if v.is_object() { v.clone() } else { gest.serde_json.Value.object() },
+        .None => gest.serde_json.Value.object(),
+    }
+
+    for pair in pairs {
+        let at: Option<u64> = try pair.find("=")
+        let .Some(i) = at else {
+            fail gest.cmdline.Error.Argument { msg: "invalid --metadata pair (expected key=value): ${pair}" }
+        }
+        let key = pair[0..i].clone()
+        let raw = pair[i + 1..pair.len()].clone()
+        let value = gest.store.meta.parse_scalar(raw)
+        if !gest.store.meta.set_path(mut metadata, key, value) {
+            fail gest.cmdline.Error.Argument { msg: "invalid --metadata key path: ${key}" }
+        }
+    }
+
+    for blob in json_blobs {
+        let parsed = match (try gest.serde_json.from_str(blob)) {
+            .Ok(v) => v,
+            .Err(e) => fail gest.cmdline.Error.Argument { msg: "invalid --metadata-json: ${e.message()}" },
+        }
+        let .Object { entries: object } = parsed else {
+            fail gest.cmdline.Error.Argument { msg: "--metadata-json must be a JSON object" }
+        }
+        if metadata is .Object { entries: existing } {
+            let merged = existing.clone()
+            for e in object {
+                let _ = gest.serde_json.map_insert(mut merged, e.key, e.value.clone())
+            }
+            metadata = gest.serde_json.Value.Object { entries: merged }
+        }
+    }
+
+    .Some(metadata)
+}

@@ -1,0 +1,725 @@
+namespace gest.cmdline
+
+// Parse outcomes of the command lines the earlier parser got wrong, against the oracle's
+// text (captured from oracle/gest-rust with port/scripts/cli_fuzz.py's sandbox).
+
+/// What the outcome prints, without styles, and the exit status.
+priv fn shown(args: Vec<str>) -> (str, u8) {
+    match parse(args) {
+        .Help { path, long, bin } => (help_text_for(path, long, false, false, bin), 0),
+        .HelpOnMissing { path, bin } => (help_text_for(path, false, false, false, bin), 2),
+        .Fail { message } => (gest.cmdline.strip.strip(message), 2),
+        .Run { .. } => ("(parsed)", 0),
+    }
+}
+
+test "an option value may not start with `-`" {
+    let (text, code) = shown(["task", "create", "x", "--tag", "-a"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '-a' found\n\n  tip: to pass '-a' as a value, use '-- -a'\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "`--` after an option that wants a value leaves it empty" {
+    let (text, code) = shown(["task", "create", "--tag", "--", "x"])
+    assert code == 2
+    std.r#test.expect(text, "error: a value is required for '--tag <TAG>' but none was supplied\n\nFor more information, try '--help'.\n")
+}
+
+test "help with a flag is an unknown subcommand" {
+    let (text, code) = shown(["help", "-p"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand '-p'\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+
+test "help past a leaf is an unknown subcommand" {
+    let (text, code) = shown(["help", "task", "new", "a"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand 'a'\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "help of the help subcommand past its end" {
+    let (text, code) = shown(["help", "help", "help"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand 'help'\n\nUsage: gest help [COMMAND]...\n")
+}
+
+test "help with -V is an unknown subcommand" {
+    let (text, code) = shown(["help", "-V", "task"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand '-V'\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+
+test "a flag given a value is an unexpected value" {
+    let (text, code) = shown(["--no-color="])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected value '' for '--no-color' found; no more were expected\n\nUsage: gest --no-color\n\nFor more information, try '--help'.\n")
+}
+
+test "a flag given a value names the matched group" {
+    let (text, code) = shown(["-v", "--no-color=x"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected value 'x' for '--no-color' found; no more were expected\n\nUsage: gest <--no-color|--no-pager|--version|--verbose...>\n\nFor more information, try '--help'.\n")
+}
+
+test "a count flag shows its dots" {
+    let (text, code) = shown(["--verbose=1"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected value '1' for '--verbose...' found; no more were expected\n\nUsage: gest --verbose...\n\nFor more information, try '--help'.\n")
+}
+
+test "a similar argument is suggested" {
+    let (text, code) = shown(["task", "create", "--prio", "1"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '--prio' found\n\n  tip: a similar argument exists: '--priority'\n\nUsage: gest task create --priority <PRIORITY> [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "a similar global flag is suggested" {
+    let (text, code) = shown(["--no-colour"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '--no-colour' found\n\n  tip: a similar argument exists: '--no-color'\n\nUsage: gest --no-color\n\nFor more information, try '--help'.\n")
+}
+
+test "up to three similar subcommands are suggested" {
+    let (text, code) = shown(["task", "crate"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand 'crate'\n\n  tip: some similar subcommands exist: 'cancel', 'update', 'create'\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n")
+}
+
+test "-V does not act before the parse ends" {
+    let (text, code) = shown(["-V", ""])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand ''\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+
+test "--version with a group still needs its subcommand" {
+    let (text, code) = shown(["--version", "task"])
+    assert code == 2
+    std.r#test.expect(text, "Manage tasks\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nCommands:\n  block     Mark a task as blocking another task\n  cancel    Cancel a task\n  claim     Claim a task (assign and mark in-progress)\n  complete  Mark a task as done\n  create    Create a new task [alias: new]\n  delete    Delete a task and its dependent rows [alias: rm]\n  link      Link a task to another entity\n  list      List tasks [alias: ls]\n  meta      Get or set custom metadata\n  note      Manage notes on a task\n  show      Show a task [alias: view]\n  tag       Add a tag to a task\n  unlink    Remove a relationship from a task\n  untag     Remove a tag from a task\n  update    Update a task [alias: edit]\n  help      Print this message or the help of the given subcommand(s)\n\nOptions:\n      --no-color    Disable ANSI color output\n      --no-pager    Disable paging of long command output\n  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)\n  -h, --help        Print help\n")
+}
+
+test "combined shorts reach -h" {
+    let (text, code) = shown(["task", "-vh"])
+    assert code == 0
+    std.r#test.expect(text, "Manage tasks\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nCommands:\n  block     Mark a task as blocking another task\n  cancel    Cancel a task\n  claim     Claim a task (assign and mark in-progress)\n  complete  Mark a task as done\n  create    Create a new task [alias: new]\n  delete    Delete a task and its dependent rows [alias: rm]\n  link      Link a task to another entity\n  list      List tasks [alias: ls]\n  meta      Get or set custom metadata\n  note      Manage notes on a task\n  show      Show a task [alias: view]\n  tag       Add a tag to a task\n  unlink    Remove a relationship from a task\n  untag     Remove a tag from a task\n  update    Update a task [alias: edit]\n  help      Print this message or the help of the given subcommand(s)\n\nOptions:\n      --no-color    Disable ANSI color output\n      --no-pager    Disable paging of long command output\n  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)\n  -h, --help        Print help\n")
+}
+
+test "-vj before the subcommand is unknown" {
+    let (text, code) = shown(["-vj"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '-j' found\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+
+test "-p=1 strips the equals sign" {
+    let (text, code) = shown(["-p=1"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '-p' found\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+
+test "a group with only global flags requires a subcommand" {
+    let (text, code) = shown(["task", "-v"])
+    assert code == 2
+    std.r#test.expect(text, "error: 'gest task' requires a subcommand but one was not provided\n  [subcommands: block, cancel, claim, complete, create, new, delete, rm, link, list, ls, meta, note, show, view, tag, unlink, untag, update, edit, help]\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n")
+}
+
+test "a global flag again on the next level is no conflict" {
+    let (text, code) = shown(["--no-pager", "task", "--no-pager"])
+    assert code == 2
+    std.r#test.expect(text, "error: 'gest task' requires a subcommand but one was not provided\n  [subcommands: block, cancel, claim, complete, create, new, delete, rm, link, list, ls, meta, note, show, view, tag, unlink, untag, update, edit, help]\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n")
+}
+
+test "the invalid value wins over the extra argument" {
+    let (text, code) = shown(["task", "create", "-p", "bad", "x", "y"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value 'bad' for '--priority <PRIORITY>': invalid priority `bad` (accepted: 0-4, critical, high, medium, low, lowest)\n\nFor more information, try '--help'.\n")
+}
+
+test "the usage names the arguments already matched" {
+    let (text, code) = shown(["task", "create", "-j", "--bogus"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: gest task create --json [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "an empty long name is unknown" {
+    let (text, code) = shown(["task", "new", "--=x"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '--' found\n\n  tip: to pass '--' as a value, use '-- --'\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "`--` then a flag at a group is an unknown subcommand" {
+    let (text, code) = shown(["task", "--", "-p"])
+    assert code == 2
+    std.r#test.expect(text, "error: unrecognized subcommand '-p'\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n")
+}
+
+test "a group alone prints its help on stderr" {
+    let (text, code) = shown(["t"])
+    assert code == 2
+    std.r#test.expect(text, "Manage tasks\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nCommands:\n  block     Mark a task as blocking another task\n  cancel    Cancel a task\n  claim     Claim a task (assign and mark in-progress)\n  complete  Mark a task as done\n  create    Create a new task [alias: new]\n  delete    Delete a task and its dependent rows [alias: rm]\n  link      Link a task to another entity\n  list      List tasks [alias: ls]\n  meta      Get or set custom metadata\n  note      Manage notes on a task\n  show      Show a task [alias: view]\n  tag       Add a tag to a task\n  unlink    Remove a relationship from a task\n  untag     Remove a tag from a task\n  update    Update a task [alias: edit]\n  help      Print this message or the help of the given subcommand(s)\n\nOptions:\n      --no-color    Disable ANSI color output\n      --no-pager    Disable paging of long command output\n  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)\n  -h, --help        Print help\n")
+}
+
+test "a required argument names what is missing" {
+    let (text, code) = shown(["task", "create", "-p", "1", "--phase", "2"])
+    assert code == 2
+    std.r#test.expect(text, "error: the following required arguments were not provided:\n  --iteration <ITERATION>\n\nUsage: gest task create --iteration <ITERATION> --priority <PRIORITY> --phase <PHASE> [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "a repeated flag cannot be used twice" {
+    let (text, code) = shown(["task", "create", "-j", "-j"])
+    assert code == 2
+    std.r#test.expect(text, "error: the argument '--json' cannot be used multiple times\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "a missing option value" {
+    let (text, code) = shown(["task", "create", "-p"])
+    assert code == 2
+    std.r#test.expect(text, "error: a value is required for '--priority <PRIORITY>' but none was supplied\n\nFor more information, try '--help'.\n")
+}
+
+test "an invalid enum value lists the possible values" {
+    let (text, code) = shown(["migrate", "--from", "v0"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value 'v0' for '--from <FROM>'\n  [possible values: v0.4]\n\n  tip: a similar value exists: 'v0.4'\n\nFor more information, try '--help'.\n")
+}
+
+test "an empty path is a missing value" {
+    let (text, code) = shown(["generate", "man-pages", ""])
+    assert code == 2
+    std.r#test.expect(text, "error: a value is required for '[OUTPUT_DIR]' but none was supplied\n\nFor more information, try '--help'.\n")
+}
+
+test "a negative number is an unexpected argument" {
+    let (text, code) = shown(["task", "list", "--limit", "-1"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '-1' found\n\nUsage: gest task list [OPTIONS]\n\nFor more information, try '--help'.\n")
+}
+
+test "a number out of range" {
+    let (text, code) = shown(["serve", "--port", "70000"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value '70000' for '--port <PORT>': 70000 is not in 0..=65535\n\nFor more information, try '--help'.\n")
+}
+
+test "an invalid IP address" {
+    let (text, code) = shown(["serve", "-b", "1.2.3"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value '1.2.3' for '--bind <BIND_ADDRESS>': invalid IP address syntax\n\nFor more information, try '--help'.\n")
+}
+
+test "a status from FromStr" {
+    let (text, code) = shown(["task", "list", "-s", "Bogus"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value 'Bogus' for '--status <STATUS>': invalid task status: bogus\n\nFor more information, try '--help'.\n")
+}
+
+test "subcommand after `--`" {
+    let (text, code) = shown(["--", "task"])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument 'task' found\n\n  tip: subcommand 'task' exists; to use it, remove the '--' before it\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+}
+test "each styled help capture strips to its plain capture" {
+    let bad: Vec<str> = []
+    let files: Vec<str> = []
+    let stack: Vec<gest.cmdline.spec.Cmd> = [tree()]
+    while !stack.is_empty() {
+        let c = stack.pop() ?? gest.cmdline.spec.cmd("")
+        let key = std.text.join(c.path, "_")
+        files.push("${key}.help.txt")
+        if gest.cmdline.help.asset("${key}.h.txt").is_some() {
+            files.push("${key}.h.txt")
+        }
+        for s in c.subs {
+            if !s.is_help {
+                stack.push(s.clone())
+            }
+        }
+    }
+    for f in files {
+        let plain = gest.cmdline.help.asset(f) ?? ""
+        let styled = gest.cmdline.help_styled.asset(f) ?? ""
+        if styled == plain || gest.cmdline.strip.strip(styled) != plain {
+            bad.push(f.clone())
+        }
+    }
+    let nobanner = gest.cmdline.help_styled.asset("gest.nobanner.help.txt") ?? ""
+    if gest.cmdline.strip.strip(nobanner) != (gest.cmdline.help.asset("gest.help.txt") ?? "") {
+        bad.push("gest.nobanner.help.txt")
+    }
+    assert files.len() == 95
+    std.r#test.expect(std.text.join(bad, "\n"), "")
+}
+
+test "strip keeps text and whitespace, drops escapes and other control characters" {
+    assert gest.cmdline.strip.strip("\x1b[1m\x1b[31merror:\x1b[0m a\tb\n") == "error: a\tb\n"
+    assert gest.cmdline.strip.strip("\x1b]8;;https://x/\x1b\\link\x1b]8;;\x1b\\") == "link"
+    assert gest.cmdline.strip.strip("a\x07b\x7fc\x01é日") == "abcé日"
+}
+
+test "global values reach every level, the deepest one winning" {
+    let .Run { m } = parse(["-vv", "task", "-v", "new", "x", "--no-color"]) else {
+        assert false
+        return
+    }
+    assert m.path() == ["task", "create"]
+    for l in m.levels {
+        assert l.count("verbosity_level") == 1
+        assert l.flag("no_color")
+        assert !l.flag("no_pager")
+        assert !l.is_present("no_pager")
+    }
+    assert m.root().is_present("verbosity_level")
+}
+
+test "values come back parsed: priority names as numbers, tags split and trimmed" {
+    let .Run { m } = parse(["task", "create", "-pLowest", "--tag", " a , b", "--tag=c"]) else {
+        assert false
+        return
+    }
+    let l = m.leaf()
+    assert l.one("priority") == .Some("4")
+    assert l.many("tag") == ["a", "b", "c"]
+    assert l.one("title").is_none()
+    assert !l.flag("json")
+    let .Run { m: u } = parse(["undo", "+3"]) else {
+        assert false
+        return
+    }
+    assert u.leaf().number("steps") == .Some(3)
+    let .Run { m: d } = parse(["undo"]) else {
+        assert false
+        return
+    }
+    assert d.leaf().number("steps") == .Some(1)
+    assert !d.leaf().is_present("steps")
+}
+
+test "jaro and the suggestion order follow strsim and clap" {
+    assert gest.cmdline.style.jaro("", "") == 1.0
+    assert gest.cmdline.style.jaro("a", "") == 0.0
+    assert gest.cmdline.style.did_you_mean("crate", ["cancel", "create", "update"]) == ["cancel", "update", "create"]
+    assert gest.cmdline.style.did_you_mean("te", ["test", "temp", "possible", "values"]) == ["test", "temp"]
+    assert gest.cmdline.style.did_you_mean("hahaahahah", ["test", "possible", "values"]).is_empty()
+}
+
+test "IP addresses parse as Rust's IpAddr does" {
+    for ok in ["127.0.0.1", "::1", "::", "fe80::1", "::ffff:1.2.3.4", "1:2:3:4:5:6:7:8", "FFFF::", "1:2:3:4:5:6:1.2.3.4"] {
+        assert gest.cmdline.values.is_ip_addr(ok)
+    }
+    for bad in ["1.2.3", "01.2.3.4", "256.1.1.1", "1::2::3", "1:2:3:4:5:6:7:8:9", "g::1", "", "1.2.3.4:80", "12345::"] {
+        assert !gest.cmdline.values.is_ip_addr(bad)
+    }
+}
+
+// ---- Words that are not UTF-8 (clap reads `env::args_os`), the program name from argv[0],
+// and the parse's cost. Expected texts from oracle/gest-rust.
+
+/// The bytes of `s`.
+priv fn b(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// `a`, then the byte `x`, then `c`.
+priv fn with_byte(a: str, x: u8, c: str) -> Vec<u8> {
+    let out = std.bytes.of_str(a)
+    out.push(x)
+    for y in std.bytes.of_str(c) {
+        out.push(y)
+    }
+    out
+}
+
+/// What the outcome of `args` (OS bytes) run as `argv0` prints, without styles, and the exit status.
+priv fn shown_os(argv0: str, args: Vec<Vec<u8>>) -> (str, u8) {
+    match parse_os(.Some(b(argv0)), args) {
+        .Help { path, long, bin } => (help_text_for(path, long, false, false, bin), 0),
+        .HelpOnMissing { path, bin } => (help_text_for(path, false, false, false, bin), 2),
+        .Fail { message } => (gest.cmdline.strip.strip(message), 2),
+        .Run { .. } => ("(parsed)", 0),
+    }
+}
+
+test "a value that is not UTF-8 is clap's invalid UTF-8 error" {
+    let want = "error: invalid UTF-8 was detected in one or more arguments\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n"
+    assert shown_os("gest", [b("task"), b("create"), b("--"), with_byte("", 0xff, "")]) == (want.clone(), 2)
+    assert shown_os("gest", [b("task"), b("create"), b("-d"), with_byte("", 0xc3, ""), b("x")]) == (want.clone(), 2)
+    assert shown_os("gest", [b("task"), b("create"), b("--tag"), with_byte("a,", 0xff, "")]) == (want.clone(), 2)
+    assert shown_os("gest", [b("task"), b("create"), with_byte("-p", 0xff, "")]) == (want, 2)
+}
+
+test "the invalid UTF-8 error comes when the value is stored, before a later argument's error" {
+    let (text, code) = shown_os("gest", [b("i"), b("cancel"), with_byte("", 0xc3, "("), b("--verbose"), b("--no-color=true")])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid UTF-8 was detected in one or more arguments\n\nUsage: gest iteration cancel [OPTIONS] <ID>\n\nFor more information, try '--help'.\n")
+}
+
+test "a ValueEnum refuses bytes that are not UTF-8 as an invalid value" {
+    let (text, code) = shown_os("gest", [b("migrate"), b("--from"), with_byte("", 0xff, "")])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value '\u{FFFD}' for '--from <FROM>'\n  [possible values: v0.4]\n\nFor more information, try '--help'.\n")
+}
+
+test "short flags stop at the first byte that is not UTF-8" {
+    let (text, code) = shown_os("gest", [b("task"), with_byte("-v", 0xff, "v")])
+    assert code == 2
+    std.r#test.expect(text, "error: unexpected argument '-\u{FFFD}v' found\n\nUsage: gest task [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n")
+    let (long, _) = shown_os("gest", [with_byte("--", 0xff, "x=1")])
+    std.r#test.expect(long, "error: unexpected argument '--\u{FFFD}x' found\n\nUsage: gest [OPTIONS] [COMMAND]\n\nFor more information, try '--help'.\n")
+    let (extra, _) = shown_os("gest", [b("task"), b("create"), b("x"), [0xe2, 0x82]])
+    std.r#test.expect(extra, "error: unexpected argument '\u{FFFD}' found\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+}
+
+test "a PathBuf keeps its bytes from the command line to the command" {
+    let raw_dir = with_byte("m", 0xff, "an")
+    let .Run { m } = parse_os(.Some(b("gest")), [b("generate"), b("man-pages"), raw_dir.clone()]) else {
+        assert false
+        return
+    }
+    let .Some(p) = m.leaf().path("output_dir") else {
+        assert false
+        return
+    }
+    assert p.eq_bytes(raw_dir)
+    assert m.leaf().one("output_dir") == .Some("m\u{FFFD}an")
+    let .Run { m: mig } = parse_os(.Some(b("gest")), [b("migrate"), b("--from"), b("v0.4"), b("--path"), with_byte("", 0x80, "")]) else {
+        assert false
+        return
+    }
+    let .Some(q) = mig.leaf().path("path") else {
+        assert false
+        return
+    }
+    assert q.eq_bytes(with_byte("", 0x80, ""))
+}
+
+test "lossy text replaces each maximal invalid sequence as Rust's from_utf8_lossy" {
+    let (t1, at1) = gest.cmdline.parser.lossy([0xe2, 0x82, 'x'])
+    assert t1 == "\u{FFFD}x" && at1 == 0
+    let (t2, _) = gest.cmdline.parser.lossy([0xf0, 0x9f, 0x92])
+    assert t2 == "\u{FFFD}"
+    let (t3, _) = gest.cmdline.parser.lossy([0xed, 0xa0, 0x80])
+    assert t3 == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    let (t4, _) = gest.cmdline.parser.lossy([0xc0, 0xaf, 'a'])
+    assert t4 == "\u{FFFD}\u{FFFD}a"
+    let (t5, at5) = gest.cmdline.parser.lossy([0xc3, 0xa9, 0xff, 0xfe])
+    assert t5 == "\u{e9}\u{FFFD}\u{FFFD}" && at5 == 2
+    let (t6, _) = gest.cmdline.parser.lossy([0xf4, 0x90, 0x80, 0x80])
+    assert t6 == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+}
+
+test "the program name is the file name of argv[0] when it has one in UTF-8" {
+    assert gest.cmdline.build.bin_name_of(b("/x/y/gest-rust")) == .Some("gest-rust")
+    assert gest.cmdline.build.bin_name_of(b("gx/")) == .Some("gx")
+    assert gest.cmdline.build.bin_name_of(b("./gx/.")) == .Some("gx")
+    assert gest.cmdline.build.bin_name_of(b("a b")) == .Some("a b")
+    assert gest.cmdline.build.bin_name_of(b("")) == .None
+    assert gest.cmdline.build.bin_name_of(b("/")) == .None
+    assert gest.cmdline.build.bin_name_of(b(".")) == .None
+    assert gest.cmdline.build.bin_name_of(b("..")) == .None
+    assert gest.cmdline.build.bin_name_of(b("a/..")) == .None
+    assert gest.cmdline.build.bin_name_of(with_byte("x/", 0xff, "y")) == .None
+}
+
+test "usage lines, help and errors name the program as argv[0] does" {
+    let (err, _) = shown_os("/opt/bin/gest-rust", [b("task"), b("create"), b("--bogus")])
+    std.r#test.expect(err, "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: gest-rust task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+    let (help, code) = shown_os("gx", [b("-h")])
+    assert code == 0
+    assert help.contains("\n\nUsage: gx [OPTIONS] [COMMAND]\n\n")
+    let (sub, sub_code) = shown_os("gx", [b("task")])
+    assert sub_code == 2
+    assert sub.starts_with("Manage tasks\n\nUsage: gx task [OPTIONS] <COMMAND>\n\n")
+    let (hh, _) = shown_os("gest-rust", [b("task"), b("help"), b("help")])
+    std.r#test.expect(hh, "Print this message or the help of the given subcommand(s)\n\nUsage: gest-rust task help [COMMAND]...\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n")
+    let .Help { path, long, bin } = parse_os(.Some(b("gx")), [b("task"), b("create"), b("--help")]) else {
+        assert false
+        return
+    }
+    let styled = help_text_for(path, long, true, false, bin)
+    assert styled.contains("${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} ${gest.cmdline.style.lit("gx task create")}")
+}
+
+test "without a program name the root's usage says gest and a subcommand's starts with itself" {
+    let (root, _) = shown_os("", [b("-h")])
+    assert root.contains("\n\nUsage: gest [OPTIONS] [COMMAND]\n\n")
+    let (sub, _) = shown_os("/", [b("task")])
+    assert sub.starts_with("Manage tasks\n\nUsage: task [OPTIONS] <COMMAND>\n\n")
+    let (deep, _) = shown_os("..", [b("task"), b("note"), b("add")])
+    std.r#test.expect(deep, "error: the following required arguments were not provided:\n  --body <BODY>\n  <ID>\n\nUsage: task note add --body <BODY> <ID>\n\nFor more information, try '--help'.\n")
+}
+
+test "a subcommand's usage name carries its parent's required arguments" {
+    // No gest command has both; clap 4.6.7 renders this synthetic one as below (checked with a
+    // build of clap_builder: `Usage: gest --req <REQ> sub [OPTIONS]`).
+    let app = gest.cmdline.spec.cmd("gest")
+        .arg(gest.cmdline.spec.opt("req").long("req").value_name("REQ").required())
+        .sub(gest.cmdline.spec.cmd("sub"))
+    let t = gest.cmdline.build.build(app)
+    assert t.subs[0].usage_name == "gest --req <REQ> sub"
+    assert t.subs[0].bin_name == "gest sub"
+}
+
+/// The fastest of three parses of `args`, in ms, so a busy machine does not fail the bound.
+priv fn best_ms(args: Vec<str>) -> u64 needs { std.sys.Clock } {
+    let best: u64 = 0xffffffffffffffff
+    for _ in 0..3 {
+        let started = std.sys.Clock.now()
+        let o = parse(args)
+        let ms = (std.sys.Clock.now() - started) / 1000000
+        if !(o is .Run { .. }) {
+            return 0xffffffffffffffff
+        }
+        if ms < best {
+            best = ms
+        }
+    }
+    best
+}
+
+test "repeated flags parse in linear time" {
+    provide { std.sys.Host } {
+        // The quadratic parser took 2.5 s for 2,000 `-v` and 53 s for 1,000 `-vvvvvvvvvv`.
+        let args: Vec<str> = []
+        for _ in 0..10000 {
+            args.push("-v")
+        }
+        let .Run { m } = parse(args) else {
+            assert false
+            return
+        }
+        assert m.root().count("verbosity_level") == 255
+        assert best_ms(args) < 1000
+        let packed: Vec<str> = []
+        for _ in 0..1000 {
+            packed.push("-vvvvvvvvvv")
+        }
+        assert best_ms(packed) < 1000
+    }
+}
+
+// ---- Values a user can reach that the mutants of the first review survived.
+
+/// The leaf level of a command line that parses.
+priv fn leaf_of(args: Vec<str>) -> gest.cmdline.matches.Level {
+    let .Run { m } = parse(args) else {
+        return gest.cmdline.matches.Level { name: "(no parse)", args: [] }
+    }
+    m.leaf()
+}
+
+test "a count stops at 255" {
+    let args: Vec<str> = []
+    for _ in 0..256 {
+        args.push("-v")
+    }
+    let .Run { m } = parse(args) else {
+        assert false
+        return
+    }
+    assert m.root().count("verbosity_level") == 255
+    assert m.root().one("verbosity_level") == .Some("255")
+}
+
+test "an unsigned number may start with +" {
+    assert leaf_of(["task", "list", "--limit=+5"]).number("limit") == .Some(5)
+    assert leaf_of(["task", "list", "--limit", "007"]).one("limit") == .Some("7")
+}
+
+test "range bounds are inclusive" {
+    assert leaf_of(["serve", "--port", "65535"]).number("port") == .Some(65535)
+    let (text, code) = shown(["serve", "--port", "65536"])
+    assert code == 2
+    std.r#test.expect(text, "error: invalid value '65536' for '--port <PORT>': 65536 is not in 0..=65535\n\nFor more information, try '--help'.\n")
+    assert leaf_of(["undo", "4294967295"]).number("steps") == .Some(4294967295)
+}
+
+/// anstream's choice for a terminal (`tty`) under exactly the variables `vars`.
+priv fn choice_under(vars: Vec<(str, str)>, tty: bool) -> bool fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(env) } {
+        gest.cmdline.strip.choice(tty)
+    }
+}
+
+test "TERM=dumb turns colors off on a terminal" {
+    assert !choice_under([("TERM", "dumb")], true)?
+    assert !choice_under([], true)?
+    assert choice_under([("TERM", "xterm")], true)?
+    assert !choice_under([("TERM", "xterm")], false)?
+    assert choice_under([("TERM", "dumb"), ("CLICOLOR", "1")], true)?
+}
+
+/// anstream's choice for a terminal (`tty`) under `vars` plus the variable `raw` set to the
+/// single byte 0xFF, which is not UTF-8.
+priv fn choice_under_raw(vars: Vec<(str, str)>, raw: str, tty: bool) -> bool fails { std.Malformed } {
+    let bad: Vec<u8> = [0xFF]
+    let env = std.sys.EnvMap.from(vars)?.set_bytes(std.bytes.of_str(raw).view_of(), bad.view_of())?
+    provide { std.sys.Env.Fixed(env) } {
+        gest.cmdline.strip.choice(tty)
+    }
+}
+
+/// yansi's banner switch (`gest.ui.init`, through `banner_colored`) under `vars` plus `raw` set to
+/// the byte 0xFF, on a terminal or not.
+priv fn banner_under_raw(vars: Vec<(str, str)>, raw: str, tty: bool) -> bool fails { std.Malformed } {
+    let bad: Vec<u8> = [0xFF]
+    let env = std.sys.EnvMap.from(vars)?.set_bytes(std.bytes.of_str(raw).view_of(), bad.view_of())?
+    let on = false
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(tty)
+        provide { std.sys.Env.Fixed(env) } { on = banner_colored() }
+    }
+    on
+}
+
+test "extra::cli::colour::a_value_that_is_not_utf8_counts_as_set_as_var_os_reads_it" {
+    // anstream: CLICOLOR_FORCE, CLICOLOR, TERM and CI that are not UTF-8 turn colour on, and so
+    // NO_COLOR turns it off.
+    assert choice_under_raw([], "CLICOLOR_FORCE", false)?
+    assert choice_under_raw([], "CLICOLOR", true)?
+    assert choice_under_raw([], "TERM", true)?
+    assert choice_under_raw([], "CI", true)?
+    assert !choice_under_raw([("TERM", "xterm-256color")], "NO_COLOR", true)?
+    assert !choice_under_raw([], "CLICOLOR", false)?
+    // yansi, for the banner: the same reading.
+    assert banner_under_raw([], "CLICOLOR_FORCE", false)?
+    assert !banner_under_raw([], "NO_COLOR", true)?
+    assert banner_under_raw([], "CLICOLOR", true)?
+}
+
+test "extra::cli::colour::clicolor_0_and_ci_follow_anstream" {
+    assert !choice_under([("TERM", "xterm"), ("CLICOLOR", "0")], true)?
+    assert choice_under([("TERM", "xterm"), ("CLICOLOR", "0"), ("CLICOLOR_FORCE", "0")], false)?
+    assert choice_under([("CI", "")], true)?
+    assert !choice_under([("CI", "")], false)?
+    assert !choice_under([("CI", "1"), ("CLICOLOR", "0")], true)?
+    assert !choice_under([("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")], true)?
+    assert choice_under([("NO_COLOR", ""), ("CLICOLOR_FORCE", "1")], false)?
+    assert !choice_under([("CLICOLOR_FORCE", "")], false)?
+}
+
+// The oracle colours a usage error on a pipe when CLICOLOR_FORCE is not UTF-8, and leaves it plain
+// when NO_COLOR is not UTF-8, as the port's choice says. (`run_oracle_bytes` sets NO_COLOR=1, so
+// the first run empties it.)
+test "extra::cli::colour::a_raw_clicolor_force_colours_the_oracle_as_the_port" {
+    assert choice_under_raw([], "CLICOLOR_FORCE", false)?
+    provide { std.sys.Host } {
+        let .Some(oracle) = gest.testing.oracle()? else { return }
+        let t = std.r#test.TempDir.with_prefix("gest-colour")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        gest.testing.make_dirs(t.path())?
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_byte(0xFF)
+        let forced = gest.testing.run_oracle_bytes(oracle, t.path(), ["--bogus"], [(gest.io.bytes("NO_COLOR"), gest.io.bytes("")), (gest.io.bytes("CLICOLOR_FORCE"), bad.clone())])?
+        assert std.text.from_utf8(forced.stderr)?.contains("\u{1b}[")
+        let o = gest.testing.run_oracle_bytes(oracle, t.path(), ["--bogus"], [(gest.io.bytes("CLICOLOR_FORCE"), gest.io.bytes("1")), (gest.io.bytes("NO_COLOR"), bad.clone())])?
+        assert !std.text.from_utf8(o.stderr)?.contains("\u{1b}[")
+    }
+}
+
+// A lone `-` is no short flag (clap's `is_short` needs a letter after it), so clap gives no
+// "to pass '-' as a value" tip. The text is the oracle's.
+test "extra::cli::a_lone_dash_is_an_unexpected_argument_without_a_tip" {
+    let (text, code) = shown(["task", "show", "x", "-"])
+    assert code == 2
+    assert text == "error: unexpected argument '-' found\n\nUsage: gest task show [OPTIONS] <ID>\n\nFor more information, try '--help'.\n"
+}
+
+test "the visible alias rm deletes a task" {
+    let .Run { m } = parse(["task", "rm", "x"]) else {
+        assert false
+        return
+    }
+    assert m.command() == "task delete"
+}
+
+test "typed values are normalised: statuses and types by name, IP addresses as Rust shows them" {
+    assert leaf_of(["task", "create", "x", "-s", "IN_PROGRESS"]).one("status") == .Some("in-progress")
+    assert leaf_of(["iteration", "list", "-s", "Active"]).one("status") == .Some("active")
+    assert leaf_of(["serve", "--bind", "0:0:0:0:0:0:0:1"]).one("bind_address") == .Some("::1")
+    assert leaf_of(["serve", "--host", "::FFFF:1.2.3.4"]).one("bind_address") == .Some("::ffff:1.2.3.4")
+    assert leaf_of(["serve", "--bind", "1:0:0:2:0:0:0:3"]).one("bind_address") == .Some("1:0:0:2::3")
+    assert leaf_of(["serve", "--bind", "::1.2.3.4"]).one("bind_address") == .Some("::102:304")
+    assert leaf_of(["task", "create", "x", "-p", "High"]).one("priority") == .Some("1")
+    assert leaf_of(["task", "create", "x", "--tag", " a ,b,, c"]).many("tag") == ["a", "b", "", "c"]
+}
+
+/// A value the parser accepts for `a`.
+priv fn good_value(a: gest.cmdline.spec.Arg) -> str {
+    let .Some(k) = a.kind else {
+        return "x"
+    }
+    match k {
+        .Ranged { .. } => "1",
+        .U64 => "1",
+        .Usize => "1",
+        .Priority => "1",
+        .Choice { values } => values[0].clone(),
+        .TaskStatus => "open",
+        .IterationStatus => "active",
+        .RelationshipType => "blocks",
+        .EntityType => "task",
+        .IpAddr => "::1",
+        _ => "x",
+    }
+}
+
+/// Every alias below `c` (at the command line `names`): each subcommand alias, visible or hidden,
+/// must reach that subcommand's help, and each long or short alias of an argument must be taken
+/// as that argument. Returns the aliases that do not.
+priv fn broken_aliases(c: gest.cmdline.spec.Cmd, names: Vec<str>) -> Vec<str> {
+    let bad: Vec<str> = []
+    for a in c.args {
+        let forms: Vec<str> = []
+        for al in a.aliases {
+            forms.push("--${al.name}")
+        }
+        for al in a.short_aliases {
+            forms.push("-${al.name}")
+        }
+        for f in forms {
+            let argv = names.clone()
+            argv.push(if a.takes_value() { "${f}=${good_value(a)}" } else { f.clone() })
+            argv.push("-h")
+            let ok = if parse(argv) is .Help { path, .. } { path == c.path } else { false }
+            if !ok {
+                bad.push("${std.text.join(names, " ")} ${f}")
+            }
+        }
+    }
+    for s in c.subs {
+        if s.is_help {
+            continue
+        }
+        for al in s.aliases {
+            let argv = names.clone()
+            argv.push(al.name.clone())
+            argv.push("-h")
+            let ok = if parse(argv) is .Help { path, .. } { path == s.path } else { false }
+            if !ok {
+                bad.push("${std.text.join(names, " ")} ${al.name}")
+            }
+        }
+        let next = names.clone()
+        next.push(s.name.clone())
+        for x in broken_aliases(s, next) {
+            bad.push(x.clone())
+        }
+    }
+    bad
+}
+
+test "every alias in the spec, visible or hidden, of a command or an argument, resolves" {
+    std.r#test.expect(std.text.join(broken_aliases(tree(), []), "\n"), "")
+}
+
+test "the spec has the aliases the test above walks" {
+    let t = tree()
+    let count: u64 = 0
+    for s in t.subs {
+        count += s.aliases.len()
+    }
+    assert count == 7
+    assert t.at_path(["serve"]).is_some()
+    let serve = t.at_path(["serve"]) ?? gest.cmdline.spec.cmd("")
+    let host = serve.find("bind_address") ?? gest.cmdline.spec.flag("")
+    assert host.aliases.len() == 1
+}

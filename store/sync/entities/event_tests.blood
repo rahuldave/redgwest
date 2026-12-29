@@ -1,0 +1,94 @@
+namespace gest.store.sync.entities.event
+
+// Port of the tests in src/store/sync/entities/event.rs.
+
+priv fn insert_semantic_event(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id) -> (gest.store.model.primitives.id.Id, gest.chrono.DateTime) needs { gest.store.sqlite.Lite, std.sys.Random } fails { gest.store.Error } {
+    let tx_id = gest.store.model.primitives.id.Id.new()
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 'test', ?3)",
+        [.Text(tx_id.to_string()), .Text(project_id.to_string()), .Text("2026-04-08T12:00:00Z")],
+    )?
+    let event_id = gest.store.model.primitives.id.Id.new()
+    let when = gest.store.sync.entities.testing.utc(2026, 4, 8, 12, 0, 0)
+    gest.store.sync.entities.execute(
+        conn,
+        "INSERT INTO transaction_events (id, transaction_id, created_at, event_type, row_id, table_name, semantic_type, old_value, new_value) VALUES (?1, ?2, ?3, 'modified', 'kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk', 'tasks', 'status-change', 'open', 'in-progress')",
+        [.Text(event_id.to_string()), .Text(tx_id.to_string()), .Text(when.to_rfc3339())],
+    )?
+    (event_id, when)
+}
+
+test "gest::store::sync::entities::event::tests::read_all::it_roundtrips_an_event_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-event")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (event_id, _when) = insert_semantic_event(conn, pid)?
+        write_all(conn, pid, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM transaction_events", [])?
+        read_all(conn, pid, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT semantic_type FROM transaction_events WHERE id = ?1", [.Text(event_id.to_string())])?
+        assert rows.len() == 1
+        assert gest.store.text_at(rows[0], 0)? == "status-change"
+    }
+}
+
+test "gest::store::sync::entities::event::tests::write_all::it_shards_event_files_under_yyyy_mm_directories" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-event")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (event_id, when) = insert_semantic_event(conn, pid)?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.event_path(gest_dir, event_id, when)
+        assert gest.store.sync.entities.testing.exists(path)
+        assert path.contains("/event/2026-04/")
+    }
+}
+
+test "gest::store::sync::entities::event::tests::write_all::it_skips_events_without_a_semantic_type" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-event")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let tx_id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.execute(conn, "INSERT INTO transactions (id, project_id, command, created_at) VALUES (?1, ?2, 't', ?3)", [.Text(tx_id.to_string()), .Text(pid.to_string()), .Text("2026-04-08T00:00:00Z")])?
+        let raw_event_id = gest.store.model.primitives.id.Id.new()
+        gest.store.sync.entities.execute(conn, "INSERT INTO transaction_events (id, transaction_id, created_at, event_type, row_id, table_name) VALUES (?1, ?2, ?3, 'modified', 'k', 'tasks')", [.Text(raw_event_id.to_string()), .Text(tx_id.to_string()), .Text("2026-04-08T00:00:00Z")])?
+        write_all(conn, pid, gest_dir)?
+        let event_dir = "${gest_dir}/event"
+        assert !gest.store.sync.entities.testing.exists(event_dir) || std.sys.Fs.list(event_dir)?.is_empty()
+    }
+}
+
+test "extra::sync::event::export bytes, import anchors one undone transaction" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-event")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, pid, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        let (event_id, when) = insert_semantic_event(conn, pid)?
+        write_all(conn, pid, gest_dir)?
+        let path = gest.store.sync.paths.event_path(gest_dir, event_id, when)
+        assert gest.store.sync.entities.testing.read(path)? == "id: ${event_id.to_string()}\ntable_name: tasks\nrow_id: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\nevent_type: modified\nsemantic_type: status-change\nold_value: open\nnew_value: in-progress\ncreated_at: 2026-04-08T12:00:00Z\n"
+        gest.store.sync.entities.execute(conn, "DELETE FROM transaction_events", [])?
+        gest.store.sync.entities.execute(conn, "DELETE FROM transactions", [])?
+        read_all(conn, pid, gest_dir)?
+        let tx = gest.store.sync.entities.testing.rows(conn, "SELECT command, created_at = undone_at FROM transactions", [])?
+        assert tx.len() == 1
+        assert gest.store.text_at(tx[0], 0)? == "sync import"
+        assert tx[0][1] == .Int(1)
+        // Only tombstones: the synthetic transaction is removed again.
+        gest.store.sync.entities.execute(conn, "DELETE FROM transaction_events", [])?
+        gest.store.sync.entities.execute(conn, "DELETE FROM transactions", [])?
+        let content = gest.store.sync.entities.testing.read(path)?
+        gest.store.sync.entities.testing.write(path, "deleted_at: 2026-04-09T00:00:00Z\n${content}")?
+        read_all(conn, pid, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM transactions", [])?.is_empty()
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM transaction_events", [])?.is_empty()
+    }
+}

@@ -1,0 +1,94 @@
+namespace gest.store.sync.entities.project
+
+// Port of the tests in src/store/sync/entities/project.rs.
+
+test "gest::store::sync::entities::project::tests::read_all::it_hard_deletes_the_row_for_a_tombstoned_file" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, id, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        write_all(conn, id, gest_dir)?
+        let path = "${gest_dir}/project.yaml"
+        let tombstoned = ProjectFile {
+            archived_at: .None,
+            deleted_at: .Some(gest.store.sync.entities.testing.utc(2026, 4, 8, 12, 0, 0)),
+            id: id.clone(),
+            created_at: gest.store.sync.entities.testing.utc(2026, 4, 8, 0, 0, 0),
+            updated_at: gest.store.sync.entities.testing.utc(2026, 4, 8, 0, 0, 0),
+        }
+        gest.store.sync.entities.testing.write(path, gest.yaml_serde.emit(tombstoned.to_node()))?
+        read_all(conn, id, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects WHERE id = ?1", [.Text(id.to_string())])?.is_empty()
+    }
+}
+
+test "gest::store::sync::entities::project::tests::read_all::it_is_a_noop_when_the_file_is_absent" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, id, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        read_all(conn, id, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects WHERE id = ?1", [.Text(id.to_string())])?.len() == 1
+    }
+}
+
+test "gest::store::sync::entities::project::tests::read_all::it_roundtrips_a_project_through_disk" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, id, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        write_all(conn, id, gest_dir)?
+        gest.store.sync.entities.execute(conn, "DELETE FROM projects WHERE id = ?1", [.Text(id.to_string())])?
+        read_all(conn, id, gest_dir)?
+        assert gest.store.sync.entities.testing.rows(conn, "SELECT id FROM projects WHERE id = ?1", [.Text(id.to_string())])?.len() == 1
+    }
+}
+
+test "gest::store::sync::entities::project::tests::write_all::it_writes_project_yaml_with_synced_fields_only" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, id, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        write_all(conn, id, gest_dir)?
+        let path = "${gest_dir}/project.yaml"
+        assert gest.store.sync.entities.testing.exists(path)
+        let raw = gest.store.sync.entities.testing.read(path)?
+        assert raw.contains("id: ${id.to_string()}")
+        assert raw.contains("created_at:")
+        assert raw.contains("updated_at:")
+        // local-only field must not leak
+        assert !raw.contains("root:")
+    }
+}
+
+test "extra::sync::project::bytes, root handling and archived_at" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-sync-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (_db, conn, id, gest_dir) = gest.store.sync.entities.testing.setup(tmp.path())?
+        defer gest.store.sqlite.Conn.close(move conn)
+        gest.store.sync.entities.execute(conn, "UPDATE projects SET archived_at = '2026-05-01T10:00:00+00:00', root = '/elsewhere' WHERE id = ?1", [.Text(id.to_string())])?
+        write_all(conn, id, gest_dir)?
+        let path = "${gest_dir}/project.yaml"
+        assert gest.store.sync.entities.testing.read(path)? == "archived_at: 2026-05-01T10:00:00Z\nid: ${id.to_string()}\ncreated_at: 2026-04-08T00:00:00Z\nupdated_at: 2026-04-08T00:00:00Z\n"
+        // An existing row keeps its root; times are rewritten as RFC 3339 with +00:00.
+        read_all(conn, id, gest_dir)?
+        let rows = gest.store.sync.entities.testing.rows(conn, "SELECT root, archived_at, created_at FROM projects WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows[0], 0)? == "/elsewhere"
+        assert gest.store.text_at(rows[0], 1)? == "2026-05-01T10:00:00+00:00"
+        assert gest.store.text_at(rows[0], 2)? == "2026-04-08T00:00:00+00:00"
+        // A new row takes the parent of the .gest directory as its root.
+        gest.store.sync.entities.execute(conn, "DELETE FROM projects", [])?
+        read_all(conn, id, gest_dir)?
+        let rows2 = gest.store.sync.entities.testing.rows(conn, "SELECT root FROM projects WHERE id = ?1", [.Text(id.to_string())])?
+        assert gest.store.text_at(rows2[0], 0)? == "${tmp.path()}/root"
+        // Without a row, export writes nothing.
+        let other = "${tmp.path()}/other/.gest"
+        write_all(conn, gest.store.sync.entities.zero_id(), other)?
+        assert !gest.store.sync.entities.testing.exists("${other}/project.yaml")
+    }
+}

@@ -1,0 +1,972 @@
+namespace gest_itest
+
+// Port of the rest of tests/integration/commands/task/*.rs (WP08): deleting, notes, envelope
+// JSON, limiting, linking, listing, metadata, prefix highlighting, priority, showing,
+// unlinking, untagging and updating.
+
+@timeout(secs: 300)
+test "integration::commands::task::when_deleting::it_deletes_a_standalone_task_with_dependents_and_writes_a_tombstone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Doomed")?
+        g.attach_tag("task", id, "urgent")?
+        assert g.run(["task", "note", "add", id.clone(), "--body", "please keep"])?.code == 0
+        let r = g.run(["task", "delete", id.clone(), "--yes"])?
+        assert r.code == 0
+        assert r.stdout.contains("deleted task")
+        assert g.run(["task", "show", id.clone()])?.code != 0
+        let task_dir = "${g.temp_dir_path()}/.gest/task"
+        let tombstone: Option<str> = .None
+        for e in std.sys.Fs.list(task_dir)? {
+            if e.kind == .File && e.name.ends_with(".yaml") && e.name.starts_with(id) {
+                tombstone = .Some("${task_dir}/${e.name}")
+            }
+        }
+        let .Some(path) = tombstone else {
+            fail StepFailed { what: "tombstone task yaml should still exist after delete", stderr: "" }
+        }
+        assert std.sys.Fs.read_text(path)?.contains("deleted_at:")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_deleting::it_refuses_to_delete_a_task_in_an_iteration_without_force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("In sprint")?
+        let iteration_id = g.w8_iteration("Sprint")?
+        assert g.w8(["iteration", "add", iteration_id.clone(), id.clone()])?.code == 0
+        let r = g.run(["task", "delete", id.clone(), "--yes"])?
+        assert r.code != 0
+        assert r.stderr.contains("--force") && r.stderr.contains("iteration")
+        assert g.run(["task", "show", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_deleting::it_deletes_a_task_with_force_even_when_in_an_iteration_and_is_undoable" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("In sprint")?
+        let iteration_id = g.w8_iteration("Sprint")?
+        assert g.w8(["iteration", "add", iteration_id.clone(), id.clone()])?.code == 0
+        assert g.run(["task", "delete", id.clone(), "--yes", "--force"])?.code == 0
+        let status = g.w8(["iteration", "status", iteration_id.clone(), "--json"])?
+        assert status.code == 0
+        assert status.stdout.contains("\"total_tasks\": 0")
+        assert g.run(["undo"])?.code == 0
+        assert g.run(["task", "show", id.clone()])?.code == 0
+        let after = g.w8(["iteration", "status", iteration_id.clone(), "--json"])?
+        assert after.code == 0
+        assert after.stdout.contains("\"total_tasks\": 1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_deleting_notes::it_deletes_note_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let note_id = g.w8_note(id, "doomed body")?
+        assert g.run(["task", "note", "delete", note_id.clone(), "--yes"])?.code == 0
+        assert g.run(["task", "note", "show", note_id.clone()])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_deleting_notes::it_errors_on_missing_note" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        assert g.run(["task", "note", "delete", "zzzzzzzz", "--yes"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_emitting_envelope_json::it_emits_relationships_tags_and_notes_on_task_show_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let a = g.create_task("Envelope task")?
+        let b = g.create_task("Blocked task")?
+        g.attach_tag("task", a, "urgent")?
+        g.block_task(a, b)?
+        assert g.run(["task", "note", "add", a.clone(), "--body", "a note"])?.code == 0
+        let r = g.run(["task", "show", a.clone(), "--json"])?
+        assert r.code == 0
+        assert w8_json_str(r.stdout, ["title"]) == .Some("Envelope task")
+        assert w8_json_strs(r.stdout, ["tags"]).contains("urgent")
+        assert (w8_json_len(r.stdout, ["relationships"]) ?? 0) > 0
+        assert (w8_json_len(r.stdout, ["notes"]) ?? 0) > 0
+        assert w8_json_str(r.stdout, ["notes", "0", "body"]) == .Some("a note")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_emitting_envelope_json::it_omits_notes_from_task_list_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("List envelope task")?
+        g.attach_tag("task", id, "list-tag")?
+        let r = g.run(["task", "list", "--json"])?
+        assert r.code == 0
+        assert (w8_json_len(r.stdout, []) ?? 0) > 0
+        assert w8_json_has(r.stdout, ["0", "tags"])
+        assert w8_json_has(r.stdout, ["0", "relationships"])
+        assert !w8_json_has(r.stdout, ["0", "notes"])
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_emitting_envelope_json::it_relationship_entries_omit_source_type" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let a = g.create_task("Source task")?
+        let b = g.create_task("Target task")?
+        g.block_task(a, b)?
+        let r = g.run(["task", "show", a.clone(), "--json"])?
+        assert r.code == 0
+        let n = w8_json_len(r.stdout, ["relationships"])
+        assert n is .Some(_)
+        for i in 0..(n ?? 0) {
+            assert !w8_json_has(r.stdout, ["relationships", "${i}", "source_type"])
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_emitting_envelope_json::it_serializes_empty_sidecars_as_arrays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Bare task")?
+        let r = g.run(["task", "show", id.clone(), "--json"])?
+        assert r.code == 0
+        assert w8_json_raw(r.stdout, ["tags"]) == .Some("[]")
+        assert w8_json_raw(r.stdout, ["relationships"]) == .Some("[]")
+        assert w8_json_raw(r.stdout, ["notes"]) == .Some("[]")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_emitting_envelope_json::it_preserves_human_output_for_task_show" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Human output task")?
+        let r = g.run(["task", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Human output task")
+        assert !w8_is_json(r.stdout)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_limiting::it_caps_json_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        for i in 0..5 {
+            let _ = g.create_task("JSON task ${i}")?
+        }
+        let r = g.run(["task", "list", "--limit", "3", "--json"])?
+        assert r.code == 0
+        assert w8_json_len(r.stdout, []) == .Some(3)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_limiting::it_caps_quiet_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        for i in 0..5 {
+            let _ = g.create_task("Quiet task ${i}")?
+        }
+        let r = g.run(["task", "list", "--limit", "1", "--quiet"])?
+        assert r.code == 0
+        let n: u64 = 0
+        for l in rust_lines(r.stdout) {
+            if !l.trim().is_empty() {
+                n += 1
+            }
+        }
+        assert n == 1
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_limiting::it_caps_table_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        for i in 0..5 {
+            let _ = g.create_task("Task ${i}")?
+        }
+        let r = g.run(["task", "list", "--limit", "2"])?
+        assert r.code == 0
+        let n: u64 = 0
+        for l in rust_lines(r.stdout) {
+            if l.contains("Task ") {
+                n += 1
+            }
+        }
+        assert n == 2
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_linking::it_links_task_to_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("linked task")?
+        let art = g.w8_artifact("linked spec", "body")?
+        g.link_task(id, art, "artifact", "relates-to")?
+        assert g.run(["task", "show", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_linking::it_links_task_to_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        g.link_task(src, dst, "task", "relates-to")?
+        assert g.run(["task", "show", src.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_linking::it_shows_links_in_show_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("linker")?
+        let art = g.w8_artifact("target spec", "body")?
+        g.link_task(id, art, "artifact", "relates-to")?
+        let r = g.run(["task", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains(art[0..8]) || r.stdout.contains("target spec") || std.text.ascii_lower_str(r.stdout).contains("link")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing::it_lists_open_tasks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("Listed task")?
+        assert g.run(["task", "list"])?.stdout.contains("Listed task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing::it_respects_no_pager" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("Pager-bypassed task")?
+        let r = g.run(["--no-pager", "task", "list"])?
+        assert r.code == 0
+        assert r.stdout.contains("Pager-bypassed task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing_notes::it_lists_notes_in_order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let _ = g.w8_note(id, "first body")?
+        let _ = g.w8_note(id, "second body")?
+        let r = g.run(["task", "note", "list", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("first body")
+        assert r.stdout.contains("second body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing_notes::it_lists_notes_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("json notable")?
+        let _ = g.w8_note(id, "json body")?
+        let r = g.run(["task", "note", "list", id.clone(), "--json"])?
+        assert r.code == 0
+        assert (w8_json_len(r.stdout, []) ?? 0) > 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing_notes::it_lists_empty_when_no_notes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("empty notes")?
+        assert g.run(["task", "note", "list", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_listing_notes::it_lists_notes_as_quiet_short_ids" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("quiet notable")?
+        let first = g.w8_note(id, "first body")?
+        let second = g.w8_note(id, "second body")?
+        let r = g.run(["task", "note", "list", id.clone(), "--quiet"])?
+        assert r.code == 0
+        let lines = rust_lines(r.stdout)
+        assert lines.len() == 2
+        assert lines.contains(first)
+        assert lines.contains(second)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_sets_and_gets_a_nested_value" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta nested task")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["task", "meta", "get", id.clone(), "outer.inner"])?
+        assert r.code == 0
+        assert r.stdout.contains("deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_infers_scalar_types" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta scalar inference")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "flag", "true"])?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "count", "42"])?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "ratio", "3.14"])?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "name", "alice"])?
+        let flag = g.run(["task", "meta", "get", id.clone(), "flag", "--json"])?.stdout
+        assert flag.contains("true") && !flag.contains("\"true\"")
+        assert g.run(["task", "meta", "get", id.clone(), "count", "--json"])?.stdout.contains("42")
+        assert g.run(["task", "meta", "get", id.clone(), "ratio", "--json"])?.stdout.contains("3.14")
+        assert g.run(["task", "meta", "get", id.clone(), "name", "--json"])?.stdout.contains("\"alice\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_parses_value_as_json_with_as_json_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta as-json")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "tags", "[\"a\",\"b\"]", "--as-json"])?
+        let out = g.run(["task", "meta", "get", id.clone(), "tags", "--json"])?.stdout
+        assert out.contains("\"a\"")
+        assert out.contains("\"b\"")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_unsets_an_existing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta unset")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "k", "v"])?
+        let _ = g.w8_ok(["task", "meta", "unset", id.clone(), "k"])?
+        assert g.run(["task", "meta", "get", id.clone(), "k"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_errors_on_unset_missing_path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta unset missing")?
+        assert g.run(["task", "meta", "unset", id.clone(), "missing"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_supports_delete_alias_for_unset" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta delete alias")?
+        assert g.run(["task", "meta", "set", id.clone(), "k", "v"])?.code == 0
+        assert g.run(["task", "meta", "delete", id.clone(), "k"])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_dumps_flat_pairs_with_raw_on_bare" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta raw bare")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "flat", "1"])?
+        let r = g.run(["task", "meta", id.clone(), "--raw"])?
+        assert r.code == 0
+        assert r.stdout.contains("outer.inner=deep")
+        assert r.stdout.contains("flat=1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_prints_bare_scalar_with_raw_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta raw get")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "k", "hello"])?
+        let r = g.run(["task", "meta", "get", id.clone(), "k", "--raw"])?
+        assert r.code == 0
+        assert r.stdout.trim() == "hello"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_prints_wrapped_json_shape_on_get" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Meta wrapped json")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "outer.inner", "deep"])?
+        let r = g.run(["task", "meta", "get", id.clone(), "outer.inner", "--json"])?
+        assert r.code == 0
+        assert w8_json_str(r.stdout.trim(), ["outer.inner"]) == .Some("deep")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_creates_task_with_scalar_pairs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "Title", "-m", "count=42", "-m", "name=alice"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert g.w8_out(["task", "meta", "get", id.clone(), "count", "--raw"])?.trim() == "42"
+        assert g.w8_out(["task", "meta", "get", id.clone(), "name", "--raw"])?.trim() == "alice"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_creates_task_with_dot_path_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "Title", "--metadata", "outer.inner=deep"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert g.w8_out(["task", "meta", "get", id.clone(), "outer.inner", "--raw"])?.trim() == "deep"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_creates_task_with_metadata_json_merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "Title", "-m", "k=1", "--metadata-json", "{\"k\":2,\"extra\":true}"])?
+        assert r.code == 0
+        let id = extract_id_from_create_output(r.stdout) ?? ""
+        assert !id.is_empty()
+        assert g.w8_out(["task", "meta", "get", id.clone(), "k", "--raw"])?.trim() == "2"
+        assert g.w8_out(["task", "meta", "get", id.clone(), "extra", "--raw"])?.trim() == "true"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_managing_metadata::it_updates_task_preserving_unrelated_keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Title")?
+        let _ = g.w8_ok(["task", "meta", "set", id.clone(), "keep", "yes"])?
+        let _ = g.w8_ok(["task", "update", id.clone(), "-m", "added=new"])?
+        assert g.w8_out(["task", "meta", "get", id.clone(), "keep", "--raw"])?.trim() == "yes"
+        assert g.w8_out(["task", "meta", "get", id.clone(), "added", "--raw"])?.trim() == "new"
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_note_delete_prompt::it_prompts_and_aborts_when_user_declines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("with note")?
+        let note_id = g.w8_note(id, "keep me")?
+        let r = g.run_stdin(["task", "note", "delete", note_id.clone()], "n\n")?
+        assert r.code == 0
+        assert g.run(["task", "note", "show", note_id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_note_delete_prompt::it_skips_prompt_and_deletes_when_yes_is_passed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("yes task")?
+        let note_id = g.w8_note(id, "zap")?
+        assert g.run(["task", "note", "delete", note_id.clone(), "--yes"])?.code == 0
+        assert g.run(["task", "note", "show", note_id.clone()])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_prefix_highlighting::it_highlights_active_pool_prefix_in_list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let open_a = g.create_task("alpha task")?
+        let open_b = g.create_task("bravo task")?
+        let done = g.create_task("done task")?
+        let _ = g.w8_ok(["task", "update", done.clone(), "--status", "done"])?
+        let r = g.run(["task", "list"])?
+        assert r.code == 0
+        assert r.stdout.contains("alpha task")
+        assert r.stdout.contains("bravo task")
+        assert !r.stdout.contains("done task")
+        let out_a = g.w8_out(["task", "show", open_a[0..8].clone()])?
+        let out_b = g.w8_out(["task", "show", open_b[0..8].clone()])?
+        assert out_a.contains("alpha task")
+        assert out_b.contains("bravo task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_prefix_highlighting::it_highlights_all_pool_prefix_with_all_flag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let _ = g.create_task("still open")?
+        let done = g.create_task("already done")?
+        let _ = g.w8_ok(["task", "update", done.clone(), "--status", "done"])?
+        let r = g.run(["task", "list", "--all"])?
+        assert r.code == 0
+        assert r.stdout.contains("still open")
+        assert r.stdout.contains("already done")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_prefix_highlighting::it_resolves_active_match_over_terminal" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let open = g.create_task("active candidate")?
+        let done = g.create_task("terminal candidate")?
+        let _ = g.w8_ok(["task", "update", done.clone(), "--status", "done"])?
+        let r = g.run(["task", "show", open[0..8].clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("active candidate")
+        assert !r.stdout.contains("terminal candidate")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_prefix_highlighting::it_falls_back_to_done_when_no_active_match" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let done = g.create_task("archived work")?
+        let _ = g.w8_ok(["task", "update", done.clone(), "--status", "done"])?
+        let r = g.run(["task", "show", done[0..8].clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("archived work")
+        assert r.stdout.contains("done")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_setting_priority::it_creates_a_task_with_a_label_priority" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "labeled", "--priority", "high", "--json"])?
+        assert r.code == 0
+        assert w8_json_raw(r.stdout, ["priority"]) == .Some("1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_setting_priority::it_creates_a_task_with_an_integer_priority" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "numbered", "--priority", "1", "--json"])?
+        assert r.code == 0
+        assert w8_json_raw(r.stdout, ["priority"]) == .Some("1")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_setting_priority::it_rejects_an_invalid_label" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let r = g.run(["task", "create", "bogus", "--priority", "urgent"])?
+        assert r.code != 0
+        assert r.stderr.contains("urgent")
+        assert r.stderr.contains("critical") && r.stderr.contains("lowest")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_setting_priority::it_updates_a_task_with_an_uppercase_label" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("updatable")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--priority", "CRITICAL"])?
+        let show = g.w8_out(["task", "show", id.clone(), "--json"])?
+        assert w8_json_raw(show, ["priority"]) == .Some("0")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_showing::it_shows_a_task_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Detail task")?
+        let r = g.run(["task", "show", id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("Detail task")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_showing_notes::it_shows_a_note_by_id" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let note_id = g.w8_note(id, "showable body")?
+        let r = g.run(["task", "note", "show", note_id.clone()])?
+        assert r.code == 0
+        assert r.stdout.contains("showable body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_showing_notes::it_shows_a_note_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let note_id = g.w8_note(id, "json body")?
+        let r = g.run(["task", "note", "show", note_id.clone(), "--json"])?
+        assert r.code == 0
+        assert w8_json_str(r.stdout, ["body"]) == .Some("json body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_showing_notes::it_errors_on_missing_note" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        assert g.run(["task", "note", "show", "zzzzzzzz"])?.code != 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_removes_a_task_to_task_relationship" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        g.link_task(src, dst, "task", "relates-to")?
+        assert g.run(["task", "unlink", src.clone(), dst.clone()])?.code == 0
+        let show = g.run(["task", "show", src.clone(), "--json"])?
+        assert show.code == 0
+        assert w8_json_len(show.stdout, ["relationships"]) == .Some(0)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_removes_a_task_to_artifact_relationship" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("linker")?
+        let art = g.w8_artifact("spec", "body")?
+        g.link_task(id, art, "artifact", "relates-to")?
+        assert g.run(["task", "unlink", id.clone(), art.clone(), "--artifact"])?.code == 0
+        let show = g.run(["task", "show", id.clone(), "--json"])?
+        assert show.code == 0
+        assert w8_json_len(show.stdout, ["relationships"]) == .Some(0)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_fails_when_no_matching_edge_exists" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        let r = g.run(["task", "unlink", src.clone(), dst.clone()])?
+        assert r.code != 0
+        assert r.stderr.contains("no relationship found")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_fails_when_multiple_edges_match_without_rel" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        g.link_task(src, dst, "task", "relates-to")?
+        g.link_task(src, dst, "task", "blocks")?
+        let r = g.run(["task", "unlink", src.clone(), dst.clone()])?
+        assert r.code != 0
+        assert r.stderr.contains("multiple relationships found")
+        assert r.stderr.contains("--rel")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_succeeds_when_multiple_edges_exist_and_rel_is_specified" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        g.link_task(src, dst, "task", "relates-to")?
+        g.link_task(src, dst, "task", "blocks")?
+        assert g.run(["task", "unlink", src.clone(), dst.clone(), "--rel", "blocks"])?.code == 0
+        let show = g.run(["task", "show", src.clone(), "--json"])?
+        assert show.code == 0
+        assert w8_json_len(show.stdout, ["relationships"]) == .Some(1)
+        assert w8_json_str(show.stdout, ["relationships", "0", "rel_type"]) == .Some("relates-to")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_unlinking::it_is_reversible_via_undo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let src = g.create_task("source task")?
+        let dst = g.create_task("target task")?
+        g.link_task(src, dst, "task", "relates-to")?
+        assert g.run(["task", "unlink", src.clone(), dst.clone()])?.code == 0
+        assert w8_json_len(g.run(["task", "show", src.clone(), "--json"])?.stdout, ["relationships"]) == .Some(0)
+        assert g.run(["undo"])?.code == 0
+        let show = g.run(["task", "show", src.clone(), "--json"])?.stdout
+        assert w8_json_len(show, ["relationships"]) == .Some(1)
+        assert w8_json_str(show, ["relationships", "0", "rel_type"]) == .Some("relates-to")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_untagging::it_removes_single_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("tagged task")?
+        g.attach_tag("task", id, "keep")?
+        g.attach_tag("task", id, "drop")?
+        assert g.run(["task", "untag", id.clone(), "drop"])?.code == 0
+        let out = g.run(["tag", "list", "--task"])?.stdout
+        assert out.contains("keep")
+        assert !out.contains("drop")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_untagging::it_removes_nonexistent_tag_gracefully" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("no tags")?
+        // Either outcome of the untag is allowed; the task must stay readable.
+        let _ = g.run(["task", "untag", id.clone(), "never-existed"])?
+        assert g.run(["task", "show", id.clone()])?.code == 0
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_untagging::it_says_when_the_task_did_not_have_the_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("untagged already")?
+        let r = g.run(["task", "untag", id.clone(), "never-existed"])?
+        assert r.code == 0
+        assert r.stdout.contains("task was not tagged")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating::it_updates_assigned" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("assignable task")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--assigned-to", "alice"])?
+        let show = g.run(["task", "show", id.clone(), "--json"])?.stdout
+        assert w8_json_str(show, ["assigned_to"]) is .Some(_)
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating::it_updates_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("describable task")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--description", "the full story"])?
+        assert g.run(["task", "show", id.clone()])?.stdout.contains("the full story")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating::it_updates_priority" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("prioritizable task")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--priority", "3"])?
+        let show = g.run(["task", "show", id.clone(), "--json"])?.stdout
+        assert w8_json_raw(show, ["priority"]) == .Some("3")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating::it_updates_task_status_to_done" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("Finishable task")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--status", "done"])?
+        assert g.run(["task", "show", id.clone()])?.stdout.contains("done")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating::it_updates_title" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("original title")?
+        let _ = g.w8_ok(["task", "update", id.clone(), "--title", "renamed title"])?
+        assert g.run(["task", "show", id.clone()])?.stdout.contains("renamed title")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating_notes::it_updates_a_note_body" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let note_id = g.w8_note(id, "original body")?
+        assert g.run(["task", "note", "update", note_id.clone(), "-b", "updated body"])?.code == 0
+        assert g.run(["task", "note", "show", note_id.clone()])?.stdout.contains("updated body")
+    }
+}
+
+@timeout(secs: 300)
+test "integration::commands::task::when_updating_notes::it_updates_a_note_body_as_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gw8")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = w8_project(t)?
+        let id = g.create_task("notable")?
+        let note_id = g.w8_note(id, "original body")?
+        let r = g.run(["task", "note", "update", note_id.clone(), "-b", "updated via json", "--json"])?
+        assert r.code == 0
+        assert w8_json_str(r.stdout, ["body"]) == .Some("updated via json")
+    }
+}
+

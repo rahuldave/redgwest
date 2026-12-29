@@ -1,0 +1,17 @@
+namespace gest.ui.components.views.artifact_list
+
+// Extra tests: Rust has no unit tests for this view. Goldens come from the Rust oracle, piped,
+// without the final newline.
+
+priv fn plain_artifacts(c: Component) -> str {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } { c.to_string() }
+}
+
+test "extra::artifact_list::matches_oracle_and_archived" {
+    let a = ArtifactEntry { archived: false, id: "oqkyvkov", prefix_len: 1, tags: ["spec"], title: "Spec doc" }
+    assert plain_artifacts(Component.new([a])) == "artifacts  1 artifact\n\noqkyvkov  Spec doc  #spec"
+    let b = ArtifactEntry { archived: true, id: "bbbbbbbb", prefix_len: 1, tags: [], title: "Old" }
+    let c = ArtifactEntry { archived: false, id: "cccccccc", prefix_len: 1, tags: [], title: "New" }
+    assert plain_artifacts(Component.new([b, c])) == "artifacts  2 artifacts\n\nbbbbbbbb  Old  [archived]\ncccccccc  New"
+    assert plain_artifacts(Component.new([])).contains("artifacts")
+}

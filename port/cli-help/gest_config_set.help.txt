@@ -1,0 +1,14 @@
+Set a configuration value
+
+Usage: gest config set [OPTIONS] <KEY> <VALUE>
+
+Arguments:
+  <KEY>    Dot-delimited config key (e.g. `log.level`)
+  <VALUE>  Value to assign; auto-parsed as bool, int, float, or string
+
+Options:
+  -g, --global      Write to the global (user-level) config instead of the project config
+      --no-color    Disable ANSI color output
+      --no-pager    Disable paging of long command output
+  -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help        Print help

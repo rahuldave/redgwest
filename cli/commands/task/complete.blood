@@ -1,0 +1,21 @@
+namespace gest.cmdline.commands.task.complete
+
+// Port of src/cli/commands/task/complete.rs: `gest task complete <id>` sets the task's status to
+// done. The arguments are declared in cli/app.blood (`cmd_task_complete`).
+
+/// Complete the task `id` names, through the shared status-transition action.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let id = args.one("id") ?? ""
+    let output = gest.ui.json_output.Flags.from_level(args)
+    gest.actions.transition.transition_status(
+        context,
+        .Task,
+        id,
+        gest.actions.Status.Task { s: .Done },
+        "task complete",
+        "completed",
+        "completed task",
+        output,
+    )?
+}

@@ -1,0 +1,57 @@
+namespace gest.web.markdown
+
+// Port of the tests in src/web/markdown.rs.
+
+priv const HOSTILE: str = "<script nonce=\"__CSP_NONCE__\">alert(1)</script>\n\nform token: __CSRF_TOKEN__"
+
+test "gest::web::markdown::tests::it_shows_placeholder_like_text_as_written" {
+    let html = render_markdown_to_html("`__CSP_NONCE__`")
+    assert html.contains("__CSP_NONCE__")
+}
+
+priv fn count_of(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let rest = hay.clone()
+    while (try rest.find(needle)) is .Ok(i) {
+        n += 1
+        rest = rest[i + needle.len()..].clone()
+    }
+    n
+}
+
+test "gest::web::markdown::tests::it_does_not_give_a_script_in_user_content_the_page_nonce" {
+    provide { std.sys.Random.Live } {
+        provide { gest.web.nonce.Markers.Fixed(gest.web.nonce.random_marker("__CSP_NONCE_"), gest.web.nonce.random_marker("__CSRF_TOKEN_")) } {
+            // Rust's router: `page` inside add_security_headers inside attach_nonce.
+            let req = gest.web.axum.Request.new("GET", "/")
+            let nonce = gest.web.nonce.attach_nonce(mut req).as_str()
+            let csp = gest.web.security_headers.csp_for(req)
+            let r = gest.web.axum.Response.html(200, "<html><body><script nonce=\"${gest.web.nonce.nonce_placeholder()}\">1;</script>${render_markdown_to_html(HOSTILE)}</body></html>")
+            gest.web.security_headers.apply(mut r, csp)
+            let response = gest.web.axum.finish_top_level(move gest.web.nonce.rewrite_html_body(move r, nonce), "GET", .None)
+            let header = response.headers.get_str("content-security-policy") ?? ""
+            let .Ok(a) = (try header.find("'nonce-")) else {
+                assert false
+                return
+            }
+            let rest = header[a + 7..].clone()
+            let .Ok(b) = (try rest.find("'")) else {
+                assert false
+                return
+            }
+            let page_nonce = rest[0..b].clone()
+            let body = std.text.from_utf8_lossy(response.body_bytes().view_of())
+            assert count_of(body, page_nonce) == 1
+        }
+    }
+}
+
+test "extra::web::markdown::tables_strikethrough_and_tasklists_are_on_and_nothing_else" {
+    assert render_markdown_to_html("~~gone~~") == "<p><del>gone</del></p>\n"
+    assert render_markdown_to_html("- [x] done\n") == "<ul>\n<li><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\ndone</li>\n</ul>\n"
+    assert render_markdown_to_html("|a|\n|-|\n|b|\n").starts_with("<table>")
+    // Footnotes, smart punctuation and heading attributes stay off.
+    assert render_markdown_to_html("\"hi\"") == "<p>\"hi\"</p>\n"
+    assert render_markdown_to_html("# h {#id}") == "<h1>h {#id}</h1>\n"
+    assert render_markdown_to_html("") == ""
+}

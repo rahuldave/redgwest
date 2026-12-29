@@ -1,0 +1,38 @@
+namespace gest.store.sync
+
+// Port of src/store/sync.rs: per-entity file sync between SQLite and a project's `.gest/`
+// directory (ADR-0016).
+//
+// The `.gest/` directory mirrors the SQLite database as one YAML (or markdown) file per entity,
+// so git can diff, merge and review changes to issues, artifacts and iterations. Import reads the
+// files into SQLite; export writes changed rows back, using the `sync_digests` cache to skip
+// files whose content is unchanged. Deleted entities leave tombstone files (`deleted_at`) for
+// other clones. The submodules are `gest.store.sync.{digest, paths, tombstone, yaml_file}` and the
+// internal `orchestrator` and `entities.*`.
+
+/// Import the per-entity files under `gest_dir` into SQLite.
+pub fn import(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Random, std.sys.Clock, gest.logging.Logger }
+    fails { gest.store.Error }
+{
+    gest.store.sync.orchestrator.import_all(conn, project_id, gest_dir)?
+}
+
+/// Export SQLite rows for `project_id` into the per-entity layout under `gest_dir`.
+pub fn export(conn: gest.store.sqlite.Conn, project_id: gest.store.model.primitives.id.Id, gest_dir: str)
+    needs { gest.store.sqlite.Lite, std.sys.Fs, std.sys.Clock }
+    fails { gest.store.Error }
+{
+    gest.store.sync.orchestrator.export_all(conn, project_id, gest_dir)?
+}
+
+/// Locate the `.gest/` directory for a project root, if one exists (`Path::is_dir`, which
+/// follows symlinks).
+pub fn find_gest_dir(root: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate = gest.store.sync.paths.join(root, ".gest")
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate))
+    match st {
+        .Some(s) => if s.kind == .Dir { .Some(candidate) } else { .None },
+        .None => .None,
+    }
+}

@@ -1,0 +1,32 @@
+namespace gest.ui.components.atoms.separator
+
+// Not in the Rust suite (separator.rs has no tests): the label arithmetic, the terminal width
+// fallback, the dashed glyph and the three spans.
+
+priv fn plain(c: Component) -> str {
+    provide { gest.ui.Terminal.None, gest.ui.yansi.Switch.Off } { c.to_string() }
+}
+
+test "extra::separator::label_arithmetic" {
+    let s = gest.ui.yansi.Style.new()
+    assert plain(Component.labeled("ab", s).width(10)) == "\u{2500}\u{2500}\u{2500} ab \u{2500}\u{2500}\u{2500}"
+    assert plain(Component.labeled("abc", s).width(10)) == "\u{2500}\u{2500} abc \u{2500}\u{2500}\u{2500}"
+    // Width smaller than the label: no glyphs, the spaces and label remain.
+    assert plain(Component.labeled("long label", s).width(4)) == " long label "
+    // The label counts bytes: "é" is 2 bytes.
+    assert plain(Component.labeled("\u{E9}", s).width(8)) == "\u{2500}\u{2500} \u{E9} \u{2500}\u{2500}"
+    assert plain(Component.dashed("x", s).width(5)) == "\u{254C} x \u{254C}"
+    assert plain(Component.rule(s).width(3)) == "\u{2500}\u{2500}\u{2500}"
+    assert plain(Component.rule(s).width(0)) == ""
+    // No width: the terminal width, 80 without a terminal.
+    assert plain(Component.rule(s)) == "\u{2500}".repeat(80)
+    let labeled = plain(Component.labeled("description", s))
+    assert gest.ui.components.molecules.row.display_width(labeled) == 80
+    provide { gest.ui.Terminal.Fixed(20, 10), gest.ui.yansi.Switch.On } {
+        let red = gest.ui.yansi.Style.new().fg(.Red)
+        assert Component.labeled("ab", red).width(6).to_string() == "\x1b[31m\u{2500}\x1b[0m \x1b[31mab\x1b[0m \x1b[31m\u{2500}\x1b[0m"
+        assert Component.rule(red).to_string() == "\x1b[31m${"\u{2500}".repeat(20)}\x1b[0m"
+        // An empty line is still a painted (empty) span.
+        assert Component.labeled("abcd", red).width(6).to_string() == "\x1b[31m\x1b[0m \x1b[31mabcd\x1b[0m \x1b[31m\x1b[0m"
+    }
+}

@@ -1,0 +1,243 @@
+namespace gest.cmdline.matches
+
+// The parse result: clap's `ArgMatches`, flattened to one level per command on the path.
+//
+// `levels[0]` is the root (`gest`), `levels[1]` the subcommand and so on. Each level lists its
+// matched arguments in clap's order (a `FlatMap`: first insert appends, a later insert replaces in
+// place). Global arguments appear on every level after clap's `propagate_globals`, so the leaf
+// level holds every value the command needs.
+
+/// clap's `ValueSource`, in clap's order (`Default < Env < Cli`).
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Default
+    Env
+    Cli
+}
+
+/// `Default` 0, `Env` 1, `Cli` 2: clap compares sources by this order.
+pub fn Source.rank(s: Source) -> u8 {
+    match s {
+        .Default => 0,
+        .Env => 1,
+        .Cli => 2,
+    }
+}
+
+/// One matched argument or group (clap `MatchedArg`), in occurrence groups. `raw` holds the
+/// command line text (lossy for bytes that are not UTF-8); `vals` holds the typed value of each,
+/// normalised as text (see `gest.cmdline.values.parse` and PORTING.md "Read the arguments");
+/// `bytes` holds the command line bytes, which only a `PathBuf` value may have as non-UTF-8.
+@derive(Eq, Show)
+pub struct Matched {
+    pub id: str
+    pub source: Source
+    pub raw: Vec<Vec<str>>
+    pub vals: Vec<Vec<str>>
+    pub bytes: Vec<Vec<Vec<u8>>> = []
+    pub is_group: bool = false
+    pub ignore_case: bool = false
+}
+
+/// The matches of one command on the path.
+@derive(Eq, Show)
+pub struct Level {
+    /// The command's name (an alias on the command line gives the name).
+    pub name: str
+    pub args: Vec<Matched>
+}
+
+/// The whole parse result.
+@derive(Eq, Show)
+pub struct Matches {
+    pub levels: Vec<Level>
+}
+
+/// The command path without the root: `["task", "create"]` for `gest task new x`.
+pub fn Matches.path(m: Matches) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..m.levels.len() {
+        out.push(m.levels[i].name.clone())
+    }
+    out
+}
+
+/// The path joined with spaces: `"task create"`; `""` for the root alone.
+pub fn Matches.command(m: Matches) -> str {
+    std.text.join(m.path(), " ")
+}
+
+/// The deepest level: the command that runs.
+pub fn Matches.leaf(m: Matches) -> Level {
+    m.levels[m.levels.len() - 1].clone()
+}
+
+/// The root level (`gest`'s own flags, such as `print_version`).
+pub fn Matches.root(m: Matches) -> Level {
+    m.levels[0].clone()
+}
+
+/// The matched argument `id`, if any (a default counts).
+pub fn Level.get(l: Level, id: str) -> Option<Matched> {
+    for a in l.args {
+        if a.id == id && !a.is_group {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `id` came from the command line (clap `check_explicit(IsPresent)`).
+pub fn Level.is_present(l: Level, id: str) -> bool {
+    if l.get(id) is .Some(a) {
+        return a.source != .Default
+    }
+    false
+}
+
+/// A `bool` flag (`ArgAction::SetTrue`): its value, `false` when absent.
+pub fn Level.flag(l: Level, id: str) -> bool {
+    l.one(id) == .Some("true")
+}
+
+/// A count (`ArgAction::Count`, such as `-vvv`): its value, 0 when absent.
+pub fn Level.count(l: Level, id: str) -> u8 {
+    let .Some(v) = l.one(id) else {
+        return 0
+    }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    (n ?? 0).to_u8()
+}
+
+/// The last value of `id` (an `Option<T>` field), parsed as its value parser does: a priority
+/// name reads as its number, a tag is trimmed. `.None` when absent.
+pub fn Level.one(l: Level, id: str) -> Option<str> {
+    let .Some(a) = l.get(id) else {
+        return .None
+    }
+    let all = flatten(a.vals)
+    if all.is_empty() {
+        return .None
+    }
+    .Some(all[all.len() - 1].clone())
+}
+
+/// Every value of `id` in order (a `Vec<T>` field), parsed; empty when absent.
+pub fn Level.many(l: Level, id: str) -> Vec<str> {
+    let .Some(a) = l.get(id) else {
+        return []
+    }
+    flatten(a.vals)
+}
+
+/// A `PathBuf` field: the last value's bytes, exactly as the OS gave them (they need not be
+/// UTF-8). `.None` when absent.
+pub fn Level.path(l: Level, id: str) -> Option<std.path.OsPath> {
+    let .Some(a) = l.get(id) else {
+        return .None
+    }
+    let last: Option<Vec<u8>> = .None
+    for g in a.bytes {
+        for b in g {
+            last = .Some(b.clone())
+        }
+    }
+    let .Some(b) = last else {
+        return .None
+    }
+    .Some(std.path.OsPath.from_bytes(b))
+}
+
+/// `one(id)` as a `u64` (for `u16`, `u32`, `u64` and `usize` fields); the parser has checked it.
+pub fn Level.number(l: Level, id: str) -> Option<u64> {
+    let .Some(v) = l.one(id) else {
+        return .None
+    }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    n
+}
+
+/// All values of the occurrence groups, in order.
+pub fn flatten(groups: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in groups {
+        for v in g {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+// ---- The debug dump: the same JSON as the instrumented oracle's `ArgMatches::gest_dump`, read by
+// port/scripts/cli_fuzz.py. `GEST_CLI_DUMP=matches` prints it in place of running the command.
+
+/// JSON string literal, escaped as the instrumented oracle escapes.
+pub fn json_str(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b < 32 {
+            out.push("\\u00")
+            out.push(hex_digit(b / 16))
+            out.push(hex_digit(b % 16))
+        } else {
+            let start = i
+            let end = i + 1
+            while end < s.len() && s.byte(end) >= 128 && s.byte(end) < 192 {
+                end += 1
+            }
+            out.push(s[start..end])
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_digit(d: u8) -> str {
+    let digits = "0123456789abcdef"
+    digits[d.to_u64()..d.to_u64() + 1].clone()
+}
+
+priv fn source_name(s: Source) -> str {
+    match s {
+        .Default => "default",
+        .Env => "env",
+        .Cli => "cli",
+    }
+}
+
+priv fn level_json(m: Matches, i: u64) -> str {
+    let parts: Vec<str> = []
+    for a in m.levels[i].args {
+        let groups: Vec<str> = []
+        for g in a.raw {
+            groups.push("[${std.text.join([json_str(v) for v in g], ",")}]")
+        }
+        parts.push("[${json_str(a.id)},${json_str(source_name(a.source))},[${std.text.join(groups, ",")}]]")
+    }
+    let sub = if i + 1 < m.levels.len() {
+        "[${json_str(m.levels[i + 1].name)},${level_json(m, i + 1)}]"
+    } else {
+        "null"
+    }
+    "{\"args\":[${std.text.join(parts, ",")}],\"sub\":${sub}}"
+}
+
+/// The matches as the instrumented oracle prints them.
+pub fn Matches.dump(m: Matches) -> str {
+    level_json(m, 0)
+}

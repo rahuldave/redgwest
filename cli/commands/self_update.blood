@@ -1,0 +1,2610 @@
+namespace gest.cmdline.commands.self_update
+
+// Port of src/cli/commands/self_update.rs: `gest self-update [--target VERSION]` replaces the
+// running binary with a GitHub release of rahuldave/gest, through the self_update 1.3.3 crate.
+//
+// The crate's flow is ported on top of curl (as `gest version`'s update check is, see
+// cli/commands/version.blood): the release lookups, the lines it prints, its error texts, the
+// asset choice for the build target, the download into a fresh temp dir, the extraction of the
+// archive's `gest` entry, and the replacement of the running executable as self-replace 1.5.1
+// does it: a temp file beside the executable, the old permissions, one rename. So the installed
+// file is always the old binary or the new one, whole, whatever fails or stops gest.
+
+/// The version this binary reports (`env!("CARGO_PKG_VERSION")`).
+pub const CURRENT_VERSION: str = "0.6.0"
+
+/// The GitHub API root of the release repository.
+pub const REPO_API: str = "https://api.github.com/repos/rahuldave/gest"
+
+/// The release that the GitHub API describes: its version (the tag without its leading `v`s) and
+/// its assets as (name, API download URL) pairs.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    pub assets: Vec<(str, str)>
+}
+
+/// A self_update failure: its `Display` text. Rust wraps it in `io::Error::other`, so the command
+/// fails with `Error::Io` (exit 74).
+@derive(Eq, Show)
+pub struct UpdateFailed {
+    pub msg: str
+}
+
+/// `Command::call`: find the release to install, point at its changelog when it differs from the
+/// running version, then update and report the outcome.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let _ = context
+    let target = m.leaf().one("target")
+    let updated: Option<str> = try {
+        run(target)?
+    } catch {
+        UpdateFailed { msg } => fail gest.cmdline.Error.Io { msg },
+        gest.io.Panic { text } => fail task_panicked(text),
+    }
+    let message = match updated {
+        .Some(version) => gest.ui.components.molecules.success_message.Component.new("updated gest")
+            .field("previous version", CURRENT_VERSION)
+            .field("new version", version),
+        .None => gest.ui.components.molecules.success_message.Component.new("gest is already up to date")
+            .field("version", CURRENT_VERSION),
+    }
+    gest.cmdline.println(message.to_string())?
+}
+
+/// A panic of the `spawn_blocking` task, such as `println!` on a stdout whose reader has gone:
+/// Rust's hook writes it on stderr for the tokio worker thread, then the `JoinError` comes back
+/// as `io::Error::other` (exit 74), worded `task 9 panicked with message "<payload>"`.
+pub fn task_panicked(text: str) -> gest.cmdline.Error needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(worker_panic(text)).view_of())
+    gest.cmdline.Error.Io { msg: join_error_text(text) }
+}
+
+/// The panic hook's text as the tokio worker thread writes it.
+pub fn worker_panic(text: str) -> str {
+    text.replace("\nthread 'main' (", "\nthread 'tokio-rt-worker' (")
+}
+
+/// The `Display` of tokio's `JoinError` for the panic in `text`.
+pub fn join_error_text(text: str) -> str {
+    "task 9 panicked with message ${gest.io.debug_str(panic_payload(text))}"
+}
+
+/// The message of a panic in the text of Rust's default hook: the lines after
+/// `panicked at <location>:`, up to the backtrace note.
+pub fn panic_payload(text: str) -> str {
+    let at: Option<u64> = try text.find("panicked at ")
+    let .Some(i) = at else { return text.clone() }
+    let nl: Option<u64> = try text.find_from("\n", i)
+    let .Some(j) = nl else { return "" }
+    let rest = text[j + 1..text.len()].clone()
+    let end = rest.len()
+    for marker in ["\nnote: run with `RUST_BACKTRACE", "\nstack backtrace:"] {
+        let m: Option<u64> = try rest.find(marker)
+        if m is .Some(k) {
+            if k < end {
+                end = k
+            }
+        }
+    }
+    if end == rest.len() && rest.ends_with("\n") {
+        end -= 1
+    }
+    rest[0..end].clone()
+}
+
+/// The work of the blocking task: `Some(version)` when the binary was replaced, `None` when it is
+/// up to date.
+pub fn run(target: Option<str>) -> Option<str> needs { gest.cmdline.Services } fails { UpdateFailed, gest.io.Panic } {
+    let target_version = match target {
+        .Some(v) => v.clone(),
+        .None => get_latest_release()?.version,
+    }
+    if target_version != CURRENT_VERSION {
+        gest.cmdline.println("review the changelog: https://rahuldave.com/gest/changelog.html#${changelog_anchor(target_version)}")?
+    }
+    update(target)?
+}
+
+/// `changelog_anchor`: the changelog's heading anchor for `version`, which is the version with a
+/// `v` prefix and its dots kept.
+pub fn changelog_anchor(version: str) -> str {
+    "v${version}"
+}
+
+/// The target triple self_update matches release assets against (`get_target()`).
+pub fn target_triple() -> str {
+    if std.os.linux() {
+        return "x86_64-unknown-linux-gnu"
+    }
+    "aarch64-apple-darwin"
+}
+
+/// The URL of the release tagged `tag` (`Update::tag_url`), the tag percent-encoded.
+pub fn tag_url(tag: str) -> str {
+    "${REPO_API}/releases/tags/${url_encode(tag)}"
+}
+
+/// `urlencoding::encode`: every byte but `A-Z`, `a-z`, `0-9`, `-`, `.`, `_` and `~` as `%XX`, in
+/// upper-case hex.
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `ReleaseUpdate::update_extended`: the header lines, the release lookup (the tag `v<target>`,
+/// or the newest compatible release newer than this one), the asset, the download, the
+/// extraction and the replacement.
+pub fn update(target: Option<str>) -> Option<str> needs { gest.cmdline.Services } fails { UpdateFailed, gest.io.Panic } {
+    gest.cmdline.println("Checking target-arch... ${target_triple()}")?
+    gest.cmdline.println("Checking current version... v${CURRENT_VERSION}")?
+    let release = match target {
+        .Some(v) => {
+            let tag = "v${v}"
+            gest.cmdline.println("Looking for tag: ${tag}")?
+            fetch_release(tag_url(tag))?
+        },
+        .None => {
+            gest.cmdline.print("Checking latest released version... ")?
+            let newer = newer_releases()?
+            let .Some(r) = choose_latest_release(newer)? else {
+                return .None
+            }
+            r
+        },
+    }
+    let triple = target_triple()
+    let .Some(asset) = asset_for(release, triple, "tar.gz") else {
+        fail UpdateFailed { msg: "ReleaseError: no release found with an asset for target `${triple}`" }
+    }
+    if !is_safe_asset_name(asset.0) {
+        fail UpdateFailed { msg: "InvalidAssetNameError: unsafe asset name: ${gest.io.debug_str(asset.0)}" }
+    }
+    let exe = current_exe()
+    gest.cmdline.println("\ngest release status:")?
+    gest.cmdline.println("  * Current exe: ${exe}")?
+    gest.cmdline.println("  * New exe release: ${gest.io.debug_str(asset.0)}")?
+    gest.cmdline.println("  * New exe download url: ${gest.io.debug_str(redact_url(asset.1))}")?
+    gest.cmdline.println("\nThe new release will be downloaded/extracted and the existing binary will be replaced.")?
+    let tmp = make_temp_dir()?
+    defer remove_tree_quiet(tmp)
+    let archive = "${tmp}/${asset.0}"
+    let file = create_file(archive)?
+    let said: Result<(), gest.io.Panic> = try gest.cmdline.println("Downloading...")
+    if said is .Err(p) {
+        std.os.close_quiet(move file)
+        fail p
+    }
+    let downloaded: Result<(), UpdateFailed> = try download(asset.1, file)
+    std.os.close_quiet(move file)
+    if downloaded is .Err(e) {
+        fail e
+    }
+    gest.cmdline.print("Extracting archive... ")?
+    extract_file(archive, asset.0, tmp)?
+    gest.cmdline.println("Done")?
+    gest.cmdline.print("Replacing binary file... ")?
+    match (try self_replace("${tmp}/gest", exe)) {
+        .Ok(_) => {},
+        .Err(e) => fail map_install_error(e, exe),
+    }
+    gest.cmdline.println("Done")?
+    .Some(release.version)
+}
+
+/// The newest release (`/releases/latest`).
+pub fn get_latest_release() -> Release needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { UpdateFailed } {
+    fetch_release("${REPO_API}/releases/latest")?
+}
+
+/// `get_newer_releases`: every listed release strictly newer than this one, in listing order,
+/// from every page (`Link: rel="next"`, at most 100 pages). A release whose tag is no semver
+/// version is skipped; any other bad release fails the listing.
+pub fn newer_releases() -> Vec<Release> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { UpdateFailed } {
+    let max = gest.cmdline.commands.version.MAX_RELEASE_PAGES
+    let cap = gest.cmdline.commands.version.MAX_LISTING_BODY_BYTES
+    let out: Vec<Release> = []
+    let url = "${REPO_API}/releases?per_page=100"
+    let pages: u64 = 0
+    loop {
+        let page = fetch(url)?
+        if page.raw.len() > cap {
+            fail UpdateFailed { msg: "ReleaseError: invalid response: listing page body exceeded the ${cap}-byte cap; real release listing pages are much smaller" }
+        }
+        let (text, bad) = gest.cmdline.commands.version.lossy_with_marks(page.raw)
+        let d = gest.serde_json_de.De.new(text)
+        let parsed: Result<Vec<gest.cmdline.commands.version.ReleaseDto>, gest.serde_json.Error> = try gest.cmdline.commands.version.releases(mut d, bad)
+        let dtos = match parsed {
+            .Ok(v) => v,
+            .Err(e) => fail UpdateFailed { msg: "ReleaseError: invalid response: ${e.message()}" },
+        }
+        for dto in dtos {
+            let converted: Result<Release, UpdateFailed> = try into_release(dto)
+            let r = match converted {
+                .Ok(r) => r,
+                .Err(e) => {
+                    if e.msg.starts_with("SemVerError: ") {
+                        continue
+                    }
+                    fail e
+                },
+            }
+            if is_greater(r.version) {
+                out.push(r)
+            }
+        }
+        pages += 1
+        if pages >= max {
+            if page.next.is_some() {
+                gest.logging.warn("self_update: stopped paginating releases after ${max} pages; older releases may be omitted")
+            }
+            break
+        }
+        let .Some(next) = page.next else {
+            break
+        }
+        url = next
+    }
+    out
+}
+
+priv fn parse_version(v: str) -> Option<gest.cmdline.commands.version.Version> {
+    let p: Option<gest.cmdline.commands.version.Version> = try gest.cmdline.commands.version.Version.parse(v)
+    p
+}
+
+/// `version::bump_is_greater(CURRENT_VERSION, other)`, false when `other` is no semver version.
+pub fn is_greater(other: str) -> bool {
+    let .Some(o) = parse_version(other) else { return false }
+    let .Some(c) = parse_version(CURRENT_VERSION) else { return false }
+    o.cmp(c) == .Greater
+}
+
+/// `version::bump_is_compatible(current, other)`; false when either is no semver version.
+pub fn is_compatible(current: str, other: str) -> bool {
+    let .Some(c) = parse_version(current) else { return false }
+    let .Some(o) = parse_version(other) else { return false }
+    if !c.pre.is_empty() {
+        return c.major == o.major && (o.minor > c.minor || (c.minor == o.minor && o.cmp(c) == .Greater))
+    }
+    if o.major == 0 && c.major == 0 {
+        return c.minor == o.minor && o.patch > c.patch && o.pre.is_empty()
+    }
+    if o.major > 0 {
+        return c.major == o.major && (o.minor > c.minor || (c.minor == o.minor && o.patch > c.patch)) && o.pre.is_empty()
+    }
+    false
+}
+
+/// `cmp_releases_newest_first`: semver descending, a version that does not parse last.
+priv fn compare_desc(a: str, b: str) -> Ordering {
+    let va = parse_version(a)
+    let vb = parse_version(b)
+    if va is .Some(x) {
+        if vb is .Some(y) {
+            return y.cmp(x)
+        }
+        return .Less
+    }
+    if vb.is_some() { .Greater } else { .Equal }
+}
+
+/// `choose_latest_release` with the `Compatible` strategy: of the releases newer than this one,
+/// newest first, the newest compatible one, else the newest overall, with the lines it prints.
+/// `None` when no release is newer.
+pub fn choose_latest_release(releases: Vec<Release>) -> Option<Release> needs { std.sys.Stdio, std.sys.Env } fails { gest.io.Panic } {
+    let newer: Vec<Release> = []
+    for r in releases {
+        if is_greater(r.version) {
+            newer.push(r.clone())
+        }
+    }
+    newer.sort_by { a, b => compare_desc(a.version, b.version) }
+    let compatible: Vec<Release> = []
+    for r in newer {
+        if is_compatible(CURRENT_VERSION, r.version) {
+            compatible.push(r.clone())
+        }
+    }
+    let chosen: Release = if compatible.len() > 0 {
+        gest.cmdline.println("v${compatible[0].version} (${compatible.len()} versions compatible)")?
+        compatible[0].clone()
+    } else if newer.len() > 0 {
+        gest.cmdline.println("v${newer[0].version} (${newer.len()} versions available)")?
+        newer[0].clone()
+    } else {
+        gest.cmdline.println("up-to-date.")?
+        return .None
+    }
+    gest.cmdline.println("New release found! v${CURRENT_VERSION} --> v${chosen.version}")?
+    let qualifier: str = if is_compatible(CURRENT_VERSION, chosen.version) { "" } else { "*NOT* " }
+    gest.cmdline.println("New release is ${qualifier}compatible")?
+    .Some(chosen)
+}
+
+/// `Release::asset_for(target, Some(identifier))`: the first asset whose name holds the target and
+/// the identifier, else one that holds the target's arch and OS token and the identifier, else
+/// one that holds the identifier.
+pub fn asset_for(release: Release, target: str, identifier: str) -> Option<(str, str)> {
+    for a in release.assets {
+        if a.0.contains(target) && a.0.contains(identifier) {
+            return .Some(a.clone())
+        }
+    }
+    let arch = target.split("-")[0]
+    let os: Option<str> = .None
+    for o in ["linux", "darwin", "windows", "freebsd", "netbsd", "openbsd", "android", "ios", "wasm"] {
+        if os.is_none() && target.contains(o) {
+            os = .Some(o.clone())
+        }
+    }
+    if !arch.is_empty() {
+        if os is .Some(os_name) {
+            for a in release.assets {
+                if a.0.contains(arch) && a.0.contains(os_name) && a.0.contains(identifier) {
+                    return .Some(a.clone())
+                }
+            }
+        }
+    }
+    for a in release.assets {
+        if a.0.contains(identifier) {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// `is_safe_asset_name`: no control character, `\` or `:`, and one normal path component. Rust's
+/// `Path::components` drops empty parts and each `.` but a leading one.
+pub fn is_safe_asset_name(name: str) -> bool {
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7F && c < 0xA0) {
+            return false
+        }
+    }
+    if name.contains("\\") || name.contains(":") || name.starts_with("/") {
+        return false
+    }
+    let parts = name.split("/")
+    if parts[0] == "." {
+        return false
+    }
+    let normal: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() && p != "." {
+            normal.push(p.clone())
+        }
+    }
+    normal.len() == 1 && normal[0] != ".."
+}
+
+/// `redact_url`: the values of `X-Amz-Signature` and `X-Amz-Credential` as `REDACTED`.
+pub fn redact_url(url: str) -> str {
+    let out = url.clone()
+    for key in ["X-Amz-Signature", "X-Amz-Credential"] {
+        let needle = "${key}="
+        let found: Option<u64> = try out.find(needle)
+        if found is .Some(start) {
+            let from = start + needle.len()
+            let rest = out[from..out.len()].clone()
+            let end: Option<u64> = try rest.find("&")
+            let to = match end {
+                .Some(i) => from + i,
+                .None => out.len(),
+            }
+            out = "${out[0..from]}REDACTED${out[to..out.len()]}"
+        }
+    }
+    out
+}
+
+/// One release object from `url` (`single_plan`).
+pub fn fetch_release(url: str) -> Release needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { UpdateFailed } {
+    let page = fetch(url)?
+    parse_release(page.raw)?
+}
+
+/// `serde_json::from_slice::<ReleaseDto>(body)`, then `into_release`.
+pub fn parse_release(body: Vec<u8>) -> Release fails { UpdateFailed } {
+    let (text, bad) = gest.cmdline.commands.version.lossy_with_marks(body)
+    let d = gest.serde_json_de.De.new(text)
+    let parsed: Result<gest.cmdline.commands.version.ReleaseDto, gest.serde_json.Error> = try {
+        let dto = gest.cmdline.commands.version.release(mut d, bad)?
+        d.end()?
+        dto
+    }
+    match parsed {
+        .Ok(dto) => into_release(dto)?,
+        .Err(e) => fail UpdateFailed { msg: "ReleaseError: invalid response: ${e.message()}" },
+    }
+}
+
+/// `ReleaseDto::into_release` without a tag prefix: `tag_name`, `created_at` and `assets` are
+/// required, each asset needs `url` and then `name`, and the version, the tag without its leading
+/// `v`s, must be semver.
+pub fn into_release(dto: gest.cmdline.commands.version.ReleaseDto) -> Release fails { UpdateFailed } {
+    let .Some(tag) = dto.tag_name else {
+        fail missing_field("tag_name")
+    }
+    if dto.created_at.is_none() {
+        fail missing_field("created_at")
+    }
+    let .Some(list) = dto.assets else {
+        fail missing_field("assets")
+    }
+    let assets: Vec<(str, str)> = []
+    for a in list {
+        let .Some(url) = a.url else {
+            fail missing_field("url")
+        }
+        let .Some(name) = a.name else {
+            fail missing_field("name")
+        }
+        assets.push((name.clone(), url.clone()))
+    }
+    let version = tag.clone()
+    while version.starts_with("v") {
+        version = version[1..version.len()].clone()
+    }
+    if parse_version(version).is_none() {
+        fail UpdateFailed { msg: "SemVerError: release tag `${tag}` is not a semver version: ${semver_message(version)}" }
+    }
+    Release { version, assets }
+}
+
+priv fn missing_field(field: str) -> UpdateFailed {
+    UpdateFailed { msg: "ReleaseError: release/asset payload missing `${field}`" }
+}
+
+/// The `semver::Error` text for `text`, which `Version::parse` refused: the checks of
+/// `Version::from_str` for the three numbers and the dots between them. A refused pre-release or
+/// build part gets the text of its most common failure (see PORTING.md Addenda, WP10 review
+/// fixes, round 2).
+pub fn semver_message(text: str) -> str {
+    if text.is_empty() {
+        return "empty string, expected a semver version"
+    }
+    let names = ["major version number", "minor version number", "patch version number"]
+    let i: u64 = 0
+    for k in 0..3 {
+        let pos = names[k]
+        if k > 0 {
+            if i >= text.len() {
+                return "unexpected end of input while parsing ${names[k - 1]}"
+            }
+            if text.byte(i) != '.' {
+                return "unexpected character ${quoted_char(text, i)} after ${names[k - 1]}"
+            }
+            i += 1
+        }
+        let start = i
+        let value: u64 = 0
+        while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+            if value == 0 && i > start {
+                return "invalid leading zero in ${pos}"
+            }
+            let digit = (text.byte(i) - '0').to_u64()
+            if value > (std.u64.MAX - digit) / 10 {
+                return "value of ${pos} exceeds u64::MAX"
+            }
+            value = value * 10 + digit
+            i += 1
+        }
+        if i == start {
+            if i >= text.len() {
+                return "unexpected end of input while parsing ${pos}"
+            }
+            return "unexpected character ${quoted_char(text, i)} while parsing ${pos}"
+        }
+    }
+    if i < text.len() && text.byte(i) == '-' {
+        if i + 1 >= text.len() || text.byte(i + 1) == '+' {
+            return "empty identifier segment in pre-release identifier"
+        }
+        return "unexpected character after pre-release identifier"
+    }
+    if i < text.len() && text.byte(i) == '+' {
+        return "empty identifier segment in build metadata"
+    }
+    if i < text.len() {
+        return "unexpected character ${quoted_char(text, i)} after patch version number"
+    }
+    "unexpected end of input while parsing patch version number"
+}
+
+/// semver's `QuotedChar` of the char at byte `i` of `text`: `'\0'`, or the char as `{:?}`
+/// writes a `char`.
+priv fn quoted_char(text: str, i: u64) -> str {
+    let (c, _) = gest.rust_debug.decode(std.bytes.of_str(text).view_of(), i)
+    if c == 0x27 {
+        return r"'\''"
+    }
+    if c == 0x22 {
+        return "'\"'"
+    }
+    if gest.rust_debug.debug_escape(c) is .Some(e) {
+        return "'${e}'"
+    }
+    let b = std.text.Builder.new()
+    if std.text.Char.check(c) is .Some(ch) {
+        b.push_char(ch)
+    }
+    "'${b.to_str()}'"
+}
+
+/// One GET with self_update's request, its failures in self_update's words.
+pub fn fetch(url: str) -> gest.cmdline.commands.version.Page needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { UpdateFailed } {
+    let got: Result<gest.cmdline.commands.version.Page, gest.cmdline.commands.version.FetchFailed> = try gest.cmdline.commands.version.get(url)
+    match got {
+        .Ok(p) => p,
+        .Err(e) => fail UpdateFailed { msg: failure_text(e.reason, url) },
+    }
+}
+
+/// self_update's `Display` for a failed request to `url` whose reason `version.get` reported.
+/// The response headers do not reach here, so a 403 there is never `RateLimited`.
+pub fn failure_text(reason: str, url: str) -> str {
+    if reason.starts_with("status ") {
+        let status: Option<u64> = try std.num.parse_u64(reason[7..reason.len()])
+        return status_text(status ?? 0, url, [], 0)
+    }
+    "TransportError: error sending request for url (${url})"
+}
+
+/// `classify_status` and the `Display` of its error: `status` from `url`, whose final response
+/// carried the header lines `headers`, at the unix time `now` in seconds.
+pub fn status_text(status: u64, url: str, headers: Vec<str>, now: u64) -> str {
+    let u = redact_url(url)
+    let remaining = either(num_header(headers, "x-ratelimit-remaining"), num_header(headers, "ratelimit-remaining"))
+    let reset = either(num_header(headers, "x-ratelimit-reset"), num_header(headers, "ratelimit-reset"))
+    let retry: Option<u64> = .None
+    if num_header(headers, "retry-after") is .Some(s) {
+        if s > 0 && s <= 86400 {
+            retry = .Some(s)
+        }
+    }
+    let spent = remaining == .Some(0)
+    let limited = status == 429 || (status == 403 && (spent || retry.is_some()))
+    if limited {
+        let out = "RateLimitedError: request to ${u} was rate limited (HTTP ${status})"
+        if retry is .Some(s) {
+            out.push("; retry in ${s}s")
+        } else if reset is .Some(at) {
+            if at > now && at - now <= 86400 {
+                out.push("; quota resets in ${at - now}s")
+            }
+        }
+        out.push("; set an auth token to raise the limit, or check less often")
+        return out
+    }
+    match status {
+        404 => "NotFoundError: no resource found at ${u} (HTTP 404)",
+        401 => "UnauthorizedError: request to ${u} was not authorized (HTTP 401)",
+        403 => "UnauthorizedError: request to ${u} was not authorized (HTTP 403)",
+        _ => "HttpStatusError: request to ${u} failed with status ${status}",
+    }
+}
+
+priv fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a.is_some() { a } else { b }
+}
+
+/// The value of the header `name` (any case) in `headers` as a number, after trimming.
+priv fn num_header(headers: Vec<str>, name: str) -> Option<u64> {
+    let .Some(v) = gest.cmdline.commands.version.header_value(headers, name) else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(v.trim())
+    n
+}
+
+/// `env::current_exe()`: on macOS the path `_NSGetExecutablePath` gives, symlinks and `..`
+/// kept; on Linux `/proc/self/exe`.
+pub fn current_exe() -> str needs { std.sys.Env, std.sys.Process } {
+    if !std.os.linux() {
+        if std.sys.Env.var(gest.config.dirs.EXEC_PATH) is .Some(p) {
+            return p
+        }
+    }
+    let p: Option<str> = try std.sys.Process.self_path()
+    p ?? "gest"
+}
+
+// ---- the install: self_update's `update_extended` tail and self-replace 1.5.1 --------------
+//
+// Licence note (Apache License 2.0, section 4(b)): `temp_prefix`, `self_replace` and the
+// helpers they call below are a modified translation of self-replace 1.5.1 (src/lib.rs and
+// src/unix.rs, by Armin Ronacher), licensed under the Apache License, Version 2.0; the full text
+// is in LICENSES/Apache-2.0.txt. This file was changed from the original: the Rust code was
+// translated to Blood, only the Unix path was kept, and the file calls go through Blood's
+// standard library. See THIRD_PARTY_NOTICES.md.
+
+/// An `io::Error` of the install: its errno (`0` for a kind without one, such as
+/// `InvalidInput`) and its `Display` text.
+@derive(Eq, Show)
+pub struct InstallError {
+    pub code: i32
+    pub text: str
+}
+
+/// The `Display` text of the `io::Error` for errno `code`, such as
+/// `No space left on device (os error 28)`.
+pub fn os_text(code: i32) -> str {
+    gest.io.io_error_message(std.sys.io_of(code, ""))
+}
+
+priv fn os_failure(e: std.os.Errno) -> InstallError {
+    InstallError { code: e.code, text: os_text(e.code) }
+}
+
+priv fn io_failure(e: std.sys.IoError) -> InstallError {
+    let code: i32 = match e.kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .Other { code } => code,
+        _ => 0,
+    }
+    InstallError { code, text: gest.io.io_error_message(e) }
+}
+
+/// `map_install_io_error`: a permission failure (`EACCES` or `EPERM`) becomes
+/// `InstallPathNotWritable`; any other names the install path.
+pub fn map_install_error(e: InstallError, exe: str) -> UpdateFailed {
+    if e.code == 13 || e.code == 1 {
+        return UpdateFailed { msg: "InstallPathNotWritableError: cannot write to install path ${exe}: run with elevated privileges or configure a user-writable install path" }
+    }
+    UpdateFailed { msg: "IoError: installing to ${exe}: ${e.text}" }
+}
+
+/// `count` chars drawn from `A-Z`, `a-z` and `0-9`, the random part of a tempfile name.
+priv fn random_alnum(count: u64) -> str needs { std.sys.Random } {
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(count)
+    let out = std.bytes.Bytes.new()
+    for b in drawn ?? std.bytes.of_str("000000") {
+        out.push_byte(chars.byte((b % 62).to_u64()))
+    }
+    out.to_str() ?? "000000"
+}
+
+/// `path` made absolute against the current directory, as tempfile does with its base directory.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    let cwd = gest.config.loader.current_dir()
+    if path.is_empty() { cwd } else { "${cwd}/${path}" }
+}
+
+/// `tempfile::TempDir::new()`: a new directory `.tmpXXXXXX`, mode `0700`, in `env::temp_dir()`.
+/// Its failure is `IoError: <error> at path "<dir>"`.
+pub fn make_temp_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc } fails { UpdateFailed } {
+    let base = absolute(gest.io.temp_dir())
+    loop {
+        let path = gest.config.dirs.join(base, ".tmp${random_alnum(6)}")
+        let made: Result<(), std.os.Errno> = try std.os.mkdir(path, 0o700)
+        match made {
+            .Ok(_) => return path,
+            .Err(e) => {
+                if e.code != 17 {
+                    fail UpdateFailed { msg: "IoError: ${os_text(e.code)} at path ${gest.io.debug_str(path)}" }
+                }
+            },
+        }
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// `File::create(path)`; its failure is `IoError: <error>`.
+priv fn create_file(path: str) -> std.os.Fd needs { std.os.Libc } fails { UpdateFailed } {
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o666)
+    match opened {
+        .Ok(fd) => fd,
+        .Err(e) => fail UpdateFailed { msg: "IoError: ${os_text(e.code)}" },
+    }
+}
+
+// ---- the download: self_update's `Download::download_to` on reqwest's blocking client --------
+
+/// How long one wait for curl's output lasts, so a signal and the deadlines are seen in time.
+priv const POLL_NS: u64 = 20000000
+
+/// `Download::download_to(&mut file)`: GET `url` as self_update's own reqwest blocking client
+/// sends it, through one curl run for each request: the proxy that hyper-util's matcher picks
+/// for each hop, HTTP/1.1, reqwest's redirect policy (curl follows nothing itself), its 30 s
+/// timeout, and `Accept: application/octet-stream`. Only the body of the final 2xx answer is
+/// written to `fd`, as it arrives. The failures read as self_update and reqwest word them:
+/// a non-2xx answer as `classify_status` (with the original URL), a failed write as its
+/// `io::Error`, a failed request as reqwest's `error sending request`, `error following
+/// redirect` or `builder error`, with reqwest's URL.
+pub fn download(url: str, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, gest.logging.Logger } fails { UpdateFailed } {
+    let parsed: Option<gest.rust_url.Url> = try gest.rust_url.parse(url)
+    let .Some(first_url) = parsed else {
+        fail UpdateFailed { msg: "TransportError: builder error" }
+    }
+    let shown = first_url.text.clone()
+    let bad_scheme = UpdateFailed { msg: "TransportError: builder error for url (${shown})" }
+    if first_url.scheme() != "http" && first_url.scheme() != "https" {
+        fail bad_scheme
+    }
+    let .Some(first) = gest.cmdline.commands.version.request_target(url) else {
+        fail bad_scheme
+    }
+    let send_failed = UpdateFailed { msg: "TransportError: error sending request for url (${shown})" }
+    let matcher = gest.cmdline.commands.version.Matcher.from_env()
+    let deadline = std.sys.Clock.now() + gest.cmdline.commands.version.TIMEOUT_NS
+    let target = first
+    let redirects: u64 = 0
+    let connected: Vec<str> = []
+    loop {
+        let scheme = target.scheme ?? ""
+        let authority = target.authority ?? ""
+        let host = gest.uri.host(authority)
+        let proxy = matcher.intercept_uri(target)
+        let origin = std.text.ascii_lower_str("${scheme}://${origin_of(authority)}")
+        if !connected.contains(origin) {
+            connected.push(origin)
+            for line in gest.cmdline.commands.version.connection_log(host, proxy) {
+                gest.logging.debug(line)
+            }
+        }
+        if proxy is .Some(p) {
+            if p.curl_url().is_none() {
+                fail send_failed
+            }
+        }
+        if scheme == "https" && !gest.cmdline.commands.version.server_name_ok(gest.uri.strip_brackets(host)) {
+            fail send_failed
+        }
+        let hop = download_hop(gest.cmdline.commands.version.curl_target(target), scheme, proxy, deadline, fd)?
+        match hop {
+            .Saved => return,
+            .Status { status, headers } => fail UpdateFailed { msg: status_text(status, url, headers, now_secs()) },
+            .Moved { status, headers, location } => {
+                match gest.cmdline.commands.version.redirect_target(target, location) {
+                    .Follow { uri } => {
+                        redirects += 1
+                        // reqwest words both failures with the URL of the first request.
+                        if redirects > gest.cmdline.commands.version.MAX_REDIRECTS {
+                            fail UpdateFailed { msg: "TransportError: error following redirect for url (${shown})" }
+                        }
+                        let s = uri.scheme ?? ""
+                        if s != "http" && s != "https" {
+                            fail bad_scheme
+                        }
+                        target = uri
+                    },
+                    .Refused => fail UpdateFailed { msg: "TransportError: builder error for url (${shown})" },
+                    .Kept => fail UpdateFailed { msg: status_text(status, url, headers, now_secs()) },
+                }
+            },
+            .Failed { body } => {
+                if body {
+                    fail UpdateFailed { msg: "IoError: error decoding response body" }
+                }
+                fail send_failed
+            },
+        }
+    }
+}
+
+/// The authority without its user part: what follows the last `@`.
+priv fn origin_of(authority: str) -> str {
+    let found: Option<u64> = try std.text.rfind(authority, "@")
+    match found {
+        .Some(i) => authority[i + 1..authority.len()].clone(),
+        .None => authority.clone(),
+    }
+}
+
+/// How one request of the download ended.
+@derive(Eq, Show)
+pub enum Hop {
+    /// The final answer is 2xx and its whole body is in the file.
+    Saved
+    /// A final answer that is neither 2xx nor a redirect reqwest follows.
+    Status { status: u64, headers: Vec<str> }
+    /// A 301, 302, 303, 307 or 308 with a `Location` (its bytes).
+    Moved { status: u64, headers: Vec<str>, location: Vec<u8> }
+    /// No answer (`body` false), or the body broke off or stalled (`body` true).
+    Failed { body: bool }
+}
+
+/// curl's arguments for one request of the download: `gest version`'s (see
+/// `version.curl_args`), with self_update's `Accept: application/octet-stream`.
+pub fn download_args(url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in gest.cmdline.commands.version.curl_args(url) {
+        if a == "--" {
+            out.push("-H")
+            out.push("Accept: application/octet-stream")
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Whether self_update draws its download bar: only with a `Content-Length` (`size != 0`), and,
+/// as indicatif draws it, only when stderr is a terminal.
+pub fn shows_progress(stderr_is_tty: bool, content_length: u64) -> bool {
+    stderr_is_tty && content_length > 0
+}
+
+/// One curl run for `url` through `proxy`: the headers within `deadline` (a `Clock.now`
+/// reading), then, for a 2xx answer, the body into `fd` with at most 30 s between two reads.
+/// A fatal signal stops curl and then gest.
+priv fn download_hop(url: str, scheme: str, proxy: Option<gest.cmdline.commands.version.Intercept>, deadline: u64, fd: std.os.Fd) -> Hop needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, gest.logging.Logger } fails { UpdateFailed } {
+    let cmd = std.sys.command(gest.io.find_program("curl"))
+    cmd.args = download_args(url)
+    cmd.env = .Some(gest.cmdline.commands.version.curl_env_for(scheme, proxy))
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(gest.cmdline.commands.version.fatal_signals())
+    let watcher = match opened {
+        .Ok(w) => w,
+        .Err(_) => return .Failed { body: false },
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try std.sys.SignalWatcher.close(move watcher)
+            return .Failed { body: false }
+        },
+    }
+    let err = std.bytes.Bytes.new()
+    let seen = gest.cmdline.commands.version.Seen { scanned: 0, connect: false, block: [], raw: [], headers: .None, raw_headers: [], status: 0 }
+    let pending = std.bytes.Bytes.new()
+    let bar = Bar { shown: false, total: 0, done: 0, start: std.sys.Clock.now(), drawn: 0 }
+    let result: Hop = .Failed { body: false }
+    let write_error: Option<i32> = .None
+    let sig: Option<std.sys.Signal> = .None
+    let ended = false
+    let out_open = true
+    let err_open = true
+    let last = std.sys.Clock.now()
+    loop {
+        let got: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+        if got is .Some(.Some(s)) {
+            sig = .Some(s)
+            break
+        }
+        if out_open {
+            let before = pending.len()
+            match (try child.read_stdout_within(mut pending, POLL_NS)) {
+                .Ok(n) => if n == 0 { out_open = false } else if pending.len() > before { last = std.sys.Clock.now() },
+                .Err(e) => if e.kind != .TimedOut {
+                    result = .Failed { body: seen.headers.is_some() }
+                    break
+                },
+            }
+        }
+        if err_open {
+            match (try child.read_stderr_within(mut err, if out_open { 0 } else { POLL_NS })) {
+                .Ok(n) => if n == 0 { err_open = false },
+                .Err(e) => if e.kind != .TimedOut {
+                    result = .Failed { body: seen.headers.is_some() }
+                    break
+                },
+            }
+        }
+        gest.cmdline.commands.version.scan(err, mut seen)
+        let now = std.sys.Clock.now()
+        if seen.headers is .Some(headers) {
+            if seen.status < 200 || seen.status > 299 {
+                let location = gest.cmdline.commands.version.location_value(seen.raw_headers)
+                if gest.cmdline.commands.version.is_followed_redirect(seen.status) && location is .Some(loc) {
+                    result = .Moved { status: seen.status, headers: headers.clone(), location: loc.clone() }
+                } else {
+                    result = .Status { status: seen.status, headers: headers.clone() }
+                }
+                break
+            }
+            if !bar.shown && bar.drawn == 0 {
+                let length = content_length(headers)
+                bar.shown = shows_progress(std.sys.Stdio.is_tty(2), length)
+                bar.total = length
+                bar.drawn = 1
+            }
+            if pending.len() > 0 {
+                let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, pending.view_of())
+                if wrote is .Err(e) {
+                    write_error = .Some(e.code)
+                    break
+                }
+                bar.done += pending.len()
+                pending.clear()
+                draw_bar(mut bar, false)
+            }
+            if now > last + gest.cmdline.commands.version.TIMEOUT_NS {
+                result = .Failed { body: true }
+                break
+            }
+        } else {
+            last = now
+            if now > deadline {
+                result = .Failed { body: false }
+                break
+            }
+        }
+        if !out_open && !err_open {
+            ended = true
+            break
+        }
+    }
+    let exit: std.sys.Exit = std.sys.Exit.Unknown
+    if ended {
+        let waited: Option<std.sys.Exit> = try std.sys.IoChild.wait(move child)
+        exit = waited ?? std.sys.Exit.Unknown
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+    let _ = try std.sys.SignalWatcher.close(move watcher)
+    if sig is .Some(s) {
+        // Die of the signal, as Rust does; curl is already gone.
+        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), s.number())
+        std.time.sleep(std.time.seconds(5))
+        return .Failed { body: false }
+    }
+    if write_error is .Some(code) {
+        fail UpdateFailed { msg: "IoError: ${os_text(code)}" }
+    }
+    if !ended {
+        return result
+    }
+    if seen.headers.is_none() {
+        return .Failed { body: false }
+    }
+    let clean = exit == std.sys.Exit.Code { code: 0 }
+    if !clean {
+        return .Failed { body: true }
+    }
+    if bar.shown {
+        draw_bar(mut bar, true)
+    }
+    .Saved
+}
+
+/// The `Content-Length` of `headers` as self_update reads it: 0 when it is missing or no number.
+pub fn content_length(headers: Vec<str>) -> u64 {
+    let .Some(v) = gest.cmdline.commands.version.header_value(headers, "content-length") else { return 0 }
+    let n: Option<u64> = try std.num.parse_u64(v)
+    n ?? 0
+}
+
+/// The download bar on a terminal stderr, near indicatif's default template
+/// `[{elapsed_precise}] [{bar:40}] {bytes}/{total_bytes} ({eta}) {msg}`.
+priv struct Bar {
+    shown: bool
+    total: u64
+    done: u64
+    start: u64
+    drawn: u64
+}
+
+priv fn draw_bar(mut b: Bar, finished: bool) needs { std.sys.Stdio, std.sys.Clock } {
+    if !b.shown {
+        return
+    }
+    let now = std.sys.Clock.now()
+    if !finished && now < b.drawn + 100000000 {
+        return
+    }
+    b.drawn = now
+    let secs = (now - b.start) / 1000000000
+    let cells = if b.total == 0 { 40 } else { std.num.min(40, b.done * 40 / b.total) }
+    let line = "\r[${two(secs / 3600)}:${two(secs / 60 % 60)}:${two(secs % 60)}] ["
+    for i in 0..40 {
+        if i < cells {
+            line.push("=")
+        } else if i == cells {
+            line.push(">")
+        } else {
+            line.push("-")
+        }
+    }
+    line.push("] ${human_bytes(b.done)}/${human_bytes(b.total)}")
+    if finished {
+        line.push(" (0s) Done\n")
+    }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line).view_of())
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// indicatif's `HumanBytes`: binary units with two decimals.
+pub fn human_bytes(n: u64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    if n < 1024 {
+        return "${n} B"
+    }
+    let scale: u64 = 1024
+    let k: u64 = 1
+    while k < 4 && n >= scale * 1024 {
+        scale *= 1024
+        k += 1
+    }
+    let hundredths = n * 100 / scale
+    let frac = hundredths % 100
+    let pad: str = if frac < 10 { "0" } else { "" }
+    "${hundredths / 100}.${pad}${frac} ${units[k]}"
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1000000000 }
+}
+
+// ---- the extraction: self_update's `Extract::extract_file` on flate2 1.1 and tar 0.4.46 ------
+
+/// What `detect_archive` makes of an asset name.
+@derive(Eq, Show)
+pub enum ArchiveKind {
+    TarGz,
+    Tar,
+    PlainGz,
+    Plain,
+    Refused { msg: str },
+}
+
+/// `Path::file_stem` and `Path::extension` of a file name: the parts before and after its last
+/// `.`; none when the only `.` starts the name.
+priv fn split_ext(name: str) -> Option<(str, str)> {
+    if name == ".." {
+        return .None
+    }
+    let found: Option<u64> = try std.text.rfind(name, ".")
+    let .Some(at) = found else { return .None }
+    if at == 0 {
+        return .None
+    }
+    .Some((name[0..at].clone(), name[at + 1..name.len()].clone()))
+}
+
+/// `detect_archive` with gest's features (`archive-tar`, `compression-tar-gz`): by the name's
+/// extension, and for `.gz` and `.xz` by the extension before it.
+pub fn detect_archive(name: str) -> ArchiveKind {
+    let base = name.clone()
+    while base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    let .Some((stem, ext)) = split_ext(base) else { return .Plain }
+    let inner: str = match split_ext(stem) {
+        .Some((_, e)) => e,
+        .None => "",
+    }
+    let xz = ArchiveKind.Refused { msg: "CompressionNotEnabledError: 'xz' compression not supported, please enable the 'compression-tar-gz' feature (a `.tar.gz` also needs 'archive-tar')" }
+    match ext {
+        "zip" => ArchiveKind.Refused { msg: "ArchiveNotEnabledError: archive extension 'zip' not supported; enable the 'archive-zip' feature" },
+        "tar" => .Tar,
+        "tgz" => .TarGz,
+        "gz" => if inner == "tar" { .TarGz } else { .PlainGz },
+        "txz" => xz,
+        "xz" => xz,
+        _ => .Plain,
+    }
+}
+
+/// Whether a tar entry path is `gest` as `archive_path_matches` compares them: the same
+/// components once a leading `./` is dropped. `Path` equality ignores repeated and trailing `/`
+/// and an inner `.`.
+pub fn entry_is_gest(path: [u8]) -> bool {
+    if path.len() > 0 && path[0] == '/' {
+        return false
+    }
+    let parts: u64 = 0
+    let gest = false
+    let i: u64 = 0
+    while i <= path.len() {
+        let j = i
+        while j < path.len() && path[j] != '/' {
+            j += 1
+        }
+        let n = j - i
+        let dot = n == 1 && path[i] == '.'
+        if n > 0 && !dot {
+            parts += 1
+            gest = n == 4 && path[i] == 'g' && path[i + 1] == 'e' && path[i + 2] == 's' && path[i + 3] == 't'
+        }
+        i = j + 1
+    }
+    parts == 1 && gest
+}
+
+/// `Extract::extract_file(into, "gest")`: write the archive's entry `gest` (or `./gest`) into
+/// `into`, as self_update reads each kind: a plain file is copied, a `.gz` decoded through
+/// flate2's `GzDecoder`, a `.tar` and a `.tar.gz` walked as tar 0.4.46's `Archive::entries`
+/// walks them, the first readable entry whose path is `gest` unpacked with `unpack_in`.
+pub fn extract_file(archive: str, name: str, into: str) needs { std.sys.Fs, std.os.Libc } fails { UpdateFailed } {
+    let kind = detect_archive(name)
+    if kind is .Refused { msg } {
+        fail UpdateFailed { msg: msg.clone() }
+    }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(archive)
+    let data = match read {
+        .Ok(d) => d,
+        .Err(e) => fail UpdateFailed { msg: "IoError: ${gest.io.io_error_message(e)}" },
+    }
+    let dst = "${into}/gest"
+    match kind {
+        .Plain => {
+            let src = Source.plain(move data)
+            write_plain(mut src, dst)?
+        },
+        .PlainGz => {
+            let src = Source.gz(move data, true)
+            write_plain(mut src, dst)?
+        },
+        .TarGz => {
+            let t = TarIn { src: Source.gz(move data, false), pos: 0, next: 0 }
+            unpack_first_gest(mut t, into)?
+        },
+        .Tar => {
+            let t = TarIn { src: Source.plain(move data), pos: 0, next: 0 }
+            unpack_first_gest(mut t, into)?
+        },
+        _ => {},
+    }
+}
+
+/// The plain kinds: `File::create(into/gest)` and `io::copy` from the reader; a failure is the
+/// `io::Error` of the create, the read or the write.
+priv fn write_plain(mut src: Source, dst: str) needs { std.os.Libc } fails { UpdateFailed } {
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC, 0o666)
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => fail UpdateFailed { msg: "IoError: ${os_text(e.code)}" },
+    }
+    let failed: Option<str> = .None
+    while fill(mut src) {
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, src.buf.view_of()[src.at..src.buf.len()])
+        src.at = src.buf.len()
+        if wrote is .Err(e) {
+            failed = .Some(os_text(e.code))
+            break
+        }
+    }
+    std.os.close_quiet(move fd)
+    if failed is .Some(m) {
+        fail UpdateFailed { msg: "IoError: ${m}" }
+    }
+    let why = src.end ?? ""
+    if !why.is_empty() {
+        fail UpdateFailed { msg: "IoError: ${why}" }
+    }
+}
+
+/// The bytes the tar reader takes in: the archive file itself (self_update's
+/// `ArchiveReader::Plain`), or flate2 1.1's `GzDecoder` over it on miniz_oxide 0.9.1. The
+/// decoder reads the gzip header as `GzHeaderParser` does, then one member only: what follows
+/// its trailer is never read. Its bytes come in `buf` (unread from `at`), one decoder run at a
+/// time; `end` says why no more come: `""` at a clean end, else the text of flate2's
+/// `io::Error`.
+priv struct Source {
+    gz: bool
+    /// Whether the gzip trailer is checked at the end (`io::copy` of a plain `.gz` reads to the
+    /// end; tar stops reading once it has its entry).
+    check: bool
+    z: Inflate
+    buf: Vec<u8>
+    at: u64
+    crc: u32
+    made: u64
+    end: Option<str>
+}
+
+priv fn Source.plain(move data: Vec<u8>) -> Source {
+    Source { gz: false, check: false, z: Inflate.over([], 0), buf: data, at: 0, crc: 0, made: 0, end: .None }
+}
+
+/// The decoder over the gzip file `data`. A header flate2 refuses is the error of the first read.
+priv fn Source.gz(move data: Vec<u8>, check: bool) -> Source {
+    let checked: Result<u64, GzipBad> = try gzip_header_end(data.view_of())
+    match checked {
+        .Ok(at) => Source { gz: true, check, z: Inflate.over(move data, at), buf: [], at: 0, crc: 0, made: 0, end: .None },
+        .Err(e) => Source { gz: true, check, z: Inflate.over([], 0), buf: [], at: 0, crc: 0, made: 0, end: .Some(e.msg.clone()) },
+    }
+}
+
+/// A gzip header flate2 refuses: the text of its `io::Error`.
+@derive(Eq, Show)
+pub struct GzipBad {
+    pub msg: str
+}
+
+/// flate2's `GzHeaderParser` on the start of `file`: the offset where the deflate data begins.
+/// The magic, method 8, no reserved flag, then the optional extra field, name, comment (each at
+/// most 65535 bytes before its NUL) and header CRC.
+pub fn gzip_header_end(file: [u8]) -> u64 fails { GzipBad } {
+    let eof = GzipBad { msg: "unexpected end of file" }
+    if file.len() < 10 {
+        fail eof
+    }
+    if file[0] != 0x1F || file[1] != 0x8B || file[2] != 8 {
+        fail GzipBad { msg: "invalid gzip header" }
+    }
+    let flags = file[3]
+    if (flags & 0xE0) != 0 {
+        fail GzipBad { msg: "invalid gzip header" }
+    }
+    let at: u64 = 10
+    if (flags & 4) != 0 {
+        if file.len() < at + 2 {
+            fail eof
+        }
+        let xlen = file[at].to_u64() + file[at + 1].to_u64() * 256
+        at += 2
+        if file.len() - at < xlen {
+            fail eof
+        }
+        at += xlen
+    }
+    let fields: Vec<u8> = [8, 16]
+    for bit in fields {
+        if (flags & bit) == 0 {
+            continue
+        }
+        let n: u64 = 0
+        loop {
+            if at >= file.len() {
+                fail eof
+            }
+            let b = file[at]
+            at += 1
+            if b == 0 {
+                break
+            }
+            if n == 65535 {
+                fail GzipBad { msg: "gzip header field too long" }
+            }
+            n += 1
+        }
+    }
+    if (flags & 2) != 0 {
+        if file.len() < at + 2 {
+            fail eof
+        }
+        let stored = file[at].to_u32() + file[at + 1].to_u32() * 256
+        if stored != (std.hash.crc32(file[0..at]) & 0xFFFF) {
+            fail GzipBad { msg: "corrupt gzip stream does not have a matching checksum" }
+        }
+        at += 2
+    }
+    at
+}
+
+/// Makes unread bytes available in `s.buf`; false at the end of the stream (`s.end` says why).
+priv fn fill(mut s: Source) -> bool {
+    loop {
+        if s.at < s.buf.len() {
+            return true
+        }
+        if s.end.is_some() {
+            return false
+        }
+        if !s.gz {
+            s.end = .Some("")
+            return false
+        }
+        gz_step(mut s)
+    }
+}
+
+/// One `decompress` call of flate2's reader, as the next read asks for more: from the ring
+/// position to the end of the 32 KiB ring, with the input that flate2's 32 KiB `BufReader`
+/// holds. A refusal of the stream (`Err(Data)`) fails the read that runs into it, so the
+/// output of that call is never seen. A stream that ends early (`FailedCannotMakeProgress`) is
+/// read to its last decodable byte, then the next read fails. After the stream comes the
+/// trailer, checked only when the reader is read to its end.
+priv fn gz_step(mut s: Source) {
+    if s.z.state == Z_DONE {
+        s.end = .Some(if s.check { trailer_text(s) } else { "" })
+        return
+    }
+    if s.z.pos == Z_RING {
+        s.z.pos = 0
+    }
+    let start = s.z.pos
+    let status = z_run(mut s.z)
+    if status == Z_FAIL {
+        s.end = .Some("corrupt deflate stream")
+        return
+    }
+    let made = s.z.ring.slice(start, s.z.pos)
+    if s.check {
+        s.crc = std.hash.crc32_from(s.crc, made.view_of())
+    }
+    s.made += made.len()
+    s.buf = made
+    s.at = 0
+    let data_len = s.z.data.len()
+    if status == Z_NEED {
+        if s.z.limit >= data_len {
+            s.end = .Some("incomplete deflate stream")
+        } else {
+            s.z.limit = std.num.min(data_len, s.z.limit + Z_CHUNK)
+        }
+    } else if s.z.inpos - s.z.nbits / 8 >= s.z.limit && s.z.limit < data_len {
+        // Every byte the BufReader holds is used (miniz_oxide gives back the whole bytes it
+        // has not used): its next fill reads the next 32 KiB.
+        s.z.limit = std.num.min(data_len, s.z.limit + Z_CHUNK)
+    }
+}
+
+/// The gzip trailer after the stream: its CRC-32 and size (mod 2^32) against the output.
+priv fn trailer_text(s: Source) -> str {
+    let at = s.z.inpos - s.z.nbits / 8
+    let d = s.z.data.view_of()
+    if d.len() < at + 8 {
+        return "unexpected end of file"
+    }
+    let crc = d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+    let size = d[at + 4].to_u64() | (d[at + 5].to_u64() << 8) | (d[at + 6].to_u64() << 16) | (d[at + 7].to_u64() << 24)
+    if crc != s.crc || size != (s.made & 0xFFFFFFFF) {
+        return "corrupt gzip stream does not have a matching checksum"
+    }
+    ""
+}
+
+// ---- miniz_oxide 0.9.1 `inflate::core::decompress`, as flate2's stream reader drives it -----
+//
+// The window is a 32 KiB ring that starts zeroed (`InflateState::dict`), so a match that reaches
+// back before the first output byte copies zeros, as miniz_oxide does with a wrapping buffer.
+// Every check that makes miniz_oxide refuse a stream is kept, in its order: a block of type 3, a
+// stored length whose complement is wrong, more than 286 literal/length or 30 distance codes, a
+// repeat with no previous length, code lengths past the table sizes, an over-subscribed code, an
+// incomplete code (except a literal/length or distance code of at most one bit), the literal
+// codes 286 and 287, and the distance codes 30 and 31. A run stops when the ring is full, when
+// the input it may read is used up, at the end of the stream, or at a refusal.
+
+priv const Z_RING: u64 = 32768
+priv const Z_CHUNK: u64 = 32768
+
+priv const Z_DONE_OK: u8 = 0
+priv const Z_NEED: u8 = 1
+priv const Z_MORE: u8 = 2
+priv const Z_FAIL: u8 = 3
+
+priv const Z_HEADER: u8 = 0
+priv const Z_STORED_LEN: u8 = 1
+priv const Z_STORED: u8 = 2
+priv const Z_SIZES: u8 = 3
+priv const Z_HCLEN: u8 = 4
+priv const Z_LENS: u8 = 5
+priv const Z_LENS_EXTRA: u8 = 6
+priv const Z_LITLEN: u8 = 7
+priv const Z_WRITE: u8 = 8
+priv const Z_LEN_EXTRA: u8 = 9
+priv const Z_DIST: u8 = 10
+priv const Z_DIST_EXTRA: u8 = 11
+priv const Z_COPY: u8 = 12
+priv const Z_BLOCK_DONE: u8 = 13
+priv const Z_DONE: u8 = 14
+priv const Z_FAILED: u8 = 15
+
+priv const Z_LEN_BASE: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const Z_LEN_EXTRA_BITS: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const Z_DIST_BASE: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const Z_HCLEN_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// A lookup entry for a bit pattern no code has: miniz_oxide's `INVALID_CODE`, symbol 286 with
+/// length 1.
+priv const Z_INVALID: u32 = 286 | (1 << 16)
+
+priv struct Inflate {
+    data: Vec<u8>
+    /// The next input byte to take into the bit buffer, and the end of what may be taken.
+    inpos: u64
+    limit: u64
+    bitbuf: u64
+    nbits: u64
+    state: u8
+    last: bool
+    counter: u64
+    dist: u64
+    extra: u64
+    hlit: u64
+    hdist: u64
+    hclen: u64
+    lens: Vec<u8>
+    clens: Vec<u8>
+    lit: Vec<u32>
+    lit_mask: u64
+    dst: Vec<u32>
+    dst_mask: u64
+    hl: Vec<u32>
+    hl_mask: u64
+    ring: Vec<u8>
+    pos: u64
+}
+
+/// The decoder of the deflate data that starts at `at` in `data`. Its input comes as the
+/// `BufReader` fills: the 32 KiB block of the file that holds `at`, then the next ones.
+priv fn Inflate.over(move data: Vec<u8>, at: u64) -> Inflate {
+    let limit = std.num.min(data.len(), (at / Z_CHUNK + 1) * Z_CHUNK)
+    Inflate {
+        data, inpos: at, limit, bitbuf: 0, nbits: 0, state: Z_HEADER, last: false,
+        counter: 0, dist: 0, extra: 0, hlit: 0, hdist: 0, hclen: 0,
+        lens: Vec.zeroed_u8(512), clens: Vec.zeroed_u8(19),
+        lit: [], lit_mask: 0, dst: [], dst_mask: 0, hl: [], hl_mask: 0,
+        ring: Vec.zeroed_u8(Z_RING), pos: 0,
+    }
+}
+
+priv fn z_refill(mut z: Inflate) {
+    while z.nbits <= 56 && z.inpos < z.limit {
+        z.bitbuf = z.bitbuf | (z.data[z.inpos].to_u64() << z.nbits)
+        z.nbits += 8
+        z.inpos += 1
+    }
+}
+
+/// `n` bits (at most 32), or `None` when the input may not give them yet.
+priv fn z_bits(mut z: Inflate, n: u64) -> Option<u64> {
+    if z.nbits < n {
+        z_refill(mut z)
+        if z.nbits < n {
+            return .None
+        }
+    }
+    let v = z.bitbuf & ((1 << n) - 1)
+    z.bitbuf = z.bitbuf >> n
+    z.nbits -= n
+    .Some(v)
+}
+
+/// The next symbol of table `which` (0 literal/length, 1 distance, 2 code lengths), or `None`
+/// when its code is not all in the input yet.
+priv fn z_sym(mut z: Inflate, which: u8) -> Option<u64> {
+    if z.nbits < 15 {
+        z_refill(mut z)
+    }
+    let e: u32 = if which == 0 {
+        z.lit[z.bitbuf & z.lit_mask]
+    } else if which == 1 {
+        z.dst[z.bitbuf & z.dst_mask]
+    } else {
+        z.hl[z.bitbuf & z.hl_mask]
+    }
+    let len = (e >> 16).to_u64()
+    if len > z.nbits {
+        return .None
+    }
+    z.bitbuf = z.bitbuf >> len
+    z.nbits -= len
+    .Some((e & 0xFFFF).to_u64())
+}
+
+/// `init_tree` for the code lengths `lens[from..from + n]`: the lookup table and its mask, or
+/// `None` when miniz_oxide refuses the code. `lengths_code` is the code-length code, which
+/// must be complete.
+priv fn z_table(lens: Vec<u8>, from: u64, n: u64, lengths_code: bool) -> Option<(Vec<u32>, u64)> {
+    let count: Vec<u64> = Vec.filled(16, 0)
+    for i in 0..n {
+        let l = lens[from + i].to_u64()
+        if l >= 16 {
+            return .None
+        }
+        count[l] = count[l] + 1
+    }
+    let next: Vec<u64> = Vec.filled(17, 0)
+    let total: u64 = 0
+    let max_len: u64 = 0
+    let left: i64 = 1
+    for i in 1..16 {
+        let ts = count[i]
+        if ts > 0 {
+            max_len = i
+        }
+        total = (total + ts) << 1
+        next[i + 1] = total
+        left = (left << 1) - ts.to_i64()
+        if left < 0 {
+            return .None
+        }
+    }
+    if total != 65536 && (lengths_code || max_len > 1) {
+        return .None
+    }
+    let bits = std.num.max(max_len, 1)
+    let size: u64 = 1 << bits
+    let table: Vec<u32> = Vec.filled(size, Z_INVALID)
+    for s in 0..n {
+        let l = lens[from + s].to_u64()
+        if l == 0 {
+            continue
+        }
+        let code = next[l]
+        next[l] = code + 1
+        let rev: u64 = 0
+        for k in 0..l {
+            rev = (rev << 1) | ((code >> k) & 1)
+        }
+        let entry = s.to_u32() | (l.to_u32() << 16)
+        let at = rev
+        while at < size {
+            table[at] = entry
+            at += 1 << l
+        }
+    }
+    .Some((table, size - 1))
+}
+
+/// The fixed codes of a block of type 1: literal/length lengths 8, 9, 7 and 8 for its four
+/// ranges of 288 symbols, and 32 distance codes of 5 bits.
+priv fn z_fixed(mut z: Inflate) {
+    let l: Vec<u8> = Vec.zeroed_u8(320)
+    for i in 0..288 {
+        l[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }
+    }
+    for i in 288..320 {
+        l[i] = 5
+    }
+    if z_table(l, 288, 32, false) is .Some((t, m)) {
+        z.dst = t
+        z.dst_mask = m
+    }
+    if z_table(l, 0, 288, false) is .Some((t, m)) {
+        z.lit = t
+        z.lit_mask = m
+    }
+}
+
+/// Copies a match of `n` bytes from `dist` back into the ring at `z.pos`, with the effect of
+/// miniz_oxide's `transfer`, byte by byte in order: ring positions before the first output
+/// hold zeros. The copies go in runs that do not overlap their source.
+priv fn z_copy(mut z: Inflate, n: u64, dist: u64) {
+    let left = n
+    while left > 0 {
+        let pos = z.pos
+        if pos >= dist {
+            // The source is behind in this turn of the ring: doubling runs, each a whole number
+            // of periods away from its source.
+            let src = pos - dist
+            let done: u64 = 0
+            while done < left {
+                let step = std.num.min(left - done, done + dist)
+                z.ring.copy_within(pos + done, src, step)
+                done += step
+            }
+            z.pos = pos + left
+            return
+        }
+        let src = pos + Z_RING - dist
+        if src == pos {
+            // A distance of the whole ring: every byte is its own source.
+            let step = std.num.min(left, Z_RING - pos)
+            z.pos = pos + step
+            left -= step
+            continue
+        }
+        let step = std.num.min(left, std.num.min(Z_RING - src, src - pos))
+        z.ring.copy_within(pos, src, step)
+        z.pos = pos + step
+        left -= step
+    }
+}
+
+/// One `decompress` call: decode into `z.ring[z.pos..]` until the ring is full (`Z_MORE`), the
+/// input in reach is used up (`Z_NEED`), the stream ends (`Z_DONE_OK`) or is refused
+/// (`Z_FAIL`).
+priv fn z_run(mut z: Inflate) -> u8 {
+    loop {
+        let st = z.state
+        if st == Z_LITLEN {
+            // The hot loop: literals, and whole matches while the bit buffer holds all their bits.
+            loop {
+                if z.nbits < 48 {
+                    z_refill(mut z)
+                }
+                let e = z.lit[z.bitbuf & z.lit_mask]
+                let len = (e >> 16).to_u64()
+                if len > z.nbits {
+                    return Z_NEED
+                }
+                z.bitbuf = z.bitbuf >> len
+                z.nbits -= len
+                let sym = (e & 0xFFFF).to_u64()
+                if sym < 256 {
+                    if z.pos == Z_RING {
+                        z.counter = sym
+                        z.state = Z_WRITE
+                        return Z_MORE
+                    }
+                    z.ring[z.pos] = sym.to_u8()
+                    z.pos += 1
+                    continue
+                }
+                if sym == 256 {
+                    z.state = Z_BLOCK_DONE
+                    break
+                }
+                if sym > 285 {
+                    z.state = Z_FAILED
+                    break
+                }
+                z.extra = Z_LEN_EXTRA_BITS[sym - 257]
+                z.counter = Z_LEN_BASE[sym - 257]
+                if z.nbits < 33 {
+                    z.state = if z.extra > 0 { Z_LEN_EXTRA } else { Z_DIST }
+                    break
+                }
+                // 5 length bits, a 15-bit distance code and 13 distance bits are all here.
+                if z.extra > 0 {
+                    z.counter += z.bitbuf & ((1 << z.extra) - 1)
+                    z.bitbuf = z.bitbuf >> z.extra
+                    z.nbits -= z.extra
+                }
+                let d = z.dst[z.bitbuf & z.dst_mask]
+                let dlen = (d >> 16).to_u64()
+                z.bitbuf = z.bitbuf >> dlen
+                z.nbits -= dlen
+                let dsym = (d & 0xFFFF).to_u64()
+                if dsym > 29 {
+                    z.state = Z_FAILED
+                    break
+                }
+                let dextra: u64 = if dsym < 4 { 0 } else { (dsym >> 1) - 1 }
+                z.dist = Z_DIST_BASE[dsym]
+                if dextra > 0 {
+                    z.dist += z.bitbuf & ((1 << dextra) - 1)
+                    z.bitbuf = z.bitbuf >> dextra
+                    z.nbits -= dextra
+                }
+                if Z_RING - z.pos < z.counter {
+                    z.state = Z_COPY
+                    break
+                }
+                z_copy(mut z, z.counter, z.dist)
+                z.counter = 0
+            }
+        } else if st == Z_DIST {
+            let .Some(sym) = z_sym(mut z, 1) else { return Z_NEED }
+            if sym > 29 {
+                z.state = Z_FAILED
+            } else {
+                z.extra = if sym < 4 { 0 } else { (sym >> 1) - 1 }
+                z.dist = Z_DIST_BASE[sym]
+                z.state = if z.extra > 0 { Z_DIST_EXTRA } else { Z_COPY }
+            }
+        } else if st == Z_COPY {
+            let room = Z_RING - z.pos
+            let n = std.num.min(room, z.counter)
+            if n > 0 {
+                z_copy(mut z, n, z.dist)
+                z.counter -= n
+            }
+            if z.counter > 0 {
+                return Z_MORE
+            }
+            z.state = Z_LITLEN
+        } else if st == Z_LEN_EXTRA {
+            let .Some(v) = z_bits(mut z, z.extra) else { return Z_NEED }
+            z.counter += v
+            z.state = Z_DIST
+        } else if st == Z_DIST_EXTRA {
+            let .Some(v) = z_bits(mut z, z.extra) else { return Z_NEED }
+            z.dist += v
+            z.state = Z_COPY
+        } else if st == Z_WRITE {
+            if z.pos == Z_RING {
+                return Z_MORE
+            }
+            z.ring[z.pos] = z.counter.to_u8()
+            z.pos += 1
+            z.state = Z_LITLEN
+        } else if st == Z_HEADER {
+            let .Some(b) = z_bits(mut z, 3) else { return Z_NEED }
+            z.last = (b & 1) == 1
+            let kind = b >> 1
+            if kind == 0 {
+                // `pad_to_bytes`: drop the bits up to the next byte boundary.
+                let drop = z.nbits & 7
+                z.bitbuf = z.bitbuf >> drop
+                z.nbits -= drop
+                z.state = Z_STORED_LEN
+            } else if kind == 1 {
+                z_fixed(mut z)
+                z.state = Z_LITLEN
+            } else if kind == 2 {
+                z.state = Z_SIZES
+            } else {
+                z.state = Z_FAILED
+            }
+        } else if st == Z_STORED_LEN {
+            let .Some(v) = z_bits(mut z, 32) else { return Z_NEED }
+            let len = v & 0xFFFF
+            let check = v >> 16
+            if len != (check ^ 0xFFFF) {
+                z.state = Z_FAILED
+            } else {
+                z.counter = len
+                z.state = if len == 0 { Z_BLOCK_DONE } else { Z_STORED }
+            }
+        } else if st == Z_STORED {
+            if z.counter == 0 {
+                z.state = Z_BLOCK_DONE
+            } else if z.pos == Z_RING {
+                return Z_MORE
+            } else if z.nbits >= 8 {
+                z.ring[z.pos] = (z.bitbuf & 0xFF).to_u8()
+                z.pos += 1
+                z.bitbuf = z.bitbuf >> 8
+                z.nbits -= 8
+                z.counter -= 1
+            } else if z.inpos < z.limit {
+                let n = std.num.min(z.counter, std.num.min(Z_RING - z.pos, z.limit - z.inpos))
+                z.ring.copy_from_slice(z.pos, z.data.view_of(), z.inpos, n)
+                z.pos += n
+                z.inpos += n
+                z.counter -= n
+            } else {
+                return Z_NEED
+            }
+        } else if st == Z_BLOCK_DONE {
+            if z.last {
+                let drop = z.nbits & 7
+                z.bitbuf = z.bitbuf >> drop
+                z.nbits -= drop
+                z.state = Z_DONE
+            } else {
+                z.state = Z_HEADER
+            }
+        } else if st == Z_SIZES {
+            let .Some(v) = z_bits(mut z, 14) else { return Z_NEED }
+            z.hlit = (v & 31) + 257
+            z.hdist = ((v >> 5) & 31) + 1
+            z.hclen = (v >> 10) + 4
+            for i in 0..19 {
+                z.clens[i] = 0
+            }
+            z.counter = 0
+            z.state = if z.hlit <= 286 && z.hdist <= 30 { Z_HCLEN } else { Z_FAILED }
+        } else if st == Z_HCLEN {
+            if z.counter < z.hclen {
+                let .Some(v) = z_bits(mut z, 3) else { return Z_NEED }
+                z.clens[Z_HCLEN_ORDER[z.counter]] = v.to_u8()
+                z.counter += 1
+            } else {
+                match z_table(z.clens, 0, 19, true) {
+                    .Some((t, m)) => {
+                        z.hl = t
+                        z.hl_mask = m
+                        z.counter = 0
+                        z.state = Z_LENS
+                    },
+                    .None => z.state = Z_FAILED,
+                }
+            }
+        } else if st == Z_LENS {
+            let total = z.hlit + z.hdist
+            if z.counter < total {
+                let .Some(sym) = z_sym(mut z, 2) else { return Z_NEED }
+                if sym < 16 {
+                    z.lens[z.counter & 511] = sym.to_u8()
+                    z.counter += 1
+                } else if sym == 16 && z.counter == 0 {
+                    z.state = Z_FAILED
+                } else {
+                    z.dist = sym
+                    z.extra = if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 }
+                    z.state = Z_LENS_EXTRA
+                }
+            } else if z.counter != total {
+                z.state = Z_FAILED
+            } else {
+                // `init_tree` builds the distance code first, then the literal/length code.
+                match z_table(z.lens, z.hlit, z.hdist, false) {
+                    .Some((t, m)) => {
+                        z.dst = t
+                        z.dst_mask = m
+                        match z_table(z.lens, 0, z.hlit, false) {
+                            .Some((t2, m2)) => {
+                                z.lit = t2
+                                z.lit_mask = m2
+                                z.state = Z_LITLEN
+                            },
+                            .None => z.state = Z_FAILED,
+                        }
+                    },
+                    .None => z.state = Z_FAILED,
+                }
+            }
+        } else if st == Z_LENS_EXTRA {
+            let .Some(v) = z_bits(mut z, z.extra) else { return Z_NEED }
+            let add = v + if z.dist == 18 { 11 } else { 3 }
+            let val: u8 = if z.dist == 16 { z.lens[(z.counter - 1) & 511] } else { 0 }
+            let from = z.counter & 511
+            let to = (z.counter + add) & 511
+            let i = from
+            while i < to {
+                z.lens[i] = val
+                i += 1
+            }
+            z.counter += add
+            z.state = Z_LENS
+        } else if st == Z_DONE {
+            return Z_DONE_OK
+        } else {
+            return Z_FAIL
+        }
+    }
+}
+
+// The tar reader: tar 0.4.46's `Archive::entries` over the source (no seeking, `ignore_zeros`
+// off), as `filter_map(|e| e.ok()).find(..)` takes it: the walk stops at the first entry it
+// cannot read.
+
+priv struct TarIn {
+    src: Source
+    /// Bytes taken from the source.
+    pos: u64
+    /// Where the next header starts.
+    next: u64
+}
+
+/// Up to `n` bytes from the source, appended to `out`; how many came.
+priv fn take(mut t: TarIn, n: u64, mut out: std.bytes.Bytes) -> u64 {
+    let got: u64 = 0
+    while got < n {
+        if !fill(mut t.src) {
+            break
+        }
+        let k = std.num.min(t.src.buf.len() - t.src.at, n - got)
+        out.push_bytes(t.src.buf.view_of()[t.src.at..t.src.at + k])
+        t.src.at += k
+        got += k
+        t.pos += k
+    }
+    got
+}
+
+/// Drops `n` bytes of the source; false when it ends first (`unexpected EOF during skip`).
+priv fn skip(mut t: TarIn, n: u64) -> bool {
+    let left = n
+    while left > 0 {
+        if !fill(mut t.src) {
+            return false
+        }
+        let k = std.num.min(t.src.buf.len() - t.src.at, left)
+        t.src.at += k
+        t.pos += k
+        left -= k
+    }
+    true
+}
+
+/// One block (`try_read_all`): `None` at the end of the source or when only part of it came.
+priv fn block(mut t: TarIn) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.with_capacity(512)
+    if take(mut t, 512, mut b) != 512 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+/// An entry as `Entries` gives it: its header, the GNU long name and link name and the pax
+/// records that came before it, its size, and what `unpack` writes, in order: `(true, n)` is `n`
+/// bytes of the source, `(false, n)` a hole of `n` zero bytes.
+priv struct Entry {
+    header: Vec<u8>
+    long_path: Option<Vec<u8>>
+    long_link: Option<Vec<u8>>
+    pax: Option<Vec<u8>>
+    size: u64
+    plan: Vec<(bool, u64)>
+}
+
+/// `next_entry_raw`: the next header and its data plan, with the size from a pending pax
+/// `size` record; `None` at the end of the archive (end of the source or a zero block) and on
+/// any error.
+priv fn next_raw(mut t: TarIn, pax: Option<Vec<u8>>) -> Option<Entry> {
+    if t.next < t.pos {
+        return .None
+    }
+    if !skip(mut t, t.next - t.pos) {
+        return .None
+    }
+    let .Some(h) = block(mut t) else { return .None }
+    let zero = true
+    for b in h {
+        if b != 0 {
+            zero = false
+            break
+        }
+    }
+    if zero {
+        return .None
+    }
+    t.next += 512
+    let sum: u64 = 256
+    for i in 0..512 {
+        if i < 148 || i >= 156 {
+            sum += h[i].to_u64()
+        }
+    }
+    let .Some(ck) = tar_octal(h.view_of()[148..156]) else { return .None }
+    if (ck & 0xFFFFFFFF) != sum {
+        return .None
+    }
+    let kind = h[156]
+    let extension = kind == 'L' || kind == 'K' || kind == 'x' || kind == 'g'
+    let .Some(stored) = tar_number(h.view_of()[124..136]) else { return .None }
+    let size = stored
+    if !extension {
+        if pax is .Some(p) {
+            if pax_u64(p, "size") is .Some(v) {
+                size = v
+            }
+        }
+    }
+    if size > std.u64.MAX - 511 {
+        return .None
+    }
+    let rounded = (size + 511) / 512 * 512
+    if t.next > std.u64.MAX - rounded {
+        return .None
+    }
+    t.next += rounded
+    let plan: Vec<(bool, u64)> = [(true, size)]
+    .Some(Entry { header: h, long_path: .None, long_link: .None, pax: .None, size, plan })
+}
+
+/// `next_entry`: GNU long names and pax records are read and kept for the entry that follows
+/// them; a GNU sparse entry gets its data plan.
+priv fn next_entry(mut t: TarIn) -> Option<Entry> {
+    let long_path: Option<Vec<u8>> = .None
+    let long_link: Option<Vec<u8>> = .None
+    let pax: Option<Vec<u8>> = .None
+    loop {
+        let .Some(e) = next_raw(mut t, pax) else { return .None }
+        let kind = e.header[156]
+        let recognized = is_gnu(e.header) || is_ustar(e.header)
+        if recognized && (kind == 'L' || kind == 'K' || kind == 'x') {
+            let data = std.bytes.Bytes.new()
+            if take(mut t, e.size, mut data) != e.size {
+                return .None
+            }
+            let v = std.bytes.Bytes.into_vec(move data)
+            if kind == 'L' {
+                if long_path.is_some() {
+                    return .None
+                }
+                long_path = .Some(v)
+            } else if kind == 'K' {
+                if long_link.is_some() {
+                    return .None
+                }
+                long_link = .Some(v)
+            } else {
+                if pax.is_some() {
+                    return .None
+                }
+                pax = .Some(v)
+            }
+            continue
+        }
+        let entry = e
+        entry.long_path = long_path
+        entry.long_link = long_link
+        entry.pax = pax
+        if kind == 'S' {
+            if !sparse_plan(mut t, mut entry) {
+                return .None
+            }
+        }
+        return .Some(entry)
+    }
+}
+
+/// `parse_sparse_header`: the chunks of a GNU sparse entry, from its header and its extension
+/// blocks, checked as tar checks them (in order, aligned, within the stored size, adding up to
+/// the real size).
+priv fn sparse_plan(mut t: TarIn, mut e: Entry) -> bool {
+    if !is_gnu(e.header) {
+        return false
+    }
+    let plan: Vec<(bool, u64)> = []
+    let cur: u64 = 0
+    let remaining = e.size
+    let blocks: Vec<Vec<u8>> = []
+    for i in 0..4 {
+        blocks.push(e.header.slice(386 + 24 * i, 410 + 24 * i))
+    }
+    if !add_blocks(blocks, e.size, mut cur, mut remaining, mut plan) {
+        return false
+    }
+    if e.header[482] == 1 {
+        loop {
+            let .Some(ext) = block(mut t) else { return false }
+            t.next += 512
+            let more: Vec<Vec<u8>> = []
+            for i in 0..21 {
+                more.push(ext.slice(24 * i, 24 * i + 24))
+            }
+            if !add_blocks(more, e.size, mut cur, mut remaining, mut plan) {
+                return false
+            }
+            if ext[504] != 1 {
+                break
+            }
+        }
+    }
+    let .Some(real) = tar_number(e.header.view_of()[483..495]) else { return false }
+    if cur != real {
+        return false
+    }
+    if remaining > 0 {
+        return false
+    }
+    e.size = cur
+    e.plan = plan
+    true
+}
+
+/// `add_block` for each 24-byte sparse descriptor of `blocks`.
+priv fn add_blocks(blocks: Vec<Vec<u8>>, size: u64, mut cur: u64, mut remaining: u64, mut plan: Vec<(bool, u64)>) -> bool {
+    for b in blocks {
+        if b[0] == 0 || b[12] == 0 {
+            continue
+        }
+        let .Some(off) = tar_number(b.view_of()[0..12]) else { return false }
+        let .Some(len) = tar_number(b.view_of()[12..24]) else { return false }
+        if len != 0 && (size - remaining) % 512 != 0 {
+            return false
+        }
+        if off < cur {
+            return false
+        }
+        if cur < off {
+            plan.push((false, off - cur))
+        }
+        if off > std.u64.MAX - len {
+            return false
+        }
+        cur = off + len
+        if len > remaining {
+            return false
+        }
+        remaining -= len
+        plan.push((true, len))
+    }
+    true
+}
+
+/// `is_ustar`: the magic `ustar\0` and the version `00`.
+priv fn is_ustar(h: Vec<u8>) -> bool {
+    h[257] == 'u' && h[258] == 's' && h[259] == 't' && h[260] == 'a' && h[261] == 'r' && h[262] == 0 && h[263] == '0' && h[264] == '0'
+}
+
+/// `is_gnu`: the magic `ustar ` and the version ` \0`.
+priv fn is_gnu(h: Vec<u8>) -> bool {
+    h[257] == 'u' && h[258] == 's' && h[259] == 't' && h[260] == 'a' && h[261] == 'r' && h[262] == ' ' && h[263] == ' ' && h[264] == 0
+}
+
+/// The bytes of `field` before its first NUL (`truncate`).
+priv fn until_nul(field: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in field {
+        if b == 0 {
+            break
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// `octal_from`: the field before its first NUL, as UTF-8, trimmed of Unicode white space, read
+/// in base 8 (`u64::from_str_radix`, a leading `+` allowed).
+pub fn tar_octal(field: [u8]) -> Option<u64> {
+    let raw = until_nul(field)
+    let t: Option<str> = try std.text.from_utf8(raw)
+    let .Some(text) = t else { return .None }
+    let s = rust_trim(text)
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    if b.len() > 0 && b[0] == '+' {
+        i = 1
+    }
+    if i >= b.len() {
+        return .None
+    }
+    let v: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '7' {
+            return .None
+        }
+        if v > (std.u64.MAX >> 3) {
+            return .None
+        }
+        v = v * 8 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// `num_field_wrapper_from`: GNU's base-256 form when the high bit of the first byte is set
+/// (the last 8 bytes, big-endian), else `octal_from`.
+pub fn tar_number(field: [u8]) -> Option<u64> {
+    if (field[0] & 0x80) == 0 {
+        return tar_octal(field)
+    }
+    let v: u64 = 0
+    let from: u64 = 1
+    if field.len() == 8 {
+        v = (field[0] ^ 0x80).to_u64()
+    } else {
+        from = field.len() - 8
+    }
+    for i in from..field.len() {
+        v = (v << 8) | field[i].to_u64()
+    }
+    .Some(v)
+}
+
+/// `str::trim`: without the leading and trailing chars that are `char::is_whitespace`.
+priv fn rust_trim(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let start: u64 = 0
+    while start < b.len() {
+        let (c, n) = gest.rust_debug.decode(b.view_of(), start)
+        if !rust_space(c) {
+            break
+        }
+        start += n
+    }
+    let end = b.len()
+    while end > start {
+        let k = end - 1
+        while k > start && (b[k] & 0xC0) == 0x80 {
+            k -= 1
+        }
+        let (c, _) = gest.rust_debug.decode(b.view_of(), k)
+        if !rust_space(c) {
+            break
+        }
+        end = k
+    }
+    s[start..end].clone()
+}
+
+/// Unicode `White_Space`, as `char::is_whitespace` tests it.
+priv fn rust_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// One record of a pax extension block (`PaxExtensions`): `None` past the last one (an empty
+/// line ends them); a record whose length or `=` is wrong is `malformed`.
+@derive(Eq, Show)
+priv enum PaxRecord {
+    Good { key: Vec<u8>, value: Vec<u8> }
+    Malformed
+}
+
+/// The records of `pax` in order, as `PaxExtensions` splits them at each `\n`.
+priv fn pax_records(pax: Vec<u8>) -> Vec<PaxRecord> {
+    let out: Vec<PaxRecord> = []
+    let start: u64 = 0
+    while start <= pax.len() {
+        let end = start
+        while end < pax.len() && pax[end] != '\n' {
+            end += 1
+        }
+        if end == start {
+            break
+        }
+        out.push(pax_record(pax.slice(start, end)))
+        start = end + 1
+    }
+    out
+}
+
+priv fn pax_record(line: Vec<u8>) -> PaxRecord {
+    let sp = line.len()
+    for i in 0..line.len() {
+        if line[i] == ' ' {
+            sp = i
+            break
+        }
+    }
+    if sp == line.len() {
+        return .Malformed
+    }
+    let .Some(n) = rust_parse_u64(line.slice(0, sp)) else { return .Malformed }
+    if line.len() + 1 != n {
+        return .Malformed
+    }
+    for j in sp + 1..line.len() {
+        if line[j] == '=' {
+            return .Good { key: line.slice(sp + 1, j), value: line.slice(j + 1, line.len()) }
+        }
+    }
+    .Malformed
+}
+
+/// `u64::from_str` on bytes: decimal digits after an optional `+`, no overflow.
+priv fn rust_parse_u64(b: Vec<u8>) -> Option<u64> {
+    let i: u64 = 0
+    if b.len() > 0 && b[0] == '+' {
+        i = 1
+    }
+    if i >= b.len() {
+        return .None
+    }
+    let v: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+/// `pax_extensions_value`: the number of the first record named `key`; `None` when a record
+/// before it is malformed, or when its value is not UTF-8 or not a number.
+priv fn pax_u64(pax: Vec<u8>, key: str) -> Option<u64> {
+    let k = std.bytes.of_str(key)
+    for r in pax_records(pax) {
+        match r {
+            .Malformed => return .None,
+            .Good { key: rk, value } => {
+                if rk == k {
+                    let t: Option<str> = try std.text.from_utf8(value.clone())
+                    if t.is_none() {
+                        return .None
+                    }
+                    return rust_parse_u64(value)
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// The value of the first well-formed record named `key` (`filter_map(ok).find`).
+priv fn pax_bytes(pax: Vec<u8>, key: str) -> Option<Vec<u8>> {
+    let k = std.bytes.of_str(key)
+    for r in pax_records(pax) {
+        if r is .Good { key: rk, value } {
+            if rk == k {
+                return .Some(value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// A GNU long name or link name without its one trailing NUL.
+priv fn without_nul(v: Vec<u8>) -> Vec<u8> {
+    if v.len() > 0 && v[v.len() - 1] == 0 {
+        return v.slice(0, v.len() - 1)
+    }
+    v.clone()
+}
+
+/// `Header::path_bytes`: for ustar the prefix, a `/` and the name; else the name.
+priv fn header_path(h: Vec<u8>) -> Vec<u8> {
+    let name = until_nul(h.view_of()[0..100])
+    if is_ustar(h) {
+        let prefix = until_nul(h.view_of()[345..500])
+        if !prefix.is_empty() {
+            let out = prefix
+            out.push('/')
+            for b in name {
+                out.push(b)
+            }
+            return out
+        }
+    }
+    name
+}
+
+/// `EntryFields::path_bytes`: the GNU long name, else the pax `path`, else the header's.
+priv fn entry_path(e: Entry) -> Vec<u8> {
+    if e.long_path is .Some(v) {
+        return without_nul(v)
+    }
+    if e.pax is .Some(p) {
+        if pax_bytes(p, "path") is .Some(v) {
+            return v
+        }
+    }
+    header_path(e.header)
+}
+
+/// `EntryFields::link_name_bytes`: the GNU long link name, else the pax `linkpath`, else the
+/// header's link name when it is not empty.
+priv fn entry_link(e: Entry) -> Option<Vec<u8>> {
+    if e.long_link is .Some(v) {
+        return .Some(without_nul(v))
+    }
+    if e.pax is .Some(p) {
+        if pax_bytes(p, "linkpath") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if e.header[157] != 0 {
+        return .Some(until_nul(e.header.view_of()[157..257]))
+    }
+    .None
+}
+
+/// The walk of `extract_file`: the first entry whose path is `gest`, unpacked into `into`.
+priv fn unpack_first_gest(mut t: TarIn, into: str) needs { std.os.Libc } fails { UpdateFailed } {
+    loop {
+        let .Some(e) = next_entry(mut t) else {
+            fail UpdateFailed { msg: "InternalError: Could not find the required path in the archive: \"gest\"" }
+        }
+        if entry_is_gest(entry_path(e).view_of()) {
+            let dst = "${into}/gest"
+            if !unpack(mut t, e, dst) {
+                fail UpdateFailed { msg: "IoError: failed to unpack `${dst}`" }
+            }
+            return
+        }
+    }
+}
+
+/// `EntryFields::unpack` of the entry `e` to `dst` (inside a fresh directory, where nothing else
+/// exists): a directory, a symlink, nothing for a pax or GNU extension entry, a hard link that
+/// cannot succeed (its target would have to be unpacked already), and for every other type a
+/// regular file with the entry's data, its holes as holes, and its mode `& 0o777`. False when it
+/// fails (`failed to unpack`).
+priv fn unpack(mut t: TarIn, e: Entry, dst: str) -> bool needs { std.os.Libc } {
+    let kind = e.header[156]
+    let mode = tar_octal(e.header.view_of()[100..108])
+    if kind == '5' {
+        return make_dir(dst, mode)
+    }
+    if kind == '1' || kind == '2' {
+        let .Some(link) = entry_link(e) else { return false }
+        if link.is_empty() {
+            return false
+        }
+        if kind == '1' {
+            return false
+        }
+        let target: Option<str> = try std.text.from_utf8(link)
+        let .Some(to) = target else { return false }
+        let made: Result<(), std.os.Errno> = try std.os.symlink(to, dst)
+        return made.is_ok()
+    }
+    if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' {
+        return true
+    }
+    if !is_ustar(e.header) {
+        let p = entry_path(e)
+        if p.len() > 0 && p[p.len() - 1] == '/' {
+            return make_dir(dst, mode)
+        }
+    }
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o666)
+    let .Ok(fd) = opened else { return false }
+    let ok = true
+    for (data, n) in e.plan {
+        if data {
+            if !copy_out(mut t, n, fd) {
+                ok = false
+                break
+            }
+        } else {
+            let moved: Result<u64, std.os.Errno> = try fd.lseek(n.to_i64(), std.os.SEEK_CUR)
+            let .Ok(at) = moved else {
+                ok = false
+                break
+            }
+            let grown: Result<(), std.os.Errno> = try std.os.ftruncate(mut fd, at)
+            if grown.is_err() {
+                ok = false
+                break
+            }
+        }
+    }
+    if ok {
+        if mode is .Some(m) {
+            let chmod: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), m.to_u32() & 0o777)
+            if chmod.is_err() {
+                ok = false
+            }
+        }
+    }
+    std.os.close_quiet(move fd)
+    ok
+}
+
+/// `unpack_dir` and its `set_perms`: a directory, then its mode `& 0o777`.
+priv fn make_dir(dst: str, mode: Option<u64>) -> bool needs { std.os.Libc } {
+    let made: Result<(), std.os.Errno> = try std.os.mkdir(dst, 0o777)
+    if made.is_err() {
+        return false
+    }
+    let .Some(m) = mode else { return true }
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(dst, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let .Ok(fd) = opened else { return false }
+    let changed: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), m.to_u32() & 0o777)
+    std.os.close_quiet(move fd)
+    changed.is_ok()
+}
+
+/// `io::copy` of `n` bytes of the source into `fd`; false when the source ends first
+/// (`failed to write entire file`) or a write fails.
+priv fn copy_out(mut t: TarIn, n: u64, fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let left = n
+    while left > 0 {
+        if !fill(mut t.src) {
+            return false
+        }
+        let k = std.num.min(t.src.buf.len() - t.src.at, left)
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, t.src.buf.view_of()[t.src.at..t.src.at + k])
+        if wrote.is_err() {
+            return false
+        }
+        t.src.at += k
+        t.pos += k
+        left -= k
+    }
+    true
+}
+
+/// The name prefix of self-replace's temp file for an executable whose stem is `stem`.
+pub fn temp_prefix(stem: Option<str>) -> str {
+    match stem {
+        .Some(h) => ".${h}.__temp__",
+        .None => ".__temp__",
+    }
+}
+
+/// self-replace 1.5.1 `self_replace(new_exe)` on Unix, for the executable `exe`: a symlink is
+/// read once (`read_link`), then the new file is copied into a temp file `.<stem>.__temp__XXXXXX`
+/// beside it, given the old file's permissions and renamed over it. On a failure the temp file
+/// is removed. A signal can leave the temp file, never a partial executable.
+pub fn self_replace(new_exe: str, exe: str) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { InstallError } {
+    let target = exe.clone()
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(target)
+    if st is .Some(s) {
+        if s.kind == .Symlink {
+            let link: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(target)
+            match link {
+                .Ok(t) => target = t,
+                .Err(e) => fail io_failure(e),
+            }
+        }
+    }
+    let old: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
+    let mode = match old {
+        .Ok(s) => s.mode.to_u32() & 0o7777,
+        .Err(e) => fail io_failure(e),
+    }
+    let (dir, stem) = parent_and_stem(target)
+    let prefix = temp_prefix(stem)
+    let base = absolute(dir)
+    loop {
+        let path = gest.config.dirs.join(base, "${prefix}${random_alnum(6)}")
+        let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)
+        match opened {
+            .Ok(fd) => {
+                let copied: Result<(), InstallError> = try copy_into(new_exe, fd)
+                let raw = std.os.into_raw(move fd)
+                if copied.is_ok() {
+                    // `fs::set_permissions(tmp, old_permissions)`.
+                    let chmod: Result<(), std.os.Errno> = try std.os.fchmod(raw, mode)
+                    if chmod is .Err(e) {
+                        copied = .Err(os_failure(e))
+                    }
+                }
+                std.os.close_quiet(move std.os.from_raw(raw))
+                if copied is .Err(e) {
+                    std.os.unlink_quiet(path)
+                    fail e
+                }
+                let renamed: Result<(), std.os.Errno> = try std.os.rename(path, target)
+                if renamed is .Err(e) {
+                    std.os.unlink_quiet(path)
+                    fail os_failure(e)
+                }
+                return
+            },
+            .Err(e) => {
+                if e.code != 17 {
+                    fail InstallError { code: e.code, text: "${os_text(e.code)} at path ${gest.io.debug_str(path)}" }
+                }
+            },
+        }
+    }
+}
+
+/// `Path::parent` and `Path::file_stem` of `path`.
+pub fn parent_and_stem(path: str) -> (str, Option<str>) {
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") {
+        p = p[0..p.len() - 1].clone()
+    }
+    let found: Option<u64> = try std.text.rfind(p, "/")
+    let dir: str = ""
+    let name = p.clone()
+    if found is .Some(i) {
+        dir = if i == 0 { "/" } else { p[0..i].clone() }
+        name = p[i + 1..p.len()].clone()
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return (dir, .None)
+    }
+    let stem = match split_ext(name) {
+        .Some((s, _)) => s,
+        .None => name,
+    }
+    (dir, .Some(stem))
+}
+
+/// `fs::copy(new_exe, tmp)` into the open temp file `fd`: std's `open_from` opens the source
+/// first, then requires a regular file (a link to one counts).
+priv fn copy_into(new_exe: str, fd: std.os.Fd) needs { std.os.Libc } fails { InstallError } {
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(new_exe, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)
+    let src = match opened {
+        .Ok(f) => f,
+        .Err(e) => fail os_failure(e),
+    }
+    let st: Result<std.sys.CStat, std.os.Errno> = try src.fstat()
+    let regular = match st {
+        .Ok(s) => (std.sys.stat_mode(s).to_u32() & 0o170000) == 0o100000,
+        .Err(_) => false,
+    }
+    if !regular {
+        std.os.close_quiet(move src)
+        fail InstallError { code: 0, text: "the source path is neither a regular file nor a symlink to a regular file" }
+    }
+    let buf = Vec.zeroed_u8(1048576)
+    let failed: Option<InstallError> = .None
+    loop {
+        let got: Result<u64, std.os.Errno> = try std.os.read(src, mut buf)
+        let n = match got {
+            .Ok(n) => n,
+            .Err(e) => {
+                failed = .Some(os_failure(e))
+                break
+            },
+        }
+        if n == 0 {
+            break
+        }
+        let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, buf.view_of()[0..n])
+        if wrote is .Err(e) {
+            failed = .Some(os_failure(e))
+            break
+        }
+    }
+    std.os.close_quiet(move src)
+    if failed is .Some(e) {
+        fail e
+    }
+}

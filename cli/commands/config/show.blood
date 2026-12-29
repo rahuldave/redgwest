@@ -1,0 +1,73 @@
+namespace gest.cmdline.commands.config.show
+
+// Port of src/cli/commands/config/show.rs: `gest config show` prints the merged configuration and
+// the config files it came from.
+
+/// `Command::call`: the config files, then the merged settings as TOML; `--json` prints the
+/// settings as JSON and `--quiet` the word `config`.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("config show: entry")
+    let output = gest.ui.json_output.Flags.from_level(m.leaf())
+    let settings = context.settings
+    output.print_entity(settings_json(settings), "config", { =>
+        let toml_text = gest.config.serde.to_string_pretty(settings.to_value())
+        let fields = gest.ui.components.molecules.field_list.Component.new()
+        match gest.config.loader.active_global_config_path() {
+            .Some(global) => fields = fields.field("global config", global),
+            .None => fields = fields.field("global config", "(none)"),
+        }
+        let project_paths = gest.config.loader.active_project_config_paths()
+        if project_paths.is_empty() {
+            fields = fields.field("project config", "(none)")
+        } else {
+            for i in 0..project_paths.len() {
+                let label = if i == 0 { "project config" } else { "" }
+                fields = fields.field(label, project_paths[i])
+            }
+        }
+        "${fields.to_string()}\n\n${toml_text}"
+    })?
+}
+
+/// `serde_json::to_value(&settings)`: each table in field order, as its serde `Serialize` writes
+/// it. `[database]` and `[storage]` write every field, `null` when unset; `[serve]` and `[pager]`
+/// skip their unset optional fields; `[colors]` writes only what is set.
+pub fn settings_json(s: gest.config.Settings) -> gest.serde_json.Value {
+    let entries: Vec<gest.serde_json.Entry> = [
+        entry("colors", ordered(s.colors.to_value(), [])),
+        entry("database", ordered(s.database.to_value(), ["auth_token", "host", "password", "port", "scheme", "url", "username"])),
+        entry("log", ordered(s.log.to_value(), [])),
+        entry("pager", ordered(s.pager.to_value(), [])),
+        entry("serve", ordered(s.serve.to_value(), [])),
+        entry("storage", ordered(s.storage.to_value(), ["cache_dir", "data_dir", "sync"])),
+    ]
+    gest.serde_json.Value.Object { entries }
+}
+
+priv fn entry(key: str, move value: gest.serde_json.Value) -> gest.serde_json.Entry {
+    gest.serde_json.Entry { key: key.clone(), value }
+}
+
+/// A struct's object: with `fields` empty, the table's members in their own order; otherwise each
+/// of `fields` in order, `null` when the table lacks it. Nested tables (colors) become sorted
+/// objects, as serde_json's map is.
+priv fn ordered(t: toml.Value, fields: Vec<str>) -> gest.serde_json.Value {
+    let out: Vec<gest.serde_json.Entry> = []
+    let .Table { entries } = t else {
+        return gest.serde_json.Value.Object { entries: out }
+    }
+    if fields.is_empty() {
+        for e in entries {
+            out.push(entry(e.key, gest.cmdline.commands.config.get.toml_to_json(e.value)))
+        }
+        return gest.serde_json.Value.Object { entries: out }
+    }
+    for f in fields {
+        let v = match gest.config.serde.get(t, f) {
+            .Some(x) => gest.cmdline.commands.config.get.toml_to_json(x),
+            .None => gest.serde_json.Value.Null,
+        }
+        out.push(entry(f, v))
+    }
+    gest.serde_json.Value.Object { entries: out }
+}

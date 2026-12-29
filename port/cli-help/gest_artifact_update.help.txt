@@ -1,0 +1,21 @@
+Update an artifact
+
+Usage: gest artifact update [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The artifact ID or prefix
+
+Options:
+  -b, --body <BODY>           Set the artifact body (markdown)
+  -e, --edit                  Open `$EDITOR` pre-filled with the current body for editing
+  -m, --metadata <KEY=VALUE>  Set a metadata key=value pair (repeatable; supports dot-paths and scalar inference)
+      --metadata-json <JSON>  Merge a JSON object into metadata (repeatable; applied after --metadata pairs)
+  -t, --tag <TAG>             Replace all tags on the artifact (can be repeated; comma-separated values split into multiple tags)
+  -T, --title <TITLE>         Set the artifact title
+  -j, --json                  Emit output as JSON
+  -q, --quiet                 Suppress normal output: print at most a bare ID, label or value, for scripts
+  -r, --raw                   Emit script-friendly plain output (no themed styling)
+      --no-color              Disable ANSI color output
+      --no-pager              Disable paging of long command output
+  -v, --verbose...            Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
+  -h, --help                  Print help

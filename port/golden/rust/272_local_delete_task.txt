@@ -1,0 +1,12 @@
+cmd: gest task delete <id46> --yes --force
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  ✓  deleted task  <id46>
+
+  title                  Local task
+  notes                  1
+  tags                   1
+  relationships          1
+  iteration_memberships  1
+--- stderr ---

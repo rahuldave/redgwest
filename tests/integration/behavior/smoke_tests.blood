@@ -1,0 +1,112 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_smoke.rs.
+
+test "integration::behavior::when_smoke::it_runs_artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["artifact"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_config" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["config"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_generate" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["generate"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_init" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["init"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_iteration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["iteration"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_project" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["project"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_purge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["purge", "--dry-run"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_search" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["search", "anything"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_tag" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["tag"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_task" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        assert g.run(["task"])?.code != 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_undo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_task("Undoable")?
+        assert g.run(["undo"])?.code == 0
+    }
+}
+
+test "integration::behavior::when_smoke::it_runs_version" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.uninit(t.path(), gest_bin()?)?
+        assert g.run(["--version"])?.code == 0
+    }
+}

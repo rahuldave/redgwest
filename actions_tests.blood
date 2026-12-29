@@ -1,0 +1,185 @@
+namespace gest.actions
+
+// src/actions.rs and src/actions/*.rs have no tests of their own (the Rust integration tests of
+// the commands cover them, WP08 and WP09). These pin the shared actions on a temp store: the
+// transaction labels, the recorded events, the errors and the entity-kind table.
+
+priv fn sandbox_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    gest.testing.env(root)?
+}
+
+priv fn ctx(move store: gest.store.Db, move project_id: gest.store.model.primitives.id.Id) -> gest.AppContext {
+    gest.AppContext { gest_dir: .None, no_pager: true, project_id: .Some(project_id), settings: gest.config.Settings.default(), store }
+}
+
+/// One action call, so a test can run it and read its outcome.
+priv enum Op {
+    Tag { kind: Entity, id: str, label: str }
+    Untag { kind: Entity, id: str, label: str }
+    Cancel { id: str }
+    MetaGet { kind: Entity, id: str, path: str }
+    MetaSet { kind: Entity, id: str, path: str, value: str, as_json: bool }
+    MetaUnset { kind: Entity, id: str, path: str }
+    NoteAdd { kind: Entity, id: str, body: str, agent: Option<str> }
+    NoteUpdate { id: str, body: Option<str>, label: str }
+    NoteDelete { id: str, label: str }
+}
+
+priv fn perform(c: gest.AppContext, op: Op, f: gest.ui.json_output.Flags) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    match op {
+        .Tag { kind, id, label } => gest.actions.tag.tag(c, kind, id, label, f)?,
+        .Untag { kind, id, label } => gest.actions.tag.untag(c, kind, id, label, f)?,
+        .Cancel { id } => gest.actions.transition.transition_status(c, .Task, id, Status.Task { s: .Cancelled }, "task cancel", "cancelled", "cancelled task", f)?,
+        .MetaGet { kind, id, path } => gest.actions.meta.get(c, kind, id, path, f)?,
+        .MetaSet { kind, id, path, value, as_json } => gest.actions.meta.set(c, kind, id, path, value, as_json, f)?,
+        .MetaUnset { kind, id, path } => gest.actions.meta.unset(c, kind, id, path, f)?,
+        .NoteAdd { kind, id, body, agent } => gest.actions.note.add(c, kind, id, body, agent, f)?,
+        .NoteUpdate { id, body, label } => gest.actions.note.update(c, id, body, label, f)?,
+        .NoteDelete { id, label } => gest.actions.note.delete(c, id, true, label, f)?,
+    }
+}
+
+/// The run's error, as `<exit code> <message>`; `""` when it succeeded, `panic` when it panicked.
+priv fn run(c: gest.AppContext, op: Op) -> str needs { gest.cmdline.Services } {
+    let f = gest.ui.json_output.Flags { quiet: true }
+    try {
+        perform(c, op, f)?
+        ""
+    } catch {
+        gest.cmdline.Error.Argument { msg } => "64 ${msg}",
+        gest.cmdline.Error.Editor { msg } => "70 ${msg}",
+        gest.cmdline.Error.Io { msg } => "74 ${msg}",
+        gest.cmdline.Error.MetaKeyNotFound { key } => "66 metadata key not found: ${key}",
+        gest.cmdline.Error.Serialize { msg } => "65 ${msg}",
+        gest.cmdline.Error.Store { err } => "${gest.cmdline.Error.Store { err: err.clone() }.exit_code_u8()} ${err.message()}",
+        gest.cmdline.Error.UninitializedProject => "78 ${gest.cmdline.Error.UninitializedProject.message()}",
+        gest.cmdline.Error.Config { err } => "78 ${err.message()}",
+        gest.cmdline.Error.InvalidState { msg } => "69 ${msg}",
+        gest.cmdline.Error.NoTasksAvailable => "75 no available tasks",
+        gest.cmdline.Error.NotFound { msg } => "66 ${msg}",
+        gest.cmdline.Error.TomlSerialize { msg } => "65 ${msg}",
+        gest.io.Panic { text } => "panic ${text}",
+    }
+}
+
+/// `commands` of the project's transactions, oldest first, and `(table, event, semantic, old, new)`
+/// of their events.
+priv fn history(conn: gest.store.sqlite.Conn) -> (Vec<str>, Vec<str>) needs { gest.store.sqlite.Lite } fails { gest.store.Error } {
+    let txs: Vec<str> = []
+    for row in gest.store.repo.query(conn, "SELECT command FROM transactions ORDER BY created_at, rowid", [])? {
+        txs.push(gest.store.text_at(row, 0)?)
+    }
+    let evs: Vec<str> = []
+    for row in gest.store.repo.query(conn, "SELECT table_name, event_type, coalesce(semantic_type, '-'), coalesce(old_value, '-'), coalesce(new_value, '-'), before_data IS NOT NULL FROM transaction_events ORDER BY created_at, rowid", [])? {
+        evs.push("${gest.store.text_at(row, 0)?} ${gest.store.text_at(row, 1)?} ${gest.store.text_at(row, 2)?} ${gest.store.text_at(row, 3)?} ${gest.store.text_at(row, 4)?} ${gest.store.i64_at(row, 5)?}")
+    }
+    (txs, evs)
+}
+
+test "extra::actions::entity_kind_table" {
+    assert Entity.Task.event_table() == "tasks"
+    assert Entity.Artifact.event_table() == "artifacts"
+    assert Entity.Iteration.event_table() == "iterations"
+    assert Entity.Task.table() == .Tasks
+    assert Entity.Iteration.entity_type() == .Iteration
+    assert Status.Task { s: .InProgress }.to_string() == "in-progress"
+    assert Status.Iteration { s: .Completed }.to_string() == "completed"
+}
+
+test "extra::actions::transition_tag_untag_record_what_rust_records" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let t = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T" })?
+            let id = t.id.to_string()
+            let c = ctx(store, pid)
+
+            assert run(c, Op.Tag { kind: .Task, id: id.clone(), label: "red" }) == ""
+            assert run(c, Op.Untag { kind: .Task, id: id.clone(), label: "blue" }) == ""
+            assert run(c, Op.Untag { kind: .Task, id: id.clone(), label: "red" }) == ""
+            assert run(c, Op.Cancel { id: id[0..4].clone() }) == ""
+            assert gest.store.repo.task.find_required_by_id(conn, t.id)?.status == .Cancelled
+
+            let (txs, evs) = history(conn)?
+            assert txs == ["task tag", "task untag", "task untag", "task cancel"]
+            assert evs == [
+                "entity_tags created - - - 1",
+                "entity_tags deleted - - - 1",
+                "tasks modified cancelled open cancelled 1",
+            ]
+        }
+    }
+}
+
+test "extra::actions::errors_map_to_the_cli_codes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let t = gest.store.repo.task.create(conn, pid, gest.store.model.task.New { title: "T" })?
+            let c = ctx(store, pid)
+            assert run(c, Op.Tag { kind: .Task, id: "abcd", label: "x" }) == "64 Id prefix must contain only characters k-z, found 'a'"
+            // A valid prefix that cannot match the one task: its first letter differs.
+            let miss = if t.id.to_string().starts_with("z") { "kkkk" } else { "zzzz" }
+            assert run(c, Op.Tag { kind: .Task, id: miss.clone(), label: "x" }) == "66 not found: id prefix '${miss}'"
+            assert run(c, Op.MetaGet { kind: .Task, id: t.id.to_string(), path: "a.b" }) == "66 metadata key not found: a.b"
+            assert run(c, Op.MetaUnset { kind: .Task, id: t.id.to_string(), path: "a" }) == "66 metadata key not found: a"
+            assert run(c, Op.MetaSet { kind: .Task, id: t.id.to_string(), path: "a", value: "{bad", as_json: true }).starts_with("65 ")
+            assert run(c, Op.NoteAdd { kind: .Task, id: t.id.to_string(), body: " \n\t", agent: .None }) == "70 Aborting: empty note body"
+            // Outside a project, the writes fail before they touch the store.
+            let outside = gest.AppContext { settings: gest.config.Settings.default(), store: c.store.clone() }
+            assert run(outside, Op.Tag { kind: .Task, id: t.id.to_string(), label: "x" }) == "78 not a gest project (run `gest init` to initialize)"
+            let (txs, _) = history(conn)?
+            assert txs.is_empty()
+        }
+    }
+}
+
+test "extra::actions::meta_set_unset_and_notes_record_events" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, gest.store.sqlite.Lite, gest.logging.Logger.Off, gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off, gest.ui.Terminal.None } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = gest.testing.make_dirs(tmp.path())?
+        provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let it = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: "I" })?
+            let a = gest.store.repo.artifact.create(conn, pid, gest.store.model.artifact.New { title: "A", body: "b" })?
+            let c = ctx(store, pid)
+            assert run(c, Op.MetaSet { kind: .Iteration, id: it.id.to_string(), path: "x.y", value: "3", as_json: false }) == ""
+            assert gest.serde_json.to_string(gest.store.repo.iteration.find_required_by_id(conn, it.id)?.metadata) == "{\"x\":{\"y\":3}}"
+            assert run(c, Op.MetaUnset { kind: .Iteration, id: it.id.to_string(), path: "x.y" }) == ""
+            assert run(c, Op.NoteAdd { kind: .Artifact, id: a.id.to_string(), body: "hello", agent: .Some("bot") }) == ""
+            let notes = gest.store.repo.note.for_entity(conn, .Artifact, a.id)?
+            assert notes.len() == 1 && notes[0].author_id.is_some()
+            assert run(c, Op.NoteUpdate { id: notes[0].id.to_string(), body: .Some("changed"), label: "artifact" }) == ""
+            assert run(c, Op.NoteDelete { id: notes[0].id.to_string(), label: "artifact" }) == ""
+            assert gest.store.repo.note.for_entity(conn, .Artifact, a.id)?.is_empty()
+            let (txs, evs) = history(conn)?
+            assert txs == ["iteration meta set", "iteration meta unset", "artifact note add", "artifact note update", "artifact note delete"]
+            assert evs == [
+                "iterations modified - - - 1",
+                "iterations modified - - - 1",
+                "notes created - - - 0",
+                "notes modified - - - 1",
+                "notes deleted - - - 1",
+            ]
+        }
+    }
+}
+
+test "extra::actions::meta_render_raw_and_normal" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let v = gest.serde_json.from_str("{\"b\": {\"c\": true}, \"a\": \"x\"}")?
+        assert gest.actions.meta.render_raw(v) == "a=x\nb.c=true"
+        assert gest.actions.meta.render_normal(gest.serde_json.Value.object()) == "(no metadata)"
+        assert gest.actions.meta.render_raw(gest.serde_json.Value.object()) == ""
+    }
+}

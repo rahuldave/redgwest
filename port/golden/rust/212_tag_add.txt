@@ -1,0 +1,8 @@
+cmd: gest tag add <id37> red\,green
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  tagged task  <id37>
+
+  tags  red, green
+--- stderr ---

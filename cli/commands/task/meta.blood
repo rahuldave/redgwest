@@ -1,0 +1,16 @@
+namespace gest.cmdline.commands.task.meta
+
+// Port of src/cli/commands/task/meta.rs: the `gest task meta` group. With no subcommand it shows
+// the whole metadata of `<id>`; `get`, `set` and `unset` (alias `delete`) work on one
+// dot-delimited path (cli/commands/task/meta/*.blood). cli.blood `dispatch` logs the group's
+// `task meta: entry` line before any of them runs.
+
+/// `gest task meta <id>`: show all the metadata of the task, or fail with `Error::Argument` when
+/// `<id>` is missing.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    let args = m.leaf()
+    let .Some(id) = args.one("id") else {
+        fail gest.cmdline.Error.Argument { msg: "<id> argument is required" }
+    }
+    gest.actions.meta.bare(context, .Task, id, gest.ui.json_output.Flags.from_level(args))?
+}

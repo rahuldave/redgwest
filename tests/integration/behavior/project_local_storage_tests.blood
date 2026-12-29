@@ -1,0 +1,80 @@
+namespace gest_itest
+
+// Port of tests/integration/behavior/when_project_local_storage.rs. Rust's `isolated_cmd` sets
+// GEST_CONFIG, XDG_CONFIG_HOME, XDG_DATA_HOME and NO_COLOR and removes GEST_DATABASE__URL and
+// GEST_STORAGE__DATA_DIR from the inherited environment. The port starts from an empty
+// environment instead, so HOME (and with it the state dir) also points into the temp dir and the
+// proxy variables keep the network off.
+
+priv fn wp10_isolated_env(dir: str) -> Vec<str> {
+    [
+        "GEST_CONFIG=${dir}/gest.toml", "XDG_CONFIG_HOME=${dir}/.xdg-config", "XDG_DATA_HOME=${dir}/.xdg-data",
+        "NO_COLOR=1", "HOME=${dir}", "PATH=/usr/bin:/bin", "HTTPS_PROXY=http://127.0.0.1:9",
+        "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9",
+    ]
+}
+
+priv fn wp10_isolated(dir: str, extra: Vec<str>, move args: Vec<str>) -> Run needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let env = wp10_isolated_env(dir)
+    for e in extra {
+        env.push(e.clone())
+    }
+    wp10_run_with(gest_bin()?, dir, env, args)?
+}
+
+test "integration::behavior::when_project_local_storage::it_defaults_initialized_local_projects_to_the_gest_sqlite_cache" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        check_isolated(dir)?
+        wp10_ok(wp10_isolated(dir, [], ["init", "--local"])?, "init --local")?
+        assert wp10_is_file("${dir}/.gest/project.yaml")
+        wp10_ok(wp10_isolated(dir, [], ["task", "create", "Project-local storage"])?, "task create")?
+        assert wp10_is_file("${dir}/.gest/gest.db")
+        assert !wp10_exists("${dir}/.xdg-data/gest/gest.db")
+    }
+}
+
+test "integration::behavior::when_project_local_storage::it_recreates_the_project_local_cache_from_synced_files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        check_isolated(dir)?
+        wp10_ok(wp10_isolated(dir, [], ["init", "--local"])?, "init --local")?
+        wp10_ok(wp10_isolated(dir, [], ["task", "create", "Fresh checkout task"])?, "task create")?
+        let gest_dir = "${dir}/.gest"
+        std.sys.Fs.remove("${gest_dir}/gest.db")?
+        let _: Option<()> = try std.sys.Fs.remove("${gest_dir}/gest.db-wal")
+        let _: Option<()> = try std.sys.Fs.remove("${gest_dir}/gest.db-shm")
+        let r = wp10_isolated(dir, [], ["task", "list", "--all"])?
+        assert r.code == 0
+        assert r.stdout.contains("Fresh checkout task")
+        assert wp10_is_file("${gest_dir}/gest.db")
+    }
+}
+
+test "integration::behavior::when_project_local_storage::it_preserves_explicit_storage_data_dir_overrides" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let g = GestCmd.init(t.path())?
+        let _ = g.create_task("Explicit data dir")?
+        assert wp10_is_file(g.db_path())
+        assert !wp10_exists("${g.temp_dir_path()}/.gest/gest.db")
+    }
+}
+
+test "integration::behavior::when_project_local_storage::it_refuses_a_database_url_with_a_config_error_instead_of_panicking" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        check_isolated(dir)?
+        let r = wp10_isolated(dir, ["GEST_DATABASE__URL=libsql://admin:hunter2@db.example.com"], ["task", "list"])?
+        assert r.code == 78
+        assert r.stderr.contains("remote databases are not supported")
+        assert !r.stderr.contains("hunter2")
+    }
+}

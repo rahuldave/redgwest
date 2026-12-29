@@ -1,0 +1,206 @@
+namespace gest.ui.components.molecules.row
+
+// Port of src/ui/components/molecules/row.rs: a horizontal sequence of Column atoms with
+// flex-aware width resolution, plus the shared width helpers `display_width`, `terminal_width`
+// and `strip_ansi`.
+
+/// A horizontal sequence of columns with configurable spacing and terminal-width-aware layout.
+/// Row owns all measurement and width resolution.
+@derive(Eq, Show)
+pub struct Component {
+    /// Cells in display order.
+    pub columns: Vec<gest.ui.components.atoms.column.Component> = []
+    /// Total width budget; `.None` uses `terminal_width`.
+    pub max_width: Option<u64> = .None
+    /// Spaces written between adjacent columns.
+    pub spacing: u64 = 2
+}
+
+/// Create an empty row with default spacing of 2 columns.
+pub fn Component.new() -> Component {
+    Component { columns: [], max_width: .None, spacing: 2 }
+}
+
+/// Append a Column to this row.
+pub fn Component.col(move r: Component, move column: gest.ui.components.atoms.column.Component) -> Component {
+    let columns = r.columns
+    columns.push(column)
+    Component { columns, max_width: r.max_width, spacing: r.spacing }
+}
+
+/// Set the number of space characters between columns (default 2).
+pub fn Component.spacing(move r: Component, spacing: u64) -> Component {
+    Component { spacing, ..r }
+}
+
+/// Set an explicit maximum width (defaults to terminal width).
+pub fn Component.max_width(move r: Component, width: u64) -> Component {
+    Component { max_width: .Some(width), ..r }
+}
+
+/// Returns the columns for external inspection (used by Grid).
+pub fn Component.columns(r: Component) -> Vec<gest.ui.components.atoms.column.Component> {
+    r.columns.clone()
+}
+
+/// Resolve column widths: each column's resolved width with its content, in order. Fixed and
+/// natural columns get their own width; flex columns share what is left by weight. Content wider
+/// than its width is not cut.
+pub fn Component.resolve_widths(r: Component) -> Vec<(u64, str)> needs { gest.ui.Terminal } {
+    let available = match r.max_width {
+        .Some(w) => w,
+        .None => terminal_width().to_u64(),
+    }
+    let n = r.columns.len()
+    if n == 0 {
+        return []
+    }
+
+    let total_spacing = if n > 1 { (n - 1) * r.spacing } else { 0 }
+    let remaining = sat_sub(available, total_spacing)
+
+    let widths: Vec<u64> = [0 for _ in 0..n]
+    let total_flex_weight: u32 = 0
+
+    // Pass 1: allocate fixed columns
+    for i in 0..n {
+        if r.columns[i].flex is .Fixed { width } {
+            widths[i] = width
+            remaining = sat_sub(remaining, width)
+        }
+    }
+
+    // Pass 2: measure and allocate natural columns
+    for i in 0..n {
+        if r.columns[i].flex is .Natural {
+            let w = display_width(r.columns[i].content)
+            widths[i] = w
+            remaining = sat_sub(remaining, w)
+        }
+    }
+
+    // Pass 3: collect flex weights
+    for i in 0..n {
+        if r.columns[i].flex is .Flex { weight } {
+            total_flex_weight += weight
+        }
+    }
+
+    // Pass 4: distribute remaining space to flex columns
+    if total_flex_weight > 0 {
+        for i in 0..n {
+            if r.columns[i].flex is .Flex { weight } {
+                widths[i] = remaining * weight.to_u64() / total_flex_weight.to_u64()
+            }
+        }
+    }
+
+    [(widths[i], r.columns[i].content.clone()) for i in 0..n]
+}
+
+/// `Display`: the cells joined by `spacing` spaces, each padded with spaces to its resolved width.
+pub fn Component.to_string(r: Component) -> str needs { gest.ui.Terminal } {
+    let resolved = r.resolve_widths()
+    let spacer = " ".repeat(r.spacing)
+    let out = ""
+    for i in 0..resolved.len() {
+        if i > 0 {
+            out.push(spacer)
+        }
+        let (width, content) = resolved[i].clone()
+        let visible_width = display_width(content)
+        out.push(content)
+        // Pad to declared width if content is narrower
+        if visible_width < width {
+            out.push(" ".repeat(width - visible_width))
+        }
+    }
+    out
+}
+
+/// `a.saturating_sub(b)`.
+pub fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+/// Return the visible column width of `s` after stripping ANSI escape sequences.
+pub fn display_width(s: str) -> u64 {
+    gest.unicode_width.str_width(strip_ansi(s))
+}
+
+/// Query the terminal width, falling back to 80 columns if unavailable.
+pub fn terminal_width() -> u16 needs { gest.ui.Terminal } {
+    match gest.ui.Terminal.size() {
+        .Some(size) => size.cols,
+        .None => 80,
+    }
+}
+
+priv fn is_ascii_alphabetic(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Remove ANSI CSI and OSC escape sequences from a string.
+///
+/// A CSI (`ESC [`) runs to the first ASCII letter; an OSC (`ESC ]`) runs to a BEL or an `ESC`,
+/// and an `ESC \` terminator is taken whole. Any other `ESC` is dropped alone. Every byte the
+/// scan tests is ASCII, so scanning bytes skips the same text as Rust's scan over characters.
+pub fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        if s.byte(i) != 0x1B {
+            i += 1
+            continue
+        }
+        out.push_str(s[start..i])
+        i += 1
+        if i < n && s.byte(i) == '[' {
+            i += 1
+            while i < n {
+                let b = s.byte(i)
+                i += 1
+                if is_ascii_alphabetic(b) {
+                    break
+                }
+            }
+        } else if i < n && s.byte(i) == ']' {
+            i += 1
+            while i < n {
+                let b = s.byte(i)
+                if b == 0x07 {
+                    i += 1
+                    break
+                }
+                if b == 0x1B {
+                    i += 1
+                    if i < n && s.byte(i) == '\\' {
+                        i += 1
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        start = i
+    }
+    // Only whole escapes (ASCII) were removed, so the rest is still UTF-8 at char boundaries;
+    // a cut inside a multi-byte character cannot happen because escapes end on ASCII bytes or
+    // run to the end of the text.
+    let tail_start = std.num.min(start, n)
+    let result = out.to_str() ?? ""
+    "${result}${tail(s, tail_start)}"
+}
+
+/// `s[from..]`, or the text from the next character boundary when `from` falls inside a
+/// character (an escape that swallowed a lead byte's continuation cannot happen: CSI and OSC
+/// scans stop only on ASCII bytes or at the end).
+priv fn tail(s: str, from: u64) -> str {
+    let at = from
+    while at < s.len() && !s.is_char_boundary(at) {
+        at += 1
+    }
+    s[at..s.len()].clone()
+}

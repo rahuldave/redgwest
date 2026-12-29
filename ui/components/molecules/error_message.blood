@@ -1,0 +1,19 @@
+namespace gest.ui.components.molecules.error_message
+
+// Port of src/ui/components/molecules/error_message.rs: a themed error message.
+
+/// A themed error message that renders as `ERROR <message>` with the label in the `error` style.
+pub struct Component {
+    /// Message text shown after the `ERROR` label, unstyled.
+    pub message: str
+}
+
+/// Create a new error message.
+pub fn Component.new(message: str) -> Component {
+    Component { message: message.clone() }
+}
+
+/// `Display`: `ERROR` in the `error` style, a space, the message as is.
+pub fn Component.to_string(c: Component) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
+    "${gest.ui.yansi.paint("ERROR", gest.ui.style.global().error())} ${c.message}"
+}

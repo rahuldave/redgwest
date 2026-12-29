@@ -1,0 +1,86 @@
+namespace gest.cmdline.commands.iteration.delete
+
+// Port of src/cli/commands/iteration/delete.rs: `gest iteration delete <id> [--yes] [--force]`
+// removes an iteration and its dependent rows (notes, tags, relationships, task memberships; the
+// member tasks stay) in one recorded transaction, writes a tombstone over its sidecar file and
+// forgets the file's digest.
+
+/// What the counting part gives the prompt.
+priv struct Found {
+    iteration: gest.store.model.iteration.Model
+    target: str
+}
+
+/// What the deleting part gives the printer.
+priv struct Done {
+    envelope: gest.ui.envelope.Envelope
+    report: gest.store.repo.entity.delete.DeleteReport
+}
+
+/// Delete the iteration after a confirmation (skipped by `--yes`); `--force` is accepted and does
+/// nothing, as in Rust.
+pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
+    gest.logging.debug("iteration delete: entry")
+    let args = m.leaf()
+    let raw_id = args.one("id") ?? ""
+    let yes = args.flag("yes")
+    let output = gest.ui.json_output.Flags.from_level(args)
+    let project_id = gest.cmdline.require_project(context)?
+    let conn = gest.cmdline.connect(context)?
+    defer gest.store.sqlite.Conn.close(move conn)
+
+    let found = st(try find(conn, raw_id))?
+    if !gest.cmdline.prompt.confirm_destructive("delete", found.target, yes)? {
+        gest.logging.info("iteration delete: aborted by user")
+        return
+    }
+
+    let iteration = found.iteration
+    let done = delete(conn, context, project_id, iteration)?
+    let short_id = iteration.id.short().clone()
+    output.print_envelope(done.envelope, short_id, { =>
+        gest.logging.info("deleted iteration")
+        gest.ui.components.molecules.success_message.Component.new("deleted iteration")
+            .id(short_id.clone())
+            .field("title", iteration.title)
+            .field("notes", "${done.report.notes}")
+            .field("tags", "${done.report.tags}")
+            .field("relationships", "${done.report.relationships}")
+            .field("task_memberships", "${done.report.iteration_tasks}")
+            .to_string()
+    })?
+}
+
+priv fn find(conn: gest.store.sqlite.Conn, raw_id: str) -> Found needs { gest.store.sqlite.Lite, gest.logging.Logger } fails { gest.store.Error } {
+    let id = gest.store.repo.resolve.resolve_id(conn, .Iterations, raw_id)?
+    let iteration = gest.store.repo.iteration.find_required_by_id(conn, id)?
+
+    let notes = gest.store.repo.note.for_entity(conn, .Iteration, iteration.id)?
+    let tags = gest.store.repo.tag.for_entity(conn, .Iteration, iteration.id)?
+    let relationships = gest.store.repo.relationship.for_entity(conn, .Iteration, iteration.id)?
+    let task_memberships = gest.store.repo.iteration.tasks_with_phase(conn, iteration.id)?.len()
+
+    let target = "iteration ${iteration.id.short()} (${notes.len()} notes, ${tags.len()} tags, ${relationships.len()} relationships, ${task_memberships} task memberships)"
+    Found { iteration, target }
+}
+
+priv fn delete(conn: gest.store.sqlite.Conn, context: gest.AppContext, project_id: gest.store.model.primitives.id.Id, iteration: gest.store.model.iteration.Model) -> Done needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { gest.cmdline.Error } {
+    // Load the envelope before deletion so sidecars are still available.
+    let envelope = st(try gest.ui.envelope.load_one(conn, .Iteration, iteration.id, iteration.to_json(), true))?
+
+    let tx = st(try gest.store.repo.transaction.begin(conn, project_id, "iteration delete"))?
+    let report = st(try gest.store.repo.entity.delete.delete_with_cascade(conn, tx.id, .Iteration, iteration.id))?
+
+    let deleted_at = gest.chrono.DateTime.now()
+    st(try gest.store.sync.tombstone.tombstone_iteration(context.gest_dir, iteration.id, deleted_at))?
+    st(try gest.store.sync.digest.invalidate(conn, project_id, "${gest.store.sync.paths.ITERATION_DIR}/${iteration.id.to_string()}.yaml"))?
+    Done { envelope, report }
+}
+
+/// A store failure as the command's `Error::Store` (`?` on `store::Error`).
+priv fn st<T>(move r: Result<T, gest.store.Error>) -> T fails { gest.cmdline.Error } {
+    match r {
+        .Ok(x) => x,
+        .Err(e) => fail gest.cmdline.Error.from_store(e),
+    }
+}
