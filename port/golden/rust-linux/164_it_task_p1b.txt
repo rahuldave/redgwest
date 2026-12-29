@@ -1,4 +1,4 @@
-cmd: gest task create Phase\ one\ B -p 1 -q
+cmd: grest task create Phase\ one\ B -p 1 -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

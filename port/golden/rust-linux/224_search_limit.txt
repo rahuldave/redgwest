@@ -1,4 +1,4 @@
-cmd: gest search is:task --limit 1
+cmd: grest search is:task --limit 1
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

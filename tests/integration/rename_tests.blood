@@ -1,0 +1,400 @@
+namespace gest_itest
+
+// The port's binary is `grest` (PORTING.md, "The binary is grest"). These tests run the built
+// binary and check both halves of the rename: where Rust prints its own program name the port
+// says `grest`, and everything that names gest's data, settings and web content still says
+// `gest`. They need no oracle; the oracle comparisons map the oracle's output with
+// port/rename.tsv, and port/scripts/rename_selftest.py checks that map.
+
+/// `args` run by the port in the sandbox `root` (cli_framework_tests.blood) with `extra` added to
+/// its environment.
+priv fn rn_run(root: str, args: Vec<str>, extra: Vec<str>) -> Run needs { std.sys.Host } fails { std.sys.IoError } {
+    let env = sandbox_env(root)
+    for kv in extra {
+        env.push(kv.clone())
+    }
+    run_in(gest_bin()?, "${root}/proj", args, env)?
+}
+
+/// `text` without the places where `gest` stays: the product's prose, the `.gest` directory and
+/// the documentation URL.
+priv fn rn_kept_away(text: str) -> str {
+    text.replace("Initialize gest for the current directory", "").replace(".gest", "").replace("rahuldave.com/gest/", "")
+        .replace("throwaway files, gest stores it", "")
+}
+
+test "extra::rename::the version line names grest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        for flag in ["-V", "--version"] {
+            let r = rn_run(root, [flag.clone()], [])?
+            assert r.code == 0
+            std.r#test.expect(r.stdout, "grest 0.6.0 (rahuldave)\n")
+        }
+    }
+}
+
+test "extra::rename::the top-level and a nested help name grest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        let top = rn_run(root, ["--help"], [])?
+        assert top.code == 0
+        assert top.stdout.contains("\nUsage: grest [OPTIONS] [COMMAND]\n")
+        assert top.stdout.contains("`grest version` also checks for updates")
+        assert top.stdout.contains("Initialize gest for the current directory")
+        assert !rn_kept_away(top.stdout).contains("gest")
+        let nested = rn_run(root, ["task", "create", "--help"], [])?
+        assert nested.code == 0
+        assert nested.stdout.contains("\nUsage: grest task create [OPTIONS] [TITLE]\n")
+        assert !nested.stdout.contains("gest ")
+        let attach = rn_run(root, ["project", "attach", "--help"], [])?
+        assert attach.stdout.contains("(see `grest project list --json`)")
+        let bad = rn_run(root, ["task", "create", "--bogus"], [])?
+        assert bad.code == 2
+        assert bad.stderr.contains("\nUsage: grest task create [OPTIONS] [TITLE]\n")
+        // Outside a project: the product is still gest, the command to run is `grest init`.
+        let outside = rn_run(root, ["task", "list"], [])?
+        std.r#test.expect(outside.stderr, "ERROR not a gest project (run `grest init` to initialize)\n")
+    }
+}
+
+test "extra::rename::the completions and the man page name grest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        let marks: Vec<(str, str)> = [
+            ("bash", "complete -F _grest -o nosort -o bashdefault -o default grest"), ("zsh", "#compdef grest\n"),
+            ("fish", "complete -c grest -n "), ("elvish", "set edit:completion:arg-completer[grest] = "),
+            ("powershell", "Register-ArgumentCompleter -Native -CommandName 'grest' "),
+        ]
+        for (shell, mark) in marks {
+            let r = rn_run(root, ["generate", "completions", shell.clone()], [])?
+            assert r.code == 0
+            assert r.stdout.contains(mark)
+            // Every `gest` left is one of the kept places: the script never names the program gest.
+            std.r#test.expect("${shell}: ${rn_kept_away(r.stdout).contains("gest")}", "${shell}: false")
+        }
+        let r = rn_run(root, ["generate", "man-pages", "${root}/man"], [])?
+        assert r.code == 0
+        assert std.sys.Fs.exists("${root}/man/grest.1")?
+        assert !std.sys.Fs.exists("${root}/man/gest.1")?
+        let page = std.sys.Fs.read_text("${root}/man/grest.1")?
+        assert page.contains(".TH grest 1 ")
+        assert page.contains("\n.SH NAME\ngrest \\- ")
+        assert !rn_kept_away(page).contains("gest")
+    }
+}
+
+test "extra::rename::the data stays in .gest and only GEST_ variables steer it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        let data = "${root}/home/.local/share"
+        // A global project: the store is gest.db in the gest data directory.
+        let r = rn_run(root, ["init"], [])?
+        assert r.code == 0
+        assert std.sys.Fs.exists("${data}/gest/gest.db")?
+        assert !std.sys.Fs.exists("${data}/grest")?
+        // A local project: the `.gest/` directory.
+        std.sys.Fs.make_dir_all("${root}/proj/local")?
+        let l = run_in(gest_bin()?, "${root}/proj/local", ["init", "--local"], sandbox_env(root))?
+        assert l.code == 0
+        assert l.stdout.contains("\n  gest dir  .gest/\n")
+        assert std.sys.Fs.exists("${root}/proj/local/.gest")?
+        assert !std.sys.Fs.exists("${root}/proj/local/.grest")?
+        // GEST_STORAGE__DATA_DIR moves the store; GREST_STORAGE__DATA_DIR is not read.
+        let g = fresh(t.path(), "g")?
+        let rg = rn_run(g, ["init"], ["GEST_STORAGE__DATA_DIR=${g}/gest-env"])?
+        assert rg.code == 0
+        assert std.sys.Fs.exists("${g}/gest-env/gest.db")?
+        assert !std.sys.Fs.exists("${g}/home/.local/share/gest")?
+        let n = fresh(t.path(), "n")?
+        let rn = rn_run(n, ["init"], ["GREST_STORAGE__DATA_DIR=${n}/grest-env"])?
+        assert rn.code == 0
+        assert !std.sys.Fs.exists("${n}/grest-env")?
+        assert std.sys.Fs.exists("${n}/home/.local/share/gest/gest.db")?
+        // GEST_CONFIG names the config file that is read; GREST_CONFIG does not.
+        wp10_write("${root}/bad.toml", "garbage[[")?
+        let c1 = rn_run(root, ["task", "list"], ["GEST_CONFIG=${root}/bad.toml"])?
+        assert c1.code != 0
+        let c2 = rn_run(root, ["task", "list"], ["GREST_CONFIG=${root}/bad.toml"])?
+        assert c2.code == 0
+    }
+}
+
+/// `self_update_check.py` run on the port for the scenarios `names`; asserts each passed, and
+/// returns its stdout.
+priv fn rn_self_update(names: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let py = su_python() ?? "python3"
+    let cmd = std.sys.command(py)
+    let args: Vec<str> = ["-I", std.sys.Fs.resolve("../../port/scripts/self_update_check.py")?, gest_bin()?]
+    for n in names {
+        args.push(n.clone())
+    }
+    cmd.args = args
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR=${tmp}"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let passed = out.status == .Code { code: 0 }
+    if !passed {
+        std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+    }
+    assert passed
+    for n in names {
+        assert out.stdout.contains("PASS ${n}\n")
+    }
+    out.stdout
+}
+
+// The stand-in server answers only /repos/rahuldave/redgwest and fails a scenario that asks any
+// other repository, upstream rahuldave/gest above all; each scenario also checks the exact paths
+// asked. Only the sandbox's own copy of the binary is ever replaced.
+@timeout(secs: 300)
+test "extra::rename::self-update and the update check ask rahuldave/redgwest for the grest asset" {
+    provide { std.sys.Host } {
+        let out = rn_self_update([
+            "success_keeps_the_old_mode", "no_release_yet_fails_like_a_404_and_version_stays_quiet",
+            "an_empty_listing_shows_no_notice", "version_notices_a_newer_release_of_the_ports_repository",
+            "an_archive_with_only_gest_is_refused", "the_listing_prints_selfupdates_lines",
+        ])?
+        assert out.contains("PASS no_release_yet_fails_like_a_404_and_version_stays_quiet\n")
+        assert out.contains("PASS version_notices_a_newer_release_of_the_ports_repository\n")
+        assert !out.contains("FAIL")
+    }
+}
+
+/// `rename.py` (the map of the Python harnesses) applied to the file `path` as the output of an
+/// oracle run with the arguments `args`.
+priv fn rn_python_map(path: str, args: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let script = std.sys.Fs.resolve("../../port/scripts/rename.py")?
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = ["-c", "f=$$1; s=$$2; shift 2; /usr/bin/python3 -I \"$$s\" -- \"$$@\" < \"$$f\"", "sh", path.clone(), script]
+    for a in args {
+        argv.push(a.clone())
+    }
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    assert o.status == .Code { code: 0 }
+    o.stdout
+}
+
+// The Blood map (`oracle_named`, `oracle_named_bytes`) and the Python one (port/scripts/rename.py)
+// give the same text on every capture of the oracle's help, completions and man page, and on the
+// table itself (which holds every row's oracle text) for a command line of every scope.
+@timeout(secs: 600)
+test "extra::rename::the blood and python maps agree on the oracle's captures" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, Vec<str>)> = []
+        let some: Vec<Vec<str>> = [[], ["--help"], ["generate", "completions", "zsh"], ["generate", "man-pages"]]
+        for e in std.sys.Fs.list("../../port/cli-help")? {
+            if e.name.ends_with(".txt") {
+                for args in some {
+                    cases.push(("../../port/cli-help/${e.name}", args.clone()))
+                }
+            }
+        }
+        for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+            for args in some {
+                cases.push(("../../port/cli-help/generate/completions/${shell}.txt", args.clone()))
+            }
+        }
+        for args in some {
+            cases.push(("../../port/cli-help/generate/man/gest.1", args.clone()))
+        }
+        let every: Vec<Vec<str>> = [
+            [], ["-V"], ["-vv", "version"], ["help", "task"], ["task", "list", "-h"], ["self-update", "--target", "1"],
+            ["purge", "--yes"], ["project", "unarchive", "x"], ["generate", "man-pages", "d"], ["task", "create", "x"],
+        ]
+        for args in every {
+            cases.push(("../../port/rename.tsv", args.clone()))
+        }
+        assert cases.len() > 400
+        for (f, args) in cases {
+            let text = std.sys.Fs.read_text(f)?
+            let want = rn_python_map(f, args)?
+            std.r#test.expect("${f} ${args}: ${oracle_named(text, args)?}", "${f} ${args}: ${want}")
+            let bytes = oracle_named_bytes(std.bytes.of_str(text).view_of(), args)?
+            assert std.text.from_utf8(bytes)? == want
+        }
+    }
+}
+
+// The long help of a run with no subcommand names the program as clap's command does, which is
+// now `grest`, plain and styled (src/cli.rs: `Self::command().print_long_help()`).
+test "extra::rename::with no arguments the long help names grest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grn")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        let lines: Vec<Vec<str>> = [[], ["--no-color"], ["-v"]]
+        for args in lines {
+            let r = rn_run(root, args, [])?
+            assert r.code == 0
+            std.r#test.expect("${args}: ${r.stdout.contains("\nUsage: grest [OPTIONS] [COMMAND]\n")}", "${args}: true")
+            assert !r.stdout.contains("Usage: gest")
+            assert r.stdout.contains("`grest version` also checks for updates")
+        }
+        let env: Vec<str> = ["CLICOLOR_FORCE=1"]
+        for kv in sandbox_env(root) {
+            if kv != "NO_COLOR=1" {
+                env.push(kv.clone())
+            }
+        }
+        let styled = run_in(gest_bin()?, "${root}/proj", [], env)?
+        assert styled.code == 0
+        assert styled.stdout.contains("Usage:\x1b[0m \x1b[1mgrest\x1b[0m [OPTIONS] [COMMAND]")
+        assert !styled.stdout.contains("\x1b[1mgest\x1b[0m")
+    }
+}
+
+// The scoped rows of port/rename.tsv do not touch user data: a task whose title holds the texts
+// of the short rows is shown by the oracle and the port alike, with no map applied to it.
+test "extra::rename::a task title that holds the map's texts is compared as it is" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "grt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let title = "updated gest; Run `gest undo` to restore. /gest.1 output  gest.1 gest 0.6.0 (rahuldave) gest release status: gest is already up to date; run gest self-update to upgrade; Usage: gest [OPTIONS] [COMMAND] _gest 'gest' gest\\-task"
+        let ids: Vec<str> = []
+        let roots: Vec<str> = []
+        for (bin, name) in [(ours.clone(), "a"), (theirs.clone(), "b")] {
+            let root = fresh(t.path(), name)?
+            assert run_at(bin, root, ["init"])?.code == 0
+            ids.push(run_at(bin, root, ["task", "create", title.clone(), "-q"])?.stdout.trim())
+            roots.push(root)
+        }
+        let lines: Vec<Vec<str>> = [["task", "show", "ID"], ["task", "show", "ID", "--json"], ["task", "list"], ["search", "gest"], ["task", "update", "ID", "--title", "${title}!"]]
+        for line in lines {
+            let shown: Vec<str> = []
+            for k in [0u64, 1] {
+                let args: Vec<str> = [a.replace("ID", ids[k]) for a in line]
+                let r = run_at(if k == 0 { ours } else { theirs }, roots[k], args)?
+                let r2 = if k == 1 { r.named_as_port(args)? } else { r }
+                shown.push("${r2.code} ${cf_short(norm(r2.stdout, roots[k]), roots[k])?} ${cf_short(norm(r2.stderr, roots[k]), roots[k])?}")
+            }
+            assert shown[0].contains("updated gest; Run `gest undo`")
+            std.r#test.expect(shown[0], shown[1])
+        }
+    }
+}
+
+// The port's text for every row of port/rename.tsv, written out here and not taken from the table
+// or rename.py, so that an edit of the table cannot change what the port must print. The rows of
+// self-update and of the update notice are checked the same way by self_update_check.py (above)
+// and by `extra::rename::self_update_names_grest_in_its_outcome_and_its_repository`. The row
+// `output  gest.1` names a man page written to an empty directory name, which clap refuses, so no
+// run of the port prints it.
+test "extra::rename::the port prints each of the map's texts as written out here" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        for flag in ["-V", "--version"] {
+            assert rn_run(root, [flag.clone()], [])?.stdout.contains("grest 0.6.0 (rahuldave)")
+        }
+        let top = rn_run(root, ["--help"], [])?.stdout
+        assert top.contains("`grest version` also checks for updates")
+        let bare = rn_run(root, [], [])?.stdout
+        assert bare.contains("Usage: grest [OPTIONS] [COMMAND]")
+        assert rn_run(root, ["project", "attach", "--help"], [])?.stdout.contains("(see `grest project list --json`)")
+        assert rn_run(root, ["task", "list"], [])?.stderr.contains("not a gest project (run `grest init` to initialize)")
+        assert rn_run(root, ["init"], [])?.code == 0
+        let id = rn_run(root, ["task", "create", "done one", "-q"], [])?.stdout.trim()
+        assert rn_run(root, ["task", "update", id, "--status", "done"], [])?.code == 0
+        assert rn_run(root, ["purge", "--yes"], [])?.stdout.contains("Run `grest undo` to restore.")
+        let listed = rn_run(root, ["project", "list", "--json"], [])?.stdout
+        let pid: str = listed.split("\"id\": \"")[1].split("\"")[0].clone()
+        assert rn_run(root, ["project", "archive", pid.clone(), "--yes"], [])?.code == 0
+        assert rn_run(root, ["project", "unarchive", pid.clone()], [])?.stdout.contains("run `grest project attach ")
+        let man = rn_run(root, ["generate", "man-pages", "${root}/man"], [])?.stdout
+        assert man.contains("/grest.1")
+        let page = std.sys.Fs.read_text("${root}/man/grest.1")?
+        for text in [".TH grest 1  \"grest \"", "grest \\- Manage", "\\fBgrest\\fR", "grest\\-"] {
+            std.r#test.expect("man: ${page.contains(text)} ${text}", "man: true ${text}")
+        }
+        let marks: Vec<(str, str)> = [
+            ("zsh", "compdef _grest grest"), ("zsh", "#compdef grest"), ("bash", "_grest"), ("fish", "_grest"),
+            ("zsh", "_grest"), ("bash", "cmd=\"grest"), ("bash", "grest__"), ("zsh", "grest__"), ("bash", "grest,"),
+            ("bash", "grest)"), ("zsh", "grest)"), ("bash", "-o default grest"), ("fish", "complete -c grest -n"),
+            ("elvish", "arg-completer[grest]"), ("elvish", "'grest'"), ("powershell", "'grest'"), ("elvish", "'grest;"),
+            ("powershell", "'grest;"), ("zsh", "-t commands 'grest"), ("zsh", ":grest-"), ("zsh", "->grest\""),
+            ("zsh", "\\`grest version\\`"),
+        ]
+        for (shell, text) in marks {
+            let script = rn_run(root, ["generate", "completions", shell.clone()], [])?.stdout
+            std.r#test.expect("${shell}: ${script.contains(text)} ${text}", "${shell}: true ${text}")
+        }
+    }
+}
+
+/// `args` run by the port with argv[0] set to `argv0`, through Python's `os.execv`, in the sandbox
+/// `root`.
+priv fn rn_run_as(root: str, argv0: str, args: Vec<str>) -> Run needs { std.sys.Host } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["-I", "-c", "import os, sys; os.execv(sys.argv[1], sys.argv[2:])", gest_bin()?, argv0.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    run_in("/usr/bin/python3", "${root}/proj", argv, sandbox_env(root))?
+}
+
+// With an argv[0] that has no file name, clap names the program by its command name, `grest`, in
+// every root usage line (PORTING.md, "The binary is grest"). The oracle comparisons do not cover
+// this case: every harness runs both binaries as `grest`.
+test "extra::rename::with an argv0 that has no file name the usage names grest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new_in("/tmp", "grz")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = fresh(t.path(), "r")?
+        let lines: Vec<Vec<str>> = [[], ["--help"], ["-h"], ["help"], ["nosuch"]]
+        for args in lines {
+            let r = rn_run_as(root, "/", args)?
+            let out = "${r.stdout}${r.stderr}"
+            std.r#test.expect("${args}: ${out.contains("Usage: grest [OPTIONS] [COMMAND]")}", "${args}: true")
+            assert !out.contains("Usage: gest")
+        }
+    }
+}
+
+// clap's `help` works below the root too: `project help attach` prints the attach help, whose
+// hint names the program. The mapped oracle and the port agree on it, plain and styled.
+test "extra::rename::a help word below the root is compared with the oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "grh")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let root = fresh(t.path(), "r")?
+        let styled: Vec<str> = ["CLICOLOR_FORCE=1"]
+        for kv in sandbox_env(root) {
+            if kv != "NO_COLOR=1" {
+                styled.push(kv.clone())
+            }
+        }
+        let lines: Vec<Vec<str>> = [["project", "help", "attach"], ["help", "project", "attach"], ["project", "attach", "--help"]]
+        for args in lines {
+            for env in [sandbox_env(root), styled.clone()] {
+                let mine = run_in(ours, "${root}/proj", args, env)?
+                let oracle = run_in(theirs, "${root}/proj", args, env)?.named_as_port(args)?
+                assert mine.stdout.contains("grest project list --json")
+                std.r#test.expect("${args}: ${mine.code} ${mine.stdout}${mine.stderr}", "${args}: ${oracle.code} ${oracle.stdout}${oracle.stderr}")
+            }
+        }
+    }
+}

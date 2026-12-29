@@ -1,4 +1,4 @@
-cmd: gest iteration advance <id35>
+cmd: grest iteration advance <id35>
 cwd: <ROOT>/proj
 exit: 69
 --- stdout ---

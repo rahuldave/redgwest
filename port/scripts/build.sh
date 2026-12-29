@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build ./gest with the build date and git revision that gest's build.rs embeds.
+# Build ./grest (the port's binary; Rust's is gest, see PORTING.md "The binary is grest") with the
+# build date and git revision that gest's build.rs embeds.
 # build_info.py writes ui/components/molecules/build_info.blood; the checked-in placeholder
 # (both values "unknown") comes back after the build, so the tree stays unchanged. It comes back
 # on SIGINT, SIGTERM and SIGHUP too (dash runs no EXIT trap when a signal ends it): the build is
@@ -36,6 +37,6 @@ trap 'stop INT' INT
 trap 'stop TERM' TERM
 trap 'stop HUP' HUP
 python3 port/scripts/build_info.py
-blood build -o gest "$@" &
+blood build -o grest "$@" &
 child=$!
 wait "$child"

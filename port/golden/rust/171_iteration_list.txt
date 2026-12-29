@@ -1,4 +1,4 @@
-cmd: gest iteration list
+cmd: grest iteration list
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

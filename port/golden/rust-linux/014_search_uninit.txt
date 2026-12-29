@@ -1,6 +1,6 @@
-cmd: gest search anything
+cmd: grest search anything
 cwd: <ROOT>/other
 exit: 78
 --- stdout ---
 --- stderr ---
-ERROR not a gest project (run `gest init` to initialize)
+ERROR not a gest project (run `grest init` to initialize)

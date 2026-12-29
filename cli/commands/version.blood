@@ -17,8 +17,9 @@ namespace gest.cmdline.commands.version
 /// The `self_update` crate's version, in its `User-Agent` (`self-update/<version>`).
 pub const SELF_UPDATE_USER_AGENT: str = "self-update/1.3.3"
 
-/// `https://api.github.com/repos/rahuldave/gest/releases` with `first_page_url`'s `per_page`.
-pub const RELEASES_URL: str = "https://api.github.com/repos/rahuldave/gest/releases?per_page=100"
+/// `https://api.github.com/repos/rahuldave/redgwest/releases` with `first_page_url`'s `per_page`.
+/// Rust asks rahuldave/gest; the port, whose binary is `grest`, asks its own repository.
+pub const RELEASES_URL: str = "https://api.github.com/repos/rahuldave/redgwest/releases?per_page=100"
 
 /// `MAX_RELEASE_PAGES` of self_update's pagination driver.
 pub const MAX_RELEASE_PAGES: u64 = 100
@@ -26,10 +27,11 @@ pub const MAX_RELEASE_PAGES: u64 = 100
 /// `MAX_LISTING_BODY_BYTES`: a page body over 4 MiB fails the listing.
 pub const MAX_LISTING_BODY_BYTES: u64 = 4194304
 
-/// The one-line version that `gest --version` and `gest -V` print: `gest 0.6.0 (rahuldave)`.
-/// The marker `(rahuldave)` tells this fork from the `gest` crate on crates.io.
+/// The one-line version that `grest --version` and `grest -V` print: `grest 0.6.0 (rahuldave)`.
+/// Rust prints `gest`; the port's binary is `grest`. The marker `(rahuldave)` tells this fork
+/// from the `gest` crate on crates.io.
 pub fn version_line() -> str {
-    "gest ${gest.ui.components.molecules.banner.VERSION} (rahuldave)"
+    "grest ${gest.ui.components.molecules.banner.VERSION} (rahuldave)"
 }
 
 /// `gest version`: the banner with author and version, then (after a blank line) the update

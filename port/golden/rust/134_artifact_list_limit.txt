@@ -1,4 +1,4 @@
-cmd: gest artifact list --limit 1
+cmd: grest artifact list --limit 1
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

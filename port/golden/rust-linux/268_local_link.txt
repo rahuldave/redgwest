@@ -1,4 +1,4 @@
-cmd: gest task link <id46> <id48> --artifact
+cmd: grest task link <id46> <id48> --artifact
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

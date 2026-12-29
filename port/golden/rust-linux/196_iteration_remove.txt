@@ -1,4 +1,4 @@
-cmd: gest iteration remove <id33> <id37>
+cmd: grest iteration remove <id33> <id37>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

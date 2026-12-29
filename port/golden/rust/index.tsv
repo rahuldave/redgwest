@@ -1,288 +1,288 @@
 step	exit	command
-001_version_flag	0	cmd: gest --version
-002_version_short_flag	0	cmd: gest -V
-003_help_root	0	cmd: gest --help
-004_help_root_short	0	cmd: gest -h
-005_help_task	0	cmd: gest help task
-006_version_cmd	0	cmd: gest version
-007_no_args	0	cmd: gest ''
-008_unknown_command	2	cmd: gest frobnicate
-009_unknown_flag	2	cmd: gest task list --bogus
-010_task_list_uninit	78	cmd: gest task list
-011_task_create_uninit	78	cmd: gest task create x
-012_project_uninit	78	cmd: gest project
-013_project_json_uninit	78	cmd: gest project --json
-014_search_uninit	78	cmd: gest search anything
-015_config_show_uninit	0	cmd: gest config show
-016_config_get_uninit	0	cmd: gest config get log.level
-017_project_list_empty	0	cmd: gest project list
-018_tag_list_uninit	0	cmd: gest tag list
-019_init	0	cmd: gest init
-020_init_again	0	cmd: gest init
-021_project_show	0	cmd: gest project
-022_project_show_json	0	cmd: gest project --json
-023_project_list	0	cmd: gest project list
-024_project_list_json	0	cmd: gest project list --json
-025_config_show	0	cmd: gest config show
-026_config_get_log_level	0	cmd: gest config get log.level
-027_config_get_unknown	0	cmd: gest config get nope.nothing
-028_config_set_project	0	cmd: gest config set log.level info
-029_config_get_after_set	0	cmd: gest config get log.level
-030_config_set_global	0	cmd: gest config set --global serve.port 2400
-031_config_get_serve_port	0	cmd: gest config get serve.port
-032_config_set_bad_value	0	cmd: gest config set --global serve.port notanumber
-033_config_show_bad_value	78	cmd: gest config show
+001_version_flag	0	cmd: grest --version
+002_version_short_flag	0	cmd: grest -V
+003_help_root	0	cmd: grest --help
+004_help_root_short	0	cmd: grest -h
+005_help_task	0	cmd: grest help task
+006_version_cmd	0	cmd: grest version
+007_no_args	0	cmd: grest ''
+008_unknown_command	2	cmd: grest frobnicate
+009_unknown_flag	2	cmd: grest task list --bogus
+010_task_list_uninit	78	cmd: grest task list
+011_task_create_uninit	78	cmd: grest task create x
+012_project_uninit	78	cmd: grest project
+013_project_json_uninit	78	cmd: grest project --json
+014_search_uninit	78	cmd: grest search anything
+015_config_show_uninit	0	cmd: grest config show
+016_config_get_uninit	0	cmd: grest config get log.level
+017_project_list_empty	0	cmd: grest project list
+018_tag_list_uninit	0	cmd: grest tag list
+019_init	0	cmd: grest init
+020_init_again	0	cmd: grest init
+021_project_show	0	cmd: grest project
+022_project_show_json	0	cmd: grest project --json
+023_project_list	0	cmd: grest project list
+024_project_list_json	0	cmd: grest project list --json
+025_config_show	0	cmd: grest config show
+026_config_get_log_level	0	cmd: grest config get log.level
+027_config_get_unknown	0	cmd: grest config get nope.nothing
+028_config_set_project	0	cmd: grest config set log.level info
+029_config_get_after_set	0	cmd: grest config get log.level
+030_config_set_global	0	cmd: grest config set --global serve.port 2400
+031_config_get_serve_port	0	cmd: grest config get serve.port
+032_config_set_bad_value	0	cmd: grest config set --global serve.port notanumber
+033_config_show_bad_value	78	cmd: grest config show
 034_config_files	0	sh: find . "$HOME/.config" "<ROOT>/tmp/bad.toml" -name '*.toml' | LC_ALL=C sort | while read -r f; do echo "=== $f"; cat "$f"; done
-035_config_show_after	0	cmd: gest config show
-036_config_env_override	0	cmd: gest config get log.level
-037_config_set_reset	0	cmd: gest config set log.level warn
-038_task_list_empty	0	cmd: gest task list
-039_task_list_empty_json	0	cmd: gest task list --json
-040_task_create_q	0	cmd: gest task create Write\ the\ parser -q
-041_task_create_desc_prio	0	cmd: gest task create Design\ the\ schema -d Tables\ and\ keys -p high -q
-042_task_create_human	0	cmd: gest task create Plain\ human\ create -d Shown\ in\ human\ form
-043_task_create_json_q	0	cmd: gest task create Ship\ release -p 0 -s in-progress --tag release\,urgent -m owner=ops -m size.points=3 -q
-044_task_create_json	0	cmd: gest task create JSON\ shaped -d body --json
-045_task_create_raw	0	cmd: gest task create Raw\ shaped -d body -r
-046_task_create_metajson	0	cmd: gest task create Meta\ JSON --metadata-json \{\"a\":\{\"b\":\[1\,2\]\}\,\"flag\":true\} --assign Golden\ Tester -q
-047_task_create_link	0	cmd: gest task create Child\ task -l child-of:<id2> -q
-048_task_create_stdin	0	cmd: gest task create -q
-049_task_create_batch	0	cmd: gest task create --batch
-050_task_create_batch_bad	64	cmd: gest task create --batch
-051_task_create_bad_priority	2	cmd: gest task create Bad -p 9
-052_task_create_bad_status	2	cmd: gest task create Bad -s nope
-053_task_create_bad_link	64	cmd: gest task create Bad -l nope:<id2>
-054_task_create_no_title	64	cmd: gest task create
-055_task_list	0	cmd: gest task list
-056_task_list_all	0	cmd: gest task list --all
-057_task_list_json	0	cmd: gest task list --json
-058_task_list_quiet	0	cmd: gest task list -q
-059_task_list_raw	0	cmd: gest task list -r
-060_task_list_status	0	cmd: gest task list -s in-progress
-061_task_list_tag	0	cmd: gest task list -t release
-062_task_list_limit	0	cmd: gest task list --limit 2
-063_task_list_assigned	0	cmd: gest task list --assigned-to Golden\ Tester
-064_task_list_alias_ls	0	cmd: gest task ls
-065_task_show	0	cmd: gest task show <id3>
-066_task_show_json	0	cmd: gest task show <id3> --json
-067_task_show_raw	0	cmd: gest task show <id3> -r
-068_task_show_stdin_body	0	cmd: gest task show <id10>
-069_task_show_meta	0	cmd: gest task show <id8>
-070_task_show_alias_view	0	cmd: gest task view <id5>
-071_task_show_notfound	66	cmd: gest task show <id16>
-072_task_show_badprefix	64	cmd: gest task show AB\!
-073_task_update_title	0	cmd: gest task update <id2> -t Write\ the\ parser\ v2
-074_task_update_many	0	cmd: gest task update <id2> -d New\ description -p low -m reviewer=ana --tag parser
-075_task_update_json	0	cmd: gest task update <id2> -s open --json
-076_task_update_quiet	0	cmd: gest task update <id2> -p medium -q
-077_task_update_bad_status	2	cmd: gest task update <id2> -s nope
-078_task_claim	0	cmd: gest task claim <id2>
-079_task_claim_as	0	cmd: gest task claim <id3> --as agent-007
-080_task_claim_json	0	cmd: gest task claim <id8> --json
-081_task_complete	0	cmd: gest task complete <id3>
-082_task_complete_again	0	cmd: gest task complete <id3>
-083_task_cancel	0	cmd: gest task cancel <id8> --json
-084_task_block	0	cmd: gest task block <id2> <id9>
-085_task_link_relates	0	cmd: gest task link <id5> <id10>
-086_task_link_rel_blocks	0	cmd: gest task link <id10> <id9> --rel blocks --json
-087_task_link_bad_rel	2	cmd: gest task link <id10> <id9> --rel sideways
-088_task_show_links	0	cmd: gest task show <id9>
-089_task_unlink	0	cmd: gest task unlink <id5> <id10>
-090_task_unlink_missing	66	cmd: gest task unlink <id5> <id10>
-091_task_tag	0	cmd: gest task tag <id10> docs
-092_task_tag_multi	0	cmd: gest task tag <id10> alpha\,beta
-093_task_untag	0	cmd: gest task untag <id10> alpha
-094_task_untag_json	0	cmd: gest task untag <id10> beta --json
-095_task_meta_set	0	cmd: gest task meta set <id10> review.state approved
-096_task_meta_set_num	0	cmd: gest task meta set <id10> review.score 42
-097_task_meta_set_json	0	cmd: gest task meta set <id10> data \[1\,\{\"x\":null\}\] --as-json
-098_task_meta_set_badjson	65	cmd: gest task meta set <id10> data \{oops --as-json
-099_task_meta_get	0	cmd: gest task meta get <id10> review.state
-100_task_meta_get_obj	0	cmd: gest task meta get <id10> review
-101_task_meta_get_json	0	cmd: gest task meta get <id10> review --json
-102_task_meta_get_raw	0	cmd: gest task meta get <id10> review.score -r
-103_task_meta_get_missing	66	cmd: gest task meta get <id10> no.such.key
-104_task_meta_unset	0	cmd: gest task meta unset <id10> review.score
-105_task_meta_delete_alias	0	cmd: gest task meta delete <id10> data
-106_task_note_add	0	cmd: gest task note add <id2> -b First\ note\ on\ the\ parser
-107_task_note_add_q	0	cmd: gest task note add <id2> -b Second\ note --agent claude -q
-108_task_note_add_json	0	cmd: gest task note add <id2> -b Third\ note --json
-109_task_note_list	0	cmd: gest task note list <id2>
-110_task_note_list_json	0	cmd: gest task note list <id2> --json
-111_task_note_list_limit	0	cmd: gest task note list <id2> --limit 1
-112_task_note_show	0	cmd: gest task note show <id21>
-113_task_note_show_json	0	cmd: gest task note show <id21> --json
-114_task_note_update	0	cmd: gest task note update <id21> -b Second\ note\,\ edited
-115_task_note_update_editor	70	cmd: gest task note update <id21> -b -
-116_task_note_delete_noyes	0	cmd: gest task note delete <id21>
-117_task_note_delete	0	cmd: gest task note delete <id21> --yes
-118_task_show_notes	0	cmd: gest task show <id2>
-119_task_delete_noyes	0	cmd: gest task delete <id9>
-120_task_delete	0	cmd: gest task delete <id9> --yes
-121_task_delete_json	0	cmd: gest task delete <id10> --yes --json
-122_task_list_after_delete	0	cmd: gest task list --all
-123_artifact_create_q	0	cmd: gest artifact create Architecture\ decision -b $'## Context\n\nWe need a store.\n\n> quoted\n\n1. one\n2. two\n' -t adr\,design -q
-124_artifact_create_source_notitle	64	cmd: gest artifact create --source spec.md
-125_artifact_create_source	0	cmd: gest artifact create Spec\ from\ file --source spec.md -q
-126_artifact_create_stdin	0	cmd: gest artifact create -m kind=note -q
-127_artifact_create_json	0	cmd: gest artifact create JSON\ artifact -b x --json
-128_artifact_create_human	0	cmd: gest artifact create Human\ artifact -b y
-129_artifact_create_batch	0	cmd: gest artifact create --batch
-130_artifact_create_missing_source	64	cmd: gest artifact create --source nope.md
-131_artifact_list	0	cmd: gest artifact list
-132_artifact_list_json	0	cmd: gest artifact list --json
-133_artifact_list_tag	0	cmd: gest artifact list -t adr
-134_artifact_list_limit	0	cmd: gest artifact list --limit 1
-135_artifact_show	0	cmd: gest artifact show <id24>
-136_artifact_show_json	0	cmd: gest artifact show <id24> --json
-137_artifact_show_raw	0	cmd: gest artifact show <id25> -r
-138_artifact_show_stdin	0	cmd: gest artifact show <id26>
-139_artifact_update	0	cmd: gest artifact update <id25> -T Spec\ from\ file\ v2 -b Replaced\ body -m status=final
-140_artifact_update_tags	0	cmd: gest artifact update <id25> -t one\,two --json
-141_artifact_update_edit	70	cmd: gest artifact update <id25> -e
-142_artifact_tag	0	cmd: gest artifact tag <id26> research
-143_artifact_untag	0	cmd: gest artifact untag <id26> research
-144_artifact_meta_set	0	cmd: gest artifact meta set <id26> owner.name Ana
-145_artifact_meta_get	0	cmd: gest artifact meta get <id26> owner.name
-146_artifact_meta_unset	0	cmd: gest artifact meta unset <id26> owner
-147_artifact_note_add	0	cmd: gest artifact note add <id24> -b Artifact\ note
-148_artifact_note_add_q	0	cmd: gest artifact note add <id24> -b Another -q
-149_artifact_note_list	0	cmd: gest artifact note list <id24>
-150_artifact_note_show	0	cmd: gest artifact note show <id32>
-151_artifact_note_update	0	cmd: gest artifact note update <id32> -b Another\,\ edited
-152_artifact_note_delete	0	cmd: gest artifact note delete <id32> --yes
-153_artifact_archive	0	cmd: gest artifact archive <id26>
-154_artifact_archive_again	0	cmd: gest artifact archive <id26>
-155_artifact_list_after_archive	0	cmd: gest artifact list
-156_artifact_list_archived	0	cmd: gest artifact list --archived
-157_artifact_list_all	0	cmd: gest artifact list --all --json
-158_artifact_delete	0	cmd: gest artifact delete <id25> --yes
-159_artifact_show_deleted	66	cmd: gest artifact show <id25>
-160_iteration_create_q	0	cmd: gest iteration create Sprint\ one -d First\ sprint -t sprint -q
-161_iteration_create_json	0	cmd: gest iteration create Sprint\ json --json
-162_iteration_create_second	0	cmd: gest iteration create Sprint\ two -q
-163_it_task_p1a	0	cmd: gest task create Phase\ one\ A -q
-164_it_task_p1b	0	cmd: gest task create Phase\ one\ B -p 1 -q
-165_it_task_p2	0	cmd: gest task create Phase\ two -i <id33> --phase 2 -q
-166_iteration_add	0	cmd: gest iteration add <id33> <id36> -p 1
-167_iteration_add_json	0	cmd: gest iteration add <id33> <id37> -p 1 --json
-168_iteration_add_again	0	cmd: gest iteration add <id33> <id36> -p 1
-169_iteration_add_batch	0	cmd: gest iteration add <id33> --batch
-170_task_block_in_iteration	0	cmd: gest task block <id36> <id38>
-171_iteration_list	0	cmd: gest iteration list
-172_iteration_list_json	0	cmd: gest iteration list --json
-173_iteration_list_all	0	cmd: gest iteration list --all
-174_iteration_list_available	0	cmd: gest iteration list --has-available
-175_iteration_list_tag	0	cmd: gest iteration list -t sprint
-176_iteration_show	0	cmd: gest iteration show <id33>
-177_iteration_show_json	0	cmd: gest iteration show <id33> --json
-178_iteration_status	0	cmd: gest iteration status <id33>
-179_iteration_status_json	0	cmd: gest iteration status <id33> --json
-180_iteration_graph	0	cmd: gest iteration graph <id33>
-181_iteration_graph_json	0	cmd: gest iteration graph <id33> --json
-182_iteration_next	0	cmd: gest iteration next <id33>
-183_iteration_next_json	0	cmd: gest iteration next <id33> --json
-184_iteration_next_agent_noclaim	64	cmd: gest iteration next <id33> --agent bot
-185_iteration_next_claim	0	cmd: gest iteration next <id33> --claim --agent bot
-186_iteration_advance_blocked	69	cmd: gest iteration advance <id33>
-187_iteration_advance_force	0	cmd: gest iteration advance <id33> --force
-188_iteration_status_after_advance	0	cmd: gest iteration status <id33>
-189_iteration_update	0	cmd: gest iteration update <id33> -t Sprint\ one\ \(renamed\) -m goal=ship
-190_iteration_tag	0	cmd: gest iteration tag <id33> q4
-191_iteration_untag	0	cmd: gest iteration untag <id33> q4
-192_iteration_meta_get	0	cmd: gest iteration meta get <id33> goal
-193_iteration_link	0	cmd: gest iteration link <id33> <id35> --rel blocks
-194_iteration_link_artifact	0	cmd: gest iteration link <id33> <id24> --artifact
-195_iteration_unlink	0	cmd: gest iteration unlink <id33> <id35>
-196_iteration_remove	0	cmd: gest iteration remove <id33> <id37>
-197_iteration_remove_again	0	cmd: gest iteration remove <id33> <id37>
-198_task_delete_member	69	cmd: gest task delete <id36> --yes
-199_iteration_complete	0	cmd: gest iteration complete <id35>
-200_iteration_reopen	0	cmd: gest iteration reopen <id35>
-201_iteration_cancel	0	cmd: gest iteration cancel <id35> --json
-202_iteration_advance_inactive	69	cmd: gest iteration advance <id35>
-203_iteration_create_empty	0	cmd: gest iteration create Empty\ sprint -q
-204_iteration_next_empty	75	cmd: gest iteration next <id40>
-205_iteration_delete	0	cmd: gest iteration delete <id40> --yes
-206_iteration_show_after_delete	66	cmd: gest iteration show <id40>
-207_tag_root	0	cmd: gest tag
-208_tag_list	0	cmd: gest tag list
-209_tag_list_task	0	cmd: gest tag list --task
-210_tag_list_artifact	0	cmd: gest tag list --artifact --json
-211_tag_list_iteration	0	cmd: gest tag list --iteration
-212_tag_add	0	cmd: gest tag add <id37> red\,green
-213_tag_add_artifact	0	cmd: gest tag add <id24> green
-214_tag_remove	0	cmd: gest tag remove <id37> red
-215_tag_remove_json	0	cmd: gest tag remove <id37> green --json
-216_search_text	0	cmd: gest search parser
-217_search_json	0	cmd: gest search parser --json
-218_search_is_task	0	cmd: gest search is:task
-219_search_tag	0	cmd: gest search tag:release
-220_search_neg_tag	0	cmd: gest search is:task\ -tag:release
-221_search_status	0	cmd: gest search status:done
-222_search_all	0	cmd: gest search status:done --all
-223_search_expand	0	cmd: gest search store --expand
-224_search_limit	0	cmd: gest search is:task --limit 1
-225_search_none	0	cmd: gest search zzzznothing
-226_search_alias_grep	0	cmd: gest grep schema
-227_undo	0	cmd: gest undo
-228_undo_two	0	cmd: gest undo 2
-229_undo_json	2	cmd: gest undo --json
-230_task_list_after_undo	0	cmd: gest task list --all
-231_color_force_task_list	0	cmd: gest task list
-232_color_force_task_show	0	cmd: gest task show <id2>
-233_color_force_artifact_show	0	cmd: gest artifact show <id24>
-234_color_force_iteration_graph	0	cmd: gest iteration graph <id33>
-235_color_force_no_color_flag	0	cmd: gest --no-color task list
-236_color_no_color_env	0	cmd: gest task list
-237_color_force_error	66	cmd: gest task show <id16>
-238_verbose_v	0	cmd: gest -v task list
-239_no_pager	0	cmd: gest --no-pager task list --all
-240_pager_env	0	cmd: gest task list --all
-241_width_40	0	cmd: gest task list --all
-242_width_200	0	cmd: gest task show <id2>
-243_project_archive_noyes	0	cmd: gest project archive <id1>
-244_project_attach_prefix	74	cmd: gest project attach <id1>
-245_project_attach	0	cmd: gest project attach <ID1>
-246_project_attach_show	0	cmd: gest project
-247_task_list_from_attached	0	cmd: gest task list
-248_project_detach	0	cmd: gest project detach
-249_project_detach_again	66	cmd: gest project detach
-250_project_archive	0	cmd: gest project archive <id1> --yes
-251_project_list_after_archive	0	cmd: gest project list
-252_project_list_all	0	cmd: gest project list --all --json
-253_task_list_archived_project	0	cmd: gest task list
-254_project_unarchive	0	cmd: gest project unarchive <id1>
-255_project_list_after_unarchive	0	cmd: gest project list
-256_purge_nothing_selected	0	cmd: gest purge
-257_purge_dry_run	0	cmd: gest purge --dry-run --tasks --iterations --artifacts --relationships
-258_purge_tasks_noyes	0	cmd: gest purge --tasks
-259_purge_tasks	0	cmd: gest purge --tasks --yes
-260_purge_all_kinds	0	cmd: gest purge --iterations --artifacts --relationships --tombstones --yes
-261_task_list_after_purge	0	cmd: gest task list --all
-262_local_init	0	cmd: gest init --local
-263_local_task	0	cmd: gest task create Local\ task -d Lives\ in\ .gest -p 2 --tag local -m k=v -q
-264_local_task_note	0	cmd: gest task note add <id46> -b Local\ note
-265_local_artifact	0	cmd: gest artifact create Local\ artifact -b $'# Heading\n\nBody.\n' -t doc -q
-266_local_iteration	0	cmd: gest iteration create Local\ sprint -q
-267_local_iteration_add	0	cmd: gest iteration add <id49> <id46> -p 1
-268_local_link	0	cmd: gest task link <id46> <id48> --artifact
-269_local_task_list	0	cmd: gest task list
+035_config_show_after	0	cmd: grest config show
+036_config_env_override	0	cmd: grest config get log.level
+037_config_set_reset	0	cmd: grest config set log.level warn
+038_task_list_empty	0	cmd: grest task list
+039_task_list_empty_json	0	cmd: grest task list --json
+040_task_create_q	0	cmd: grest task create Write\ the\ parser -q
+041_task_create_desc_prio	0	cmd: grest task create Design\ the\ schema -d Tables\ and\ keys -p high -q
+042_task_create_human	0	cmd: grest task create Plain\ human\ create -d Shown\ in\ human\ form
+043_task_create_json_q	0	cmd: grest task create Ship\ release -p 0 -s in-progress --tag release\,urgent -m owner=ops -m size.points=3 -q
+044_task_create_json	0	cmd: grest task create JSON\ shaped -d body --json
+045_task_create_raw	0	cmd: grest task create Raw\ shaped -d body -r
+046_task_create_metajson	0	cmd: grest task create Meta\ JSON --metadata-json \{\"a\":\{\"b\":\[1\,2\]\}\,\"flag\":true\} --assign Golden\ Tester -q
+047_task_create_link	0	cmd: grest task create Child\ task -l child-of:<id2> -q
+048_task_create_stdin	0	cmd: grest task create -q
+049_task_create_batch	0	cmd: grest task create --batch
+050_task_create_batch_bad	64	cmd: grest task create --batch
+051_task_create_bad_priority	2	cmd: grest task create Bad -p 9
+052_task_create_bad_status	2	cmd: grest task create Bad -s nope
+053_task_create_bad_link	64	cmd: grest task create Bad -l nope:<id2>
+054_task_create_no_title	64	cmd: grest task create
+055_task_list	0	cmd: grest task list
+056_task_list_all	0	cmd: grest task list --all
+057_task_list_json	0	cmd: grest task list --json
+058_task_list_quiet	0	cmd: grest task list -q
+059_task_list_raw	0	cmd: grest task list -r
+060_task_list_status	0	cmd: grest task list -s in-progress
+061_task_list_tag	0	cmd: grest task list -t release
+062_task_list_limit	0	cmd: grest task list --limit 2
+063_task_list_assigned	0	cmd: grest task list --assigned-to Golden\ Tester
+064_task_list_alias_ls	0	cmd: grest task ls
+065_task_show	0	cmd: grest task show <id3>
+066_task_show_json	0	cmd: grest task show <id3> --json
+067_task_show_raw	0	cmd: grest task show <id3> -r
+068_task_show_stdin_body	0	cmd: grest task show <id10>
+069_task_show_meta	0	cmd: grest task show <id8>
+070_task_show_alias_view	0	cmd: grest task view <id5>
+071_task_show_notfound	66	cmd: grest task show <id16>
+072_task_show_badprefix	64	cmd: grest task show AB\!
+073_task_update_title	0	cmd: grest task update <id2> -t Write\ the\ parser\ v2
+074_task_update_many	0	cmd: grest task update <id2> -d New\ description -p low -m reviewer=ana --tag parser
+075_task_update_json	0	cmd: grest task update <id2> -s open --json
+076_task_update_quiet	0	cmd: grest task update <id2> -p medium -q
+077_task_update_bad_status	2	cmd: grest task update <id2> -s nope
+078_task_claim	0	cmd: grest task claim <id2>
+079_task_claim_as	0	cmd: grest task claim <id3> --as agent-007
+080_task_claim_json	0	cmd: grest task claim <id8> --json
+081_task_complete	0	cmd: grest task complete <id3>
+082_task_complete_again	0	cmd: grest task complete <id3>
+083_task_cancel	0	cmd: grest task cancel <id8> --json
+084_task_block	0	cmd: grest task block <id2> <id9>
+085_task_link_relates	0	cmd: grest task link <id5> <id10>
+086_task_link_rel_blocks	0	cmd: grest task link <id10> <id9> --rel blocks --json
+087_task_link_bad_rel	2	cmd: grest task link <id10> <id9> --rel sideways
+088_task_show_links	0	cmd: grest task show <id9>
+089_task_unlink	0	cmd: grest task unlink <id5> <id10>
+090_task_unlink_missing	66	cmd: grest task unlink <id5> <id10>
+091_task_tag	0	cmd: grest task tag <id10> docs
+092_task_tag_multi	0	cmd: grest task tag <id10> alpha\,beta
+093_task_untag	0	cmd: grest task untag <id10> alpha
+094_task_untag_json	0	cmd: grest task untag <id10> beta --json
+095_task_meta_set	0	cmd: grest task meta set <id10> review.state approved
+096_task_meta_set_num	0	cmd: grest task meta set <id10> review.score 42
+097_task_meta_set_json	0	cmd: grest task meta set <id10> data \[1\,\{\"x\":null\}\] --as-json
+098_task_meta_set_badjson	65	cmd: grest task meta set <id10> data \{oops --as-json
+099_task_meta_get	0	cmd: grest task meta get <id10> review.state
+100_task_meta_get_obj	0	cmd: grest task meta get <id10> review
+101_task_meta_get_json	0	cmd: grest task meta get <id10> review --json
+102_task_meta_get_raw	0	cmd: grest task meta get <id10> review.score -r
+103_task_meta_get_missing	66	cmd: grest task meta get <id10> no.such.key
+104_task_meta_unset	0	cmd: grest task meta unset <id10> review.score
+105_task_meta_delete_alias	0	cmd: grest task meta delete <id10> data
+106_task_note_add	0	cmd: grest task note add <id2> -b First\ note\ on\ the\ parser
+107_task_note_add_q	0	cmd: grest task note add <id2> -b Second\ note --agent claude -q
+108_task_note_add_json	0	cmd: grest task note add <id2> -b Third\ note --json
+109_task_note_list	0	cmd: grest task note list <id2>
+110_task_note_list_json	0	cmd: grest task note list <id2> --json
+111_task_note_list_limit	0	cmd: grest task note list <id2> --limit 1
+112_task_note_show	0	cmd: grest task note show <id21>
+113_task_note_show_json	0	cmd: grest task note show <id21> --json
+114_task_note_update	0	cmd: grest task note update <id21> -b Second\ note\,\ edited
+115_task_note_update_editor	70	cmd: grest task note update <id21> -b -
+116_task_note_delete_noyes	0	cmd: grest task note delete <id21>
+117_task_note_delete	0	cmd: grest task note delete <id21> --yes
+118_task_show_notes	0	cmd: grest task show <id2>
+119_task_delete_noyes	0	cmd: grest task delete <id9>
+120_task_delete	0	cmd: grest task delete <id9> --yes
+121_task_delete_json	0	cmd: grest task delete <id10> --yes --json
+122_task_list_after_delete	0	cmd: grest task list --all
+123_artifact_create_q	0	cmd: grest artifact create Architecture\ decision -b $'## Context\n\nWe need a store.\n\n> quoted\n\n1. one\n2. two\n' -t adr\,design -q
+124_artifact_create_source_notitle	64	cmd: grest artifact create --source spec.md
+125_artifact_create_source	0	cmd: grest artifact create Spec\ from\ file --source spec.md -q
+126_artifact_create_stdin	0	cmd: grest artifact create -m kind=note -q
+127_artifact_create_json	0	cmd: grest artifact create JSON\ artifact -b x --json
+128_artifact_create_human	0	cmd: grest artifact create Human\ artifact -b y
+129_artifact_create_batch	0	cmd: grest artifact create --batch
+130_artifact_create_missing_source	64	cmd: grest artifact create --source nope.md
+131_artifact_list	0	cmd: grest artifact list
+132_artifact_list_json	0	cmd: grest artifact list --json
+133_artifact_list_tag	0	cmd: grest artifact list -t adr
+134_artifact_list_limit	0	cmd: grest artifact list --limit 1
+135_artifact_show	0	cmd: grest artifact show <id24>
+136_artifact_show_json	0	cmd: grest artifact show <id24> --json
+137_artifact_show_raw	0	cmd: grest artifact show <id25> -r
+138_artifact_show_stdin	0	cmd: grest artifact show <id26>
+139_artifact_update	0	cmd: grest artifact update <id25> -T Spec\ from\ file\ v2 -b Replaced\ body -m status=final
+140_artifact_update_tags	0	cmd: grest artifact update <id25> -t one\,two --json
+141_artifact_update_edit	70	cmd: grest artifact update <id25> -e
+142_artifact_tag	0	cmd: grest artifact tag <id26> research
+143_artifact_untag	0	cmd: grest artifact untag <id26> research
+144_artifact_meta_set	0	cmd: grest artifact meta set <id26> owner.name Ana
+145_artifact_meta_get	0	cmd: grest artifact meta get <id26> owner.name
+146_artifact_meta_unset	0	cmd: grest artifact meta unset <id26> owner
+147_artifact_note_add	0	cmd: grest artifact note add <id24> -b Artifact\ note
+148_artifact_note_add_q	0	cmd: grest artifact note add <id24> -b Another -q
+149_artifact_note_list	0	cmd: grest artifact note list <id24>
+150_artifact_note_show	0	cmd: grest artifact note show <id32>
+151_artifact_note_update	0	cmd: grest artifact note update <id32> -b Another\,\ edited
+152_artifact_note_delete	0	cmd: grest artifact note delete <id32> --yes
+153_artifact_archive	0	cmd: grest artifact archive <id26>
+154_artifact_archive_again	0	cmd: grest artifact archive <id26>
+155_artifact_list_after_archive	0	cmd: grest artifact list
+156_artifact_list_archived	0	cmd: grest artifact list --archived
+157_artifact_list_all	0	cmd: grest artifact list --all --json
+158_artifact_delete	0	cmd: grest artifact delete <id25> --yes
+159_artifact_show_deleted	66	cmd: grest artifact show <id25>
+160_iteration_create_q	0	cmd: grest iteration create Sprint\ one -d First\ sprint -t sprint -q
+161_iteration_create_json	0	cmd: grest iteration create Sprint\ json --json
+162_iteration_create_second	0	cmd: grest iteration create Sprint\ two -q
+163_it_task_p1a	0	cmd: grest task create Phase\ one\ A -q
+164_it_task_p1b	0	cmd: grest task create Phase\ one\ B -p 1 -q
+165_it_task_p2	0	cmd: grest task create Phase\ two -i <id33> --phase 2 -q
+166_iteration_add	0	cmd: grest iteration add <id33> <id36> -p 1
+167_iteration_add_json	0	cmd: grest iteration add <id33> <id37> -p 1 --json
+168_iteration_add_again	0	cmd: grest iteration add <id33> <id36> -p 1
+169_iteration_add_batch	0	cmd: grest iteration add <id33> --batch
+170_task_block_in_iteration	0	cmd: grest task block <id36> <id38>
+171_iteration_list	0	cmd: grest iteration list
+172_iteration_list_json	0	cmd: grest iteration list --json
+173_iteration_list_all	0	cmd: grest iteration list --all
+174_iteration_list_available	0	cmd: grest iteration list --has-available
+175_iteration_list_tag	0	cmd: grest iteration list -t sprint
+176_iteration_show	0	cmd: grest iteration show <id33>
+177_iteration_show_json	0	cmd: grest iteration show <id33> --json
+178_iteration_status	0	cmd: grest iteration status <id33>
+179_iteration_status_json	0	cmd: grest iteration status <id33> --json
+180_iteration_graph	0	cmd: grest iteration graph <id33>
+181_iteration_graph_json	0	cmd: grest iteration graph <id33> --json
+182_iteration_next	0	cmd: grest iteration next <id33>
+183_iteration_next_json	0	cmd: grest iteration next <id33> --json
+184_iteration_next_agent_noclaim	64	cmd: grest iteration next <id33> --agent bot
+185_iteration_next_claim	0	cmd: grest iteration next <id33> --claim --agent bot
+186_iteration_advance_blocked	69	cmd: grest iteration advance <id33>
+187_iteration_advance_force	0	cmd: grest iteration advance <id33> --force
+188_iteration_status_after_advance	0	cmd: grest iteration status <id33>
+189_iteration_update	0	cmd: grest iteration update <id33> -t Sprint\ one\ \(renamed\) -m goal=ship
+190_iteration_tag	0	cmd: grest iteration tag <id33> q4
+191_iteration_untag	0	cmd: grest iteration untag <id33> q4
+192_iteration_meta_get	0	cmd: grest iteration meta get <id33> goal
+193_iteration_link	0	cmd: grest iteration link <id33> <id35> --rel blocks
+194_iteration_link_artifact	0	cmd: grest iteration link <id33> <id24> --artifact
+195_iteration_unlink	0	cmd: grest iteration unlink <id33> <id35>
+196_iteration_remove	0	cmd: grest iteration remove <id33> <id37>
+197_iteration_remove_again	0	cmd: grest iteration remove <id33> <id37>
+198_task_delete_member	69	cmd: grest task delete <id36> --yes
+199_iteration_complete	0	cmd: grest iteration complete <id35>
+200_iteration_reopen	0	cmd: grest iteration reopen <id35>
+201_iteration_cancel	0	cmd: grest iteration cancel <id35> --json
+202_iteration_advance_inactive	69	cmd: grest iteration advance <id35>
+203_iteration_create_empty	0	cmd: grest iteration create Empty\ sprint -q
+204_iteration_next_empty	75	cmd: grest iteration next <id40>
+205_iteration_delete	0	cmd: grest iteration delete <id40> --yes
+206_iteration_show_after_delete	66	cmd: grest iteration show <id40>
+207_tag_root	0	cmd: grest tag
+208_tag_list	0	cmd: grest tag list
+209_tag_list_task	0	cmd: grest tag list --task
+210_tag_list_artifact	0	cmd: grest tag list --artifact --json
+211_tag_list_iteration	0	cmd: grest tag list --iteration
+212_tag_add	0	cmd: grest tag add <id37> red\,green
+213_tag_add_artifact	0	cmd: grest tag add <id24> green
+214_tag_remove	0	cmd: grest tag remove <id37> red
+215_tag_remove_json	0	cmd: grest tag remove <id37> green --json
+216_search_text	0	cmd: grest search parser
+217_search_json	0	cmd: grest search parser --json
+218_search_is_task	0	cmd: grest search is:task
+219_search_tag	0	cmd: grest search tag:release
+220_search_neg_tag	0	cmd: grest search is:task\ -tag:release
+221_search_status	0	cmd: grest search status:done
+222_search_all	0	cmd: grest search status:done --all
+223_search_expand	0	cmd: grest search store --expand
+224_search_limit	0	cmd: grest search is:task --limit 1
+225_search_none	0	cmd: grest search zzzznothing
+226_search_alias_grep	0	cmd: grest grep schema
+227_undo	0	cmd: grest undo
+228_undo_two	0	cmd: grest undo 2
+229_undo_json	2	cmd: grest undo --json
+230_task_list_after_undo	0	cmd: grest task list --all
+231_color_force_task_list	0	cmd: grest task list
+232_color_force_task_show	0	cmd: grest task show <id2>
+233_color_force_artifact_show	0	cmd: grest artifact show <id24>
+234_color_force_iteration_graph	0	cmd: grest iteration graph <id33>
+235_color_force_no_color_flag	0	cmd: grest --no-color task list
+236_color_no_color_env	0	cmd: grest task list
+237_color_force_error	66	cmd: grest task show <id16>
+238_verbose_v	0	cmd: grest -v task list
+239_no_pager	0	cmd: grest --no-pager task list --all
+240_pager_env	0	cmd: grest task list --all
+241_width_40	0	cmd: grest task list --all
+242_width_200	0	cmd: grest task show <id2>
+243_project_archive_noyes	0	cmd: grest project archive <id1>
+244_project_attach_prefix	74	cmd: grest project attach <id1>
+245_project_attach	0	cmd: grest project attach <ID1>
+246_project_attach_show	0	cmd: grest project
+247_task_list_from_attached	0	cmd: grest task list
+248_project_detach	0	cmd: grest project detach
+249_project_detach_again	66	cmd: grest project detach
+250_project_archive	0	cmd: grest project archive <id1> --yes
+251_project_list_after_archive	0	cmd: grest project list
+252_project_list_all	0	cmd: grest project list --all --json
+253_task_list_archived_project	0	cmd: grest task list
+254_project_unarchive	0	cmd: grest project unarchive <id1>
+255_project_list_after_unarchive	0	cmd: grest project list
+256_purge_nothing_selected	0	cmd: grest purge
+257_purge_dry_run	0	cmd: grest purge --dry-run --tasks --iterations --artifacts --relationships
+258_purge_tasks_noyes	0	cmd: grest purge --tasks
+259_purge_tasks	0	cmd: grest purge --tasks --yes
+260_purge_all_kinds	0	cmd: grest purge --iterations --artifacts --relationships --tombstones --yes
+261_task_list_after_purge	0	cmd: grest task list --all
+262_local_init	0	cmd: grest init --local
+263_local_task	0	cmd: grest task create Local\ task -d Lives\ in\ .gest -p 2 --tag local -m k=v -q
+264_local_task_note	0	cmd: grest task note add <id46> -b Local\ note
+265_local_artifact	0	cmd: grest artifact create Local\ artifact -b $'# Heading\n\nBody.\n' -t doc -q
+266_local_iteration	0	cmd: grest iteration create Local\ sprint -q
+267_local_iteration_add	0	cmd: grest iteration add <id49> <id46> -p 1
+268_local_link	0	cmd: grest task link <id46> <id48> --artifact
+269_local_task_list	0	cmd: grest task list
 270_local_files	0	sh: find .gest -type f | LC_ALL=C sort
 271_local_files_content	0	sh: find .gest -type f ! -name '*.db*' | LC_ALL=C sort | while read -r f; do echo "=== $f"; cat "$f"; echo; done
-272_local_delete_task	0	cmd: gest task delete <id46> --yes --force
+272_local_delete_task	0	cmd: grest task delete <id46> --yes --force
 273_local_files_after_delete	0	sh: find .gest -type f | LC_ALL=C sort
-274_local_sync_off	0	cmd: gest task create Not\ exported -q
+274_local_sync_off	0	cmd: grest task create Not\ exported -q
 275_local_files_after_sync_off	0	sh: find .gest -type f | LC_ALL=C sort
-276_local_project	0	cmd: gest project
-277_local_config_show	0	cmd: gest config show
-278_migrate_no_from	2	cmd: gest migrate
-279_migrate_missing_path	66	cmd: gest migrate --from v0.4 --path nowhere
-280_migrate_uninit	74	cmd: gest migrate --from v0.4
-281_migrate_nothing	74	cmd: gest migrate --from v0.4
-282_generate_completions_cksum	0	sh: for s in bash elvish fish powershell zsh; do printf '%s ' $s; gest generate completions $s | cksum; done
-283_generate_completions_bad	2	cmd: gest generate completions tcsh
-284_generate_man	0	sh: gest generate man-pages "<ROOT>/tmp/man" && ls "<ROOT>/tmp/man" && cksum <"<ROOT>/tmp/man/gest.1"
+276_local_project	0	cmd: grest project
+277_local_config_show	0	cmd: grest config show
+278_migrate_no_from	2	cmd: grest migrate
+279_migrate_missing_path	66	cmd: grest migrate --from v0.4 --path nowhere
+280_migrate_uninit	74	cmd: grest migrate --from v0.4
+281_migrate_nothing	74	cmd: grest migrate --from v0.4
+282_generate_completions_cksum	0	sh: for s in bash elvish fish powershell zsh; do printf '%s ' $s; grest generate completions $s | $NAMEMAP generate completions | cksum; done
+283_generate_completions_bad	2	cmd: grest generate completions tcsh
+284_generate_man	0	sh: grest generate man-pages "<ROOT>/tmp/man" && ls -d "<ROOT>/tmp/man"/* && cat "<ROOT>/tmp/man"/*.1 | $NAMEMAP generate man-pages | cksum
 285_web_dashboard	0	sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/
 286_web_tasks	0	sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/tasks
 287_web_task_detail	0	sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/tasks/<id2>
@@ -298,4 +298,4 @@ step	exit	command
 297_web_task_missing	0	sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/tasks/<id16>
 298_web_post_no_csrf	0	sh: curl -s -i --noproxy '*' --max-time 5 -X POST -d title=x http://127.0.0.1:<PORT>/tasks
 299_web_static_missing	0	sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/static/nope.css
-300_serve_output	-	cmd: gest serve --no-open --port <PORT> (background, killed)
+300_serve_output	-	cmd: grest serve --no-open --port <PORT> (background, killed)

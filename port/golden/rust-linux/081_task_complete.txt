@@ -1,4 +1,4 @@
-cmd: gest task complete <id3>
+cmd: grest task complete <id3>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

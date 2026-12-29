@@ -1,4 +1,4 @@
-cmd: gest task create Raw\ shaped -d body -r
+cmd: grest task create Raw\ shaped -d body -r
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

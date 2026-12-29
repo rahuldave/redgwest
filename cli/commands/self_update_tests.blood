@@ -68,15 +68,17 @@ test "extra::self_update::the_tag_is_percent_encoded_as_urlencoding_does" {
     assert url_encode("v0.6.1 x") == "v0.6.1%20x"
     assert url_encode("~_-.AZaz09") == "~_-.AZaz09"
     assert url_encode("é?#%+") == "%C3%A9%3F%23%25%2B"
-    assert tag_url("v1") == "https://api.github.com/repos/rahuldave/gest/releases/tags/v1"
+    assert tag_url("v1") == "https://api.github.com/repos/rahuldave/redgwest/releases/tags/v1"
 }
 
-test "extra::self_update::only_the_entry_gest_or_dot_slash_gest_is_extracted" {
-    for ok in ["gest", "./gest", ".//gest", "gest/", "././gest", "gest/."] {
-        assert entry_is_gest(std.bytes.of_str(ok).view_of())
+test "extra::self_update::only_the_entry_grest_or_dot_slash_grest_is_extracted" {
+    // The port's bin name is `grest` (PORTING.md, "The binary is grest"): Rust's `gest` cases,
+    // renamed, and Rust's own name `gest` is no longer the entry.
+    for ok in ["grest", "./grest", ".//grest", "grest/", "././grest", "grest/."] {
+        assert entry_is_bin(std.bytes.of_str(ok).view_of())
     }
-    for bad in ["dir/gest", "/gest", "gest2", "../gest", "", ".", "gest/x", "gesu", "gest\u{0}"] {
-        assert !entry_is_gest(std.bytes.of_str(bad).view_of())
+    for bad in ["dir/grest", "/grest", "grest2", "../grest", "", ".", "grest/x", "gresu", "grest\u{0}", "gest", "./gest", "rest", "ggrest"] {
+        assert !entry_is_bin(std.bytes.of_str(bad).view_of())
     }
 }
 
@@ -312,7 +314,7 @@ priv fn concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 /// `extract_file` of the archive `bytes`, named `name`, into a fresh directory: the error text,
-/// or `""`, and what it left as `gest` (`None` when nothing is there).
+/// or `""`, and what it left as `grest` (`BIN_NAME`) (`None` when nothing is there).
 priv fn extract_bytes(bytes: Vec<u8>, name: str) -> (str, Option<std.sys.Stat>, str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let t = std.r#test.TempDir.with_prefix("gest-extract")?
     defer std.r#test.TempDir.close_quiet(move t)
@@ -325,11 +327,11 @@ priv fn extract_bytes(bytes: Vec<u8>, name: str) -> (str, Option<std.sys.Stat>, 
         .Ok(_) => "",
         .Err(e) => e.msg.replace(into, "<INTO>"),
     }
-    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${into}/gest")
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${into}/${BIN_NAME}")
     let body: str = ""
     if st is .Some(s) {
         if s.kind == .File {
-            let read: Option<Vec<u8>> = try std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/gest"))
+            let read: Option<Vec<u8>> = try std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/${BIN_NAME}"))
             body = std.sys.decode_utf8_lossy(read ?? [])
         }
     }
@@ -344,11 +346,11 @@ priv fn ending(move entries: Vec<Vec<u8>>) -> Vec<u8> {
 
 priv const NEW_GEST: str = "#!/bin/sh\necho new gest\n"
 
-test "extra::self_update::a_device_or_fifo_entry_named_gest_unpacks_as_an_empty_regular_file" {
+test "extra::self_update::a_device_or_fifo_entry_named_grest_unpacks_as_an_empty_regular_file" {
     provide { std.sys.Host, std.os.Libc } {
         let kinds: Vec<u8> = ['3', '4', '6', 'V', '7', 'Z']
         for kind in kinds {
-            let (msg, st, body) = extract_bytes(ending([tar_hdr("gest", 0, kind, 0o750, false)]), "gest-x.tar")?
+            let (msg, st, body) = extract_bytes(ending([tar_hdr(BIN_NAME, 0, kind, 0o750, false)]), "gest-x.tar")?
             assert msg == ""
             let s = st ?? std.sys.Fs.lstat("/")?
             assert s.kind == .File
@@ -358,10 +360,10 @@ test "extra::self_update::a_device_or_fifo_entry_named_gest_unpacks_as_an_empty_
     }
 }
 
-test "extra::self_update::the_first_entry_named_gest_is_unpacked_whatever_comes_before" {
+test "extra::self_update::the_first_entry_named_grest_is_unpacked_whatever_comes_before" {
     provide { std.sys.Host, std.os.Libc } {
-        let child = tar_entry(tar_hdr("gest/x", 1, '0', 0o644, false), std.bytes.of_str("c").view_of())
-        let file = tar_entry(tar_hdr("gest", NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
+        let child = tar_entry(tar_hdr("${BIN_NAME}/x", 1, '0', 0o644, false), std.bytes.of_str("c").view_of())
+        let file = tar_entry(tar_hdr(BIN_NAME, NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
         let (msg, st, body) = extract_bytes(ending([child, file]), "gest-x.tar")?
         assert msg == ""
         assert body == NEW_GEST
@@ -371,31 +373,31 @@ test "extra::self_update::the_first_entry_named_gest_is_unpacked_whatever_comes_
 
 test "extra::self_update::truncated_entry_data_fails_to_unpack" {
     provide { std.sys.Host, std.os.Libc } {
-        let h = tar_hdr("gest", 1000, '0', 0o755, false)
+        let h = tar_hdr(BIN_NAME, 1000, '0', 0o755, false)
         let short = concat([h, Vec.filled(100, 'a')])
         let (msg, _, _) = extract_bytes(short, "gest-x.tar")?
-        assert msg == "IoError: failed to unpack `<INTO>/gest`"
+        assert msg == "IoError: failed to unpack `<INTO>/grest`"
     }
 }
 
 test "extra::self_update::gnu_long_names_and_pax_paths_name_the_next_entry" {
     provide { std.sys.Host, std.os.Libc } {
-        let long = tar_entry(tar_hdr("././@LongLink", 5, 'L', 0o644, true), b"gest\0")
+        let long = tar_entry(tar_hdr("././@LongLink", 6, 'L', 0o644, true), b"grest\0")
         let named = tar_entry(tar_hdr("zzz", NEW_GEST.len(), '0', 0o755, true), std.bytes.of_str(NEW_GEST).view_of())
         let (msg, _, body) = extract_bytes(ending([long, named.clone()]), "gest-x.tar")?
         assert msg == ""
         assert body == NEW_GEST
         // A long name in a header that is neither GNU nor ustar is an entry of its own.
-        let plain_long = tar_entry(tar_hdr("././@LongLink", 5, 'L', 0o644, false), b"gest\0")
-        let h = tar_hdr("././@LongLink", 5, 'L', 0o644, false)
+        let plain_long = tar_entry(tar_hdr("././@LongLink", 6, 'L', 0o644, false), b"grest\0")
+        let h = tar_hdr("././@LongLink", 6, 'L', 0o644, false)
         h[257] = 0
         h[263] = 0
         h[264] = 0
         tar_checksum(mut h)
-        let (msg2, _, _) = extract_bytes(ending([tar_entry(h, b"gest\0"), named.clone()]), "gest-x.tar")?
-        assert msg2 == "InternalError: Could not find the required path in the archive: \"gest\""
+        let (msg2, _, _) = extract_bytes(ending([tar_entry(h, b"grest\0"), named.clone()]), "gest-x.tar")?
+        assert msg2 == "InternalError: Could not find the required path in the archive: \"grest\""
         assert plain_long.len() == 1024
-        let pax = tar_entry(tar_hdr("PaxHeaders/zzz", 13, 'x', 0o644, false), std.bytes.of_str("13 path=gest\n").view_of())
+        let pax = tar_entry(tar_hdr("PaxHeaders/zzz", 14, 'x', 0o644, false), std.bytes.of_str("14 path=grest\n").view_of())
         let (msg3, _, body3) = extract_bytes(ending([pax, named]), "gest-x.tar")?
         assert msg3 == ""
         assert body3 == NEW_GEST
@@ -404,36 +406,36 @@ test "extra::self_update::gnu_long_names_and_pax_paths_name_the_next_entry" {
 
 test "extra::self_update::a_bad_checksum_or_a_link_ends_the_walk_as_tar_does" {
     provide { std.sys.Host, std.os.Libc } {
-        let file = tar_entry(tar_hdr("gest", NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
+        let file = tar_entry(tar_hdr(BIN_NAME, NEW_GEST.len(), '0', 0o755, false), std.bytes.of_str(NEW_GEST).view_of())
         let bad = tar_hdr("a", 0, '0', 0o644, false)
         bad[148] = '1'
         let (msg, _, _) = extract_bytes(ending([bad, file]), "gest-x.tar")?
-        assert msg == "InternalError: Could not find the required path in the archive: \"gest\""
-        let hard = tar_hdr("gest", 0, '1', 0o755, false)
+        assert msg == "InternalError: Could not find the required path in the archive: \"grest\""
+        let hard = tar_hdr(BIN_NAME, 0, '1', 0o755, false)
         put_field(mut hard, 157, "other")
         tar_checksum(mut hard)
         let (msg2, _, _) = extract_bytes(ending([hard]), "gest-x.tar")?
-        assert msg2 == "IoError: failed to unpack `<INTO>/gest`"
-        let empty_link = tar_hdr("gest", 0, '2', 0o777, false)
+        assert msg2 == "IoError: failed to unpack `<INTO>/grest`"
+        let empty_link = tar_hdr(BIN_NAME, 0, '2', 0o777, false)
         let (msg3, _, _) = extract_bytes(ending([empty_link]), "gest-x.tar")?
-        assert msg3 == "IoError: failed to unpack `<INTO>/gest`"
-        let sym = tar_hdr("gest", 0, '2', 0o777, false)
+        assert msg3 == "IoError: failed to unpack `<INTO>/grest`"
+        let sym = tar_hdr(BIN_NAME, 0, '2', 0o777, false)
         put_field(mut sym, 157, "nothere")
         tar_checksum(mut sym)
         let (msg4, st4, _) = extract_bytes(ending([sym]), "gest-x.tar")?
         assert msg4 == ""
         assert (st4 ?? std.sys.Fs.lstat("/")?).kind == .Symlink
-        // A global pax header named gest unpacks to nothing.
-        let global = tar_entry(tar_hdr("gest", 13, 'g', 0o644, false), std.bytes.of_str("13 path=gest\n").view_of())
+        // A global pax header named grest unpacks to nothing.
+        let global = tar_entry(tar_hdr(BIN_NAME, 14, 'g', 0o644, false), std.bytes.of_str("14 path=grest\n").view_of())
         let (msg5, st5, _) = extract_bytes(ending([global]), "gest-x.tar")?
         assert msg5 == ""
         assert st5.is_none()
     }
 }
 
-/// A GNU sparse entry for `gest`: 512 bytes of `A`, a hole up to `hole_end`, 512 bytes of `B`.
+/// A GNU sparse entry for `grest` (`BIN_NAME`): 512 bytes of `A`, a hole up to `hole_end`, 512 bytes of `B`.
 priv fn sparse_tar(hole_end: u64) -> Vec<u8> {
-    let h = tar_hdr("gest", 1024, 'S', 0o755, true)
+    let h = tar_hdr(BIN_NAME, 1024, 'S', 0o755, true)
     put_field(mut h, 386, tar_oct(0, 12))
     put_field(mut h, 398, tar_oct(512, 12))
     put_field(mut h, 410, tar_oct(hole_end, 12))
@@ -457,7 +459,7 @@ test "extra::self_update::a_sparse_entry_keeps_its_hole" {
         let into = "${t.path()}/out"
         std.sys.Fs.make_dir_all(into)?
         extract_file(archive, "gest-x.tar", into)?
-        let got = std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/gest"))?
+        let got = std.sys.Fs.read_os(std.path.OsPath.from_str("${into}/${BIN_NAME}"))?
         assert got.len() == 1048576 + 512
         assert got[0] == 'A' && got[511] == 'A'
         assert got[512] == 0 && got[1048575] == 0
@@ -477,7 +479,7 @@ test "extra::self_update::a_four_gib_hole_unpacks_as_fast_as_a_small_file" {
         std.sys.Fs.write_atomic(sparse, sparse_tar(4294967296).view_of())?
         let dense = "${t.path()}/dense.tar"
         let body = Vec.filled(16777216, 'x')
-        std.sys.Fs.write_atomic(dense, ending([tar_entry(tar_hdr("gest", body.len(), '0', 0o755, false), body.view_of())]).view_of())?
+        std.sys.Fs.write_atomic(dense, ending([tar_entry(tar_hdr(BIN_NAME, body.len(), '0', 0o755, false), body.view_of())]).view_of())?
         let best_sparse: u64 = std.u64.MAX
         let best_dense: u64 = std.u64.MAX
         for i in 0..3 {
@@ -723,4 +725,20 @@ test "extra::issue20::the_quota_reset_wait_follows_self_update_at_each_edge" {
     assert reset_wait(10, -5, 0) == .Some(15)
     assert reset_wait(10, -5, 500_000_000) == .Some(14)
     assert status_text_at(403, "U", ["x-ratelimit-remaining: 0", "x-ratelimit-reset: 10"], -5, 0) == "RateLimitedError: request to U was rate limited (HTTP 403); quota resets in 15s; set an auth token to raise the limit, or check less often"
+}
+
+// The port's own words for the outcome of self-update, written out here rather than taken from
+// port/rename.tsv, so that the program name cannot go back to `gest` with the table edited to match
+// (PORTING.md, "The binary is grest").
+test "extra::rename::self_update_names_grest_in_its_outcome_and_its_repository" {
+    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Off } {
+        let updated = outcome(.Some("0.7.0"))
+        assert updated.contains("updated grest")
+        assert !updated.contains("updated gest")
+        let current = outcome(.None)
+        assert current.contains("grest is already up to date")
+        assert !current.contains(" gest is")
+        assert BIN_NAME == "grest"
+        assert REPO_API == "https://api.github.com/repos/rahuldave/redgwest"
+    }
 }

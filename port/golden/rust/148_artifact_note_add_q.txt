@@ -1,4 +1,4 @@
-cmd: gest artifact note add <id24> -b Another -q
+cmd: grest artifact note add <id24> -b Another -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

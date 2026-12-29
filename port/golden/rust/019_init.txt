@@ -1,4 +1,4 @@
-cmd: gest init
+cmd: grest init
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

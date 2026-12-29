@@ -224,7 +224,7 @@ test "gest::cli::tests::error_exit_code::it_maps_uninitialized_project_to_78" {
 test "extra::cli::error_messages_match_thiserror" {
     assert Error.MetaKeyNotFound { key: "a.b" }.message() == "metadata key not found: a.b"
     assert Error.NoTasksAvailable.message() == "no available tasks"
-    assert Error.UninitializedProject.message() == "not a gest project (run `gest init` to initialize)"
+    assert Error.UninitializedProject.message() == "not a gest project (run `grest init` to initialize)"
     assert Error.Store { err: .Ambiguous { prefix: "ab", count: 2 } }.message() == "ambiguous id prefix 'ab': matches 2 entities"
     assert Error.Store { err: .Yaml { msg: "y" } }.exit_code_u8() == 65
     assert Error.Store { err: .Database { code: 1, message: "m" } }.exit_code_u8() == 74
@@ -267,8 +267,8 @@ test "extra::cli::a_project_command_outside_a_project_fails_before_dispatch" {
         provide { std.sys.Env.Fixed(sandbox_env(tmp.path())?) } {
             let store = gest.store.open_temp(tmp.path())?
             let ctx = context_with(store, false)
-            assert call_error(App.try_parse_from(["gest", "task", "cancel", "abc"])?, ctx) == "78 not a gest project (run `gest init` to initialize)"
-            assert call_error(App.try_parse_from(["gest", "tag", "add", "abc", "x"])?, ctx) == "78 not a gest project (run `gest init` to initialize)"
+            assert call_error(App.try_parse_from(["gest", "task", "cancel", "abc"])?, ctx) == "78 not a gest project (run `grest init` to initialize)"
+            assert call_error(App.try_parse_from(["gest", "tag", "add", "abc", "x"])?, ctx) == "78 not a gest project (run `grest init` to initialize)"
             // `config show` (WP10) needs no project.
             assert call_error(App.try_parse_from(["gest", "config", "show"])?, ctx) == ""
             assert call_error(App.try_parse_from(["gest", "version"])?, ctx) == ""

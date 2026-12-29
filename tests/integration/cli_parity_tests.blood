@@ -1,13 +1,14 @@
 namespace gest_itest
 
 // Differential tests: run the Blood binary and the Rust oracle on the same argv in
-// fresh temp projects and require identical stdout, stderr and exit code. The oracle is
-// invoked through a link named `gest` so clap prints `gest` in usage lines. The hand-written
+// fresh temp projects and require identical stdout, stderr and exit code, the oracle's output
+// mapped to the port's program name (`oracle_named`, port/rename.tsv). The oracle is invoked
+// through a link named `grest` so clap prints `grest` in usage lines, as the port does. The hand-written
 // tests below need the oracle: without it they fail, or pass without running under
 // GEST_SKIP_ORACLE=1 (`require_oracle`); the replay corpus at the end stores the oracle's bytes
 // and runs everywhere. Every argv of the hand-written tests is
 // also in the corpus (cli_fuzz.py `mandatory_vectors`).
-// Run with BLOOD_NO_VERDICT_CACHE=1 after every `blood build -o gest`.
+// Run with BLOOD_NO_VERDICT_CACHE=1 after every build (`sh port/scripts/build.sh`).
 
 /// Whether the oracle binary is there; without it, false under GEST_SKIP_ORACLE=1, else the
 /// test fails (`require_oracle`).
@@ -15,22 +16,23 @@ priv fn corpus_have_oracle() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.St
     require_oracle()?.is_some()
 }
 
-/// Both binaries' runs of `args` in fresh uninitialized projects: (Blood, oracle).
-priv fn both(args: Vec<str>) -> (Run, Run) needs { std.sys.Host } fails { std.sys.IoError, NotIsolated } {
+/// Both binaries' runs of `args` in fresh uninitialized projects: (Blood, oracle), the oracle's
+/// output mapped by `oracle_named`.
+priv fn both(args: Vec<str>) -> (Run, Run) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, NotIsolated } {
     let t = std.r#test.TempDir.with_prefix("par")?
     defer std.r#test.TempDir.close_quiet(move t)
-    let link = "${t.path()}/gest"
+    let link = "${t.path()}/${BIN_NAME}"
     let mk = std.sys.command("ln")
     mk.args = ["-s", oracle_bin()?, link.clone()]
     let _ = std.sys.Process.run_status(mk)?
     let ours = GestCmd.uninit("${t.path()}/b", gest_bin()?)?
     let theirs = GestCmd.uninit("${t.path()}/o", link)?
     let a = ours.run(args.clone())?
-    let b = theirs.run(args.clone())?
+    let b = theirs.run(args.clone())?.named_as_port(args)?
     (a, b)
 }
 
-priv fn same(args: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError, NotIsolated, ToolMissing } {
+priv fn same(args: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, NotIsolated, ToolMissing } {
     if !corpus_have_oracle()? {
         return true
     }
@@ -41,7 +43,7 @@ priv fn same(args: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoEr
 /// The command line parses in both binaries. The port's commands do not run as gest's do yet
 /// (most say "not ported yet", exit 70; the oracle stops with "not a gest project"), so only the
 /// parse is compared: clap's usage errors exit 2 and start with `error:`.
-priv fn both_accept(args: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError, NotIsolated, ToolMissing } {
+priv fn both_accept(args: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, NotIsolated, ToolMissing } {
     if !corpus_have_oracle()? {
         return true
     }
@@ -131,7 +133,7 @@ test "extra::cli_parity::usage error snapshot" {
         let g = GestCmd.uninit(t.path(), gest_bin()?)?
         let r = g.run(["task", "create", "--bogus"])?
         assert r.code == 2
-        std.r#test.expect(r.stderr, "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: gest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
+        std.r#test.expect(r.stderr, "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: grest task create [OPTIONS] [TITLE]\n\nFor more information, try '--help'.\n")
     }
 }
 
@@ -171,10 +173,26 @@ priv fn run_in(bin: str, dir: str, args: Vec<str>, env: Vec<str>) -> Run needs {
 // ---- The replay corpus: tests/integration/cli_corpus.txt, written from the oracle by
 // `port/scripts/cli_fuzz.py corpus` (see its header for the format). Each `E` record is a run of
 // the gest binary, through a link named as the record says, with the oracle's stdout, stderr and
-// exit status stored, so the replay needs no oracle. The `P` records (command lines the oracle
+// exit status stored, the output mapped to the port's name `grest` by port/rename.tsv, so the
+// replay needs no oracle. The `P` records (command lines the oracle
 // parses) are replayed by the root package's cli/dump_tests.blood.
 
 /// One `E` record.
+/// The arguments of a corpus run as text, for the scopes of port/rename.tsv: bytes that are not
+/// UTF-8 become U+FFFD, which keeps a leading `-` and so whether an argument is a flag.
+priv fn corpus_words(argv: Vec<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv {
+        let r: Result<str, std.Malformed> = try std.text.from_utf8(a.clone())
+        let w: str = match r {
+            .Ok(s) => s.clone(),
+            .Err(_) => if a.len() > 0 && a[0] == '-' { "-\u{FFFD}" } else { "\u{FFFD}" },
+        }
+        out.push(w)
+    }
+    out
+}
+
 priv struct CorpusRun {
     bin: str
     argv: Vec<Vec<u8>>
@@ -331,8 +349,10 @@ priv fn corpus_sandbox_env(dir: str, extra: Vec<(str, str)>) -> std.sys.EnvMap f
 }
 
 /// Runs every case with `binary` (each through a link named as its record says, in its own
-/// sandbox directory) and returns the cases whose stdout, stderr or exit status differ.
-priv fn corpus_replay(binary: str, cases: Vec<CorpusRun>) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+/// sandbox directory) and returns the cases whose stdout, stderr or exit status differ. The
+/// corpus holds the oracle's output mapped to the port's program name, so `oracle` maps the
+/// output of `binary` the same way (`oracle_named_bytes`) before the comparison.
+priv fn corpus_replay(binary: str, cases: Vec<CorpusRun>, oracle: bool) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
     let t = std.r#test.TempDir.with_prefix("corpus")?
     defer std.r#test.TempDir.close_quiet(move t)
     let links: Map<str, str> = Map.new()
@@ -377,7 +397,9 @@ priv fn corpus_replay(binary: str, cases: Vec<CorpusRun>) -> Vec<str> needs { st
             .Code { code } => "${code}",
             _ => "signal",
         }
-        if code != c.code || !corpus_text_is(c.out, o.stdout) || !corpus_text_is(c.err, o.stderr) {
+        let out = if oracle { oracle_named_bytes(o.stdout, corpus_words(c.argv))? } else { std.slice.to_vec(o.stdout) }
+        let err = if oracle { oracle_named_bytes(o.stderr, corpus_words(c.argv))? } else { std.slice.to_vec(o.stderr) }
+        if code != c.code || !corpus_text_is(c.out, out.view_of()) || !corpus_text_is(c.err, err.view_of()) {
             let words: Vec<str> = []
             for w in c.argv {
                 words.push(std.text.from_utf8_lossy(w))
@@ -392,7 +414,7 @@ test "extra::cli_parity::the corpus replays: the gest binary prints the oracle's
     provide { std.sys.Host } {
         let cases = corpus_run_cases()?
         assert cases.len() > 1000
-        std.r#test.expect(std.text.join(corpus_replay(gest_bin()?, cases)?, "\n"), "")
+        std.r#test.expect(std.text.join(corpus_replay(gest_bin()?, cases, false)?, "\n"), "")
     }
 }
 
@@ -402,6 +424,6 @@ test "extra::cli_parity::the corpus is still the oracle's: re-verified when the 
         let .Some(oracle) = require_oracle()? else {
             return
         }
-        std.r#test.expect(std.text.join(corpus_replay(oracle, corpus_run_cases()?)?, "\n"), "")
+        std.r#test.expect(std.text.join(corpus_replay(oracle, corpus_run_cases()?, true)?, "\n"), "")
     }
 }

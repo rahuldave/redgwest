@@ -1,4 +1,4 @@
-cmd: gest config show
+cmd: grest config show
 cwd: <ROOT>/proj
 env: GEST_CONFIG=<ROOT>/tmp/bad.toml
 exit: 78

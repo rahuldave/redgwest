@@ -10,9 +10,10 @@
 # Support/gest, ~/.config/gest) are recorded first; then the build (port/scripts/build.sh), the
 # unit suite and the integration suite (no verdict cache), `blood check` and `blood lint` in both
 # packages, the reconcile self-test and reconcile_tests.py over all 12 work packages, the
-# namespace and stub gates, golden.sh with the port diffed against the golden records, the
-# normalizer self-test on a fresh oracle run, and last the live locations again, which must be
-# unchanged. The golden records are port/golden/rust on macOS and port/golden/rust-linux on Linux:
+# namespace and stub gates, the program-name map's self-test, golden.sh with the port (./grest)
+# diffed against the golden records, the normalizer self-test on a fresh oracle run (its outputs
+# mapped with port/rename.tsv, golden.sh --oracle), and last the live locations again, which must
+# be unchanged. The golden records are port/golden/rust on macOS and port/golden/rust-linux on Linux:
 # the oracle prints its platform, and 9 fraction digits in timestamps on Linux, 6 on macOS. Without oracle/gest-rust the oracle tests and the normalizer self-test fail; with
 # GEST_SKIP_ORACLE=1 they skip, and the self-test prints a SKIP line.
 #
@@ -76,7 +77,7 @@ golden() {
   local out
   out=$(mktemp -d "${TMPDIR:-/tmp}/gate-golden.XXXXXX") || return 1
   rmdir "$out"
-  bash "$SCRIPTS/golden.sh" "$ROOT/gest" "$out" && diff -r "$GOLDEN" "$out"
+  bash "$SCRIPTS/golden.sh" "$ROOT/grest" "$out" && diff -r "$GOLDEN" "$out"
   local rc=$?
   rm -rf "$out"
   return $rc
@@ -89,7 +90,7 @@ golden_selftest() {
   local out
   out=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle.XXXXXX") || return 1
   rmdir "$out"
-  bash "$SCRIPTS/golden.sh" "$ROOT/oracle/gest-rust" "$out" --keep-raw &&
+  bash "$SCRIPTS/golden.sh" "$ROOT/oracle/gest-rust" "$out" --keep-raw --oracle &&
     python3 "$SCRIPTS/golden_normalize_selftest.py" "$out.raw" "$GOLDEN"
   local rc=$?
   rm -rf "$out" "$out.raw"
@@ -113,6 +114,7 @@ step reconcile_selftest python3 "$SCRIPTS/reconcile_selftest.py"
 step reconcile reconcile
 step namespace_collisions python3 "$SCRIPTS/namespace_collisions.py"
 step stub_gate python3 "$SCRIPTS/stub_gate.py"
+step rename_selftest python3 "$SCRIPTS/rename_selftest.py"
 step golden golden
 if [ ! -f "$ROOT/oracle/gest-rust" ] && [ "${GEST_SKIP_ORACLE:-}" = 1 ]; then
   echo "SKIP golden_selftest: oracle/gest-rust is missing (GEST_SKIP_ORACLE=1)"

@@ -1,4 +1,4 @@
-cmd: gest tag add <id37> red\,green
+cmd: grest tag add <id37> red\,green
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

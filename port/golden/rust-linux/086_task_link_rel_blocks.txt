@@ -1,4 +1,4 @@
-cmd: gest task link <id10> <id9> --rel blocks --json
+cmd: grest task link <id10> <id9> --rel blocks --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

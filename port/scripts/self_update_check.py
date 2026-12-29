@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Black-box checks of `gest self-update` against a fake GitHub release server.
+"""Black-box checks of `grest self-update` and of the update check of `grest version` against a fake
+GitHub release server.
 
 Usage: self_update_check.py GEST_BINARY [SCENARIO ...]
 
@@ -12,6 +13,13 @@ that server. HOME, the XDG directories and TMPDIR are inside the sandbox. No req
 a profile that denies outbound network but to localhost. The script checks that block before the
 first scenario and stops if it does not hold. Scenarios that need a full disk use a small HFS+
 disk image (hdiutil, macOS only).
+
+The port's binary is `grest` and its releases are those of rahuldave/redgwest (PORTING.md, "The binary
+is grest"). The expected texts are Rust's, with the port's repository rahuldave/redgwest and bin name
+`grest` written out in place of rahuldave/gest and `gest`; they are not taken from port/rename.tsv, so
+an edit of that table cannot change what this script expects. The server answers only the paths of rahuldave/redgwest; a request
+for any other repository, upstream rahuldave/gest above all, fails the scenario. Each sandbox holds its
+own copy of the binary, and only that copy is ever replaced.
 
 Every server, disk image and child is stopped before the script exits. It prints one line per
 scenario and exits 0 when every one passed.
@@ -37,11 +45,18 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proc_guard  # noqa: E402
 
-API = "https://api.github.com/repos/rahuldave/gest"
+# Rust's repository; the port asks its own instead. The port's texts here are written out, not
+# derived from port/rename.tsv, so that a change to the table cannot change what is expected.
+UPSTREAM = "https://api.github.com/repos/rahuldave/gest"
+API = "https://api.github.com/repos/rahuldave/redgwest"
+REPO = "/repos/rahuldave/redgwest"
+# The bin name self_update installs from the archive (Rust: `gest`).
+BIN = "grest"
 # self_update's target triple, as gest's build embeds it: Rust's arch name, then the platform.
 ARCH = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())
 TARGET = ARCH + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
-ASSET = "gest-%s.tar.gz" % TARGET
+# The release asset, named as upstream names its own (`gest-<target>.tar.gz`), with the port's name.
+ASSET = "%s-%s.tar.gz" % (BIN, TARGET)
 CONFIG = {}
 
 
@@ -60,11 +75,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path
         CONFIG.setdefault("seen", []).append(p)
-        if p.startswith("/api/repos/rahuldave/gest/releases?"):
+        if p.startswith("/api/repos/") and not p.startswith("/api" + REPO + "/"):
+            # Upstream rahuldave/gest, or any repository but the port's own.
+            CONFIG.setdefault("foreign", []).append(p)
+            return self.send(500, b"not the port's repository")
+        if p.startswith("/api" + REPO + "/releases?"):
+            if CONFIG.get("list404"):
+                return self.send(404, b'{"message":"Not Found"}')
             return self.send(200, json.dumps(CONFIG.get("list", [])).encode())
-        if p == "/api/repos/rahuldave/gest/releases/latest":
+        if p == "/api" + REPO + "/releases/latest":
+            if CONFIG.get("latest404"):
+                return self.send(404, b'{"message":"Not Found"}')
             return self.send(200, json.dumps(CONFIG["latest"]).encode())
-        if p.startswith("/api/repos/rahuldave/gest/releases/tags/"):
+        if p.startswith("/api" + REPO + "/releases/tags/"):
             if CONFIG.get("tag404"):
                 return self.send(404, b"{}")
             return self.send(200, json.dumps(CONFIG["tag"]).encode())
@@ -202,7 +225,8 @@ class Sandbox:
         for d in ["home", "xdg/config", "xdg/data", "xdg/state", "xdg/cache", "tmp", "cwd", "shim", "bin"]:
             os.makedirs(os.path.join(root, d), exist_ok=True)
         self.exe_dir = exe_dir or os.path.join(root, "bin")
-        self.exe = os.path.join(self.exe_dir, "gest")
+        # A throwaway copy of the binary under test: the only file self-update may replace.
+        self.exe = os.path.join(self.exe_dir, BIN)
         shutil.copyfile(binary, self.exe)
         os.chmod(self.exe, 0o755)
         self.log = os.path.join(root, "curl.log")
@@ -263,12 +287,12 @@ class Sandbox:
 
 
 def status_block(exe, url="https://api.github.com/dl/a.tar.gz", name=ASSET):
-    return ("\ngest release status:\n"
-            "  * Current exe: %s\n"
-            "  * New exe release: %s\n"
-            "  * New exe download url: %s\n"
-            "\nThe new release will be downloaded/extracted and the existing binary will be replaced.\n"
-            % (exe, json.dumps(name), json.dumps(url)))
+    return ("\ngrest release status:\n"
+                          "  * Current exe: %s\n"
+                          "  * New exe release: %s\n"
+                          "  * New exe download url: %s\n"
+                          "\nThe new release will be downloaded/extracted and the existing binary will be replaced.\n"
+                          % (exe, json.dumps(name), json.dumps(url)))
 
 
 HEADER_TAG = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.6.1\n"
@@ -295,12 +319,12 @@ def same_file(path, data):
 
 def sc_success_keeps_mode(ctx):
     sb = ctx.sandbox()
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", NEW, 0o644, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([(BIN, NEW, 0o644, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 0, "exit %d, stderr %r" % (code, err))
     want = HEADER_TAG + status_block(sb.exe) + "Downloading...\nExtracting archive... Done\nReplacing binary file... Done\n"
     expect(out.startswith(want), "stdout %r, wanted it to start %r" % (out, want))
-    expect("updated gest" in out, "no success message: %r" % out)
+    expect("updated grest" in out, "no success message: %r" % out)
     expect(same_file(sb.exe, NEW), "the new binary was not installed")
     mode = stat.S_IMODE(os.stat(sb.exe).st_mode)
     expect(mode == 0o755, "the installed binary has mode %o, not the old 755" % mode)
@@ -312,8 +336,8 @@ def sc_dot_slash_entry_first_match(ctx):
     sb = ctx.sandbox()
     CONFIG.update(tag=release("0.6.1"), archive=targz([
         ("other", b"x", 0o755, tarfile.REGTYPE),
-        (".//gest", NEW, 0o755, tarfile.REGTYPE),
-        ("gest", b"second", 0o755, tarfile.REGTYPE),
+        (".//" + BIN, NEW, 0o755, tarfile.REGTYPE),
+        (BIN, b"second", 0o755, tarfile.REGTYPE),
     ]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 0, "exit %d, stderr %r" % (code, err))
@@ -323,10 +347,10 @@ def sc_dot_slash_entry_first_match(ctx):
 def sc_nested_entry_is_not_found(ctx):
     sb = ctx.sandbox()
     old = open(sb.exe, "rb").read()
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("dir/gest", NEW, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("dir/" + BIN, NEW, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 74, "exit %d" % code)
-    expect(err.endswith('InternalError: Could not find the required path in the archive: "gest"\n'), "stderr %r" % err)
+    expect(err.endswith('InternalError: Could not find the required path in the archive: "grest"\n'), "stderr %r" % err)
     expect(out.endswith("Downloading...\nExtracting archive... "), "stdout %r" % out)
     expect(same_file(sb.exe, old), "the binary changed")
     expect(sb.leftovers()[1] == [], "temp dir left: %r" % (sb.leftovers(),))
@@ -336,23 +360,86 @@ def sc_not_gzip_is_not_found(ctx):
     sb = ctx.sandbox()
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w") as t:
-        ti = tarfile.TarInfo("gest")
+        ti = tarfile.TarInfo(BIN)
         ti.size = len(NEW)
         t.addfile(ti, io.BytesIO(NEW))
     CONFIG.update(tag=release("0.6.1"), archive=raw.getvalue())
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
-    expect(code == 74 and err.endswith('InternalError: Could not find the required path in the archive: "gest"\n'), "exit %d stderr %r" % (code, err))
+    expect(code == 74 and err.endswith('InternalError: Could not find the required path in the archive: "grest"\n'), "exit %d stderr %r" % (code, err))
 
 
 def sc_unsafe_asset_name(ctx):
     sb = ctx.sandbox()
     name = "../../esc/x-%s.tar.gz" % TARGET
-    CONFIG.update(tag=release("0.6.1", name=name), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1", name=name), archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 74, "exit %d" % code)
     expect(err.endswith("InvalidAssetNameError: unsafe asset name: %s\n" % json.dumps(name)), "stderr %r" % err)
     expect(out == HEADER_TAG, "stdout %r" % out)
     expect(not os.path.exists(os.path.join(sb.root, "esc")), "wrote outside the temp dir")
+
+
+def sc_no_release_yet(ctx):
+    # rahuldave/redgwest has no release yet and is private: GitHub answers 404 to /releases/latest
+    # and to the listing. self-update fails as self_update fails on a 404, and names the port's
+    # repository; `version` shows no notice, as Rust's update check drops every error (`.ok()?`).
+    sb = ctx.sandbox()
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(latest404=True, list404=True)
+    code, out, err = sb.run(["self-update"])
+    expect(code == 74, "exit %d stderr %r" % (code, err))
+    want = "NotFoundError: no resource found at %s/releases/latest (HTTP 404)\n" % API
+    expect(want.startswith("NotFoundError: no resource found at " + API + "/releases/latest"), want)
+    expect(err.endswith(want), "stderr %r, wanted it to end %r" % (err, want))
+    expect(out == "", "stdout %r" % out)
+    expect(same_file(sb.exe, old), "the binary changed")
+    expect(CONFIG.get("seen") == ["/api" + REPO + "/releases/latest"], "requests %r" % CONFIG.get("seen"))
+    CONFIG["seen"] = []
+    code, out, err = sb.run(["version"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    expect("a newer version is available" not in out, "stdout %r" % out)
+    expect(CONFIG.get("seen") == ["/api" + REPO + "/releases?per_page=100"], "requests %r" % CONFIG.get("seen"))
+
+
+def sc_empty_listing(ctx):
+    # A public repository with no release: the listing is `[]`. `version` shows no notice;
+    # `self-update --target` asks for the tag, which GitHub answers 404.
+    sb = ctx.sandbox()
+    CONFIG.update(list=[], tag404=True)
+    code, out, err = sb.run(["version"])
+    expect(code == 0 and "a newer version is available" not in out, "exit %d stdout %r" % (code, out))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    want = "NotFoundError: no resource found at %s/releases/tags/v0.6.1 (HTTP 404)\n" % API
+    expect(code == 74 and err.endswith(want), "exit %d stderr %r, wanted %r" % (code, err, want))
+    expect(CONFIG.get("seen") == ["/api" + REPO + "/releases?per_page=100", "/api" + REPO + "/releases/tags/v0.6.1"],
+           "requests %r" % CONFIG.get("seen"))
+
+
+def sc_version_notice(ctx):
+    # A newer release in the port's repository: `version` prints the notice, which names the
+    # port's command (Rust: `run gest self-update to upgrade`).
+    sb = ctx.sandbox()
+    CONFIG.update(list=[release("0.7.0"), release("0.6.0")])
+    code, out, err = sb.run(["version"])
+    want = "\n\n" + "a newer version is available 0.7.0\nrun grest self-update to upgrade\n"
+    expect(code == 0 and out.endswith(want), "exit %d stdout %r, wanted it to end %r" % (code, out, want))
+    expect("grest self-update" in want, want)
+    expect(CONFIG.get("seen") == ["/api" + REPO + "/releases?per_page=100"], "requests %r" % CONFIG.get("seen"))
+
+
+def sc_upstream_asset_name_is_not_needed(ctx):
+    # The asset is chosen as self_update chooses it, by the target in its name; the release of the
+    # port names it grest-<target>.tar.gz, and the archive's entry must be `grest`: an archive that
+    # holds only Rust's `gest` is refused, and the binary stays.
+    sb = ctx.sandbox()
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.1"])
+    expect(code == 74, "exit %d" % code)
+    expect(err.endswith('InternalError: Could not find the required path in the archive: "grest"\n'), "stderr %r" % err)
+    expect(json.dumps(ASSET) in out and ASSET.startswith("grest-"), "stdout %r" % out)
+    expect(same_file(sb.exe, old), "the binary changed")
+    expect(any(p.startswith("/api/dl/") for p in CONFIG.get("seen", [])), "no download: %r" % CONFIG.get("seen"))
 
 
 def sc_tag_is_url_encoded(ctx):
@@ -381,7 +468,7 @@ def sc_listing_lines(ctx):
     CONFIG.update(
         latest=release("0.7.0"),
         list=[release("0.7.0"), release("0.6.2-rc.1"), release("0.6.1"), {"tag_name": "nightly", "created_at": "x", "assets": []}, release("0.5.0")],
-        archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+        archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update"])
     expect(code == 0, "exit %d stderr %r" % (code, err))
     want = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.7.0\n"
@@ -400,13 +487,13 @@ def sc_listing_up_to_date(ctx):
     expect(code == 0, "exit %d stderr %r" % (code, err))
     expect(out.startswith("Checking target-arch... " + TARGET + "\nChecking current version... v0.6.0\n"
                           "Checking latest released version... up-to-date.\n"), "stdout %r" % out)
-    expect("gest is already up to date" in out, "stdout %r" % out)
+    expect("grest is already up to date" in out, "stdout %r" % out)
 
 
 def sc_not_writable_dir(ctx):
     sb = ctx.sandbox()
     old = open(sb.exe, "rb").read()
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
     os.chmod(sb.exe_dir, 0o555)
     try:
         code, out, err = sb.run(["self-update", "--target", "0.6.1"])
@@ -431,7 +518,7 @@ def sc_full_disk(ctx):
     with open(os.path.join(mnt, "fill"), "wb") as f:
         f.write(b"\0" * max(0, free - 8 * 1024 * 1024))
     big = os.urandom(20 * 1024 * 1024)
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", big, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([(BIN, big, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 74, "exit %d stderr %r" % (code, err))
     expect(err.endswith("IoError: installing to %s: No space left on device (os error 28)\n" % sb.exe), "stderr %r" % err)
@@ -448,7 +535,7 @@ def sc_sigint_mid_copy(ctx):
     sb = ctx.sandbox(exe_dir=mnt)
     old = open(sb.exe, "rb").read()
     big = b"\x7fELF" + b"z" * (400 * 1024 * 1024)
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", big, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([(BIN, big, 0o755, tarfile.REGTYPE)]))
     p = sb.popen(["self-update", "--target", "0.6.1"])
     # Interrupt as soon as the copy is seen in progress: a temp file on the image that holds
     # some of the new binary but not all of it.
@@ -503,7 +590,7 @@ def sc_closed_stdout(ctx):
 def sc_redirects(ctx):
     # reqwest follows 10 redirects; the 11th fails, named by the URL first asked for.
     sb = ctx.sandbox()
-    CONFIG.update(tag=release("0.6.1", file="r0.tar.gz"), hops=10, archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1", file="r0.tar.gz"), hops=10, archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 0 and same_file(sb.exe, NEW), "10 redirects: exit %d stderr %r" % (code, err))
     sb = ctx.sandbox()
@@ -520,7 +607,7 @@ def sc_proxy_env(ctx):
     url = "http://api.github.com/dl/a.tar.gz"
     rel = release("0.6.1")
     rel["assets"][0]["url"] = url
-    CONFIG.update(tag=rel, archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=rel, archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
     sb = ctx.sandbox()
     sb.extra_env = {"HTTP_PROXY": "http://127.0.0.1:9"}
     old = open(sb.exe, "rb").read()
@@ -541,7 +628,7 @@ def sc_full_tmpdir(ctx):
     sb = ctx.sandbox()
     sb.extra_env = {"TMPDIR": mnt}
     old = open(sb.exe, "rb").read()
-    CONFIG.update(tag=release("0.6.1"), archive=targz([("gest", os.urandom(20 * 1024 * 1024), 0o755, tarfile.REGTYPE)]))
+    CONFIG.update(tag=release("0.6.1"), archive=targz([(BIN, os.urandom(20 * 1024 * 1024), 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 74, "exit %d stderr %r" % (code, err))
     expect(err.endswith("IoError: No space left on device (os error 28)\n"), "stderr %r" % err)
@@ -633,14 +720,14 @@ def sc_hostile_archives(ctx):
     # tar 0.4.46 as self_update drives it: a FIFO entry unpacks as an empty regular file, a GNU
     # long name names the next entry, a sparse entry keeps its hole, and a short entry fails.
     cases = [
-        ("fifo", pad(tar_header(b"gest", 0, b"6", 0o750)) + b"\0" * 1024, 0, b"", 0o750),
-        ("longname", pad(tar_header(b"././@LongLink", 5, b"L", gnu=True)) + pad(b"gest\0")
+        ("fifo", pad(tar_header(BIN.encode(), 0, b"6", 0o750)) + b"\0" * 1024, 0, b"", 0o750),
+        ("longname", pad(tar_header(b"././@LongLink", 5, b"L", gnu=True)) + pad(BIN.encode() + b"\0")
          + tar_header(b"zzz", len(NEW), b"0", gnu=True) + pad(NEW) + b"\0" * 1024, 0, NEW, 0o755),
-        ("sparse", tar_header(b"gest", 1024, b"S", gnu=True, extra=[
+        ("sparse", tar_header(BIN.encode(), 1024, b"S", gnu=True, extra=[
             (386, b"%011o\0" % 0), (398, b"%011o\0" % 512), (410, b"%011o\0" % (1 << 20)), (422, b"%011o\0" % 512),
             (483, b"%011o\0" % ((1 << 20) + 512))]) + b"A" * 512 + b"B" * 512 + b"\0" * 1024,
          0, b"A" * 512 + b"\0" * ((1 << 20) - 512) + b"B" * 512, 0o755),
-        ("short", tar_header(b"gest", 1000, b"0") + b"a" * 100, 74, None, None),
+        ("short", tar_header(BIN.encode(), 1000, b"0") + b"a" * 100, 74, None, None),
     ]
     for name, tar, want_code, want, mode in cases:
         sb = ctx.sandbox()
@@ -664,6 +751,10 @@ SCENARIOS = [
     ("a_nested_gest_is_not_found", sc_nested_entry_is_not_found),
     ("a_tar_that_is_not_gzip_is_not_found", sc_not_gzip_is_not_found),
     ("an_unsafe_asset_name_is_refused", sc_unsafe_asset_name),
+    ("no_release_yet_fails_like_a_404_and_version_stays_quiet", sc_no_release_yet),
+    ("an_empty_listing_shows_no_notice", sc_empty_listing),
+    ("version_notices_a_newer_release_of_the_ports_repository", sc_version_notice),
+    ("an_archive_with_only_gest_is_refused", sc_upstream_asset_name_is_not_needed),
     ("the_tag_is_url_encoded", sc_tag_is_url_encoded),
     ("a_404_download_is_not_found", sc_download_404),
     ("the_listing_prints_selfupdates_lines", sc_listing_lines),
@@ -743,6 +834,7 @@ def main():
             CONFIG.clear()
             try:
                 note = fn(ctx)
+                expect(not CONFIG.get("foreign"), "asked another repository than %s: %r" % (REPO, CONFIG.get("foreign")))
                 print("PASS %s%s" % (name, " " + note if note else ""))
             except Failure as e:
                 failed += 1

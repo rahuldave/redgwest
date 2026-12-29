@@ -5,7 +5,7 @@
 
 Example (the full run, about one hour on an M1; most of it is Rust at 50,000 tasks):
 
-    python3 port/scripts/perf_compare.py oracle/gest-rust ./gest --out /tmp/perf
+    python3 port/scripts/perf_compare.py oracle/gest-rust ./grest --out /tmp/perf
 
 Writes DIR/perf.md (Markdown tables) and DIR/perf.json (every raw time). Runs unchanged on macOS
 and Linux with python3 3.8+ and its standard library. Uses `hyperfine` (with -N) for fixed-argument
@@ -505,7 +505,7 @@ def build_times(port_src, rust_src, work):
         d = f"{work}/build-port"
         shutil.rmtree(d, ignore_errors=True)
         shutil.copytree(port_src, d, symlinks=True,
-                        ignore=shutil.ignore_patterns(".git", ".blood", "oracle", "spike", "tests", "gest", "target"))
+                        ignore=shutil.ignore_patterns(".git", ".blood", "oracle", "spike", "tests", "gest", "grest", "target"))
         env = dict(os.environ, BLOOD_OBJ_CACHE="0")
         t0 = time.perf_counter()
         r = subprocess.run(["blood", "build", "-o", f"{work}/build-port.out"], cwd=d, env=env, capture_output=True)

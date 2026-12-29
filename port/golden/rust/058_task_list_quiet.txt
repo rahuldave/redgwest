@@ -1,4 +1,4 @@
-cmd: gest task list -q
+cmd: grest task list -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

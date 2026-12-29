@@ -1,4 +1,4 @@
-cmd: gest project unarchive <id1>
+cmd: grest project unarchive <id1>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---
@@ -6,5 +6,5 @@ exit: 0
 
   root  <ROOT>/proj
 
-  Workspace paths are not automatically restored — run `gest project attach <id1>` to re-enable workspace discovery.
+  Workspace paths are not automatically restored — run `grest project attach <id1>` to re-enable workspace discovery.
 --- stderr ---

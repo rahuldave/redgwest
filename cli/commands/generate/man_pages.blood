@@ -1,11 +1,12 @@
 namespace gest.cmdline.commands.generate.man_pages
 
-// Port of src/cli/commands/generate/man_pages.rs: `gest generate man-pages [OUTPUT_DIR]` writes
-// the root command's man page to `OUTPUT_DIR/gest.1` (default `man`). clap_mangen renders it from
-// the clap command tree; the port writes the oracle's page, captured byte for byte by
-// port/scripts/cli_generate.sh (`gest.cmdline.commands.generate.captures`).
+// Port of src/cli/commands/generate/man_pages.rs: `grest generate man-pages [OUTPUT_DIR]` writes
+// the root command's man page to `OUTPUT_DIR/grest.1` (default `man`; Rust writes `gest.1`).
+// clap_mangen renders it from the clap command tree; the port writes the oracle's page, captured
+// byte for byte by port/scripts/cli_generate.sh (`gest.cmdline.commands.generate.captures`), with
+// the program name mapped to `grest` by port/rename.tsv.
 
-/// `Command::call`: create the output directory, write `gest.1` into it, and report the path.
+/// `Command::call`: create the output directory, write `grest.1` into it, and report the path.
 pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {
     let _ = context
     let output_dir = m.leaf().one("output_dir") ?? "man"
@@ -13,7 +14,7 @@ pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { g
         .Ok(_) => {},
         .Err(e) => fail gest.cmdline.Error.from_io(e),
     }
-    let path = join(output_dir, "gest.1")
+    let path = join(output_dir, "grest.1")
     match (try gest.rust_fs.write_str(path, page())) {
         .Ok(_) => {},
         .Err(e) => fail gest.cmdline.Error.from_io(e),

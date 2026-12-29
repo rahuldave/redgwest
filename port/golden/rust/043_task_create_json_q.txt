@@ -1,4 +1,4 @@
-cmd: gest task create Ship\ release -p 0 -s in-progress --tag release\,urgent -m owner=ops -m size.points=3 -q
+cmd: grest task create Ship\ release -p 0 -s in-progress --tag release\,urgent -m owner=ops -m size.points=3 -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -5,9 +5,6 @@ namespace gest.cmdline
 // turns a parse outcome into what clap prints: help text (the captures in port/cli-help, styled
 // or plain), errors, and their streams and exit codes. Read PORTING.md "Command line" first.
 
-/// What `gest --version` (`-V`) prints, without the newline.
-pub const VERSION_LINE: str = "gest 0.6.0 (rahuldave)"
-
 /// The built command tree: clap's `Command` after its build step, run as `gest`.
 pub fn tree() -> gest.cmdline.spec.Cmd {
     gest.cmdline.build.build(gest.cmdline.spec.app())
@@ -167,7 +164,7 @@ priv fn help_of_help(path: Vec<str>, colored: bool, bin: Option<str>) -> str {
 /// `--no-color`, which turns the banner's colors off first.
 pub fn print_long_help(no_color: bool) -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let colored = gest.cmdline.strip.colored(1)
-    write(1, help_text(["gest"], true, colored, banner_colored() && !no_color), colored)
+    write(1, help_text_for(["gest"], true, colored, banner_colored() && !no_color, .None), colored)
     0
 }
 
@@ -227,7 +224,7 @@ pub fn Error.message(e: Error) -> str {
         .Serialize { msg } => msg.clone(),
         .Store { err } => err.message(),
         .TomlSerialize { msg } => msg.clone(),
-        .UninitializedProject => "not a gest project (run `gest init` to initialize)",
+        .UninitializedProject => "not a gest project (run `grest init` to initialize)",
     }
 }
 
@@ -462,7 +459,7 @@ pub fn dispatch_result(m: gest.cmdline.matches.Matches, context: gest.AppContext
 /// `EBADF` counts as written, as on Rust's stdout.
 pub fn print_long_help_checked(no_color: bool) needs { std.sys.Env, std.sys.Stdio } fails { Error } {
     let colored = gest.cmdline.strip.colored(1)
-    let text = help_text(["gest"], true, colored, banner_colored() && !no_color)
+    let text = help_text_for(["gest"], true, colored, banner_colored() && !no_color, .None)
     let out = if colored { text } else { gest.cmdline.strip.strip(text) }
     match (try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())) {
         .Ok(_) => {},

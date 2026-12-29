@@ -37,6 +37,6 @@ pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { g
         let message = gest.ui.components.molecules.success_message.Component.new("unarchived project")
             .id(short_id.clone())
             .field("root", restored.root)
-        "${message.to_string()}\n\n  Workspace paths are not automatically restored \u{2014} run `gest project attach ${short_id}` to re-enable workspace discovery."
+        "${message.to_string()}\n\n  Workspace paths are not automatically restored \u{2014} run `grest project attach ${short_id}` to re-enable workspace discovery."
     })?
 }

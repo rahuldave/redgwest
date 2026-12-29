@@ -217,7 +217,7 @@ priv fn w8_fill(args: Vec<str>, vals: Vec<str>) -> Vec<str> {
 /// stored state differs, with both sides; empty when every step agrees.
 pub fn w8_differential(base: str, setup: Vec<Vec<str>>, steps: Vec<W8Step>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
     let ours = gest_bin()?
-    let theirs = "${base}/bin/gest"
+    let theirs = "${base}/bin/${BIN_NAME}"
     std.sys.Fs.make_dir_all("${base}/bin")?
     let oracle = oracle_bin()?
     let seed = "${base}/seed"

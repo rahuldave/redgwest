@@ -1,4 +1,4 @@
-cmd: gest iteration untag <id33> q4
+cmd: grest iteration untag <id33> q4
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

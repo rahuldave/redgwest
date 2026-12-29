@@ -1,4 +1,4 @@
-cmd: gest task claim <id8> --json
+cmd: grest task claim <id8> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest iteration create Sprint\ json --json
+cmd: grest iteration create Sprint\ json --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

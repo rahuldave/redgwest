@@ -1,4 +1,4 @@
-cmd: gest task meta set <id10> review.score 42
+cmd: grest task meta set <id10> review.score 42
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

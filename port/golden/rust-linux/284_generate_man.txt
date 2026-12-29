@@ -1,10 +1,10 @@
-sh: gest generate man-pages "<ROOT>/tmp/man" && ls "<ROOT>/tmp/man" && cksum <"<ROOT>/tmp/man/gest.1"
+sh: grest generate man-pages "<ROOT>/tmp/man" && ls -d "<ROOT>/tmp/man"/* && cat "<ROOT>/tmp/man"/*.1 | $NAMEMAP generate man-pages | cksum
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---
   ✓  generated man pages
 
-  output  <ROOT>/tmp/man/gest.1
-gest.1
-2336787417 2980
+  output  <ROOT>/tmp/man/grest.1
+<ROOT>/tmp/man/grest.1
+258024151 3001
 --- stderr ---

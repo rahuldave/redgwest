@@ -1,4 +1,4 @@
-cmd: gest tag list
+cmd: grest tag list
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---

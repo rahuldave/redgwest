@@ -1,4 +1,4 @@
-cmd: gest iteration unlink <id33> <id35>
+cmd: grest iteration unlink <id33> <id35>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

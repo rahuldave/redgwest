@@ -1,4 +1,4 @@
-cmd: gest purge --iterations --artifacts --relationships --tombstones --yes
+cmd: grest purge --iterations --artifacts --relationships --tombstones --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---
@@ -9,5 +9,5 @@ Purge summary:
 
   total  2
 
-  Run `gest undo` to restore.
+  Run `grest undo` to restore.
 --- stderr ---

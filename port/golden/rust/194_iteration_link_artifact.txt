@@ -1,4 +1,4 @@
-cmd: gest iteration link <id33> <id24> --artifact
+cmd: grest iteration link <id33> <id24> --artifact
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

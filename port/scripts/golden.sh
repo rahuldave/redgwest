@@ -2,10 +2,18 @@
 # Golden-output scenario for gest. Runs a fixed sequence of commands against a gest binary in a fresh temp
 # HOME and project dir with a fixed environment, and writes one record per step.
 #
-# Usage: port/scripts/golden.sh <gest-binary> <out-dir> [--keep-raw]
+# Usage: port/scripts/golden.sh <gest-binary> <out-dir> [--keep-raw] [--oracle]
 #   <out-dir>/NNN_<name>.txt  one file per step: command, cwd, stdin, exit code, stdout, stderr (normalized)
 #   <out-dir>/index.tsv       step, name, exit code, command
 # With --keep-raw the un-normalized outputs stay in <out-dir>.raw/.
+# The binary runs as `grest`, the port's name, through a link of that name: clap prints argv[0]'s file name
+# in usage lines. Give --oracle for the Rust oracle: each raw output is then mapped with port/rename.tsv
+# (port/scripts/rename.py) as the output of its command line before it is kept and normalized, so the
+# records show what the port must print, `grest` where Rust prints its own name `gest` (PORTING.md, "The
+# binary is grest"). A `shell` step's output is mapped as the output of the words after its first `grest`.
+# The completion scripts and the man page go through the map ($NAMEMAP ARGS) before their checksums; for
+# the port $NAMEMAP copies its input. Never give --oracle for the port: the map would hide a `gest` the
+# port prints.
 # <out-dir> must not exist or be a previous output (index.tsv, no subdirectories); anything else is refused
 # with exit 2 and left untouched. The new output is built next to it and swapped in only when complete.
 #
@@ -15,7 +23,15 @@
 set -u
 [ $# -ge 2 ] || { echo "usage: $0 <gest-binary> <out-dir> [--keep-raw]" >&2; exit 2; }
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-KEEP_RAW=${3:-}
+KEEP_RAW=
+ORACLE=
+for a in "${@:3}"; do
+  case $a in
+    --keep-raw) KEEP_RAW=--keep-raw ;;
+    --oracle) ORACLE=1 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
 SCRIPTS=$(cd "$(dirname "$0")" && pwd)
 [ -x "$BIN" ] || { echo "not executable: $BIN" >&2; exit 2; }
 
@@ -43,7 +59,7 @@ ROOT=$(mktemp -d /tmp/gg.XXXXXX)
 ROOT=$(cd "$ROOT" && pwd -P)
 RAW="$ROOT/raw"
 mkdir -p "$ROOT/bin" "$ROOT/home" "$ROOT/proj" "$ROOT/local" "$ROOT/other" "$ROOT/attach" "$ROOT/legacy" "$RAW"
-ln -s "$BIN" "$ROOT/bin/gest"
+ln -s "$BIN" "$ROOT/bin/grest"
 # A git that answers `git config user.name` / `user.email` from the fixed config below; the real git is used.
 cat >"$ROOT/home/.gitconfig" <<'EOF'
 [user]
@@ -74,13 +90,19 @@ GENV=(
   "https_proxy=http://127.0.0.1:9"
   "http_proxy=http://127.0.0.1:9"
 )
-mkdir -p "$ROOT/tmp"
+if [ -n "$ORACLE" ]; then
+  GENV+=("NAMEMAP=$(command -v python3) $SCRIPTS/rename.py --")
+else
+  # `sh -c cat ARGS...` copies stdin and ignores ARGS.
+  GENV+=("NAMEMAP=sh -c cat")
+fi
+mkdir -p "$ROOT/tmp" "$ROOT/args"
 
 N=0
 CWD="$ROOT/proj"
 LAST=""
 
-# step NAME [VAR=VAL ...] -- ARGS...   run `gest ARGS` in $CWD; extra env before `--`.
+# step NAME [VAR=VAL ...] -- ARGS...   run `grest ARGS` in $CWD; extra env before `--`.
 # Set STDIN to a string to feed it on stdin (else stdin is /dev/null).
 step() {
   local name=$1; shift
@@ -91,15 +113,17 @@ step() {
   local id; id=$(printf '%03d_%s' "$N" "$name")
   local f="$RAW/$id"
   {
-    printf 'cmd: gest'; printf ' %q' "$@"; printf '\n'
+    printf 'cmd: grest'; printf ' %q' "$@"; printf '\n'
     printf 'cwd: %s\n' "$CWD"
     [ ${#extra[@]} -gt 0 ] && printf 'env: %s\n' "${extra[*]}"
     [ -n "${STDIN:-}" ] && printf 'stdin: %q\n' "$STDIN"
   } >"$f.cmd"
+  # The command line, for the map of the oracle's output (rename.py --args-file).
+  { [ $# -eq 0 ] || printf '%s\0' "$@"; } >"$ROOT/args/$id"
   if [ -n "${STDIN:-}" ]; then
-    (cd "$CWD" && printf '%s' "$STDIN" | env -i "${GENV[@]}" ${extra[@]+"${extra[@]}"} gest "$@" >"$f.out" 2>"$f.err")
+    (cd "$CWD" && printf '%s' "$STDIN" | env -i "${GENV[@]}" ${extra[@]+"${extra[@]}"} grest "$@" >"$f.out" 2>"$f.err")
   else
-    (cd "$CWD" && env -i "${GENV[@]}" ${extra[@]+"${extra[@]}"} gest "$@" </dev/null >"$f.out" 2>"$f.err")
+    (cd "$CWD" && env -i "${GENV[@]}" ${extra[@]+"${extra[@]}"} grest "$@" </dev/null >"$f.out" 2>"$f.err")
   fi
   echo $? >"$f.code"
   LAST=$f
@@ -120,6 +144,8 @@ shell() {
   local id; id=$(printf '%03d_%s' "$N" "$name")
   local f="$RAW/$id"
   printf 'sh: %s\ncwd: %s\n' "$*" "$CWD" >"$f.cmd"
+  # The words after the first `grest`, for the map of the oracle's output; `sh` when none.
+  python3 -c 'import shlex, sys; w = sys.argv[1].replace(";", " ; ").split(); w = w[w.index("grest") + 1:] if "grest" in w else ["sh"]; sys.stdout.write("".join(x + "\0" for x in w))' "$*" >"$ROOT/args/$id"
   (cd "$CWD" && env -i "${GENV[@]}" bash -c "$*" </dev/null >"$f.out" 2>"$f.err")
   echo $? >"$f.code"
   LAST=$f
@@ -128,6 +154,13 @@ shell() {
 # ---------------------------------------------------------------- scenario
 # shellcheck source=golden_scenario.sh
 . "$SCRIPTS/golden_scenario.sh"
+
+# ---------------------------------------------------------------- the oracle's name
+if [ -n "$ORACLE" ]; then
+  for f in "$RAW"/*.out "$RAW"/*.err; do
+    python3 "$SCRIPTS/rename.py" --args-file "$ROOT/args/$(basename "${f%.*}")" <"$f" >"$f.named" && mv "$f.named" "$f" || { echo "rename.py failed on $f" >&2; rm -rf "$ROOT"; exit 1; }
+  done
+fi
 
 # ---------------------------------------------------------------- normalize
 # Write into a fresh directory next to <out-dir>, then swap it in. The old output is removed only after the

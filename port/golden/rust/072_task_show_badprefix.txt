@@ -1,4 +1,4 @@
-cmd: gest task show AB\!
+cmd: grest task show AB\!
 cwd: <ROOT>/proj
 exit: 64
 --- stdout ---

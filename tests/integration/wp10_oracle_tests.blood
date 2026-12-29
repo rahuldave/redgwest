@@ -164,12 +164,16 @@ test "extra::wp10::admin_commands_match_the_oracle" {
             let cwd_a = if dir.is_empty() { "${a}/proj" } else { "${a}/proj/${dir}" }
             let cwd_b = if dir.is_empty() { "${b}/proj" } else { "${b}/proj/${dir}" }
             let ra = run_in(ours, cwd_a, args, sandbox_env(a))?
-            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?
+            // The oracle's output and files as the port names them (port/rename.tsv); the
+            // completion scripts and the man page take the generated rows too.
+            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?.named_as_port(args)?
             std.r#test.expect("${args} ${ra.code}", "${args} ${rb.code}")
             std.r#test.expect(wp10_norm(ra.stdout, a), wp10_norm(rb.stdout, b))
             std.r#test.expect(wp10_norm(ra.stderr, a), wp10_norm(rb.stderr, b))
             std.r#test.expect(wp10_rows(a)?, wp10_rows(b)?)
-            std.r#test.expect(tree(a)?, tree(b)?)
+            // The tree lists file names only; the man page that `generate man-pages` wrote at an earlier
+            // step is `gest.1` in the oracle's, so the listing is mapped as that command's output.
+            std.r#test.expect(tree(a)?, oracle_named(tree(b)?, ["generate", "man-pages"])?)
         }
         for c in [a.clone(), b.clone()] {
             let path = "${c}/proj/.gest.toml"

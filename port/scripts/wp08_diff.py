@@ -28,6 +28,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rename  # noqa: E402
+
 ID_RE = re.compile(r"(?<![a-z])([k-z]{8})((?:[k-z]{24})?)(?![a-z])")
 TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?( UTC)?")
 SHARD_RE = re.compile(r"event/\d{4}-\d{2}")
@@ -107,11 +110,11 @@ def main():
     rc, o, e = s.run(["init"], "")
     assert rc == 0, e
     sides = []
-    # Both binaries run as `gest`, so clap's usage lines name the same program.
+    # Both binaries run as `grest`, the port's name, so clap's usage lines name the same program.
     for name, b in (("port", port), ("oracle", oracle)):
         os.makedirs(f"{tmp}/bin-{name}")
-        os.symlink(os.path.abspath(b), f"{tmp}/bin-{name}/gest")
-    for name, b in (("port", f"{tmp}/bin-port/gest"), ("oracle", f"{tmp}/bin-oracle/gest")):
+        os.symlink(os.path.abspath(b), f"{tmp}/bin-{name}/grest")
+    for name, b in (("port", f"{tmp}/bin-port/grest"), ("oracle", f"{tmp}/bin-oracle/grest")):
         root = f"{tmp}/{name}"
         shutil.copytree(seed, root, symlinks=True)
         con = sqlite3.connect(f"{root}/home/.local/share/gest/gest.db")
@@ -148,7 +151,10 @@ def main():
             words = words[1:]
         res = []
         for sd in sides:
-            rc, o, e = sd.run(words, stdin, f"{tmp}/bin-oracle/gest" if use_oracle else None)
+            rc, o, e = sd.run(words, stdin, f"{tmp}/bin-oracle/grest" if use_oracle else None)
+            if sd.name == "oracle" or use_oracle:
+                # The oracle's output as the port prints it (port/rename.tsv).
+                o, e = rename.forward(o, words), rename.forward(e, words)
             if var:
                 sd.vars[var] = o.strip()
             res.append((rc, sd.tok(o), sd.tok(e)))

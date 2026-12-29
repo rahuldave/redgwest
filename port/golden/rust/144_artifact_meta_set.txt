@@ -1,4 +1,4 @@
-cmd: gest artifact meta set <id26> owner.name Ana
+cmd: grest artifact meta set <id26> owner.name Ana
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -16,6 +16,22 @@ priv fn wp10s_contents(root: str) -> str needs { std.sys.Process } fails { std.s
     std.sys.Process.run_status(cmd)?.stdout
 }
 
+/// The oracle's `wp10s_contents` after the step `args`, as the port names itself: the man page
+/// that `generate man-pages` wrote (under a `man/` directory) is mapped as that command's output,
+/// every other file as the output of `args`.
+priv fn wp10s_oracle_named(text: str, args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    let man = false
+    let page: Vec<str> = ["generate", "man-pages"]
+    for line in text.split("\n") {
+        if line.starts_with("== ") {
+            man = line.contains("/man/")
+        }
+        out = "${out}${oracle_named(line, if man { page } else { args })?}\n"
+    }
+    out[0..out.len() - 1].clone()
+}
+
 /// The root of the project of each transaction, in order.
 priv fn wp10s_tx_projects(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError, StepFailed } {
     let db = "${root}/home/.local/share/gest/gest.db"
@@ -127,13 +143,17 @@ test "extra::wp10::review_survivors_match_the_oracle" {
             let cwd_a = wp10s_cwd(a, dir)
             let cwd_b = wp10s_cwd(b, dir)
             let ra = run_in(ours, cwd_a, args, sandbox_env(a))?
-            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?
+            // The oracle's output and files as the port names them (port/rename.tsv); the
+            // completion scripts and the man page take the generated rows too.
+            let rb = run_in(theirs, cwd_b, args, sandbox_env(b))?.named_as_port(args)?
             std.r#test.expect("${args} ${ra.code}", "${args} ${rb.code}")
             std.r#test.expect(wp10_norm(ra.stdout, a), wp10_norm(rb.stdout, b))
             std.r#test.expect(wp10_norm(ra.stderr, a), wp10_norm(rb.stderr, b))
             std.r#test.expect(wp10_rows(a)?, wp10_rows(b)?)
-            std.r#test.expect(tree(a)?, tree(b)?)
-            std.r#test.expect(wp10_norm(wp10s_contents(a)?, a), wp10_norm(wp10s_contents(b)?, b))
+            // The tree lists file names only; the man page that `generate man-pages` wrote at an earlier
+            // step is `gest.1` in the oracle's, so the listing is mapped as that command's output.
+            std.r#test.expect(tree(a)?, oracle_named(tree(b)?, ["generate", "man-pages"])?)
+            std.r#test.expect(wp10_norm(wp10s_contents(a)?, a), wp10_norm(wp10s_oracle_named(wp10s_contents(b)?, args)?, b))
             std.r#test.expect(wp10s_tx_projects(a)?, wp10s_tx_projects(b)?)
         }
         // generate completions with stdout closed: Rust's stdout counts EBADF as written.

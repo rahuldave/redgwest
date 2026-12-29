@@ -1,4 +1,4 @@
-cmd: gest search zzzznothing
+cmd: grest search zzzznothing
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -109,7 +109,7 @@ pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { g
 
     let completion = gest.ui.components.molecules.summary.Component.new()
         .success(gest.ui.components.molecules.success_message.Component.new("Purged").field("total", "${total}"))
-        .hint("Run `gest undo` to restore.")
+        .hint("Run `grest undo` to restore.")
     gest.cmdline.println(completion.to_string())?
 }
 

@@ -1,4 +1,4 @@
-cmd: gest serve --no-open --port <PORT> (background, killed)
+cmd: grest serve --no-open --port <PORT> (background, killed)
 cwd: <ROOT>/proj
 exit: -
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest config set log.level info
+cmd: grest config set log.level info
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest task block <id2> <id9>
+cmd: grest task block <id2> <id9>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,0 +1,46 @@
+namespace gest.testing
+
+// Extra tests of the program-name map's reader (`rename_table`, `rename_in_scope`): it refuses a
+// malformed port/rename.tsv as port/scripts/rename.py does, and applies a row only in its scope.
+
+/// Whether `rename_table` refuses `table`.
+priv fn refused(table: str) -> bool {
+    let r: Result<Vec<RenameRow>, std.sys.IoError> = try rename_table(table)
+    r is .Err(_)
+}
+
+test "extra::testing::the map's reader refuses a malformed row" {
+    assert !refused("# a comment\n\n*\tgest 0.6.0\tgrest 0.6.0\nself-update,version\tupdated gest\tupdated grest\n")
+    assert refused("text\tgest x\tgrest x\n")
+    assert refused("*\tgest x\n")
+    assert refused("*\tgest x\tgrest x\textra\n")
+    assert refused("*\t\tgrest\n")
+    assert refused("*\tgest x \tgrest x\n")
+    assert refused("*\t gest x\tgrest x\n")
+    assert refused("* \tgest x\tgrest x\n")
+    assert refused("@nothing\tgest x\tgrest x\n")
+    assert refused("Self-update\tgest x\tgrest x\n")
+    assert refused("generate  completions\tgest x\tgrest x\n")
+    assert refused(",\tgest x\tgrest x\n")
+}
+
+test "extra::testing::a row of the map applies only in its scope" {
+    assert rename_in_scope("*", ["task", "list"])
+    assert rename_in_scope("@bare", [])
+    assert rename_in_scope("@bare", ["--no-color", "-v"])
+    assert !rename_in_scope("@bare", ["--help"])
+    assert !rename_in_scope("@bare", ["-V"])
+    assert !rename_in_scope("@bare", ["task"])
+    assert rename_in_scope("@help", ["task", "-h"])
+    assert rename_in_scope("@help", ["help", "task"])
+    assert rename_in_scope("@help", ["project", "help", "attach"])
+    assert !rename_in_scope("@help", ["project", "attach", "x"])
+    assert !rename_in_scope("@help", ["task", "--", "-h"])
+    assert rename_in_scope("@version", ["-vV"])
+    assert rename_in_scope("@version", ["-vv", "version"])
+    assert !rename_in_scope("@version", ["task", "create", "version"])
+    assert rename_in_scope("generate man-pages", ["-v", "generate", "man-pages", "d"])
+    assert !rename_in_scope("generate man-pages", ["generate", "completions", "zsh"])
+    assert !rename_in_scope("self-update", ["task", "create", "self-update"])
+    assert !rename_in_scope("purge", ["task", "create", "purge"])
+}

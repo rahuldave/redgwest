@@ -1,4 +1,4 @@
-cmd: gest project archive <id1> --yes
+cmd: grest project archive <id1> --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

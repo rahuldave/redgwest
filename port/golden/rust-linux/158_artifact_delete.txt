@@ -1,4 +1,4 @@
-cmd: gest artifact delete <id25> --yes
+cmd: grest artifact delete <id25> --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

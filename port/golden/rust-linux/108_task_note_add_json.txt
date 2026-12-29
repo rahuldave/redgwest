@@ -1,4 +1,4 @@
-cmd: gest task note add <id2> -b Third\ note --json
+cmd: grest task note add <id2> -b Third\ note --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

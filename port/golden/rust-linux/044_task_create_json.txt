@@ -1,4 +1,4 @@
-cmd: gest task create JSON\ shaped -d body --json
+cmd: grest task create JSON\ shaped -d body --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

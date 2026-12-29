@@ -1,4 +1,4 @@
-cmd: gest task create Bad -l nope:<id2>
+cmd: grest task create Bad -l nope:<id2>
 cwd: <ROOT>/proj
 exit: 64
 --- stdout ---

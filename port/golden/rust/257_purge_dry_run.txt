@@ -1,4 +1,4 @@
-cmd: gest purge --dry-run --tasks --iterations --artifacts --relationships
+cmd: grest purge --dry-run --tasks --iterations --artifacts --relationships
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

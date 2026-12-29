@@ -1,4 +1,4 @@
-cmd: gest config set log.level warn
+cmd: grest config set log.level warn
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

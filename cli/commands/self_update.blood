@@ -1,12 +1,14 @@
 namespace gest.cmdline.commands.self_update
 
 // Port of src/cli/commands/self_update.rs: `gest self-update [--target VERSION]` replaces the
-// running binary with a GitHub release of rahuldave/gest, through the self_update 1.3.3 crate.
+// running binary with a GitHub release of rahuldave/redgwest, through the self_update 1.3.3 crate.
+// The port's binary is `grest` (PORTING.md, "The binary is grest"): the crate is configured with
+// the repository rahuldave/redgwest and the bin name `grest` where Rust has rahuldave/gest and `gest`.
 //
 // The crate's flow is ported on top of curl (as `gest version`'s update check is, see
 // cli/commands/version.blood): the release lookups, the lines it prints, its error texts, the
 // asset choice for the build target, the download into a fresh temp dir, the extraction of the
-// archive's `gest` entry, and the replacement of the running executable as self-replace 1.5.1
+// archive's `grest` entry, and the replacement of the running executable as self-replace 1.5.1
 // does it: a temp file beside the executable, the old permissions, one rename. So the installed
 // file is always the old binary or the new one, whole, whatever fails or stops gest.
 
@@ -14,7 +16,11 @@ namespace gest.cmdline.commands.self_update
 pub const CURRENT_VERSION: str = "0.6.0"
 
 /// The GitHub API root of the release repository.
-pub const REPO_API: str = "https://api.github.com/repos/rahuldave/gest"
+pub const REPO_API: str = "https://api.github.com/repos/rahuldave/redgwest"
+
+/// `bin_name`: the program name the crate prints and the archive entry it installs. Rust has
+/// `gest`; the port's binary is `grest`.
+pub const BIN_NAME: str = "grest"
 
 /// The release that the GitHub API describes: its version (the tag without its leading `v`s) and
 /// its assets as (name, API download URL) pairs.
@@ -42,14 +48,19 @@ pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { g
         UpdateFailed { msg } => fail gest.cmdline.Error.Io { msg },
         gest.io.Panic { text } => fail task_panicked(text),
     }
+    gest.cmdline.println(outcome(updated))?
+}
+
+/// The message `call` prints: the version installed, or `None` when the running one is current.
+pub fn outcome(updated: Option<str>) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
     let message = match updated {
-        .Some(version) => gest.ui.components.molecules.success_message.Component.new("updated gest")
+        .Some(version) => gest.ui.components.molecules.success_message.Component.new("updated ${BIN_NAME}")
             .field("previous version", CURRENT_VERSION)
             .field("new version", version),
-        .None => gest.ui.components.molecules.success_message.Component.new("gest is already up to date")
+        .None => gest.ui.components.molecules.success_message.Component.new("${BIN_NAME} is already up to date")
             .field("version", CURRENT_VERSION),
     }
-    gest.cmdline.println(message.to_string())?
+    message.to_string()
 }
 
 /// A panic of the `spawn_blocking` task, such as `println!` on a stdout whose reader has gone:
@@ -172,7 +183,7 @@ pub fn update(target: Option<str>) -> Option<str> needs { gest.cmdline.Services 
         fail UpdateFailed { msg: "InvalidAssetNameError: unsafe asset name: ${gest.io.debug_str(asset.0)}" }
     }
     let exe = current_exe()
-    gest.cmdline.println("\ngest release status:")?
+    gest.cmdline.println("\n${BIN_NAME} release status:")?
     gest.cmdline.println("  * Current exe: ${exe}")?
     gest.cmdline.println("  * New exe release: ${gest.io.debug_str(asset.0)}")?
     gest.cmdline.println("  * New exe download url: ${gest.io.debug_str(redact_url(asset.1))}")?
@@ -195,7 +206,7 @@ pub fn update(target: Option<str>) -> Option<str> needs { gest.cmdline.Services 
     extract_file(archive, asset.0, tmp)?
     gest.cmdline.println("Done")?
     gest.cmdline.print("Replacing binary file... ")?
-    match (try self_replace("${tmp}/gest", exe)) {
+    match (try self_replace("${tmp}/${BIN_NAME}", exe)) {
         .Ok(_) => {},
         .Err(e) => fail map_install_error(e, exe),
     }
@@ -648,7 +659,7 @@ pub fn current_exe() -> str needs { std.sys.Env, std.sys.Process } {
         }
     }
     let p: Option<str> = try std.sys.Process.self_path()
-    p ?? "gest"
+    p ?? BIN_NAME
 }
 
 // ---- the install: self_update's `update_extended` tail and self-replace 1.5.1 --------------
@@ -1143,15 +1154,16 @@ pub fn detect_archive(name: str) -> ArchiveKind {
     }
 }
 
-/// Whether a tar entry path is `gest` as `archive_path_matches` compares them: the same
-/// components once a leading `./` is dropped. `Path` equality ignores repeated and trailing `/`
-/// and an inner `.`.
-pub fn entry_is_gest(path: [u8]) -> bool {
+/// Whether a tar entry path is `BIN_NAME` (`grest`) as `archive_path_matches` compares them: the
+/// same components once a leading `./` is dropped. `Path` equality ignores repeated and trailing
+/// `/` and an inner `.`.
+pub fn entry_is_bin(path: [u8]) -> bool {
     if path.len() > 0 && path[0] == '/' {
         return false
     }
+    let name = std.bytes.of_str(BIN_NAME)
     let parts: u64 = 0
-    let gest = false
+    let same = false
     let i: u64 = 0
     while i <= path.len() {
         let j = i
@@ -1162,14 +1174,19 @@ pub fn entry_is_gest(path: [u8]) -> bool {
         let dot = n == 1 && path[i] == '.'
         if n > 0 && !dot {
             parts += 1
-            gest = n == 4 && path[i] == 'g' && path[i + 1] == 'e' && path[i + 2] == 's' && path[i + 3] == 't'
+            same = n == name.len()
+            let k: u64 = 0
+            while same && k < n {
+                same = path[i + k] == name[k]
+                k += 1
+            }
         }
         i = j + 1
     }
-    parts == 1 && gest
+    parts == 1 && same
 }
 
-/// `Extract::extract_file(into, "gest")`: write the archive's entry `gest` (or `./gest`) into
+/// `Extract::extract_file(into, "grest")`: write the archive's entry `grest` (or `./grest`) into
 /// `into`, as self_update reads each kind: a plain file is copied, a `.gz` decoded through
 /// flate2's `GzDecoder`, a `.tar` and a `.tar.gz` walked as tar 0.4.46's `Archive::entries`
 /// walks them, the first readable entry whose path is `gest` unpacked with `unpack_in`.
@@ -1183,7 +1200,7 @@ pub fn extract_file(archive: str, name: str, into: str) needs { std.sys.Fs, std.
         .Ok(d) => d,
         .Err(e) => fail UpdateFailed { msg: "IoError: ${gest.io.io_error_message(e)}" },
     }
-    let dst = "${into}/gest"
+    let dst = "${into}/${BIN_NAME}"
     match kind {
         .Plain => {
             let src = Source.plain(move data)
@@ -1195,11 +1212,11 @@ pub fn extract_file(archive: str, name: str, into: str) needs { std.sys.Fs, std.
         },
         .TarGz => {
             let t = TarIn { src: Source.gz(move data, false), pos: 0, next: 0 }
-            unpack_first_gest(mut t, into)?
+            unpack_first_bin(mut t, into)?
         },
         .Tar => {
             let t = TarIn { src: Source.plain(move data), pos: 0, next: 0 }
-            unpack_first_gest(mut t, into)?
+            unpack_first_bin(mut t, into)?
         },
         _ => {},
     }
@@ -2395,14 +2412,14 @@ priv fn entry_link(e: Entry) -> Option<Vec<u8>> {
     .None
 }
 
-/// The walk of `extract_file`: the first entry whose path is `gest`, unpacked into `into`.
-priv fn unpack_first_gest(mut t: TarIn, into: str) needs { std.os.Libc } fails { UpdateFailed } {
+/// The walk of `extract_file`: the first entry whose path is `grest`, unpacked into `into`.
+priv fn unpack_first_bin(mut t: TarIn, into: str) needs { std.os.Libc } fails { UpdateFailed } {
     loop {
         let .Some(e) = next_entry(mut t) else {
-            fail UpdateFailed { msg: "InternalError: Could not find the required path in the archive: \"gest\"" }
+            fail UpdateFailed { msg: "InternalError: Could not find the required path in the archive: \"${BIN_NAME}\"" }
         }
-        if entry_is_gest(entry_path(e).view_of()) {
-            let dst = "${into}/gest"
+        if entry_is_bin(entry_path(e).view_of()) {
+            let dst = "${into}/${BIN_NAME}"
             if !unpack(mut t, e, dst) {
                 fail UpdateFailed { msg: "IoError: failed to unpack `${dst}`" }
             }

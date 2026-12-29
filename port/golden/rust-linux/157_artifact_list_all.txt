@@ -1,4 +1,4 @@
-cmd: gest artifact list --all --json
+cmd: grest artifact list --all --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

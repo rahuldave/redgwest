@@ -1,4 +1,4 @@
-cmd: gest task create --batch
+cmd: grest task create --batch
 cwd: <ROOT>/proj
 stdin: $'{"title":"Batch bad"\n'
 exit: 64

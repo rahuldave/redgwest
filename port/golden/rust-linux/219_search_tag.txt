@@ -1,4 +1,4 @@
-cmd: gest search tag:release
+cmd: grest search tag:release
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

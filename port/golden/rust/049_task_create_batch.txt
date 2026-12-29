@@ -1,4 +1,4 @@
-cmd: gest task create --batch
+cmd: grest task create --batch
 cwd: <ROOT>/proj
 stdin: $'{"title":"Batch one","priority":2}\n{"title":"Batch two","tags":["batch"]}\n'
 exit: 0

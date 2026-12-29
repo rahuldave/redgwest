@@ -77,9 +77,10 @@ priv fn xr_mask(text: str, root: str) -> str needs { std.sys.Process } fails { s
     xr_sh(script, [text.clone(), root.clone()])?
 }
 
-/// The oracle through a link named `gest`, so clap prints `gest` in usage lines.
+/// The oracle through a link named `grest` (`BIN_NAME`), so clap prints `grest` in usage lines,
+/// as the port does.
 priv fn xr_oracle(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
-    let link = "${dir}/gest"
+    let link = "${dir}/${BIN_NAME}"
     let _ = xr_sh("ln -s \"$$1\" \"$$2\"", [oracle_bin()?, link.clone()])?
     link
 }
@@ -118,7 +119,7 @@ test "extra::cross::a_malformed_sidecar_id_panics_as_the_oracle_does" {
             let xr_cmds1: Vec<Vec<str>> = [["task", "list"], ["-v", "tag", "list"]]
             for args in xr_cmds1 {
                 let ra = xr_run(ours, a, args, "")?
-                let rb = xr_run(theirs, b, args, "")?
+                let rb = xr_run(theirs, b, args, "")?.named_as_port(args)?
                 assert ra.code == 101
                 assert rb.code == 101
                 assert ra.stdout == rb.stdout
@@ -154,7 +155,7 @@ test "extra::cross::an_environment_variable_that_is_not_utf8_panics_as_the_oracl
                 let b = xr_fresh(t.path(), "b${n}")?
                 n += 1
                 let ra = xr_run(ours, a, args, prefix)?
-                let rb = xr_run(theirs, b, args, prefix)?
+                let rb = xr_run(theirs, b, args, prefix)?.named_as_port(args)?
                 assert ra.code == 101
                 assert ra.code == rb.code
                 assert ra.stdout == rb.stdout
@@ -197,7 +198,7 @@ test "extra::cross::the_files_next_to_gest_db_after_each_command_are_the_oracles
         let lines: Vec<Vec<str>> = [["task", "tag", id.clone(), "x"], ["task", "untag", id.clone(), "x"], ["task", "cancel", id.clone()], ["task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]]
         for args in lines {
             let ra = xr_run(ours, a, args, "")?
-            let rb = xr_run(theirs, b, args, "")?
+            let rb = xr_run(theirs, b, args, "")?.named_as_port(args)?
             assert ra.code == rb.code
             let fa = xr_files(a)?
             assert !fa.contains("-wal") && !fa.contains("-shm")
@@ -226,7 +227,7 @@ test "extra::cross::sql_trace_lines_at_vvv_match_the_oracle" {
             let b = xr_fresh(t.path(), "fb${n}")?
             n += 1
             let ra = xr_run(ours, a, args, "")?
-            let rb = xr_run(theirs, b, args, "")?
+            let rb = xr_run(theirs, b, args, "")?.named_as_port(args)?
             assert ra.code == rb.code
             assert xr_mask(ra.stderr, a)? == xr_mask(rb.stderr, b)?
             assert ra.stderr.contains("TRACE executing batch `")
@@ -239,7 +240,7 @@ test "extra::cross::sql_trace_lines_at_vvv_match_the_oracle" {
         let lines: Vec<Vec<str>> = [["-vvv", "task", "tag", id.clone(), "bar"], ["-vvv", "task", "untag", id.clone(), "keep"], ["-vvv", "task", "cancel", id.clone()], ["-vvv", "--no-color", "task", "cancel", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]]
         for args in lines {
             let ra = xr_run(ours, a, args, "")?
-            let rb = xr_run(theirs, b, args, "")?
+            let rb = xr_run(theirs, b, args, "")?.named_as_port(args)?
             assert ra.code == rb.code
             // The export's statements come in an order that depends on the clock (both binaries
             // vary alike from one input), so the lines are compared as a sorted list.

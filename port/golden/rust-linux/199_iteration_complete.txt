@@ -1,4 +1,4 @@
-cmd: gest iteration complete <id35>
+cmd: grest iteration complete <id35>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

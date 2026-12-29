@@ -1,4 +1,4 @@
-cmd: gest artifact update <id25> -T Spec\ from\ file\ v2 -b Replaced\ body -m status=final
+cmd: grest artifact update <id25> -T Spec\ from\ file\ v2 -b Replaced\ body -m status=final
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

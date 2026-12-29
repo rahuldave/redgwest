@@ -1,4 +1,4 @@
-cmd: gest task note update <id21> -b -
+cmd: grest task note update <id21> -b -
 cwd: <ROOT>/proj
 exit: 70
 --- stdout ---

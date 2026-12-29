@@ -1,4 +1,4 @@
-cmd: gest iteration status <id33>
+cmd: grest iteration status <id33>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

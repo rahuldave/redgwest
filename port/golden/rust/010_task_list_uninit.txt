@@ -1,6 +1,6 @@
-cmd: gest task list
+cmd: grest task list
 cwd: <ROOT>/other
 exit: 78
 --- stdout ---
 --- stderr ---
-ERROR not a gest project (run `gest init` to initialize)
+ERROR not a gest project (run `grest init` to initialize)

@@ -264,7 +264,7 @@ step width_40 "COLUMNS=40" -- task list --all
 step width_200 "COLUMNS=200" -- task show "$T1"
 
 # ======================================================= I. projects
-PID=$(cd "$ROOT/proj" && env -i "${GENV[@]}" gest project --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+PID=$(cd "$ROOT/proj" && env -i "${GENV[@]}" grest project --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 step project_archive_noyes -- project archive "${PID:0:8}"
 CWD="$ROOT/attach"
 step project_attach_prefix -- project attach "${PID:0:8}"
@@ -315,14 +315,14 @@ step migrate_missing_path -- migrate --from v0.4 --path nowhere
 step migrate_uninit -- migrate --from v0.4
 CWD="$ROOT/proj"
 step migrate_nothing -- migrate --from v0.4
-shell generate_completions_cksum "for s in bash elvish fish powershell zsh; do printf '%s ' \$s; gest generate completions \$s | cksum; done"
+shell generate_completions_cksum "for s in bash elvish fish powershell zsh; do printf '%s ' \$s; grest generate completions \$s | \$NAMEMAP generate completions | cksum; done"
 step generate_completions_bad -- generate completions tcsh
-shell generate_man "gest generate man-pages \"$ROOT/tmp/man\" && ls \"$ROOT/tmp/man\" && cksum <\"$ROOT/tmp/man/gest.1\""
+shell generate_man "grest generate man-pages \"$ROOT/tmp/man\" && ls -d \"$ROOT/tmp/man\"/* && cat \"$ROOT/tmp/man\"/*.1 | \$NAMEMAP generate man-pages | cksum"
 
 # ======================================================= M. web server
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 cd "$ROOT/proj" || exit 1
-env -i "${GENV[@]}" gest serve --no-open --port "$PORT" >"$ROOT/serve.out" 2>"$ROOT/serve.err" &
+env -i "${GENV[@]}" grest serve --no-open --port "$PORT" >"$ROOT/serve.out" 2>"$ROOT/serve.err" &
 SERVE_PID=$!
 # Stop the server on every way out of the run, not only after the last web step.
 trap 'kill "$SERVE_PID" 2>/dev/null; wait "$SERVE_PID" 2>/dev/null' EXIT
@@ -358,5 +358,6 @@ wait "$SERVE_PID" 2>/dev/null
 trap - EXIT INT TERM HUP
 sleep 0.3
 N=$((N + 1)); f="$RAW/$(printf '%03d_%s' "$N" serve_output)"
-printf 'cmd: gest serve --no-open --port <PORT> (background, killed)\ncwd: %s\n' "$ROOT/proj" >"$f.cmd"
+printf 'cmd: grest serve --no-open --port <PORT> (background, killed)\ncwd: %s\n' "$ROOT/proj" >"$f.cmd"
+printf '%s\0' serve --no-open --port "$PORT" >"$ROOT/args/$(basename "$f")"
 cp "$ROOT/serve.out" "$f.out"; cp "$ROOT/serve.err" "$f.err"; echo "-" >"$f.code"

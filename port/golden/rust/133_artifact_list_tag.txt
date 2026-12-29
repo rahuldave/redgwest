@@ -1,4 +1,4 @@
-cmd: gest artifact list -t adr
+cmd: grest artifact list -t adr
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

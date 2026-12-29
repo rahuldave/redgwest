@@ -1,4 +1,4 @@
-cmd: gest task link <id10> <id9> --rel sideways
+cmd: grest task link <id10> <id9> --rel sideways
 cwd: <ROOT>/proj
 exit: 2
 --- stdout ---

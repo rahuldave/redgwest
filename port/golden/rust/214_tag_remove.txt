@@ -1,4 +1,4 @@
-cmd: gest tag remove <id37> red
+cmd: grest tag remove <id37> red
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

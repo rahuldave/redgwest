@@ -1,4 +1,4 @@
-cmd: gest task list --limit 2
+cmd: grest task list --limit 2
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

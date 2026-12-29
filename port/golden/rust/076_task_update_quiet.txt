@@ -1,4 +1,4 @@
-cmd: gest task update <id2> -p medium -q
+cmd: grest task update <id2> -p medium -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest iteration create Empty\ sprint -q
+cmd: grest iteration create Empty\ sprint -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest task create Local\ task -d Lives\ in\ .gest -p 2 --tag local -m k=v -q
+cmd: grest task create Local\ task -d Lives\ in\ .gest -p 2 --tag local -m k=v -q
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

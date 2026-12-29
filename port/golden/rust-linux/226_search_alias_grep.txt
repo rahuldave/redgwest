@@ -1,4 +1,4 @@
-cmd: gest grep schema
+cmd: grest grep schema
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

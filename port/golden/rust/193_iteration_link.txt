@@ -1,4 +1,4 @@
-cmd: gest iteration link <id33> <id35> --rel blocks
+cmd: grest iteration link <id33> <id35> --rel blocks
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

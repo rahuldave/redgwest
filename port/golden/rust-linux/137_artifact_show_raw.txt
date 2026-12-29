@@ -1,4 +1,4 @@
-cmd: gest artifact show <id25> -r
+cmd: grest artifact show <id25> -r
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

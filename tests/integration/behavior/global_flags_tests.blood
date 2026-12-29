@@ -121,7 +121,7 @@ test "integration::behavior::when_global_flags::it_prints_one_version_line_that_
         for flag in ["--version", "-V"] {
             let r = g.run([flag.clone()])?
             assert r.code == 0
-            assert r.stdout == "gest 0.6.0 (rahuldave)\n"
+            assert r.stdout == "${BIN_NAME} 0.6.0 (rahuldave)\n"
         }
     }
 }
@@ -134,6 +134,6 @@ test "integration::behavior::when_global_flags::it_prints_the_version_line_even_
         wp10_write("${g.temp_dir_path()}/gest.toml", "garbage[[")?
         let r = g.run(["--version"])?
         assert r.code == 0
-        assert r.stdout.starts_with("gest 0.6.0 (rahuldave)")
+        assert r.stdout.starts_with("${BIN_NAME} 0.6.0 (rahuldave)")
     }
 }

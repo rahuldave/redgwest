@@ -1,4 +1,4 @@
-cmd: gest task delete <id46> --yes --force
+cmd: grest task delete <id46> --yes --force
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

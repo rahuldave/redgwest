@@ -1,4 +1,4 @@
-cmd: gest task create Phase\ two -i <id33> --phase 2 -q
+cmd: grest task create Phase\ two -i <id33> --phase 2 -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

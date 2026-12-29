@@ -1,4 +1,4 @@
-cmd: gest task delete <id10> --yes --json
+cmd: grest task delete <id10> --yes --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

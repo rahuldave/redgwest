@@ -1,4 +1,4 @@
-cmd: gest task meta set <id10> review.state approved
+cmd: grest task meta set <id10> review.state approved
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

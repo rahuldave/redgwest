@@ -1,4 +1,4 @@
-cmd: gest config show
+cmd: grest config show
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

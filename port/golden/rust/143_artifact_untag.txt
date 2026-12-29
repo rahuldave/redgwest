@@ -1,4 +1,4 @@
-cmd: gest artifact untag <id26> research
+cmd: grest artifact untag <id26> research
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

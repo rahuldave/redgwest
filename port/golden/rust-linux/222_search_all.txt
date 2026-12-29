@@ -1,4 +1,4 @@
-cmd: gest search status:done --all
+cmd: grest search status:done --all
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

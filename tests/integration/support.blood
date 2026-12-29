@@ -27,17 +27,222 @@ pub struct GestCmd {
     pub dir: str
 }
 
-/// The binary under test as an absolute path: `$GEST_BIN`, else `../../gest` (build it first
-/// with `blood build -o gest` in the repo root).
+/// The binary under test as an absolute path: `$GEST_BIN`, else `../../grest` (build it first
+/// with `sh port/scripts/build.sh` in the repo root).
 /// A relative program path is resolved against the child's cwd, so make it absolute here,
 /// where cwd is still the package root.
 pub fn gest_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.resolve(std.sys.Env.var("GEST_BIN") ?? "../../gest")?
+    std.sys.Fs.resolve(std.sys.Env.var("GEST_BIN") ?? "../../grest")?
 }
 
 /// The Rust oracle, for differential tests: `$GEST_ORACLE`, else `../../oracle/gest-rust`.
 pub fn oracle_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.resolve(std.sys.Env.var("GEST_ORACLE") ?? "../../oracle/gest-rust")?
+}
+
+/// The file name both binaries run under in a comparison. clap names the program after the file
+/// name of argv[0] in usage lines, so the oracle runs through a link of this name, as the port
+/// does (PORTING.md, "The binary is grest").
+pub const BIN_NAME: str = "grest"
+
+/// The oracle's `text` as the port prints it: Rust's program name `gest` replaced by the port's
+/// `grest` at the places ../../port/rename.tsv lists, by the rows whose scope matches `args`, the
+/// arguments of the oracle run that printed `text` (without the program name). rename.py and
+/// `gest.testing.oracle_named` apply the same table in the same way. Map only the oracle's side:
+/// mapping the port's too would hide a `gest` the port prints by mistake. A malformed table
+/// fails with an `IoError` (`rename_table`).
+pub fn oracle_named(text: str, args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    rename_rows(std.sys.Fs.read_text("../../port/rename.tsv")?, text, args)?
+}
+
+/// `oracle_named` of output that need not be UTF-8: the same rows, matched as bytes.
+pub fn oracle_named_bytes(raw: [u8], args: Vec<str>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = std.slice.to_vec(raw)
+    for row in rename_table(std.sys.Fs.read_text("../../port/rename.tsv")?)? {
+        if rename_in_scope(row.scope, args) {
+            out = replace_bytes(out, std.bytes.of_str(row.old), std.bytes.of_str(row.new))
+        }
+    }
+    out
+}
+
+/// `hay` with each `old` (left to right, not overlapping) replaced by `new`.
+pub fn replace_bytes(hay: Vec<u8>, old: Vec<u8>, new: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < hay.len() {
+        let hit = old.len() > 0 && i + old.len() <= hay.len()
+        let k: u64 = 0
+        while hit && k < old.len() {
+            hit = hay[i + k] == old[k]
+            k += 1
+        }
+        if hit {
+            for x in new {
+                out.push(x)
+            }
+            i += old.len()
+        } else {
+            out.push(hay[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// The oracle's run `r` of the arguments `args` with its stdout and stderr mapped by
+/// `oracle_named`, as the port prints them.
+pub fn Run.named_as_port(r: Run, args: Vec<str>) -> Run needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Run { code: r.code, stdout: oracle_named(r.stdout, args)?, stderr: oracle_named(r.stderr, args)? }
+}
+
+/// One row of port/rename.tsv: the runs it applies to, the oracle's text and the port's.
+pub struct RenameRow {
+    pub scope: str
+    pub old: str
+    pub new: str
+}
+
+/// The rows of `table`, the text of port/rename.tsv, in file order. A row that does not have the
+/// three fields SCOPE, ORACLE and PORT, whose ORACLE is empty, whose SCOPE is bad, or with a field
+/// that starts or ends with a space fails the read (an `IoError` of kind `Invalid` that names the
+/// line), as port/scripts/rename.py refuses it. `<ESC>` stands for the byte 0x1b.
+pub fn rename_table(table: str) -> Vec<RenameRow> fails { std.sys.IoError } {
+    let rows: Vec<RenameRow> = []
+    let n: u64 = 0
+    for line in table.lines() {
+        n += 1
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() != 3 || cols[1].is_empty() || !rename_scope_ok(cols[0]) {
+            fail std.sys.IoError { kind: .Invalid, path: "port/rename.tsv:${n}: want SCOPE<TAB>ORACLE<TAB>PORT with a valid SCOPE" }
+        }
+        for c in cols {
+            if c.trim() != c {
+                fail std.sys.IoError { kind: .Invalid, path: "port/rename.tsv:${n}: a field starts or ends with a space" }
+            }
+        }
+        rows.push(RenameRow { scope: cols[0].clone(), old: cols[1].replace("<ESC>", "\x1b"), new: cols[2].replace("<ESC>", "\x1b") })
+    }
+    rows
+}
+
+/// Whether `scope` is a comma-separated list of `*`, `@bare`, `@help`, `@version` and command
+/// paths (lower-case words, a-z and `-`, the first a letter, separated by one space; the first
+/// word a command of gest).
+pub fn rename_scope_ok(scope: str) -> bool {
+    if scope.is_empty() {
+        return false
+    }
+    let commands: Vec<str> = ["artifact", "config", "generate", "init", "iteration", "migrate", "project", "purge", "search",
+                              "self-update", "serve", "tag", "task", "undo", "version", "help"]
+    for alt in scope.split(",") {
+        if alt == "*" || alt == "@bare" || alt == "@help" || alt == "@version" {
+            continue
+        }
+        if !commands.contains(alt.split(" ")[0]) {
+            return false
+        }
+        for w in alt.split(" ") {
+            if w.is_empty() || w.byte(0) < 'a' || w.byte(0) > 'z' {
+                return false
+            }
+            let k: u64 = 0
+            while k < w.len() {
+                let c = w.byte(k)
+                if !((c >= 'a' && c <= 'z') || c == '-') {
+                    return false
+                }
+                k += 1
+            }
+        }
+    }
+    true
+}
+
+/// The arguments of `args` that are not flags, up to `--`: the command path and its positionals.
+pub fn rename_words(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if !a.starts_with("-") {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Whether `args` holds the flag `long`, or a short flag group (`-vh`) that holds `short`.
+priv fn rename_flag(args: Vec<str>, short: str, long: str) -> bool {
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if a == long || (a.starts_with("-") && !a.starts_with("--") && a.contains(short)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a row of `scope` applies to the output of the oracle run with the arguments `args`
+/// (port/rename.tsv explains the scopes).
+pub fn rename_in_scope(scope: str, args: Vec<str>) -> bool {
+    let w = rename_words(args)
+    for alt in scope.split(",") {
+        if alt == "*" {
+            return true
+        }
+        if alt == "@bare" {
+            if w.is_empty() && !rename_flag(args, "h", "--help") && !rename_flag(args, "V", "--version") {
+                return true
+            }
+            continue
+        }
+        if alt == "@help" {
+            if w.is_empty() || w.contains("help") || rename_flag(args, "h", "--help") {
+                return true
+            }
+            continue
+        }
+        if alt == "@version" {
+            if (!w.is_empty() && w[0] == "version") || rename_flag(args, "V", "--version") {
+                return true
+            }
+            continue
+        }
+        let path = alt.split(" ")
+        if w.len() >= path.len() {
+            let same = true
+            let k: u64 = 0
+            while k < path.len() {
+                if w[k] != path[k] {
+                    same = false
+                }
+                k += 1
+            }
+            if same {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `text` with the rows of `table` (the text of port/rename.tsv) applied in file order, those
+/// whose scope matches the oracle run's arguments `args`.
+pub fn rename_rows(table: str, text: str, args: Vec<str>) -> str fails { std.sys.IoError } {
+    let out = text.clone()
+    for row in rename_table(table)? {
+        if rename_in_scope(row.scope, args) {
+            out = out.replace(row.old, row.new)
+        }
+    }
+    out
 }
 
 /// A differential test found no oracle or python3, and `GEST_SKIP_ORACLE=1` is not set.

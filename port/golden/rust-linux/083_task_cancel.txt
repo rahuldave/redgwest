@@ -1,4 +1,4 @@
-cmd: gest task cancel <id8> --json
+cmd: grest task cancel <id8> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

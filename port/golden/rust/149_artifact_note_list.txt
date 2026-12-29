@@ -1,4 +1,4 @@
-cmd: gest artifact note list <id24>
+cmd: grest artifact note list <id24>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,10 +1,10 @@
-cmd: gest -h
+cmd: grest -h
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---
 Manage agent-generated artifacts and task backlogs alongside your project
 
-Usage: gest [OPTIONS] [COMMAND]
+Usage: grest [OPTIONS] [COMMAND]
 
 Commands:
   artifact     Manage artifacts
@@ -27,7 +27,7 @@ Commands:
 Options:
       --no-color    Disable ANSI color output
       --no-pager    Disable paging of long command output
-  -V, --version     Print the version and platform on one line. `gest version` also checks for updates
+  -V, --version     Print the version and platform on one line. `grest version` also checks for updates
   -v, --verbose...  Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)
   -h, --help        Print help (see more with '--help')
 --- stderr ---

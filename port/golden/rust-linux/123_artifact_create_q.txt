@@ -1,4 +1,4 @@
-cmd: gest artifact create Architecture\ decision -b $'## Context\n\nWe need a store.\n\n> quoted\n\n1. one\n2. two\n' -t adr\,design -q
+cmd: grest artifact create Architecture\ decision -b $'## Context\n\nWe need a store.\n\n> quoted\n\n1. one\n2. two\n' -t adr\,design -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

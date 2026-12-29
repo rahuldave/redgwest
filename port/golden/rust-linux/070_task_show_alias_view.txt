@@ -1,4 +1,4 @@
-cmd: gest task view <id5>
+cmd: grest task view <id5>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -135,7 +135,7 @@ test "extra::actions::errors_map_to_the_cli_codes" {
             assert run(c, Op.NoteAdd { kind: .Task, id: t.id.to_string(), body: " \n\t", agent: .None }) == "70 Aborting: empty note body"
             // Outside a project, the writes fail before they touch the store.
             let outside = gest.AppContext { settings: gest.config.Settings.default(), store: c.store.clone() }
-            assert run(outside, Op.Tag { kind: .Task, id: t.id.to_string(), label: "x" }) == "78 not a gest project (run `gest init` to initialize)"
+            assert run(outside, Op.Tag { kind: .Task, id: t.id.to_string(), label: "x" }) == "78 not a gest project (run `grest init` to initialize)"
             let (txs, _) = history(conn)?
             assert txs.is_empty()
         }

@@ -1,4 +1,4 @@
-cmd: gest iteration add <id33> --batch
+cmd: grest iteration add <id33> --batch
 cwd: <ROOT>/proj
 stdin: \{\"task\":\"<id5>\"\,\"phase\":3\}
 exit: 0

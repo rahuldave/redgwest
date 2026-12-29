@@ -1,4 +1,4 @@
-cmd: gest iteration create Local\ sprint -q
+cmd: grest iteration create Local\ sprint -q
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

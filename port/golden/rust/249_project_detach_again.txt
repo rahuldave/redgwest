@@ -1,4 +1,4 @@
-cmd: gest project detach
+cmd: grest project detach
 cwd: <ROOT>/attach
 exit: 66
 --- stdout ---

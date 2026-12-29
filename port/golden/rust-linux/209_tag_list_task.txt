@@ -1,4 +1,4 @@
-cmd: gest tag list --task
+cmd: grest tag list --task
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest ''
+cmd: grest ''
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---
@@ -16,7 +16,7 @@ https://rahuldave.com/gest/
 
 Gest provides a lightweight, file-based system for organizing the artifacts, specs, ADRs, and task backlogs that AI coding agents produce. Instead of letting generated context scatter across chat logs and throwaway files, gest stores it in a structured, version-controlled directory right inside your repo — so every decision, plan, and backlog item travels with the code it describes. It includes a local web dashboard for browsing and managing your project's knowledge base, and a CLI that integrates naturally into agent-driven workflows.
 
-Usage: gest [OPTIONS] [COMMAND]
+Usage: grest [OPTIONS] [COMMAND]
 
 Commands:
   artifact     Manage artifacts
@@ -44,7 +44,7 @@ Options:
           Disable paging of long command output
 
   -V, --version
-          Print the version and platform on one line. `gest version` also checks for updates
+          Print the version and platform on one line. `grest version` also checks for updates
 
   -v, --verbose...
           Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace)

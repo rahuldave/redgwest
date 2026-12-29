@@ -1,4 +1,4 @@
-cmd: gest task show <id16>
+cmd: grest task show <id16>
 cwd: <ROOT>/proj
 exit: 66
 --- stdout ---

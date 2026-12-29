@@ -1,4 +1,4 @@
-cmd: gest task note list <id2> --json
+cmd: grest task note list <id2> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

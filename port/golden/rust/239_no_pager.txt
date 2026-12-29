@@ -1,4 +1,4 @@
-cmd: gest --no-pager task list --all
+cmd: grest --no-pager task list --all
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

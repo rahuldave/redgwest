@@ -21,6 +21,7 @@ import base64, hashlib, hmac, os, re, shutil, signal, socket, struct, subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import proc_guard  # noqa: E402
+import rename  # noqa: E402
 import web_diff  # noqa: E402
 import port_norm  # noqa: E402
 
@@ -256,6 +257,9 @@ def scenario(name, binary, root):
         if held:
             held.close()
     out["status"] = str(p.returncode)
+    if binary == ORACLE:
+        # The oracle's output as the port names itself (port/rename.tsv).
+        o, e = rename.forward(o, args), rename.forward(e, args)
     out["stdout"] = norm(o.decode(errors="replace"), root, port)
     out["stderr"] = norm(e.decode(errors="replace"), root, port)
     sock = f"{root}/proj/.gest/web.sock" if sidecar else f"{root}/home/.local/share/gest/web.sock"

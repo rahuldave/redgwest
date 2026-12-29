@@ -1,4 +1,4 @@
-cmd: gest task list --assigned-to Golden\ Tester
+cmd: grest task list --assigned-to Golden\ Tester
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest artifact create --source nope.md
+cmd: grest artifact create --source nope.md
 cwd: <ROOT>/proj
 exit: 64
 --- stdout ---

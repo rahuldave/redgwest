@@ -1,4 +1,4 @@
-cmd: gest artifact note show <id32>
+cmd: grest artifact note show <id32>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

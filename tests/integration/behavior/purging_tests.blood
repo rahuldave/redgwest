@@ -145,6 +145,6 @@ test "integration::behavior::when_purging::it_prints_summary_success_and_undo_hi
         assert out.contains("tasks: 1")
         assert out.contains("Purged")
         assert out.contains("total")
-        assert out.contains("gest undo")
+        assert out.contains("${BIN_NAME} undo")
     }
 }

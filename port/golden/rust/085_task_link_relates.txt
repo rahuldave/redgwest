@@ -1,4 +1,4 @@
-cmd: gest task link <id5> <id10>
+cmd: grest task link <id5> <id10>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -3,7 +3,7 @@
 
 Usage: port/scripts/tag_race_replay.py port/scripts BINARY
 
-BINARY is `./gest` or `oracle/gest-rust`; it runs in a sandbox under /tmp. One writer is paused
+BINARY is `./grest` or `oracle/gest-rust`; it runs in a sandbox under /tmp. One writer is paused
 with SIGSTOP at the first export statement after its tag write, seen in its -vvv trace.
 
 I1: the command line tags B (c1) and is paused before its exit export; the web updates A (tag

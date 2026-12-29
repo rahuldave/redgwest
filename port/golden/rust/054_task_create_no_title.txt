@@ -1,4 +1,4 @@
-cmd: gest task create
+cmd: grest task create
 cwd: <ROOT>/proj
 exit: 64
 --- stdout ---

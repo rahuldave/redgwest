@@ -35,7 +35,7 @@ export PATH=$HOME/.blood/bin:$PATH
 | `BLOOD_NO_VERDICT_CACHE=1 blood test` | Runs every test and ignores cached verdicts. |
 | `blood test 'exact test name'` or `blood test -k TEXT` | Runs some tests. A partial name is refused as an unknown target. |
 | `blood test --update` | Rewrites the expected text of each failing `std.r#test.expect` call in place. |
-| `blood build -o gest` | Builds the binary `./gest`. `.gitignore` already ignores `/gest`. |
+| `blood build -o grest` | Builds the binary `./grest`. `.gitignore` already ignores `/grest`. |
 | `blood pkg add NAME --caps A,B [--allow-ffi]` then `blood pkg lock` | Adds and locks one of Blood's own packages. |
 | `blood map --sig 'ns.*'`, `blood show --docs SYM`, `blood show SYM` | Lists signatures, reads docs, reads source. |
 | `blood guide TOPIC` | Reads a guide, for example `testing`, `traps`, `ffi` or `std`. |
@@ -55,7 +55,7 @@ verdicts cached took 0.01 s.
 
 ## Package layout and the namespace rule
 
-The root package is `gest`, with entry `gest.main`, and `blood build -o gest` names the binary. A namespace
+The root package is `gest`, with entry `gest.main`, and `blood build -o grest` names the binary. A namespace
 does not depend on the directory, so the port uses one fixed rule:
 
 - **One namespace per Rust module file.** `src/store/repo/task.rs` becomes `store/repo/task.blood` with
@@ -99,7 +99,7 @@ store/sqlite.blood  store/model/{primitives,task}.blood  store/repo/task.blood  
 ui/style.blood  actions/transition.blood  io/git.blood
 cli/help.blood  cli/commands/task.blood  cli/commands/task/create.blood
 web/assets.blood  web/handlers/task.blood  web/templates/{html,tasks_model,list_content}.blood
-tests/integration/  (a nested package: black-box tests of ./gest)
+tests/integration/  (a nested package: black-box tests of ./grest)
 fixtures/  spike/  tools/  port/  oracle/
 ```
 
@@ -420,7 +420,7 @@ for the banner. `-V` prints `gest 0.6.0 (rahuldave)` after the parse.
 ### Checks
 
 - `cli_tests.blood`: the parse outcomes the earlier parser got wrong, with the oracle's text.
-- `port/scripts/cli_fuzz.py run --oracle oracle/gest-rust --dump D --port ./gest --port-dump P --n 20000`:
+- `port/scripts/cli_fuzz.py run --oracle oracle/gest-rust --dump D --port ./grest --port-dump P --n 20000`:
   the differential fuzzer. It needs an instrumented oracle, `cli_fuzz.py build-dump D`, which prints
   clap's `ArgMatches` and the Debug of the derive struct. It also needs the port's dump binary,
   `cli_fuzz.py build-port-dump P`, built from a copy of the tree whose `main` calls
@@ -430,7 +430,7 @@ for the banner. `-V` prints `gest 0.6.0 (rahuldave)` after the parse.
   `cli_fuzz.py corpus --oracle oracle/gest-rust --dump D --vectors KEEP` writes it. The replay needs no
   oracle (`tests/integration/cli_parity_tests.blood` and `cli/dump_tests.blood`). When the oracle is
   present, the integration test also checks that the corpus is still the oracle's.
-- `stub_gate.py` fails while a command path answers "not ported yet". Build `./gest` before you run it.
+- `stub_gate.py` fails while a command path answers "not ported yet". Build `./grest` before you run it.
 - `cli_fuzz.py capture oracle/gest-rust` regenerates `cli/help_styled.blood`.
 - `cli.complete` is not used. Completions and man pages are captures in `port/cli-help/generate/`.
 
@@ -538,7 +538,7 @@ gest looks for `.gest/` from its current directory upward. `spike/itest/task_cre
 `tests/integration/commands/task/when_creating.rs` and passes against the oracle.
 
 ```sh
-blood build -o gest
+blood build -o grest
 cd tests/integration && BLOOD_NO_VERDICT_CACHE=1 blood test
 GEST_BIN=/path/to/other/gest BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
@@ -579,7 +579,7 @@ agent's `blood test`.** A type error in an unrelated file does not block other t
    saved file parse before saving.
 2. Use the shared store in a private copy. Use `BLOOD_DB` only when two copies must not share a cache.
 3. Run `BLOOD_NO_VERDICT_CACHE=1 blood test` before handing work back.
-4. Build `./gest` before integration tests. Tests that start processes ran every time in the scout's
+4. Build `./grest` before integration tests. Tests that start processes ran every time in the scout's
    runs, but run them without the cache anyway.
 
 ## Traps
@@ -1163,9 +1163,9 @@ Deviations:
 parse runs in time linear in the input. 1 MB of paragraphs parses in 0.7 s; the crate takes
 1.0 s. `pulldown_cmark/timing_tests.blood` checks the growth for 13 patterns.
 
-**Build date and revision.** `port/scripts/build.sh` builds `./gest` as gest's `build.rs` does.
+**Build date and revision.** `port/scripts/build.sh` builds `./grest` as gest's `build.rs` does.
 It runs `port/scripts/build_info.py`, which writes `ui/components/molecules/build_info.blood`
-with `BUILD_DATE` and `GIT_SHA`, then runs `blood build -o gest`, then puts back the checked-in
+with `BUILD_DATE` and `GIT_SHA`, then runs `blood build -o grest`, then puts back the checked-in
 copy, whose values are both `"unknown"`. In a tree with no git commit, `GIT_SHA` stays
 `"unknown"`, as it does in Rust.
 
@@ -3140,3 +3140,122 @@ all tests: 2807 compiled, 1339 ported, 1468 extra, 0 unmarked, 0 mislabelled, 0 
 
 Before round 9, 129 tests had neither mark. They were renamed to `extra::<area>::<old name>`, where
 the area is the path of the test file without `_tests.blood`. Only the names changed, not the bodies.
+
+### The binary is grest
+
+The port's binary is `grest`, not `gest`. The new name is a deliberate difference from the Rust program. The
+Rust `self-update` downloads the Rust release of rahuldave/gest, so it would replace the port with the
+Rust binary. The owner chose the new name, and the port now updates itself from its own repository.
+
+**What changed.** `port/scripts/build.sh` writes `./grest`. The port says `grest` wherever Rust
+prints its own name as the name of the program:
+
+- the version line, `grest 0.6.0 (rahuldave)`
+- the help text that names a command, for example "`grest version` also checks for updates" and
+  "(see `grest project list --json`)"
+- the hints that tell the user what to run, for example "(run `grest init` to initialize)",
+  "Run `grest undo` to restore." and "run `grest project attach <id>`"
+- the update notice of `version`, "run grest self-update to upgrade"
+- the shell completions, the man page and its file name `grest.1`
+- `self-update`: the messages "grest release status:", "updated grest" and "grest is already up to
+  date", and the archive entry `grest`
+
+Clap takes the name in most usage lines from the file name of the program, `argv[0]`, so `./grest`
+prints `Usage: grest …`. Two usage lines come from clap's command name instead, which is now
+`grest`:
+
+- the root's usage line in the long help that a run with no subcommand prints, `grest`,
+  `grest --no-color` or `grest -v` (Rust calls `Self::command().print_long_help()`)
+- the root's usage line when `argv[0]` has no file name, for example `/` (a subcommand's usage line
+  then starts with the subcommand, as in Rust)
+
+`self-update` and the update check of `version` ask https://api.github.com/repos/rahuldave/redgwest
+for its releases. A release asset of the port is named as the Rust assets are, with the port's
+name, for example `grest-aarch64-apple-darwin.tar.gz`. self_update, and so the port, takes
+the first asset whose name holds the target. So a release of rahuldave/redgwest must not also
+carry `gest-` assets. When a `gest-` asset comes first, `self-update` downloads it and then fails,
+because its archive holds `gest` and not `grest`. It does not go on to the `grest-` asset.
+
+While rahuldave/redgwest has no release or is private, GitHub answers 404. `self-update` then fails
+as Rust fails on a 404, and `version` shows no notice, as in Rust. The port prints no new message for
+this case.
+
+**What stayed `gest`.** The port still reads and writes the projects of the Rust gest and serves
+the same web pages. These names did not change:
+
+- the `.gest/` directory, its files, `gest.db`, `.gest.toml` and `gest.toml`
+- the `GEST_*` environment variables (a `GREST_*` variable does nothing)
+- the config, data, state and cache directories, such as `~/.config/gest` and `~/.local/share/gest`
+- the web URLs and the content of the web pages, the `gest_csrf` cookie and the log formats
+- the version number 0.6.0, the User-Agent `self-update/1.3.3`, and the documentation URL
+  https://rahuldave.com/gest/
+- prose that names the product, for example "Initialize gest for the current directory", "not a
+  gest project", "starting gest dashboard" and "gest dir"
+- the module names, such as `gest.main`, and the release scripts in `release/`, which build the Rust
+  gest
+
+**How the tests compare.** The oracle still prints `gest`. Every comparison with the oracle maps
+the oracle's output to the port's name with one table, `port/rename.tsv`, and never maps the port's
+output. Each row of the table replaces one exact text, for example `gest 0.6.0 (rahuldave)` or
+"run `gest init`", so it cannot change a name that stays `gest`.
+
+Each row also has a scope, the command lines whose output it may change. For example, the row for
+"updated gest" applies only to the output of `self-update`, so a task titled "updated gest" is
+compared as it is. The row for the long help's usage line applies only to a run with no
+subcommand. The completion and man page rows apply only to `generate completions` and `generate
+man-pages`. So each comparison passes the oracle run's arguments to the map.
+
+`port/scripts/rename.py` applies the table for the Python harnesses and `golden.sh --oracle`. The
+Blood tests use `oracle_named`, in `testing.blood` and in `tests/integration/support.blood`. All
+three readers refuse a malformed row.
+
+The comparisons run the oracle through a link named `grest`, so the usage lines from `argv[0]` need
+no map. The help text of clap is not wrapped to the terminal, so the longer name moves no column.
+
+**How the table is guarded.** The rename is done once, so the table is frozen.
+`port/scripts/rename_selftest.py`, a step of the gate, holds a copy of every row with its scope, in
+order. The step fails when a row is added, deleted, edited, re-scoped or moved, and it names the
+row. A change to the table must change that copy too, in the same reviewed change.
+
+The port's own texts are checked apart from the table. Tests write out each `grest` text of the
+table as a literal, so an edit of the table cannot change what the port must print:
+
+- `extra::rename::the port prints each of the map's texts as written out here`, in
+  `tests/integration/rename_tests.blood`, runs the port. It covers the version line, the help
+  hints, the long help's usage line, the hints of `init`, `purge` and `project unarchive`, the man
+  page and every completion row.
+- `extra::rename::self_update_names_grest_in_its_outcome_and_its_repository`, in
+  `cli/commands/self_update_tests.blood`, checks "updated grest", "grest is already up to date",
+  the bin name and the repository URL.
+- `port/scripts/self_update_check.py` expects the self-update texts and the update notice as
+  literals. A test of `rename_tests.blood` runs it.
+
+The self-test also checks the following:
+
+- Each row only renames the program, and keeps each kept text that it holds.
+- The number of `gest` in each capture of the oracle's help, completions and man page, before and
+  after the map, is pinned, and each `gest` left is in a kept place.
+- No row changes a line of the web templates or of `release/`, a string of the port's sources, or a
+  known kept text, for example "Import data from a previous gest version".
+- A port that prints `.grest/`, `GREST_`, `grest.db` or `gest 0.6.0` still differs from the mapped
+  oracle output.
+- The scope `@help` holds for a `help` word at any place, as in `grest project help attach`.
+- The oracle as `gest` and as `grest` prints the same help and errors, apart from the name in the
+  usage lines. With no subcommand, it prints the command name `gest`, and the map makes it `grest`.
+
+The other tests `extra::rename::…` in `tests/integration/rename_tests.blood` check the
+`.gest` directory and the `GEST_*` variables. One test compares a task whose title holds the rows'
+texts in both binaries. One compares `project help attach` with the oracle. The stand-in server of
+`self_update_check.py` answers only rahuldave/redgwest, and a request for any other repository fails
+the scenario.
+
+**Known gaps.** The tests leave these cases open:
+
+- With an `argv[0]` that has no file name, such as `/`, the oracle comparison is not run. No
+  harness runs either binary that way. A literal test checks that the port prints `Usage: grest`
+  there, for no arguments, `--help`, `-h`, `help` and an unknown subcommand.
+- For a flag that is not valid UTF-8, such as `-h\xff`, the Python map and the Blood map can choose
+  different scopes. The Blood corpus replay turns the bad bytes into U+FFFD, which hides the `h`.
+  No record of the corpus is affected now.
+- The update notice of `version` is compared only without colour. With colour, Rust paints the
+  parts of "run gest self-update to upgrade" apart, so the row does not match it.

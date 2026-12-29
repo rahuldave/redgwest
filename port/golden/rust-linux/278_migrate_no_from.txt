@@ -1,4 +1,4 @@
-cmd: gest migrate
+cmd: grest migrate
 cwd: <ROOT>/legacy
 exit: 2
 --- stdout ---
@@ -6,6 +6,6 @@ exit: 2
 error: the following required arguments were not provided:
   --from <FROM>
 
-Usage: gest migrate --from <FROM>
+Usage: grest migrate --from <FROM>
 
 For more information, try '--help'.

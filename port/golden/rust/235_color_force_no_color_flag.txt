@@ -1,4 +1,4 @@
-cmd: gest --no-color task list
+cmd: grest --no-color task list
 cwd: <ROOT>/proj
 env: CLICOLOR_FORCE=1
 exit: 0

@@ -1,4 +1,4 @@
-cmd: gest tag list --artifact --json
+cmd: grest tag list --artifact --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

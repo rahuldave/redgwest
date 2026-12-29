@@ -1,4 +1,4 @@
-cmd: gest migrate --from v0.4
+cmd: grest migrate --from v0.4
 cwd: <ROOT>/proj
 exit: 74
 --- stdout ---

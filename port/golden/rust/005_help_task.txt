@@ -1,10 +1,10 @@
-cmd: gest help task
+cmd: grest help task
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---
 Manage tasks
 
-Usage: gest task [OPTIONS] <COMMAND>
+Usage: grest task [OPTIONS] <COMMAND>
 
 Commands:
   block     Mark a task as blocking another task

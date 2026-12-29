@@ -25,12 +25,20 @@ Run the build script from the repository root:
 port/scripts/build.sh
 ```
 
-It writes the binary `./gest`.
+It writes the binary `./grest`.
+
+The port's binary is named `grest`, so that it does not take the place of the Rust `gest`. The
+port prints `grest` where Rust prints its own name, and `self-update` installs the releases of
+rahuldave/redgwest. The data stays the same. The port still uses the `.gest/` directory, `gest.db`,
+the `GEST_*` variables and the same web pages. The section "The binary is grest" of `PORTING.md`
+lists each change.
 
 ## Get the oracle
 
 The **oracle** is the Rust gest 0.6.0 binary at `oracle/gest-rust`. The differential tests run it next
-to the port and compare the results. The oracle is not in the repository, so build it once:
+to the port and compare the results. The oracle names itself `gest`, so the tests map its output to
+the name `grest` with the table `port/rename.tsv` before they compare. The oracle is not in the
+repository, so build it once:
 
 ```sh
 git clone https://github.com/rahuldave/gest ../gest

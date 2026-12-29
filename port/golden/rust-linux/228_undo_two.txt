@@ -1,4 +1,4 @@
-cmd: gest undo 2
+cmd: grest undo 2
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

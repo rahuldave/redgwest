@@ -1,4 +1,4 @@
-cmd: gest iteration list -t sprint
+cmd: grest iteration list -t sprint
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

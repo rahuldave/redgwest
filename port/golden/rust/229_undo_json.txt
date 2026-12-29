@@ -1,4 +1,4 @@
-cmd: gest undo --json
+cmd: grest undo --json
 cwd: <ROOT>/proj
 exit: 2
 --- stdout ---
@@ -7,6 +7,6 @@ error: unexpected argument '--json' found
 
   tip: to pass '--json' as a value, use '-- --json'
 
-Usage: gest undo [OPTIONS] [STEPS]
+Usage: grest undo [OPTIONS] [STEPS]
 
 For more information, try '--help'.

@@ -1,12 +1,14 @@
 namespace gest.cmdline.commands.generate.completions
 
-// Extra tests: the embedded scripts are the oracle's captures in port/cli-help, byte for byte.
+// Extra tests: the embedded scripts are the oracle's captures in port/cli-help, with the program
+// name mapped to the port's `grest` by port/rename.tsv (`gest.testing.oracle_named`).
 
 test "extra::generate::completions each shell's script is the captured one" {
     provide { std.sys.Host } {
         for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
-            let want = std.sys.Fs.read_text("port/cli-help/generate/completions/${shell}.txt")?
+            let want = gest.testing.oracle_named(std.sys.Fs.read_text("port/cli-help/generate/completions/${shell}.txt")?, ["generate", "completions", shell.clone()])?
             assert script(shell) == want
+            assert want.contains("grest") && !want.contains("grest for the current directory")
         }
         assert script("nu") == ""
     }
@@ -14,7 +16,9 @@ test "extra::generate::completions each shell's script is the captured one" {
 
 test "extra::generate::man_pages the page is the captured one and join avoids a double slash" {
     provide { std.sys.Host } {
-        assert gest.cmdline.commands.generate.man_pages.page() == std.sys.Fs.read_text("port/cli-help/generate/man/gest.1")?
+        let want = gest.testing.oracle_named(std.sys.Fs.read_text("port/cli-help/generate/man/gest.1")?, ["generate", "man-pages"])?
+        assert gest.cmdline.commands.generate.man_pages.page() == want
+        assert want.starts_with(".ie") && want.contains(".TH grest 1  \"grest \"")
         assert gest.cmdline.commands.generate.man_pages.join("", "gest.1") == "gest.1"
         assert gest.cmdline.commands.generate.man_pages.join("man", "gest.1") == "man/gest.1"
         assert gest.cmdline.commands.generate.man_pages.join("man/", "gest.1") == "man/gest.1"

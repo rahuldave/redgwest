@@ -1,4 +1,4 @@
-cmd: gest task note add <id2> -b Second\ note --agent claude -q
+cmd: grest task note add <id2> -b Second\ note --agent claude -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

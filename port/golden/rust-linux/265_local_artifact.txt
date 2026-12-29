@@ -1,4 +1,4 @@
-cmd: gest artifact create Local\ artifact -b $'# Heading\n\nBody.\n' -t doc -q
+cmd: grest artifact create Local\ artifact -b $'# Heading\n\nBody.\n' -t doc -q
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

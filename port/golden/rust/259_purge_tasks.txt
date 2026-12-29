@@ -1,4 +1,4 @@
-cmd: gest purge --tasks --yes
+cmd: grest purge --tasks --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---
@@ -8,5 +8,5 @@ Purge summary:
 
   total  2
 
-  Run `gest undo` to restore.
+  Run `grest undo` to restore.
 --- stderr ---

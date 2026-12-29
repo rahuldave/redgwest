@@ -13,7 +13,7 @@ test "integration::commands::generate::when_completions::it_generates_bash_compl
         let g = GestCmd.uninit(t.path(), gest_bin()?)?
         let r = g.run(["generate", "completions", "bash"])?
         assert r.code == 0
-        assert wp10_preview_ok(r.stdout, "complete", "_gest")
+        assert wp10_preview_ok(r.stdout, "complete", "_${BIN_NAME}")
     }
 }
 
@@ -25,7 +25,7 @@ test "integration::commands::generate::when_completions::it_generates_fish_compl
         let r = g.run(["generate", "completions", "fish"])?
         assert r.code == 0
         assert !r.stdout.is_empty()
-        assert r.stdout.contains("complete -c gest")
+        assert r.stdout.contains("complete -c ${BIN_NAME}")
     }
 }
 
@@ -36,7 +36,7 @@ test "integration::commands::generate::when_completions::it_generates_zsh_comple
         let g = GestCmd.uninit(t.path(), gest_bin()?)?
         let r = g.run(["generate", "completions", "zsh"])?
         assert r.code == 0
-        assert wp10_preview_ok(r.stdout, "#compdef gest", "_gest")
+        assert wp10_preview_ok(r.stdout, "#compdef ${BIN_NAME}", "_${BIN_NAME}")
     }
 }
 
@@ -70,7 +70,7 @@ test "integration::commands::generate::when_man_pages::it_creates_expected_page_
         let _ = g.step(["generate", "man-pages", out_dir.clone()], "generate man-pages")?
         let pages = wp10_man_pages(out_dir)?
         assert !pages.is_empty()
-        assert pages.contains("gest.1")
+        assert pages.contains("${BIN_NAME}.1")
     }
 }
 
@@ -84,6 +84,6 @@ test "integration::commands::generate::when_man_pages::it_generates_man_pages_to
         assert r.code == 0
         assert wp10_exists(out_dir)
         let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(out_dir)?]
-        assert names.contains("gest.1")
+        assert names.contains("${BIN_NAME}.1")
     }
 }

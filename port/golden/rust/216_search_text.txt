@@ -1,4 +1,4 @@
-cmd: gest search parser
+cmd: grest search parser
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

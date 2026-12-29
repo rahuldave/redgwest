@@ -1,4 +1,4 @@
-cmd: gest iteration cancel <id35> --json
+cmd: grest iteration cancel <id35> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

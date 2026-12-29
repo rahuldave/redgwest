@@ -1,4 +1,4 @@
-cmd: gest iteration add <id33> <id36> -p 1
+cmd: grest iteration add <id33> <id36> -p 1
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

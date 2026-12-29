@@ -1,4 +1,4 @@
-cmd: gest search store --expand
+cmd: grest search store --expand
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

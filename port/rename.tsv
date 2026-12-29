@@ -1,0 +1,82 @@
+# The program-name map: what the Rust oracle prints, and what the port prints in its place,
+# because the port's binary is `grest` and Rust's is `gest` (PORTING.md, "The binary is grest").
+#
+# Every comparison with the oracle maps the oracle's side with this table, and only the
+# oracle's side: port/scripts/rename.py for the Python harnesses and golden.sh, and
+# `oracle_named` in tests/integration/support.blood and testing.blood for the Blood tests.
+# Usage lines that clap takes from argv[0] are not here: the harnesses run the oracle and the
+# port under the same file name, `grest`. Two outputs take the name from clap's command name
+# instead. The first is the long help of a run with no subcommand; its root usage line has a row
+# with the scope @bare. The second is any root usage line when argv[0] has no file name, such
+# as `/`. No harness runs either binary that way, so no row covers it; rename_tests.blood checks
+# the port's text for it as a literal.
+#
+# Each row is SCOPE, a tab, the oracle's text, a tab, the port's text. The texts are exact
+# strings, replaced in file order, with no patterns; the only escape is <ESC> for the byte 0x1b.
+# No field starts or ends with a space; the readers refuse such a row and any row that does not
+# have three fields or has a bad scope. Each oracle text carries enough context to name the
+# program and nothing else: no row can turn `.gest`, `gest.db`, `GEST_`, a config or data path,
+# web content or product prose into `grest`. port/scripts/rename_selftest.py checks that.
+#
+# SCOPE says which oracle runs a row applies to, by the run's arguments, so that a row cannot
+# rewrite user data (a task titled "updated gest") in the output of other commands. It is a
+# comma-separated list of:
+#   *          every run
+#   @bare      a run with no subcommand and without -h, --help, -V or --version: the long help
+#   @help      a run with no subcommand, a `help` word anywhere (`project help attach`), or
+#              -h/--help
+#   @version   `version`, or -V/--version
+#   a path     a run whose words (the arguments that are not flags) start with it, e.g.
+#              `generate completions` or `project unarchive`
+# A row that needs `*` must be long and specific. Keep test data free of the rows' texts.
+
+# The version line of `--version`, `-V` and `version` (src/cli/commands/version.rs).
+@version	gest 0.6.0 (rahuldave)	grest 0.6.0 (rahuldave)
+# Help text that tells the user to run a command (src/cli.rs, src/cli/commands/project/attach.rs);
+# the completion scripts and the man page repeat it.
+@help,generate completions,generate man-pages	`gest version` also checks for updates	`grest version` also checks for updates
+@help,generate completions,generate man-pages	(see `gest project list --json`)	(see `grest project list --json`)
+# The root's usage line in the long help of a run with no subcommand: clap's command name, not
+# argv[0] (src/cli.rs, `Self::command().print_long_help()`), plain and styled.
+@bare	Usage: gest [OPTIONS] [COMMAND]	Usage: grest [OPTIONS] [COMMAND]
+@bare	Usage:<ESC>[0m <ESC>[1mgest<ESC>[0m [OPTIONS] [COMMAND]	Usage:<ESC>[0m <ESC>[1mgrest<ESC>[0m [OPTIONS] [COMMAND]
+# Hints in messages (src/cli.rs, purge.rs, project/unarchive.rs, update_notice.rs). Any command
+# outside a project prints the first one.
+*	not a gest project (run `gest init` to initialize)	not a gest project (run `grest init` to initialize)
+purge	Run `gest undo` to restore.	Run `grest undo` to restore.
+project unarchive	run `gest project attach	run `grest project attach
+# The update notice under `version`, as printed without colour.
+version	run gest self-update to upgrade	run grest self-update to upgrade
+# self-update: the crate's bin name, the archive entry, the success messages, and the repository,
+# which the update check of `version` asks too.
+self-update	gest release status:	grest release status:
+self-update	the required path in the archive: "gest"	the required path in the archive: "grest"
+self-update	updated gest	updated grest
+self-update	gest is already up to date	grest is already up to date
+self-update,version	api.github.com/repos/rahuldave/gest/releases	api.github.com/repos/rahuldave/redgwest/releases
+# generate man-pages: the file it writes, as its success message and a listing name it.
+generate man-pages	/gest.1	/grest.1
+generate man-pages	output  gest.1	output  grest.1
+
+# Shell completions: bash, elvish, fish, powershell, zsh (clap_complete with the name "gest").
+generate completions	compdef _gest gest	compdef _grest grest
+generate completions	#compdef gest	#compdef grest
+generate completions	_gest	_grest
+generate completions	cmd="gest	cmd="grest
+generate completions	gest__	grest__
+generate completions	gest,	grest,
+generate completions	gest)	grest)
+generate completions	-o default gest	-o default grest
+generate completions	complete -c gest -n	complete -c grest -n
+generate completions	arg-completer[gest]	arg-completer[grest]
+generate completions	'gest'	'grest'
+generate completions	'gest;	'grest;
+generate completions	-t commands 'gest	-t commands 'grest
+generate completions	:gest-	:grest-
+generate completions	->gest"	->grest"
+generate completions	\`gest version\`	\`grest version\`
+# The man page (clap_mangen with the command name "gest").
+generate man-pages	.TH gest 1  "gest "	.TH grest 1  "grest "
+generate man-pages	gest \- Manage	grest \- Manage
+generate man-pages	\fBgest\fR	\fBgrest\fR
+generate man-pages	gest\-	grest\-

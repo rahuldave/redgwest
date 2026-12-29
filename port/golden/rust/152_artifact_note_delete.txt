@@ -1,4 +1,4 @@
-cmd: gest artifact note delete <id32> --yes
+cmd: grest artifact note delete <id32> --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

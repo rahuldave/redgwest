@@ -1,4 +1,4 @@
-cmd: gest config set --global serve.port notanumber
+cmd: grest config set --global serve.port notanumber
 cwd: <ROOT>/proj
 env: GEST_CONFIG=<ROOT>/tmp/bad.toml
 exit: 0

@@ -1,4 +1,4 @@
-cmd: gest artifact update <id25> -e
+cmd: grest artifact update <id25> -e
 cwd: <ROOT>/proj
 exit: 70
 --- stdout ---

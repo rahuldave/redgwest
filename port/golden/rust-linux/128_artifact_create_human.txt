@@ -1,4 +1,4 @@
-cmd: gest artifact create Human\ artifact -b y
+cmd: grest artifact create Human\ artifact -b y
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

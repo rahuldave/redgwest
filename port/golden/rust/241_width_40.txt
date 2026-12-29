@@ -1,4 +1,4 @@
-cmd: gest task list --all
+cmd: grest task list --all
 cwd: <ROOT>/proj
 env: COLUMNS=40
 exit: 0

@@ -1,4 +1,4 @@
-cmd: gest version
+cmd: grest version
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---

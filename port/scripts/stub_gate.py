@@ -9,7 +9,7 @@ A stub is either of these:
 - A command path that has no body yet: the gest binary answers it with "not ported yet" (exit 70,
   `gest.cmdline.not_ported` and the fallback in the dispatch). The gate asks the binary itself: for
   every command a capture in port/cli-help describes that can run (its usage line does not demand
-  a `<COMMAND>`), it runs `ROOT/gest PATH... ARGS` with the required arguments filled in from the
+  a `<COMMAND>`), it runs `ROOT/grest PATH... ARGS` with the required arguments filled in from the
   usage line, in a sandbox (temporary HOME, XDG and TMPDIR, the network blocked, stdin empty),
   in a project that `gest init` made first. After `init` the gate creates two tasks, an artifact,
   an iteration and a note on the first task and on the artifact, and passes their real ids for
@@ -22,11 +22,11 @@ pass.
 
 Usage: python3 port/scripts/stub_gate.py [ROOT] [--bin GEST]
 
-It prints each stub as `file:line: text` and each unported path as `unported: gest PATH`, and
+It prints each stub as `file:line: text` and each unported path as `unported: grest PATH`, and
 exits 1 when there is at least one, else 0. A command line the gate could not get past the parser
 counts as a failure too (`unreached: ...`), as does one stopped by "not a gest project", so a
 changed usage line or a broken `init` cannot hide a path. Without a
-built binary (`blood build -o gest`) the gate fails.
+built binary (`sh port/scripts/build.sh`, ./grest) the gate fails.
 """
 import json
 import os
@@ -71,6 +71,7 @@ def runnable_paths(root):
         with open(os.path.join(help_dir, name), encoding="utf-8") as f:
             text = f.read()
         usage = next(line for line in text.splitlines() if line.startswith("Usage: "))
+        # The captures are taken as `gest` (Rust's name); only the arguments after the path count.
         rest = usage[len("Usage: gest " + " ".join(path)):].split()
         if "<COMMAND>" in rest:
             continue
@@ -202,16 +203,16 @@ def main():
         binary = args[k + 1]
         del args[k:k + 2]
     root = args[0] if args else default
-    binary = os.path.abspath(binary or os.path.join(root, "gest"))
+    binary = os.path.abspath(binary or os.path.join(root, "grest"))
     found = stubs(root)
     for path, number, text in found:
         print(f"{path}:{number}: {text}")
     if not os.access(binary, os.X_OK):
-        print(f"stub_gate: no gest binary at {binary}; run `blood build -o gest` first", file=sys.stderr)
+        print(f"stub_gate: no grest binary at {binary}; run `sh port/scripts/build.sh` first", file=sys.stderr)
         return 1
     paths = unported(root, binary)
     for kind, path in paths:
-        print(f"{kind}: gest {' '.join(path)}")
+        print(f"{kind}: grest {' '.join(path)}")
     if found or paths:
         print(f"stub_gate: {len(found)} stub line(s) and {len(paths)} command path(s) without a body left; "
               "a release needs none", file=sys.stderr)

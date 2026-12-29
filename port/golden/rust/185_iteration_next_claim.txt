@@ -1,4 +1,4 @@
-cmd: gest iteration next <id33> --claim --agent bot
+cmd: grest iteration next <id33> --claim --agent bot
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

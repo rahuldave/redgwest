@@ -1,4 +1,4 @@
-cmd: gest task update <id2> -d New\ description -p low -m reviewer=ana --tag parser
+cmd: grest task update <id2> -d New\ description -p low -m reviewer=ana --tag parser
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

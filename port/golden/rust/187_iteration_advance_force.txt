@@ -1,4 +1,4 @@
-cmd: gest iteration advance <id33> --force
+cmd: grest iteration advance <id33> --force
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

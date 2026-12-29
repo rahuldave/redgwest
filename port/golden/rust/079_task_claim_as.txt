@@ -1,4 +1,4 @@
-cmd: gest task claim <id3> --as agent-007
+cmd: grest task claim <id3> --as agent-007
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

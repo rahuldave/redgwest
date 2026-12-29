@@ -1,4 +1,4 @@
-cmd: gest task show <id3> --json
+cmd: grest task show <id3> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

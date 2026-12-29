@@ -1,4 +1,4 @@
-cmd: gest iteration delete <id40> --yes
+cmd: grest iteration delete <id40> --yes
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

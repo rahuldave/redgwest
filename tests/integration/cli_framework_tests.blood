@@ -38,9 +38,10 @@ priv fn tree(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError
     std.sys.Process.run_status(cmd)?.stdout
 }
 
-/// The oracle through a link named `gest`, so clap prints `gest` in usage lines.
+/// The oracle through a link named `grest` (`BIN_NAME`), so clap prints `grest` in usage lines,
+/// as the port does.
 priv fn oracle_link(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
-    let link = "${dir}/gest"
+    let link = "${dir}/${BIN_NAME}"
     sh(["ln", "-s", oracle_bin()?, link.clone()])?
     link
 }
@@ -99,7 +100,7 @@ test "extra::cli_framework::startup_side_effects_match_the_oracle" {
             let b = fresh(t.path(), "b${n}")?
             n += 1
             let ra = run_at(ours, a, args)?
-            let rb = run_at(theirs, b, args)?
+            let rb = run_at(theirs, b, args)?.named_as_port(args)?
             assert ra.code == rb.code
             assert norm(ra.stderr, a) == norm(rb.stderr, b)
             assert tree(a)? == tree(b)?
@@ -1060,7 +1061,8 @@ test "extra::linux::ca_certificate_lines_match_the_oracle" {
                     }
                     let r = run_in(bin, "${root}/proj", args, env)?
                     codes.push(r.code)
-                    shown.push(ca_lines(r.stderr))
+                    // The oracle's update check names its own repository (port/rename.tsv).
+                    shown.push(ca_lines(if bin == theirs { oracle_named(r.stderr, args)? } else { r.stderr }))
                 }
                 assert codes[0] == codes[1]
                 std.r#test.expect(shown[0], shown[1])

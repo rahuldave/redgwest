@@ -1,4 +1,4 @@
-cmd: gest artifact update <id25> -t one\,two --json
+cmd: grest artifact update <id25> -t one\,two --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

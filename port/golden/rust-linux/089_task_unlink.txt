@@ -1,4 +1,4 @@
-cmd: gest task unlink <id5> <id10>
+cmd: grest task unlink <id5> <id10>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

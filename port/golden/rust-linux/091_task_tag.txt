@@ -1,4 +1,4 @@
-cmd: gest task tag <id10> docs
+cmd: grest task tag <id10> docs
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

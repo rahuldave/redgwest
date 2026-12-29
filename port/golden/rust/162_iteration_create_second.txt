@@ -1,4 +1,4 @@
-cmd: gest iteration create Sprint\ two -q
+cmd: grest iteration create Sprint\ two -q
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

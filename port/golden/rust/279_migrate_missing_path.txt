@@ -1,4 +1,4 @@
-cmd: gest migrate --from v0.4 --path nowhere
+cmd: grest migrate --from v0.4 --path nowhere
 cwd: <ROOT>/legacy
 exit: 66
 --- stdout ---

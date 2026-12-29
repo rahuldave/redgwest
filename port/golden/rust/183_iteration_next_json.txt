@@ -1,4 +1,4 @@
-cmd: gest iteration next <id33> --json
+cmd: grest iteration next <id33> --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

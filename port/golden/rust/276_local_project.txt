@@ -1,4 +1,4 @@
-cmd: gest project
+cmd: grest project
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

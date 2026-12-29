@@ -1,4 +1,4 @@
-cmd: gest task meta unset <id10> review.score
+cmd: grest task meta unset <id10> review.score
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

@@ -1,4 +1,4 @@
-cmd: gest task show <id2>
+cmd: grest task show <id2>
 cwd: <ROOT>/proj
 env: CLICOLOR_FORCE=1
 exit: 0

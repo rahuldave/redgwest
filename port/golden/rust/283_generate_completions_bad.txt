@@ -1,4 +1,4 @@
-cmd: gest generate completions tcsh
+cmd: grest generate completions tcsh
 cwd: <ROOT>/proj
 exit: 2
 --- stdout ---

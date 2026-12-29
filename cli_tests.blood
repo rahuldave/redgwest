@@ -437,9 +437,10 @@ test "extra::cli::usage lines, help and errors name the program as argv[0] does"
     assert styled.contains("${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} ${gest.cmdline.style.lit("gx task create")}")
 }
 
-test "extra::cli::without a program name the root's usage says gest and a subcommand's starts with itself" {
+test "extra::cli::without a program name the root's usage says grest and a subcommand's starts with itself" {
+    // The root's name: Rust's `name = "gest"`, the port's binary `grest`.
     let (root, _) = shown_os("", [b("-h")])
-    assert root.contains("\n\nUsage: gest [OPTIONS] [COMMAND]\n\n")
+    assert root.contains("\n\nUsage: grest [OPTIONS] [COMMAND]\n\n")
     let (sub, _) = shown_os("/", [b("task")])
     assert sub.starts_with("Manage tasks\n\nUsage: task [OPTIONS] <COMMAND>\n\n")
     let (deep, _) = shown_os("..", [b("task"), b("note"), b("add")])

@@ -1,4 +1,4 @@
-cmd: gest task untag <id10> beta --json
+cmd: grest task untag <id10> beta --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

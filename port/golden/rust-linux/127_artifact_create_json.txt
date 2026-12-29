@@ -1,4 +1,4 @@
-cmd: gest artifact create JSON\ artifact -b x --json
+cmd: grest artifact create JSON\ artifact -b x --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

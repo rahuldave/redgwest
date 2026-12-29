@@ -1,6 +1,6 @@
-cmd: gest -V
+cmd: grest -V
 cwd: <ROOT>/other
 exit: 0
 --- stdout ---
-gest 0.6.0 (rahuldave)
+grest 0.6.0 (rahuldave)
 --- stderr ---

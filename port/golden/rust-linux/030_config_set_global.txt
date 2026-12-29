@@ -1,4 +1,4 @@
-cmd: gest config set --global serve.port 2400
+cmd: grest config set --global serve.port 2400
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

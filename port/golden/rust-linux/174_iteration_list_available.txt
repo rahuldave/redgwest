@@ -1,4 +1,4 @@
-cmd: gest iteration list --has-available
+cmd: grest iteration list --has-available
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

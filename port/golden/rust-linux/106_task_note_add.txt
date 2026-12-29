@@ -1,4 +1,4 @@
-cmd: gest task note add <id2> -b First\ note\ on\ the\ parser
+cmd: grest task note add <id2> -b First\ note\ on\ the\ parser
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

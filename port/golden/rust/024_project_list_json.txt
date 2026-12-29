@@ -1,4 +1,4 @@
-cmd: gest project list --json
+cmd: grest project list --json
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

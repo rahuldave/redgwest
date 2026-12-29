@@ -1,4 +1,4 @@
-cmd: gest task delete <id9>
+cmd: grest task delete <id9>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

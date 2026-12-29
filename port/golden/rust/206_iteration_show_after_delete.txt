@@ -1,4 +1,4 @@
-cmd: gest iteration show <id40>
+cmd: grest iteration show <id40>
 cwd: <ROOT>/proj
 exit: 66
 --- stdout ---

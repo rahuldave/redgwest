@@ -1,4 +1,4 @@
-cmd: gest task list --all
+cmd: grest task list --all
 cwd: <ROOT>/proj
 env: GEST_PAGER=cat
 exit: 0

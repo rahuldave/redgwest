@@ -1,4 +1,4 @@
-cmd: gest task note update <id21> -b Second\ note\,\ edited
+cmd: grest task note update <id21> -b Second\ note\,\ edited
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

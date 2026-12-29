@@ -254,9 +254,10 @@ priv fn w9_compare(ours: str, theirs: str, seed: str, base: str, steps: Vec<Step
     ran
 }
 
-/// The oracle through a link named `gest`, so usage lines say `gest`.
+/// The oracle through a link named `grest` (`BIN_NAME`), so usage lines say `grest`, as the
+/// port's do.
 priv fn w9_oracle_link(dir: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
-    let link = "${dir}/gest"
+    let link = "${dir}/${BIN_NAME}"
     let _ = w9_sh("ln -s \"$$1\" \"$$2\"", [oracle_bin()?, link.clone()])?
     link
 }

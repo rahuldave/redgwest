@@ -1,4 +1,4 @@
-cmd: gest task note show <id21>
+cmd: grest task note show <id21>
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---

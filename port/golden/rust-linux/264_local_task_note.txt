@@ -1,4 +1,4 @@
-cmd: gest task note add <id46> -b Local\ note
+cmd: grest task note add <id46> -b Local\ note
 cwd: <ROOT>/local
 exit: 0
 --- stdout ---

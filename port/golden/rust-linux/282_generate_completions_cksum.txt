@@ -1,10 +1,10 @@
-sh: for s in bash elvish fish powershell zsh; do printf '%s ' $s; gest generate completions $s | cksum; done
+sh: for s in bash elvish fish powershell zsh; do printf '%s ' $s; grest generate completions $s | $NAMEMAP generate completions | cksum; done
 cwd: <ROOT>/proj
 exit: 0
 --- stdout ---
-bash 308376152 213596
-elvish 1233300990 145679
-fish 3770245775 179725
-powershell 1772731478 287366
-zsh 2984034077 225989
+bash 3189322601 214557
+elvish 1404652114 146024
+fish 1546392462 181893
+powershell 289990269 287711
+zsh 2570292041 227012
 --- stderr ---

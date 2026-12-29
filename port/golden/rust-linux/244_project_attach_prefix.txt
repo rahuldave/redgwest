@@ -1,4 +1,4 @@
-cmd: gest project attach <id1>
+cmd: grest project attach <id1>
 cwd: <ROOT>/attach
 exit: 74
 --- stdout ---
