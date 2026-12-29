@@ -21,6 +21,7 @@ import http.server
 import io
 import json
 import os
+import platform
 import shutil
 import signal
 import socket
@@ -37,7 +38,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proc_guard  # noqa: E402
 
 API = "https://api.github.com/repos/rahuldave/gest"
-ASSET = "gest-aarch64-apple-darwin.tar.gz"
+# self_update's target triple, as gest's build embeds it: Rust's arch name, then the platform.
+ARCH = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine(), platform.machine())
+TARGET = ARCH + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
+ASSET = "gest-%s.tar.gz" % TARGET
 CONFIG = {}
 
 
@@ -84,7 +88,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(b"\0")
                     self.wfile.flush()
             except OSError:
-                pass
+                # Keyed by path: a handler of an earlier scenario may still end now.
+                CONFIG.setdefault("slow_ended", []).append(p)
             return
         if p.startswith("/api/dl/"):
             if CONFIG.get("dl404"):
@@ -171,6 +176,18 @@ def gz(data):
             + (len(data) & 0xFFFFFFFF).to_bytes(4, "little"))
 
 
+def pgrep_f(marker):
+    """The pids of the processes whose command line holds `marker`. pgrep runs in the C locale:
+    Python sets LC_CTYPE=UTF-8 for its children, and under it macOS pgrep fails with "illegal
+    byte sequence" and lists nothing when any process on the machine has an argument that is not
+    UTF-8, as other tests that run in parallel have."""
+    env = dict(os.environ, LC_ALL="C")
+    r = subprocess.run(["pgrep", "-f", marker], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if r.returncode not in (0, 1):
+        sys.exit("pgrep failed (%d): %s" % (r.returncode, r.stderr.decode(errors="replace")))
+    return r.stdout.split()
+
+
 def default_signals():
     """In the child before exec: the signals that the scenarios send get their default action.
     A shell starts a background job (`cmd &`) with SIGINT and SIGQUIT ignored, and gest inherits
@@ -226,10 +243,10 @@ class Sandbox:
         e.update(self.extra_env)
         return e
 
-    def popen(self, args, stdout=subprocess.PIPE):
+    def popen(self, args, stdout=subprocess.PIPE, preexec=default_signals):
         return proc_guard.popen(contained(os.path.dirname(self.root), [self.exe] + args), cwd=self.root + "/cwd",
                                 env=self.env(), stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE,
-                                preexec_fn=default_signals)
+                                preexec_fn=preexec)
 
     def run(self, args, timeout=120):
         p = self.popen(args)
@@ -255,7 +272,7 @@ def status_block(exe, url="https://api.github.com/dl/a.tar.gz", name=ASSET):
 
 
 HEADER_TAG = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.6.1\n"
-              "Checking target-arch... aarch64-apple-darwin\n"
+              "Checking target-arch... " + TARGET + "\n"
               "Checking current version... v0.6.0\n"
               "Looking for tag: v0.6.1\n")
 
@@ -329,7 +346,7 @@ def sc_not_gzip_is_not_found(ctx):
 
 def sc_unsafe_asset_name(ctx):
     sb = ctx.sandbox()
-    name = "../../esc/x-aarch64-apple-darwin.tar.gz"
+    name = "../../esc/x-%s.tar.gz" % TARGET
     CONFIG.update(tag=release("0.6.1", name=name), archive=targz([("gest", NEW, 0o755, tarfile.REGTYPE)]))
     code, out, err = sb.run(["self-update", "--target", "0.6.1"])
     expect(code == 74, "exit %d" % code)
@@ -368,7 +385,7 @@ def sc_listing_lines(ctx):
     code, out, err = sb.run(["self-update"])
     expect(code == 0, "exit %d stderr %r" % (code, err))
     want = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.7.0\n"
-            "Checking target-arch... aarch64-apple-darwin\n"
+            "Checking target-arch... " + TARGET + "\n"
             "Checking current version... v0.6.0\n"
             "Checking latest released version... v0.6.1 (1 versions compatible)\n"
             "New release found! v0.6.0 --> v0.6.1\n"
@@ -381,7 +398,7 @@ def sc_listing_up_to_date(ctx):
     CONFIG.update(latest=release("0.6.0"), list=[release("0.6.0"), release("0.5.0")])
     code, out, err = sb.run(["self-update"])
     expect(code == 0, "exit %d stderr %r" % (code, err))
-    expect(out.startswith("Checking target-arch... aarch64-apple-darwin\nChecking current version... v0.6.0\n"
+    expect(out.startswith("Checking target-arch... " + TARGET + "\nChecking current version... v0.6.0\n"
                           "Checking latest released version... up-to-date.\n"), "stdout %r" % out)
     expect("gest is already up to date" in out, "stdout %r" % out)
 
@@ -559,13 +576,57 @@ def sc_signals_leave_no_child(ctx):
         marker = "dl/" + slow
         deadline = time.time() + 5
         while time.time() < deadline:
-            left = subprocess.run(["pgrep", "-f", marker], stdout=subprocess.PIPE).stdout.split()
+            left = pgrep_f(marker)
             if not left:
                 break
             time.sleep(0.05)
         for pid in left:
             os.kill(int(pid), signal.SIGKILL)
         expect(not left, "%s: a child outlived gest: %r" % (sig.name, left))
+
+
+IGNORED = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2)
+
+
+def ignored_signals():
+    """In the child before exec: the signals of `IGNORED` start ignored, as a background job of a
+    script starts with SIGINT and SIGQUIT ignored, and a `nohup` child with SIGHUP ignored."""
+    for s in IGNORED:
+        signal.signal(s, signal.SIG_IGN)
+
+
+def sc_ignored_signals_do_not_stop_the_download(ctx):
+    # Issue 17: Rust gest installs no handler, so a signal it inherited as ignored does nothing,
+    # also mid-download. The port must not watch it: gest and its curl go on, and the download
+    # connection stays open.
+    sb = ctx.sandbox()
+    CONFIG.clear()
+    slow = "slow-%s-ign.tar.gz" % os.path.basename(ctx.root)
+    CONFIG.update(tag=release("0.6.1", file=slow))
+    p = sb.popen(["self-update", "--target", "0.6.1"], preexec=ignored_signals)
+    marker = "dl/" + slow
+    try:
+        deadline = time.time() + 60
+        while not CONFIG.get("slow_started") and time.time() < deadline and p.poll() is None:
+            time.sleep(0.01)
+        expect(CONFIG.get("slow_started"), "the download did not start: exit %r" % p.poll())
+        for sig in IGNORED:
+            p.send_signal(sig)
+        time.sleep(7)
+        expect(p.poll() is None, "gest stopped on an ignored signal: exit %r" % p.returncode)
+        expect(not [e for e in CONFIG.get("slow_ended", []) if slow in e], "the download connection was closed")
+        curls = pgrep_f(marker)
+        expect(len(curls) == 1, "curl is not running: %r" % curls)
+    finally:
+        proc_guard.stop(p, signal.SIGKILL, 5)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            left = pgrep_f(marker)
+            if not left:
+                break
+            for pid in left:
+                os.kill(int(pid), signal.SIGKILL)
+            time.sleep(0.05)
 
 
 def sc_hostile_archives(ctx):
@@ -616,6 +677,7 @@ SCENARIOS = [
     ("a_full_tmpdir_fails_the_download", sc_full_tmpdir),
     ("signals_leave_no_child_and_no_extra_temp_file", sc_signals_leave_no_child),
     ("hostile_archives_unpack_as_tar_does", sc_hostile_archives),
+    ("ignored_signals_do_not_stop_the_download", sc_ignored_signals_do_not_stop_the_download),
 ]
 
 

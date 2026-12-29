@@ -1,0 +1,11 @@
+cmd: gest search tag:release
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 1 result for 'tag:release'
+
+  ────────────────────────────────── tasks (1) ───────────────────────────────────
+
+  task  <id5>  Ship release  in-progress
+--- stderr ---

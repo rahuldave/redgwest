@@ -1,0 +1,6 @@
+cmd: gest task meta get <id10> no.such.key
+cwd: <ROOT>/proj
+exit: 66
+--- stdout ---
+--- stderr ---
+ERROR metadata key not found: no.such.key

@@ -1,0 +1,14 @@
+sh: find . "$HOME/.config" "<ROOT>/tmp/bad.toml" -name '*.toml' | LC_ALL=C sort | while read -r f; do echo "=== $f"; cat "$f"; done
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+=== ./.gest.toml
+[log]
+level = "info"
+=== <ROOT>/home/.config/gest/config.toml
+[serve]
+port = 2400
+=== <ROOT>/tmp/bad.toml
+[serve]
+port = "notanumber"
+--- stderr ---

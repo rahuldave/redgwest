@@ -1,0 +1,6 @@
+cmd: gest tag list --iteration
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  #sprint
+--- stderr ---

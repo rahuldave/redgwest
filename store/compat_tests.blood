@@ -98,7 +98,7 @@ priv fn model_part(move v: gest.serde_json.Value) -> gest.serde_json.Value {
     out
 }
 
-test "a fresh port database has the oracle's schema and pragmas" {
+test "extra::store::compat::a fresh port database has the oracle's schema and pragmas" {
     provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
         let tmp = std.r#test.TempDir.with_prefix("gest-compat")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -112,15 +112,31 @@ test "a fresh port database has the oracle's schema and pragmas" {
             assert sqlite3(store.path(), ".schema")? == reference
             let pragmas = reference_pragmas()?
             assert pragmas.len() == 10
+            // The file's settings, read by a new sqlite3 connection. `synchronous` is no setting of
+            // the file but of each connection, so the CLI shows its own default there (1 for
+            // Apple's build, 2 for most Linux builds); it is checked on the port's own connection
+            // below.
+            let checked: u64 = 0
             for p in pragmas {
-                let got = sqlite3(store.path(), "PRAGMA ${p.0};")?
-                assert std.text.trim(got) == p.1
+                if p.0 != "synchronous" {
+                    assert std.text.trim(sqlite3(store.path(), "PRAGMA ${p.0};")?) == p.1
+                    checked += 1
+                }
             }
+            assert checked == 9
+            // The oracle's connections sync FULL (2) on every platform: libsql-ffi 0.9.30 builds
+            // its bundled SQLite with no SQLITE_DEFAULT_SYNCHRONOUS or
+            // SQLITE_DEFAULT_WAL_SYNCHRONOUS, so SQLite's default 2 holds in WAL mode too. The
+            // port's connection, as `Db.connect` makes it, must sync the same.
+            let c = store.connect()?
+            defer gest.store.sqlite.Conn.close(move c)
+            let rows = c.query("PRAGMA synchronous", [])?
+            assert rows[0][0] == .Int(2)
         }
     }
 }
 
-test "the oracle reads and writes a database the port created" {
+test "extra::store::compat::the oracle reads and writes a database the port created" {
     provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
         let .Some(_) = gest.testing.oracle()? else {
             return
@@ -171,7 +187,7 @@ test "the oracle reads and writes a database the port created" {
     }
 }
 
-test "an oracle database opens, migrates as a no-op and reads through the port" {
+test "extra::store::compat::an oracle database opens, migrates as a no-op and reads through the port" {
     provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
         let .Some(_) = gest.testing.oracle()? else {
             return

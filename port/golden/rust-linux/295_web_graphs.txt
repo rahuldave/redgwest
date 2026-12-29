@@ -1,0 +1,1012 @@
+sh: curl -s -i --noproxy '*' --max-time 5 http://127.0.0.1:<PORT>/graphs
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+  
+  
+    
+    
+    
+      
+        
+        
+        
+        
+        
+              <div class="mermaid" data-gest-graph>flowchart TB
+              <div class="mermaid" data-gest-graph>flowchart TB
+              <div class="mermaid" data-gest-graph>flowchart TB
+            </div>
+            </div>
+            </div>
+            <div class="graph-frame graph-compact" aria-label="phase 1">
+            <div class="graph-frame graph-compact" aria-label="phase 2">
+            <div class="graph-frame graph-compact" aria-label="phase 3">
+            <div class="graph-phase-title">phase 1</div>
+            <div class="graph-phase-title">phase 2</div>
+            <div class="graph-phase-title">phase 3</div>
+          </div>
+          </div>
+          </div>
+          <a href="/iterations/<ID33>"><id33></a>
+          <a href="/iterations/<ID34>"><id34></a>
+          <div class="graph-phase">
+          <div class="graph-phase">
+          <div class="graph-phase">
+          <span class="c-pewter">active</span>
+          <span class="c-pewter">active</span>
+          Sprint json
+          Sprint one (renamed)
+          div.className = 'mermaid';
+          div.textContent = code.textContent;
+          if (!node.hasAttribute('data-processed')) nodes.push(node);
+          nodes.push(div);
+          pre.parentElement.replaceChild(div, pre);
+          var div = document.createElement('div');
+          var pre = code.parentElement;
+          window.location.href = href;
+        (root || document).querySelectorAll('.mermaid[data-gest-graph]').forEach(function(node) {
+        </h2>
+        </h2>
+        <a href="/" >dashboard</a>
+        <a href="/artifacts" >artifacts</a>
+        <a href="/graphs" class="active">graphs</a>
+        <a href="/iterations?status=active" >iterations</a>
+        <a href="/search" >search</a>
+        <a href="/tasks?status=open" >tasks</a>
+        <h2 class="section-heading">
+        <h2 class="section-heading">
+        <span class="nav-brand">gest</span>
+        codes.forEach(function(code) {
+        if (href.charAt(0) === '/' && href.charAt(1) !== '/') {
+        if (nodes.length === 0) return;
+        mermaid.run({ nodes: nodes });
+        var codes = (root || document).querySelectorAll('.md-content pre code.language-mermaid');
+        var href = el.value;
+        var nodes = [];
+        }
+        });
+        });
+      --amber:       #CC9820;
+      --azure-dark:  #3278B0;
+      --azure-light: #7CC4F0;
+      --azure:       #4EA8E0;
+      --border-text: #797E90;
+      --border:      #30323A;
+      --dim:         #777E92;
+      --dusk:        #141519;
+      --ember:       #D05830;
+      --error:       #D03838;
+      --font-mono: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'SF Mono', 'Menlo', 'Courier New', monospace;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --jade:        #36BE78;
+      --obsidian:    #0D0E12;
+      --pewter:      #7C8294;
+      --rose:        #C44878;
+      --silver:      #C4C8D4;
+      /* accents */
+      /* brand */
+      /* core neutrals */
+      /* font stack */
+      // Convert pulldown-cmark fenced blocks (pre>code.language-mermaid) into
+      // div.mermaid elements that the library can process, then render them.
+      </nav>
+      </section>
+      </section>
+      <nav class="nav">
+      <section class="graph-section">
+      <section class="graph-section">
+      align-items: baseline;
+      align-items: baseline;
+      align-items: baseline;
+      align-items: center;
+      align-items: center;
+      align-items: center;
+      align-items: center;
+      align-items: center;
+      align-items: center;
+      align-items: center;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%237C8294' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+      background-position: right 12px center;
+      background-repeat: no-repeat;
+      background: #0A0B0E;
+      background: #0A0B0E;
+      background: transparent;
+      background: transparent;
+      background: transparent;
+      background: var(--azure);
+      background: var(--azure);
+      background: var(--azure);
+      background: var(--azure-dark);
+      background: var(--dusk);
+      background: var(--dusk);
+      background: var(--dusk);
+      background: var(--error);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      background: var(--obsidian);
+      border-bottom: 1px solid #1C1E26;
+      border-bottom: 1px solid #1C1E26;
+      border-bottom: 1px solid #1C1E26;
+      border-bottom: 1px solid #1C1E26;
+      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-bottom: 2px solid transparent;
+      border-collapse: collapse;
+      border-color: var(--azure);
+      border-color: var(--azure);
+      border-color: var(--azure);
+      border-color: var(--azure-dark);
+      border-color: var(--azure-dark);
+      border-color: var(--azure-dark);
+      border-color: var(--error);
+      border-color: var(--error);
+      border-left: 2px dashed var(--border);
+      border-left: 2px solid var(--azure-dark);
+      border-left: 2px solid var(--dim);
+      border-radius: 0 0 6px 0;
+      border-radius: 10px;
+      border-radius: 10px;
+      border-radius: 2px;
+      border-radius: 4px;
+      border-radius: 4px;
+      border-radius: 4px;
+      border-radius: 50%;
+      border-radius: 50%;
+      border-radius: 6px;
+      border-radius: 6px;
+      border-radius: 6px;
+      border-radius: 6px;
+      border-radius: 6px;
+      border-radius: 8px;
+      border-radius: 8px;
+      border-radius: 8px;
+      border-radius: 8px;
+      border-style: dashed;
+      border-top-style: dashed;
+      border-top: 1px solid var(--border);
+      border-top: 2px solid var(--pewter);
+      border: 0;
+      border: 1px solid #1C1E26;
+      border: 1px solid #1C1E26;
+      border: 1px solid #1C1E26;
+      border: 1px solid #1C1E26;
+      border: 1px solid #1C1E26;
+      border: 1px solid #1C1E26;
+      border: 1px solid #6b7280;
+      border: 1px solid var(--amber);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: 1px solid var(--border);
+      border: none;
+      border: none;
+      box-shadow: 0 0 0 4px var(--dusk);
+      clip: rect(0, 0, 0, 0);
+      color: #fff;
+      color: #fff;
+      color: #fff;
+      color: var(--amber);
+      color: var(--azure);
+      color: var(--azure);
+      color: var(--azure);
+      color: var(--azure);
+      color: var(--border-text);
+      color: var(--dim);
+      color: var(--dim);
+      color: var(--dim);
+      color: var(--dim);
+      color: var(--error);
+      color: var(--error);
+      color: var(--error);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--pewter);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      color: var(--silver);
+      content: "";
+      cursor: pointer;
+      cursor: pointer;
+      cursor: pointer;
+      cursor: pointer;
+      cursor: pointer;
+      display: block;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: flex;
+      display: grid;
+      display: grid;
+      display: inline-block;
+      display: inline-block;
+      display: inline-block;
+      display: inline-flex;
+      display: none;
+      display: none;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-size: 0.8125rem;
+      font-size: 0.8125rem;
+      font-size: 0.8125rem;
+      font-size: 0.8125rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 0.875rem;
+      font-size: 1.0625rem;
+      font-size: 1.0625rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 1rem;
+      font-size: 2rem;
+      font-style: italic;
+      font-style: italic;
+      font-weight: 500;
+      font-weight: 500;
+      font-weight: 700;
+      font-weight: 700;
+      font-weight: 700;
+      font-weight: 700;
+      font-weight: 700;
+      font-weight: 700;
+      font-weight: 700;
+      gap: 10px 16px;
+      gap: 10px 16px;
+      gap: 10px;
+      gap: 12px;
+      gap: 12px;
+      gap: 6px;
+      gap: 6px;
+      gap: 6px;
+      gap: 6px;
+      gap: 7px;
+      gap: 8px;
+      gap: 8px;
+      gap: 8px;
+      gap: 8px;
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      height: 0;
+      height: 12px;
+      height: 12px;
+      height: 1px;
+      height: 1px;
+      height: 32px;
+      height: auto;
+      if (el && el.tagName === 'SELECT' && el.hasAttribute('data-nav-select')) {
+      if (typeof mermaid === 'undefined') return;
+      left: -31px;
+      left: -9999px;
+      left: 0;
+      letter-spacing: .02em;
+      letter-spacing: .02em;
+      letter-spacing: .02em;
+      letter-spacing: .04em;
+      letter-spacing: .04em;
+      letter-spacing: .04em;
+      letter-spacing: .05em;
+      letter-spacing: .06em;
+      line-height: 1.7;
+      line-height: 1.7;
+      line-height: 1.7;
+      line-height: 1.85;
+      margin-bottom: -1px;
+      margin-bottom: 0;
+      margin-bottom: 12px;
+      margin-bottom: 12px;
+      margin-bottom: 12px;
+      margin-bottom: 12px;
+      margin-bottom: 12px;
+      margin-bottom: 12px;
+      margin-bottom: 16px;
+      margin-bottom: 16px;
+      margin-bottom: 16px;
+      margin-bottom: 16px;
+      margin-bottom: 16px;
+      margin-bottom: 24px;
+      margin-bottom: 24px;
+      margin-bottom: 24px;
+      margin-bottom: 4px;
+      margin-bottom: 4px;
+      margin-bottom: 4px;
+      margin-bottom: 6px;
+      margin-bottom: 8px;
+      margin-left: 10px;
+      margin-right: 16px;
+      margin-right: 6px;
+      margin-top: 0;
+      margin-top: 20px;
+      margin-top: 4px;
+      margin-top: 8px;
+      margin: -1px;
+      margin: 0 0 16px;
+      margin: 0 0 16px;
+      margin: 0 auto;
+      margin: 0 auto;
+      margin: 10px 0 16px;
+      margin: 16px 0 8px;
+      margin: 16px 0;
+      margin: 8px 0 8px 24px;
+      margin: 8px 0;
+      margin: 8px 20px;
+      margin: 8px 20px;
+      max-height: 160px;
+      max-width: 1024px;
+      max-width: 400px;
+      mermaid.initialize({ startOnLoad: false, theme: 'dark', maxTextSize: 200000, maxEdges: 5000 });
+      min-height: 0;
+      min-height: 100vh;
+      min-height: 120px;
+      min-height: 120px;
+      min-height: 200px;
+      min-height: 70vh;
+      min-width: 680px;
+      outline-offset: -1px;
+      outline-offset: -1px;
+      outline-offset: 2px;
+      outline: 2px solid var(--azure);
+      outline: 2px solid var(--azure);
+      outline: 2px solid var(--azure);
+      overflow-x: auto;
+      overflow-x: auto;
+      overflow-y: auto;
+      overflow: auto;
+      overflow: hidden;
+      overflow: hidden;
+      overflow: hidden;
+      overflow: visible;
+      padding-bottom: 0;
+      padding-bottom: 8px;
+      padding-left: 24px;
+      padding-left: 42px;
+      padding-right: 32px;
+      padding: 0;
+      padding: 10px 12px;
+      padding: 10px 16px;
+      padding: 10px 20px;
+      padding: 12px 16px;
+      padding: 12px 20px;
+      padding: 12px;
+      padding: 16px 20px 22px;
+      padding: 16px 20px;
+      padding: 16px;
+      padding: 16px;
+      padding: 1px 6px;
+      padding: 20px;
+      padding: 24px 0;
+      padding: 24px 20px;
+      padding: 4px 0;
+      padding: 4px 10px;
+      padding: 6px 10px;
+      padding: 6px 12px 6px 0;
+      padding: 6px 12px 6px 0;
+      padding: 8px 0;
+      padding: 8px 12px;
+      padding: 8px 12px;
+      padding: 8px 14px;
+      padding: 8px 16px;
+      padding: 8px 16px;
+      padding: 8px 20px;
+      position: absolute;
+      position: absolute;
+      position: absolute;
+      position: fixed;
+      position: relative;
+      resize: vertical;
+      text-align: left;
+      text-decoration: none;
+      text-decoration: none;
+      text-decoration: none;
+      text-decoration: none;
+      text-decoration: none;
+      text-transform: uppercase;
+      top: 0;
+      top: 11px;
+      top: auto;
+      transition: border-color 0.15s;
+      var el = e.target;
+      vertical-align: middle;
+      white-space: nowrap;
+      width: 100%;
+      width: 100%;
+      width: 100%;
+      width: 100%;
+      width: 12px;
+      width: 12px;
+      width: 1px;
+      width: 1px;
+      width: 20px;
+      width: 32px;
+      width: auto;
+      window.__renderMermaid = function(root) {
+      window.__renderMermaid();
+      z-index: 1000;
+      }
+      };
+    (function() {
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    .bold         { font-weight: 700; }
+    .btn {
+    .btn-danger {
+    .btn-danger:hover {
+    .btn-primary {
+    .btn-primary:hover {
+    .btn:focus-visible,
+    .btn:hover {
+    .c-amber      { color: var(--amber); }
+    .c-azure      { color: var(--azure); }
+    .c-azure-dk   { color: var(--azure-dark); }
+    .c-azure-lt   { color: var(--azure-light); }
+    .c-border     { color: var(--border-text); }
+    .c-dim        { color: var(--dim); }
+    .c-ember      { color: var(--ember); }
+    .c-error      { color: var(--error); }
+    .c-jade       { color: var(--jade); }
+    .c-pewter     { color: var(--pewter); }
+    .c-rose       { color: var(--rose); }
+    .c-silver     { color: var(--silver); }
+    .dash-card {
+    .dash-card-count {
+    .dash-card-label {
+    .dash-card:focus-visible,
+    .dash-card:hover {
+    .dash-grid {
+    .empty {
+    .event-card .note-header {
+    .event-card {
+    .form-actions {
+    .form-error {
+    .form-group label {
+    .form-group {
+    .form-input,
+    .form-input.input-error,
+    .form-input::placeholder,
+    .form-input:focus-visible,
+    .form-select {
+    .form-select {
+    .form-select.input-error {
+    .form-select:focus-visible {
+    .form-textarea {
+    .form-textarea,
+    .form-textarea.input-error,
+    .form-textarea::placeholder {
+    .form-textarea:focus-visible,
+    .graph-controls {
+    .graph-frame .mermaid {
+    .graph-frame {
+    .graph-frame.graph-compact {
+    .graph-legend span {
+    .graph-legend {
+    .graph-line {
+    .graph-line.dashed {
+    .graph-nav a.active {
+    .graph-nav {
+    .graph-phase {
+    .graph-phase-title {
+    .graph-section {
+    .graph-section::before {
+    .graph-stack {
+    .graph-swatch {
+    .graph-swatch.cancelled { background: #3d2525; border-color: #eb5757; }
+    .graph-swatch.done { background: #20382f; border-color: #7bd88f; }
+    .graph-swatch.iteration { background: #17324d; border-color: #67b7dc; }
+    .graph-swatch.open { background: #2f2f2f; border-color: #d6d6d6; }
+    .graph-swatch.progress { background: #463814; border-color: #f2c94c; }
+    .id-prefix { color: var(--azure); font-weight: 700; }
+    .id-rest   { color: var(--pewter); }
+    .italic       { font-style: italic; }
+    .kanban {
+    .kanban-card a:focus-visible {
+    .kanban-card {
+    .kanban-card-meta {
+    .kanban-card-title {
+    .kanban-card:last-child { margin-bottom: 0; }
+    .kanban-col {
+    .kanban-col-header {
+    .list-table td { overflow-wrap: break-word; word-break: break-word; }
+    .list-table { table-layout: fixed; }
+    .md-content a { color: var(--azure); text-decoration: underline; }
+    .md-content blockquote {
+    .md-content code { color: var(--ember); }
+    .md-content h1,
+    .md-content h2,
+    .md-content h3,
+    .md-content h4,
+    .md-content h5,
+    .md-content h6 {
+    .md-content input[type="checkbox"] {
+    .md-content ol {
+    .md-content p { margin: 8px 0; }
+    .md-content pre code { color: var(--silver); }
+    .md-content pre {
+    .md-content table td {
+    .md-content table th {
+    .md-content table {
+    .md-content ul,
+    .md-preview {
+    .md-preview-container .form-textarea,
+    .md-preview-container .md-preview {
+    .md-preview-container label { margin-right: auto; }
+    .md-preview-container {
+    .md-preview-toggle { margin-bottom: 5px; }
+    .md-preview.active { display: block; }
+    .nav a {
+    .nav a.active { color: var(--silver); border-bottom-color: var(--azure); font-weight: 500; }
+    .nav a:focus-visible,
+    .nav a:hover { color: var(--silver); text-decoration: none; }
+    .nav {
+    .nav-brand {
+    .note-agent-badge {
+    .note-avatar {
+    .note-body {
+    .note-card {
+    .note-header {
+    .note-meta {
+    .priority { color: var(--pewter); }
+    .rel-modal {
+    .rel-modal.open { display: block; }
+    .rel-pending { margin-top: 8px; }
+    .rel-pending-item .rel-remove {
+    .rel-pending-item .rel-remove:hover { text-decoration: underline; }
+    .rel-pending-item {
+    .rel-remove:focus-visible,
+    .rel-result-item .c-dim { margin-right: 6px; }
+    .rel-result-item {
+    .rel-result-item:focus-visible,
+    .rel-result-item:hover { background: var(--dusk); }
+    .rel-results {
+    .rel-search { margin-bottom: 12px; }
+    .rel-type-btn {
+    .rel-type-btn.active { border-color: var(--azure); color: var(--azure); background: rgba(78,168,224,0.1); }
+    .rel-type-btn:focus-visible,
+    .rel-type-btn:hover { border-color: var(--azure-dark); color: var(--silver); }
+    .rel-types {
+    .rule {
+    .search-input {
+    .search-input::placeholder {
+    .search-input:focus-visible {
+    .section-heading {
+    .shell {
+    .skip-link {
+    .skip-link:focus {
+    .status-blocked     { color: var(--error); font-weight: 700; }
+    .status-blocking    { color: var(--amber); font-weight: 700; }
+    .status-cancelled   { color: var(--dim); }
+    .status-done        { color: var(--jade); }
+    .status-in-progress { color: var(--amber); }
+    .status-open        { color: var(--silver); }
+    .summary {
+    .tag { color: var(--azure); font-style: italic; }
+    .term {
+    .term-bar {
+    .term-body {
+    .term-title {
+    .visually-hidden {
+    /* -- base ----------------------------------------------------------- */
+    /* -- color utilities ------------------------------------------------ */
+    /* -- dashboard cards ------------------------------------------------ */
+    /* -- empty state ---------------------------------------------------- */
+    /* -- focus-visible -------------------------------------------------- */
+    /* -- forms ---------------------------------------------------------- */
+    /* -- graph pages ---------------------------------------------------- */
+    /* -- id display ----------------------------------------------------- */
+    /* -- kanban board --------------------------------------------------- */
+    /* -- layout --------------------------------------------------------- */
+    /* -- markdown preview ----------------------------------------------- */
+    /* -- markdown rendered content -------------------------------------- */
+    /* -- nav ------------------------------------------------------------ */
+    /* -- note cards ------------------------------------------------------ */
+    /* -- palette -------------------------------------------------------- */
+    /* -- priority badge ------------------------------------------------- */
+    /* -- relationships modal -------------------------------------------- */
+    /* -- reset ---------------------------------------------------------- */
+    /* -- root font size ------------------------------------------------- */
+    /* -- search form ---------------------------------------------------- */
+    /* -- section heading ------------------------------------------------ */
+    /* -- separator ------------------------------------------------------ */
+    /* -- skip navigation ------------------------------------------------ */
+    /* -- status badges -------------------------------------------------- */
+    /* -- summary line --------------------------------------------------- */
+    /* -- tables --------------------------------------------------------- */
+    /* -- tags ----------------------------------------------------------- */
+    /* -- terminal card -------------------------------------------------- */
+    /* -- visually hidden (accessible to screen readers) ----------------- */
+    // -- Mermaid initialization --
+    // -- Navigating selects (e.g. kanban column caps) --
+    // The value of each option is a full URL; changing the select navigates
+    // fragment swap) work without re-binding.
+    // there. Delegated from document so newly-rendered selects (after an SSE
+    :root {
+    </header>
+    </main>
+    <a class="btn btn-primary" href="/graphs/relationships">active</a>
+    <a class="btn" href="/graphs/relationships?all=1">all</a>
+    <header>
+    <main id="main-content">
+    a { color: var(--azure); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    body {
+    document.addEventListener('change', function(e) {
+    html { font-size: 100%; }
+    table {
+    td {
+    th {
+    tr:last-child td { border-bottom: none; }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    })();
+    });
+  </div>
+  </div>
+  </script>
+  </style>
+  <a class="active" href="/graphs/relationships">relationships</a>
+  <a class="btn" href="/graphs/relationships?direction=LR">LR</a>
+  <a class="btn" href="/graphs/relationships?direction=TB">TB</a>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <a href="/graphs/phases">phases</a>
+  <div class="graph-stack">
+  <div class="shell">
+  <meta charset="UTF-8">
+  <meta name="csrf-token" content="<CSRF:43>">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script nonce="<NONCE:22>">
+  <script src="/static/forms.js"></script>
+  <script src="/static/live.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <span class="section-heading">graphs</span>
+  <span><b class="graph-line dashed"></b>iteration order</span>
+  <span><b class="graph-line"></b>relationship</span>
+  <span><b class="graph-swatch cancelled"></b>cancelled</span>
+  <span><b class="graph-swatch done"></b>done/completed</span>
+  <span><b class="graph-swatch iteration"></b>iteration</span>
+  <span><b class="graph-swatch open"></b>open task</span>
+  <span><b class="graph-swatch progress"></b>in progress</span>
+  <style nonce="<NONCE:22>">
+  <title>graphs -- gest</title>
+  T_<id36><m12> -- &#34;blocks&#34; --&#62; T_<id38><m12></div>
+  T_<id36><m12> -- &#34;blocks&#34; --&#62; T_<id38><m12></div>
+  T_<id36><m12>[&#34;<id36> | Phase one A | open&#34;]
+  T_<id36><m12>[&#34;<id36> | Phase one A | open&#34;]
+  T_<id38><m12>[&#34;<id38> | Phase two | open&#34;]
+  T_<id38><m12>[&#34;<id38> | Phase two | open&#34;]
+  T_<id5><m12>[&#34;<id5> | Ship release | in-progress | P0&#34;]
+  class T_<id36><m12> open;
+  class T_<id36><m12> open;
+  class T_<id38><m12> open;
+  class T_<id38><m12> open;
+  class T_<id5><m12> progress;
+  classDef active fill:#15391f,stroke:#6fcf97,color:#f7fff9;
+  classDef active fill:#15391f,stroke:#6fcf97,color:#f7fff9;
+  classDef active fill:#15391f,stroke:#6fcf97,color:#f7fff9;
+  classDef cancelled fill:#3d2525,stroke:#eb5757,color:#fff4f4;
+  classDef cancelled fill:#3d2525,stroke:#eb5757,color:#fff4f4;
+  classDef cancelled fill:#3d2525,stroke:#eb5757,color:#fff4f4;
+  classDef done fill:#20382f,stroke:#7bd88f,color:#f1fff3;
+  classDef done fill:#20382f,stroke:#7bd88f,color:#f1fff3;
+  classDef done fill:#20382f,stroke:#7bd88f,color:#f1fff3;
+  classDef iteration fill:#17324d,stroke:#67b7dc,color:#f6fbff;
+  classDef iteration fill:#17324d,stroke:#67b7dc,color:#f6fbff;
+  classDef iteration fill:#17324d,stroke:#67b7dc,color:#f6fbff;
+  classDef legend fill:#11161c,stroke:#6b7280,color:#e5e7eb;
+  classDef legend fill:#11161c,stroke:#6b7280,color:#e5e7eb;
+  classDef legend fill:#11161c,stroke:#6b7280,color:#e5e7eb;
+  classDef open fill:#2f2f2f,stroke:#d6d6d6,color:#ffffff;
+  classDef open fill:#2f2f2f,stroke:#d6d6d6,color:#ffffff;
+  classDef open fill:#2f2f2f,stroke:#d6d6d6,color:#ffffff;
+  classDef progress fill:#463814,stroke:#f2c94c,color:#fff8db;
+  classDef progress fill:#463814,stroke:#f2c94c,color:#fff8db;
+  classDef progress fill:#463814,stroke:#f2c94c,color:#fff8db;
+  click T_<id36><m12> &#34;/tasks/<ID36>&#34; _self
+  click T_<id36><m12> &#34;/tasks/<ID36>&#34; _self
+  click T_<id38><m12> &#34;/tasks/<ID38>&#34; _self
+  click T_<id38><m12> &#34;/tasks/<ID38>&#34; _self
+  click T_<id5><m12> &#34;/tasks/<ID5>&#34; _self</div>
+<!DOCTYPE html>
+</body>
+</div>
+</div>
+</div>
+</head>
+</html><body >
+<div class="graph-controls">
+<div class="graph-legend" aria-label="Legend">
+<div class="graph-nav">
+<head>
+<html lang="en">
+<p class="summary">3 tasks · TB</p>
+HTTP/1.1 200 OK
+content-length: 27116
+content-security-policy: default-src 'self'; script-src 'self' 'nonce-<NONCE:22>' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+content-type: text/html; charset=utf-8
+date: <HTTPDATE>
+permissions-policy: accelerometer=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), interest-cohort=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()
+referrer-policy: no-referrer
+set-cookie: gest_csrf=<CSRF:43.11.43>; Path=/; Max-Age=86400; SameSite=Strict; HttpOnly
+x-content-type-options: nosniff
+x-frame-options: DENY
+--- stderr ---

@@ -17,12 +17,12 @@ priv fn round(s: str) -> str {
     }
 }
 
-test "from_str sorts object keys and keeps the last duplicate" {
+test "extra::serde_json::from_str sorts object keys and keeps the last duplicate" {
     assert round("{\"b\":1,\"a\":{\"z\":true,\"y\":null},\"b\":2}") == "{\"a\":{\"y\":null,\"z\":true},\"b\":2}"
     assert round(" [1, -2, 2.5, \"x\", [], {}] ") == "[1,-2,2.5,\"x\",[],{}]"
 }
 
-test "numbers parse to PosInt, NegInt or Float as serde_json does" {
+test "extra::serde_json::numbers parse to PosInt, NegInt or Float as serde_json does" {
     assert from_str("42")? == Value.Number { n: .PosInt { v: 42 } }
     assert from_str("-42")? == Value.Number { n: .NegInt { v: -42 } }
     assert from_str("-0")? == Value.Number { n: .Float { v: -0.0 } }
@@ -39,14 +39,14 @@ test "numbers parse to PosInt, NegInt or Float as serde_json does" {
     assert round("0e99999999999") == "0.0"
 }
 
-test "string escapes decode and encode as serde_json does" {
+test "extra::serde_json::string escapes decode and encode as serde_json does" {
     assert from_str("\"a\\u00e9\\ud83d\\ude00\\n\\/\"")? == Value.String { s: "a\u{e9}\u{1F600}\n/" }
     let out = ""
     quote(mut out, "q\"b\\\u{1}\u{7f}\t")
     assert out == "\"q\\\"b\\\\\\u0001\u{7f}\\t\""
 }
 
-test "parse errors carry serde_json's message and position" {
+test "extra::serde_json::parse errors carry serde_json's message and position" {
     assert parse_err("") == "EOF while parsing a value at line 1 column 0"
     assert parse_err("{not json}") == "key must be a string at line 1 column 2"
     assert parse_err("{not json") == "key must be a string at line 1 column 2"
@@ -78,7 +78,7 @@ test "parse errors carry serde_json's message and position" {
     assert parse_err("{\n  \"a\": x}") == "expected value at line 2 column 8"
 }
 
-test "the recursion limit is 128 levels" {
+test "extra::serde_json::the recursion limit is 128 levels" {
     let deep = ""
     for _ in 0..127 {
         deep.push("[")
@@ -90,14 +90,14 @@ test "the recursion limit is 128 levels" {
     assert parse_err("[${deep}]") == "recursion limit exceeded at line 1 column 128"
 }
 
-test "to_string_pretty indents by two and writes empty containers inline" {
+test "extra::serde_json::to_string_pretty indents by two and writes empty containers inline" {
     let v = from_str("{\"k\":1,\"a\":[],\"o\":{},\"l\":[true,{\"x\":null}]}")?
     assert to_string_pretty(v) == "{\n  \"a\": [],\n  \"k\": 1,\n  \"l\": [\n    true,\n    {\n      \"x\": null\n    }\n  ],\n  \"o\": {}\n}"
     assert to_string_pretty(Value.from_f64(2.0)) == "2.0"
     assert Value.from_f64(std.f64.INFINITY) == Value.Null
 }
 
-test "map_insert keeps keys sorted by bytes and map_remove removes" {
+test "extra::serde_json::map_insert keeps keys sorted by bytes and map_remove removes" {
     let m: Vec<Entry> = []
     assert map_insert(mut m, "b", Value.from_i64(1)) == .None
     assert map_insert(mut m, "B", Value.from_i64(2)) == .None

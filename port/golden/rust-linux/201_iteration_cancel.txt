@@ -1,0 +1,19 @@
+cmd: gest iteration cancel <id35> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "completed_at": "<TS1:T.9Z>",
+  "created_at": "<TS2:T.9Z>",
+  "description": "",
+  "id": "<ID35>",
+  "metadata": {},
+  "project_id": "<ID1>",
+  "status": "cancelled",
+  "title": "Sprint two",
+  "updated_at": "<TS1:T.9Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

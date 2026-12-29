@@ -1,0 +1,7 @@
+cmd: gest artifact create -m kind=note -q
+cwd: <ROOT>/proj
+stdin: $'# Stdin artifact\n\nPiped body text.\n'
+exit: 0
+--- stdout ---
+<id26>
+--- stderr ---

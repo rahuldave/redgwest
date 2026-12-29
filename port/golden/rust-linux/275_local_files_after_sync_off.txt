@@ -1,0 +1,16 @@
+sh: find .gest -type f | LC_ALL=C sort
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+.gest/artifact/<ID48>.md
+.gest/author/<IDnew>.yaml
+.gest/event/<YYYY-MM>/<IDnew>.yaml
+.gest/event/<YYYY-MM>/<IDnew>.yaml
+.gest/event/<YYYY-MM>/<IDnew>.yaml
+.gest/gest.db
+.gest/iteration/<ID49>.yaml
+.gest/project.yaml
+.gest/tag/<IDnew>.yaml
+.gest/tag/<IDnew>.yaml
+.gest/task/<ID46>.yaml
+--- stderr ---

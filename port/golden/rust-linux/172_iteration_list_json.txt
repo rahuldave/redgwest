@@ -1,0 +1,48 @@
+cmd: gest iteration list --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "completed_at": null,
+    "created_at": "<TS1:T.9Z>",
+    "description": "",
+    "id": "<ID35>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "status": "active",
+    "title": "Sprint two",
+    "updated_at": "<TS1:T.9Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "completed_at": null,
+    "created_at": "<TS2:T.9Z>",
+    "description": "",
+    "id": "<ID34>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "status": "active",
+    "title": "Sprint json",
+    "updated_at": "<TS2:T.9Z>",
+    "relationships": [],
+    "tags": []
+  },
+  {
+    "completed_at": null,
+    "created_at": "<TS3:T.9Z>",
+    "description": "First sprint",
+    "id": "<ID33>",
+    "metadata": {},
+    "project_id": "<ID1>",
+    "status": "active",
+    "title": "Sprint one",
+    "updated_at": "<TS3:T.9Z>",
+    "relationships": [],
+    "tags": [
+      "sprint"
+    ]
+  }
+]
+--- stderr ---

@@ -42,9 +42,262 @@ priv fn err(kind: ParseErrorKind) -> ParseError {
     ParseError { kind }
 }
 
-/// `Utc::now()`.
+/// `Utc::now()`: `SystemTime::now()` as seconds and nanoseconds, then
+/// `DateTime::from_timestamp(secs, nanos).unwrap()`. Under the `RustNow` layer (the gest binary)
+/// it reads the clock as Rust does, so it covers every year chrono covers, and it panics as
+/// chrono does on a clock before 1970 or after the year 262142. Without that layer (unit tests)
+/// it reads `std.time.wall_ns()`, which covers 1677 to 2262.
 pub fn DateTime.now() -> DateTime needs { std.sys.Clock } {
-    DateTime.from_timestamp_nanos(std.time.wall_ns())
+    let .Some(p1) = now_probe(1) else {
+        return DateTime.from_timestamp_nanos(std.time.wall_ns())
+    }
+    let .Some(p2) = now_probe(2) else {
+        return DateTime.from_timestamp_nanos(std.time.wall_ns())
+    }
+    loop {
+        let high: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p1)
+        let .Ok(h1) = high else {
+            return DateTime.from_timestamp_nanos(std.time.wall_ns())
+        }
+        if h1 < NOW_MARK {
+            // A real zone offset: no `RustNow` layer.
+            return DateTime.from_timestamp_nanos(std.time.wall_ns())
+        }
+        let low: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p2)
+        let again: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p1)
+        if low is .Ok(lo) && again is .Ok(h2) && h2 == h1 {
+            return DateTime { secs: (h1 - NOW_MARK) * NOW_LOW_SECS + lo / NOW_NANO_SPAN, nanos: (lo % NOW_NANO_SPAN).to_u32() }
+        }
+    }
+}
+
+/// `SystemTime::now()` as seconds since 1970 (negative before) and nanoseconds (0 to 999999999),
+/// with no panic, for the readers of the wall clock that are not chrono's: the CSRF time, the
+/// `date` header, the avatar cache and the rate limit text of self-update. Under the `RustNow`
+/// layer it reads `clock_gettime(CLOCK_REALTIME)` whole; without it (unit tests),
+/// `std.time.wall_ns()`.
+pub fn system_time() -> (i64, i64) needs { std.sys.Clock } {
+    let fallback = DateTime.from_timestamp_nanos(std.time.wall_ns())
+    let .Some(p3) = now_probe(3) else {
+        return (fallback.secs, fallback.nanos.to_i64())
+    }
+    let .Some(p4) = now_probe(4) else {
+        return (fallback.secs, fallback.nanos.to_i64())
+    }
+    loop {
+        let high: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p3)
+        let .Ok(h1) = high else {
+            return (fallback.secs, fallback.nanos.to_i64())
+        }
+        if h1 < NOW_MARK {
+            return (fallback.secs, fallback.nanos.to_i64())
+        }
+        let low: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p4)
+        let again: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(p3)
+        if low is .Ok(lo) && again is .Ok(h2) && h2 == h1 {
+            return ((h1 - RAW_MARK) * NOW_LOW_SECS + lo / NOW_NANO_SPAN, lo % NOW_NANO_SPAN)
+        }
+    }
+}
+
+// `RustNow` answers `DateTime.now` through `std.sys.Clock.zone_offset`, the one Clock call that
+// takes a value and gives an i64 back: a reading of seconds and nanoseconds does not fit the i64
+// nanoseconds of `std.sys.Clock.wall` after 2262. Two probe instants, which gest never asks a
+// zone offset for (gest calls `zone_offset` nowhere else), select the answers:
+// - probe 1: `NOW_MARK` plus the seconds divided by 2^33. A real offset is under one day, so a
+//   value of `NOW_MARK` or more says the layer is there.
+// - probe 2: the seconds modulo 2^33, times 2^30, plus the nanoseconds, all from one reading.
+// `DateTime.now` asks probe 1, probe 2 and probe 1 again, and retries when the two probe 1
+// answers differ (the seconds crossed a multiple of 2^33 between the readings, once in 272 years).
+
+priv const NOW_MARK: i64 = 1_099_511_627_776
+// `system_time` asks probes 3 and 4 in the same way for a reading that may be before 1970: probe
+// 3 gives `RAW_MARK` plus the seconds divided by 2^33, rounded down (at least -2^30), and probe 4
+// the rest, which is not negative. `RAW_MARK - 2^30` is still above any real offset.
+priv const RAW_MARK: i64 = 2_199_023_255_552
+priv const NOW_LOW_SECS: i64 = 8_589_934_592
+priv const NOW_NANO_SPAN: i64 = 1_073_741_824
+
+/// The instant whose zone offset `RustNow` answers with probe `k` (1 or 2): `k` nanoseconds after
+/// the earliest instant a `std.time.Timestamp` holds (1677-09-21T00:12:43.145224192Z). `None`
+/// cannot happen; `DateTime.now` then reads `std.time.wall_ns()`.
+priv fn now_probe(k: u64) -> Option<std.time.Timestamp> {
+    let first: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339("1677-09-21T00:12:43.145224192Z")
+    let .Ok(t) = first else {
+        return .None
+    }
+    let r: Result<std.time.Timestamp, std.Overflow> = try std.time.add(t, std.time.nanos(k))
+    r.ok()
+}
+
+/// The registry path of chrono 0.4.45's source in the oracle's panic locations.
+pub const CHRONO_SRC: str = "${gest.ui.components.molecules.build_info.CARGO_REGISTRY_SRC}/chrono-0.4.45/src"
+/// The last second chrono's `DateTime::from_timestamp` takes: +262142-12-31T23:59:59Z
+/// (`NaiveDate::MAX`).
+pub const MAX_TIMESTAMP_SECS: i64 = 8_210_266_876_799
+
+/// `std.sys.Clock` with `DateTime.now` read as chrono's `Utc::now()` reads it: the C shim's
+/// `clock_gettime(CLOCK_REALTIME)`, as Rust's `SystemTime::now()`. It panics as chrono does, with
+/// Rust's text on stderr and exit 101: before 1970 (`expect`, utc.rs:97:58, with the
+/// `SystemTimeError` that `duration_since` gives), and after `MAX_TIMESTAMP_SECS` (`unwrap` of
+/// `None`, utc.rs:98:76). Every other Clock call goes to the enclosing clock. Wire it at a root:
+/// `provide { gest.config.dirs.Sys } { provide { std.sys.Clock = gest.chrono.RustNow } { .. } }`.
+pub layer RustNow: std.sys.Clock needs { std.sys.Clock, gest.config.dirs.Sys, std.sys.Stdio, std.sys.Process } {
+    fn now() -> u64 {
+        std.sys.Clock.now()
+    }
+    fn wall() -> std.time.Timestamp {
+        std.sys.Clock.wall()
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if now_probe(3) == .Some(t) {
+            let (s, _) = raw_now()
+            return RAW_MARK + floor_div(s, NOW_LOW_SECS)
+        }
+        if now_probe(4) == .Some(t) {
+            let (s, n) = raw_now()
+            return (s - floor_div(s, NOW_LOW_SECS) * NOW_LOW_SECS) * NOW_NANO_SPAN + n
+        }
+        if now_probe(1) == .Some(t) {
+            let (s, _) = rust_now()
+            return NOW_MARK + s / NOW_LOW_SECS
+        }
+        if now_probe(2) == .Some(t) {
+            let (s, n) = rust_now()
+            return (s % NOW_LOW_SECS) * NOW_NANO_SPAN + n
+        }
+        std.sys.Clock.zone_offset(t)?
+    }
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+    }
+}
+
+/// One reading of `SystemTime::now()` as seconds (negative before 1970) and nanoseconds, with no
+/// panic. A failed shim call falls back to `std.sys.Clock.wall`.
+priv fn raw_now() -> (i64, i64) needs { std.sys.Clock, gest.config.dirs.Sys } {
+    let buf = Vec.zeroed_u8(16)
+    if gest.config.dirs.Sys.wall_clock(mut buf) != 0 {
+        let d = DateTime.from_timestamp_nanos(std.time.wall_ns())
+        return (d.secs, d.nanos.to_i64())
+    }
+    (le_i64(buf, 0), le_i64(buf, 8))
+}
+
+/// `a` divided by `b` (> 0), rounded down.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// One reading of `Utc::now()`: seconds and nanoseconds, which chrono takes; a reading it refuses
+/// ends the process with chrono's panic. A failed shim call falls back to `std.sys.Clock.wall`.
+priv fn rust_now() -> (i64, i64) needs { std.sys.Clock, gest.config.dirs.Sys, std.sys.Stdio, std.sys.Process } {
+    let buf = Vec.zeroed_u8(16)
+    if gest.config.dirs.Sys.wall_clock(mut buf) != 0 {
+        let d = DateTime.from_timestamp_nanos(std.time.wall_ns())
+        return (d.secs, d.nanos.to_i64())
+    }
+    let s = le_i64(buf, 0)
+    let n = le_i64(buf, 8)
+    if s < 0 {
+        let (secs, nanos) = before_epoch(s, n)
+        return refused("${CHRONO_SRC}/offset/utc.rs:97:58", "system time before Unix epoch: SystemTimeError(${debug_duration(secs, nanos)})")
+    }
+    if s > MAX_TIMESTAMP_SECS {
+        return refused("${CHRONO_SRC}/offset/utc.rs:98:76", "called `Option::unwrap()` on a `None` value")
+    }
+    (s, n)
+}
+
+/// chrono's panic at `location` with `payload`. Inside a `gest serve` request
+/// (`gest.store.sqlite.request_begin`) Rust's panic ends that request's task only: the panic is
+/// recorded for the calling thread, which runs no more SQL but a rollback and writes no more log
+/// lines, and the worker then answers as the panicked task (the hook's text, the connection
+/// dropped). The reading given back, the epoch, is never stored. Anywhere else the panic ends the
+/// process (`now_panic`).
+priv fn refused(location: str, payload: str) -> (i64, i64) needs { gest.config.dirs.Sys, std.sys.Stdio, std.sys.Process } {
+    if gest.config.dirs.Sys.request_panic(std.bytes.of_str(location), std.bytes.of_str(payload)) == 0 {
+        now_panic(location, payload)
+    }
+    (0, 0)
+}
+
+/// The panic of the main thread at `location` with `payload`, as Rust's default hook writes it,
+/// then exit 101 as a Rust process that panics in `main` ends. The thread id and `RUST_BACKTRACE`
+/// come from the shim: `std.sys.Env` is not shareable, so the clock layer cannot hold it.
+priv fn now_panic(location: str, payload: str) needs { gest.config.dirs.Sys, std.sys.Stdio, std.sys.Process } {
+    let buf = Vec.zeroed_u8(256)
+    let n = gest.config.dirs.Sys.rust_backtrace(mut buf)
+    if n > 256 {
+        buf = Vec.zeroed_u8(n.to_u64())
+        n = gest.config.dirs.Sys.rust_backtrace(mut buf)
+    }
+    let style: Option<str> = if n < 0 || n.to_u64() > buf.len() { .None } else {
+        let t = std.text.Builder.new()
+        t.push_utf8_lossy(buf.view_of()[0..n.to_u64()])
+        .Some(t.to_str())
+    }
+    let text = gest.io.panic_text_with("${gest.config.dirs.Sys.thread_id()}", style, location, payload)
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) ?? ()
+    // Rust's unwinding drops every statement and connection: the same, then the exit.
+    let _ = gest.config.dirs.Sys.close_all_databases()
+    std.sys.Process.exit(101)
+}
+
+/// The little-endian i64 at `at` in `b`.
+priv fn le_i64(b: Vec<u8>, at: u64) -> i64 {
+    let top = b[at + 7].to_i64()
+    let v: i64 = if top >= 128 { top - 256 } else { top }
+    let k: u64 = 7
+    while k > 0 {
+        k -= 1
+        v = v * 256 + b[at + k].to_i64()
+    }
+    v
+}
+
+/// `UNIX_EPOCH - t` for a reading `t` of `s` seconds (negative) and `n` nanoseconds, as Rust's
+/// `Timespec::sub_timespec` gives it: whole seconds as u64 and nanoseconds.
+pub fn before_epoch(s: i64, n: i64) -> (u64, u64) {
+    // -s as u64, also for i64::MIN.
+    let whole: u64 = if s == std.i64.MIN { 9_223_372_036_854_775_808 } else { (0 - s).to_u64() }
+    if n == 0 {
+        return (whole, 0)
+    }
+    (whole - 1, (1_000_000_000 - n).to_u64())
+}
+
+/// Rust's `Debug` for a `Duration` of `secs` seconds and `nanos` nanoseconds, without a precision
+/// (library/core/src/time.rs `fmt_decimal`): the largest of `s`, `ms`, `µs` and `ns` that has a
+/// whole part, and every fraction digit up to the last that is not zero.
+pub fn debug_duration(secs: u64, nanos: u64) -> str {
+    if secs > 0 {
+        return decimal(secs, nanos, 100_000_000, "s")
+    }
+    if nanos >= 1_000_000 {
+        return decimal(nanos / 1_000_000, nanos % 1_000_000, 100_000, "ms")
+    }
+    if nanos >= 1_000 {
+        return decimal(nanos / 1_000, nanos % 1_000, 100, "µs")
+    }
+    decimal(nanos, 0, 1, "ns")
+}
+
+priv fn decimal(whole: u64, frac: u64, divisor: u64, suffix: str) -> str {
+    let out = "${whole}"
+    let f = frac
+    let d = divisor
+    if f > 0 {
+        out.push(".")
+        while f > 0 && d > 0 {
+            out.push("${f / d}")
+            f = f % d
+            d = d / 10
+        }
+    }
+    out.push(suffix)
+    out
 }
 
 /// The instant `ns` nanoseconds after the epoch (`DateTime::from_timestamp_nanos`).

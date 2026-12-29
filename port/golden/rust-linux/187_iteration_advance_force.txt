@@ -1,0 +1,10 @@
+cmd: gest iteration advance <id33> --force
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  advanced iteration  <id33>
+
+  title       Sprint one
+  from phase  1
+  to phase    2
+--- stderr ---

@@ -759,3 +759,13 @@ test "extra::web::task::compute_blocking_reads_both_directions" {
         assert shown_a == ""
     }
 }
+
+// Issue 19 (m06): Rust matches the raw texts "20" and "50" only, so 30 and every other count is
+// 10. port/scripts/issue19_web.py checks the board pages against the oracle.
+test "extra::issue19::parse_board_limit_gives_ten_for_thirty_and_every_other_count" {
+    for v in ["30", "40", "5", "19", "21", "49", "51", "100", "0", "2", "25", "200", "20 ", "50\n", "2O"] {
+        assert parse_board_limit(.Some(v.clone())) == 10
+    }
+    assert parse_board_limit(.Some("20")) == 20
+    assert parse_board_limit(.Some("50")) == 50
+}

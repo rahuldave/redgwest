@@ -1,0 +1,6 @@
+cmd: gest tag list
+cwd: <ROOT>/other
+exit: 0
+--- stdout ---
+  no tags
+--- stderr ---

@@ -1,0 +1,8 @@
+cmd: gest iteration update <id33> -t Sprint\ one\ \(renamed\) -m goal=ship
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  updated iteration  <id33>
+
+  title  Sprint one (renamed)
+--- stderr ---

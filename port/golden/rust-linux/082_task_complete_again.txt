@@ -1,0 +1,8 @@
+cmd: gest task complete <id3>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  completed task  <id3>
+
+  title  Design the schema
+--- stderr ---

@@ -1,0 +1,49 @@
+cmd: gest iteration graph <id33> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "id": "<ID33>",
+  "tasks": [
+    {
+      "blocked_by": [],
+      "id": "<id36>",
+      "is_blocking": true,
+      "phase": 1,
+      "priority": null,
+      "status": "open",
+      "title": "Phase one A"
+    },
+    {
+      "blocked_by": [],
+      "id": "<id37>",
+      "is_blocking": false,
+      "phase": 1,
+      "priority": 1,
+      "status": "open",
+      "title": "Phase one B"
+    },
+    {
+      "blocked_by": [
+        "<id36>"
+      ],
+      "id": "<id38>",
+      "is_blocking": false,
+      "phase": 2,
+      "priority": null,
+      "status": "open",
+      "title": "Phase two"
+    },
+    {
+      "blocked_by": [],
+      "id": "<id5>",
+      "is_blocking": false,
+      "phase": 3,
+      "priority": 0,
+      "status": "in-progress",
+      "title": "Ship release"
+    }
+  ],
+  "title": "Sprint one"
+}
+--- stderr ---

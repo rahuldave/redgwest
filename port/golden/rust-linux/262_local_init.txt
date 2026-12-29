@@ -1,0 +1,9 @@
+cmd: gest init --local
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  ✓  initialized project  <id45>
+
+  root      <ROOT>/local
+  gest dir  .gest/
+--- stderr ---

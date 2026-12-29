@@ -23,7 +23,11 @@ For each Blood test in the work packages' test files (those that hold one of the
 the test files beside them, outside the package root, that hold no test of another work
 package) it reports:
 
-- multi-id: the name holds more than one tests.tsv id;
+- multi-id: the name holds more than one tests.tsv id.
+
+For every compiled Blood test, in every file of every package (root files and new directories
+too, whichever work packages are given), it reports:
+
 - trivial check: an `assert` that always holds (`assert true`, `assert x == x`,
   `assert x == x.clone()`, an expression of literals only such as `assert 1 + 1 == 2`, an
   `|| true`, or an assert on locals bound to literals and never changed, such as
@@ -36,6 +40,23 @@ package) it reports:
 
 It then prints the summary line `WPxx: N Rust tests, P ported, M missing`, and the count of the
 other tests in those files, which port no Rust test, with how many of them are named `extra::`.
+
+Last, it sorts every compiled Blood test, in every package and not only the work packages' files,
+into exactly one kind:
+
+- ported: the name stands for exactly one tests.tsv id and does not start with `extra::`;
+- extra: the name starts with `extra::` and holds no tests.tsv id;
+- unmarked: the name holds no tests.tsv id and does not start with `extra::`, so nothing shows
+  that the test is new;
+- mislabelled: the name starts with `extra::` but holds a tests.tsv id, so it is both. Here an id
+  counts after `::` too, so `extra::area::ID` is mislabelled;
+- multi-id: the name holds more than one tests.tsv id.
+
+A test that `blood test --list` lists but that the lexer does not find in the source is reported
+as `unmatched`, since it cannot be sorted.
+
+It reports each test of the last three kinds and prints the line
+`all tests: T compiled, P ported, E extra, U unmarked, L mislabelled, M multi-id, N unmatched`.
 It exits 1 when anything above is reported.
 """
 
@@ -419,6 +440,18 @@ def is_checked(code, raw=None):
     return bool(CHECK_RE.search(live_checks(code))) and not trivial_checks(code, raw)
 
 
+def hollow_report(tests):
+    """The `trivial check` and `no check` lines for every test in `tests`, a list of (name,
+    relative file, body, masked body), whatever file it sits in."""
+    out = []
+    for name, path, body, code in tests:
+        for why in trivial_checks(code, body):
+            out.append(f"trivial check: {path}: {name}: {why}")
+        if not CHECK_RE.search(live_checks(code)):
+            out.append(f"no check: {path}: {name}")
+    return out
+
+
 def compiled_names(pkg_dir):
     """The full names (`namespace.test name`) of the tests `blood test --list` compiles in the
     package at `pkg_dir`."""
@@ -514,6 +547,33 @@ def holds_token(name, test_id):
         start = i + 1
 
 
+def follows_path(name, test_id):
+    """Whether `name` holds `test_id` with no token character after it and no letter, digit or `_`
+    before it, so a `::` before it is allowed."""
+    start = 0
+    while True:
+        i = name.find(test_id, start)
+        if i < 0:
+            return False
+        j = i + len(test_id)
+        after = name[j] if j < len(name) else ""
+        if (i == 0 or not IDENT.match(name[i - 1])) and not (after and TOKEN_CHARS.match(after)):
+            return True
+        start = i + 1
+
+
+def classify(name, all_ids):
+    """The kind of the Blood test `name`: "ported", "extra", "unmarked", "mislabelled" or
+    "multi-id" (see the module doc)."""
+    ids = [i for i in all_ids if holds_token(name, i)]
+    if name.startswith("extra::"):
+        # Here an id also counts after `::`, so `extra::<id>` and `extra::area::<id>` are caught.
+        return "mislabelled" if ids or any(follows_path(name, i) for i in all_ids) else "extra"
+    if len(ids) == 1:
+        return "ported"
+    return "multi-id" if ids else "unmarked"
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
@@ -560,7 +620,9 @@ def main(argv):
             problems += 1
             print(f"not compiled: {path}: {name} is test text that `blood test --list` does not list")
     for name in unmatched:
-        print(f"note: compiled test with no source match: {name}")
+        # A listed test the lexer cannot find cannot be sorted into ported or extra below.
+        problems += 1
+        print(f"unmatched: compiled test with no source match, so it cannot be classified: {name}")
 
     # The work package's test files: those that port one of its tests, and the other test files
     # beside them that port no test of another work package.
@@ -580,6 +642,10 @@ def main(argv):
 
     extra = 0
     extra_named = 0
+    # Every test of every package must be able to fail, in the work packages' files or not.
+    for line in hollow_report(tests):
+        problems += 1
+        print(line)
     for name, path, body, code in tests:
         if path not in scope:
             continue
@@ -587,13 +653,6 @@ def main(argv):
         if len(ids) > 1:
             problems += 1
             print(f"multi-id: {path}: {name} holds {len(ids)} ids")
-        trivial = trivial_checks(code, body)
-        for why in trivial:
-            problems += 1
-            print(f"trivial check: {path}: {name}: {why}")
-        if not CHECK_RE.search(live_checks(code)):
-            problems += 1
-            print(f"no check: {path}: {name}")
         if not ids:
             extra += 1
             if name.startswith("extra::"):
@@ -602,6 +661,24 @@ def main(argv):
     label = " ".join(sorted(packages))
     print(f"{label}: {len(rows)} Rust tests, {len(rows) - len(missing)} ported, {len(missing)} missing")
     print(f"{label}: {extra} extra tests that port no Rust test ({extra_named} named extra::, {extra - extra_named} other)")
+
+    # Every compiled test, in every package: ported or extra, never neither and never both.
+    kinds = {k: 0 for k in ("ported", "extra", "unmarked", "mislabelled", "multi-id")}
+    for name, path, body, code in tests:
+        kind = classify(name, all_ids)
+        kinds[kind] += 1
+        if kind == "unmarked":
+            problems += 1
+            print(f"unmarked: {path}: {name} holds no tests.tsv id and is not named extra::")
+        elif kind == "mislabelled":
+            problems += 1
+            print(f"mislabelled: {path}: {name} is named extra:: but holds a tests.tsv id")
+        elif kind == "multi-id" and path not in scope:
+            problems += 1
+            print(f"multi-id: {path}: {name} holds more than one tests.tsv id")
+    print(f"all tests: {len(tests)} compiled, {kinds['ported']} ported, {kinds['extra']} extra, "
+          f"{kinds['unmarked']} unmarked, {kinds['mislabelled']} mislabelled, {kinds['multi-id']} multi-id, "
+          f"{len(unmatched)} unmatched")
     return 1 if missing or problems else 0
 
 

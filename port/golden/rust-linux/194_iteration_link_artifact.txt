@@ -1,0 +1,9 @@
+cmd: gest iteration link <id33> <id24> --artifact
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  linked iteration  <id33>
+
+  rel     relates-to
+  target  <id24>
+--- stderr ---

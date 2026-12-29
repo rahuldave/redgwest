@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Self-test of reconcile_tests.py: test bodies that cannot fail must be flagged, and bodies that
-can fail must not be.
+can fail must not be. Each test name must sort into the right kind: ported, extra, unmarked,
+mislabelled or multi-id.
+
+It also checks that the whole-tree report (`hollow_report`) flags hollow tests in files that no
+work package owns, such as a root-level file or a new directory.
 
 Usage: python3 port/scripts/reconcile_selftest.py
 
@@ -51,12 +55,51 @@ LIVE = {
 }
 
 
+# Test names and the kind each must get, against the ids below.
+IDS = ["store::repo::task::tests::it_creates", "cli::commands::init::tests::it_works", "a::b::it"]
+NAMES = {
+    "store::repo::task::tests::it_creates": "ported",
+    "the round trip of store::repo::task::tests::it_creates": "ported",
+    "extra::store::sqlite::open sets WAL and foreign keys": "extra",
+    "extra::a::b::it_more": "extra",
+    "x::a::b::it": "unmarked",
+    "open sets WAL and foreign keys": "unmarked",
+    "store::sqlite::open sets WAL": "unmarked",
+    "extra": "unmarked",
+    "Extra::cli::flags": "unmarked",
+    " extra::cli::flags": "unmarked",
+    "extra::store::repo::task::tests::it_creates": "mislabelled",
+    "extra::issue1::a::b::it": "mislabelled",
+    "a::b::it and cli::commands::init::tests::it_works": "multi-id",
+}
+
+
 def findings(body):
     mask, _ = rt.Lexer(body).run()
     out = rt.trivial_checks(mask, body)
     if not rt.CHECK_RE.search(rt.live_checks(mask)):
         out.append("no check")
     return out
+
+
+# Hollow tests in files that no work package owns: a root-level file and a new directory. The
+# whole-tree report must flag each one, whatever the work packages' scope.
+OUTSIDE = [
+    ("extra::zz::no_check", "zz_attack_tests.blood", "let v = f()\n"),
+    ("extra::zz::returns_first", "zz_attack_tests.blood", "return\nassert f() == 1\n"),
+    ("extra::zz::self_compare", "web/zzarea/zz_tests.blood", "let v = f()\nassert v == v\n"),
+    ("extra::zz::under_a_condition", "web/zzarea/zz_tests.blood", "if f() {\n    assert g() == 1\n}\n"),
+]
+
+
+def outside_misses():
+    """The OUTSIDE tests that hollow_report does not flag, and the live one it flags."""
+    tests = [(n, p, b, rt.Lexer(b).run()[0]) for n, p, b in OUTSIDE]
+    tests.append(("extra::zz::live", "zz_attack_tests.blood", "assert f() == 1\n", "assert f() == 1\n"))
+    lines = rt.hollow_report(tests)
+    missed = [n for n, p, _ in OUTSIDE if not any(f": {p}: {n}" in line or f": {p}: {n}:" in line for line in lines)]
+    wrong = [line for line in lines if "extra::zz::live" in line]
+    return missed, wrong
 
 
 def main():
@@ -71,7 +114,20 @@ def main():
             bad += 1
             print(f"flagged wrongly: {name}: {got}")
     print(f"reconcile self-test: {len(HOLLOW) + len(LIVE) - bad}/{len(HOLLOW) + len(LIVE)} bodies read right")
-    return 1 if bad else 0
+    wrong = 0
+    for name, want in NAMES.items():
+        got = rt.classify(name, IDS)
+        if got != want:
+            wrong += 1
+            print(f"misclassified: {name!r} is {got}, want {want}")
+    print(f"reconcile self-test: {len(NAMES) - wrong}/{len(NAMES)} names classified right")
+    missed, flagged = outside_misses()
+    for n in missed:
+        print(f"not flagged outside the work packages' files: {n}")
+    for line in flagged:
+        print(f"flagged wrongly outside the work packages' files: {line}")
+    print(f"reconcile self-test: {len(OUTSIDE) - len(missed)}/{len(OUTSIDE)} tests outside the work packages' files flagged")
+    return 1 if bad or wrong or missed or flagged else 0
 
 
 if __name__ == "__main__":

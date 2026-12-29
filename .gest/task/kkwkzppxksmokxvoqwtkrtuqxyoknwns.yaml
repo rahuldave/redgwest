@@ -1,0 +1,9 @@
+id: kkwkzppxksmokxvoqwtkrtuqxyoknwns
+title: 'Speed: web search and kanban pages slower than Rust at 5,000 tasks'
+status: open
+description: Search 44 ms against 26 ms, kanban 38 against 21, one client. About twice the time inside SQLite (system copy; Rust bundles its own) and in column reads, where store/sqlite.blood checks each text value for valid UTF-8 and copies it. Investigate after the port.
+metadata:
+  github:
+    issue: 25
+created_at: 2026-12-29T10:16:01.835169Z
+updated_at: 2026-12-29T10:16:03.315323Z

@@ -92,7 +92,7 @@ test "gest::store::avatar_cache::tests::validate_hash::it_rejects_path_separator
 
 // Beyond the Rust suite: uppercase hex passes, as `is_ascii_hexdigit` allows it, and the cache
 // lives in an `avatars` subdirectory.
-test "validate_hash accepts uppercase hex and the root is cache_dir/avatars" {
+test "extra::store::avatar_cache::validate_hash accepts uppercase hex and the root is cache_dir/avatars" {
     let r: Option<()> = try validate_hash("ABCDEF0123")
     assert r.is_some()
     let g: Option<()> = try validate_hash("abcg")
@@ -470,4 +470,19 @@ test "extra::avatar_cache::the_proxy_is_reqwests_choice_and_socks_fails_before_c
             assert !(std.sys.Fs.exists("${t.path()}/bin/env1.log") ?? true)
         }
     }
+}
+
+// Review finding 5 of round 9: an entry's age as Rust's `duration_since(..).unwrap_or_default()`
+// gives it, with the clock read whole.
+test "extra::issue20::an_avatar_is_stale_only_when_older_than_its_ttl_at_any_clock" {
+    let day: u64 = 86_400_000_000_000
+    // Before 1970 every file of 1970 or later is from the future: age 0, fresh.
+    assert !older_than(-5, 0, 0, day)
+    assert !older_than(-5, 0, 1_700_000_000_000_000_000, day)
+    // Exactly the ttl is fresh; a nanosecond more is stale.
+    assert !older_than(86_400, 0, 0, day)
+    assert older_than(86_400, 1, 0, day)
+    // After 2262 the clock is still read whole.
+    assert older_than(9_300_000_000, 0, 9_223_372_036_000_000_000, day)
+    assert !older_than(9_223_372_036, 854_775_807, 9_223_372_036_854_775_807, day)
 }

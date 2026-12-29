@@ -378,10 +378,11 @@ pub fn sign_token(token: str, issued_at: u64, key: CsrfKey) -> str {
 }
 
 /// Seconds since the Unix epoch, saturating to 0 on clocks set before 1970.
+/// `SystemTime::now()` covers every year, so a clock after 2262 gives its true seconds.
 pub fn unix_secs() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns < 0 {
+    let (s, _) = gest.chrono.system_time()
+    if s < 0 {
         return 0
     }
-    (ns / 1_000_000_000).to_u64()
+    s.to_u64()
 }

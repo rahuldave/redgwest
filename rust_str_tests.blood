@@ -181,7 +181,8 @@ test "extra::rust_str::to_lowercase_matches_rustc_1_95_for_every_code_point_when
         } else if (try_rustc(move ["--version"]) ?? "").starts_with("rustc 1.95.0 ") {
             []
         } else {
-            // No rustc 1.95.0 here: the checked-in digest test above is the offline check.
+            // No rustc 1.95.0 here: check the dump against the digest checked in from it.
+            assert sha256_hex(dump()) == DUMP_SHA256
             return
         }
         let t = std.r#test.TempDir.with_prefix("gest-rustlc")?

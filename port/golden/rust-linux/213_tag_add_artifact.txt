@@ -1,0 +1,8 @@
+cmd: gest tag add <id24> green
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  tagged artifact  <id24>
+
+  tags  green
+--- stderr ---

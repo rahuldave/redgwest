@@ -132,7 +132,7 @@ test "gest::store::search_query::tests::parsed_query::it_is_not_empty_with_text"
 
 // Beyond the Rust suite: Unicode whitespace splits tokens, values keep everything after the first
 // colon, a negated unknown prefix stays text, and Unicode letters lowercase.
-test "parse splits on Unicode whitespace and keeps the rest verbatim" {
+test "extra::store::search_query::parse splits on Unicode whitespace and keeps the rest verbatim" {
     let q = parse("a\u{3000}b\u{a0}-foo:bar tag:A:B STATUS:\u{c4}")
     let words: Vec<str> = ["a", "b", "-foo:bar"]
     assert q.text == words

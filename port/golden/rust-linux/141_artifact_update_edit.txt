@@ -1,0 +1,7 @@
+cmd: gest artifact update <id25> -e
+cwd: <ROOT>/proj
+exit: 70
+--- stdout ---
+--- stderr ---
+ERROR editor: false exited with 1
+ERROR Editor 'false' exited with 1

@@ -10,3 +10,7 @@ pub const BUILD_DATE: str = "unknown"
 
 /// `env!("GIT_SHA")`.
 pub const GIT_SHA: str = "unknown"
+
+/// The cargo registry source directory of the machine that built the oracle, which Rust
+/// panics in a crate name; the checked-in copy holds a placeholder.
+pub const CARGO_REGISTRY_SRC: str = "<cargo home>/registry/src/index.crates.io-1949cf8c6b5b557f"

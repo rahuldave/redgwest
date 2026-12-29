@@ -1,0 +1,7 @@
+cmd: gest project
+cwd: <ROOT>/attach
+exit: 0
+--- stdout ---
+  id    <id1>
+  root  <ROOT>/proj
+--- stderr ---

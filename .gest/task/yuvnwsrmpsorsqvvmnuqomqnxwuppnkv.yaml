@@ -1,0 +1,9 @@
+id: yuvnwsrmpsorsqvvmnuqomqnxwuppnkv
+title: 'Web: an avatar fetch is not cancelled when the client disconnects'
+status: open
+description: Rust drops the upstream fetch when the client closes; the port finishes it, writes the avatar cache file and logs the request. Database unaffected. From review round 3, finding 1.
+metadata:
+  github:
+    issue: 27
+created_at: 2026-12-29T10:16:04.761045Z
+updated_at: 2026-12-29T10:16:06.238583Z

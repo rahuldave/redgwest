@@ -1,0 +1,9 @@
+cmd: gest project attach <ID1>
+cwd: <ROOT>/attach
+exit: 0
+--- stdout ---
+  ✓  attached workspace  <id44>
+
+  project  <id1>
+  path     <ROOT>/attach
+--- stderr ---

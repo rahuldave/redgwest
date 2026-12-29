@@ -1,0 +1,14 @@
+cmd: gest config set log.level warn
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  set config
+
+  scope  project
+  key    log.level
+  value  warn
+  path   <ROOT>/proj/.gest.toml
+--- stderr ---
+INFO  config loaded
+INFO  store opened
+INFO  command dispatched

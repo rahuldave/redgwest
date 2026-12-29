@@ -1,0 +1,6 @@
+cmd: gest task create Meta\ JSON --metadata-json \{\"a\":\{\"b\":\[1\,2\]\}\,\"flag\":true\} --assign Golden\ Tester -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id8>
+--- stderr ---

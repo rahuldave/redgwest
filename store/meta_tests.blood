@@ -165,7 +165,7 @@ test "gest::store::meta::tests::unset_path::it_returns_false_when_key_missing" {
 }
 
 // Beyond the Rust suite: Rust's `str::parse` rules for the numbers parse_scalar accepts.
-test "parse_scalar follows Rust's integer and float grammar" {
+test "extra::store::meta::parse_scalar follows Rust's integer and float grammar" {
     assert parse_scalar("+5") == json("5")
     assert parse_scalar("-0") == json("0")
     assert parse_scalar("007") == json("7")
@@ -186,7 +186,7 @@ test "parse_scalar follows Rust's integer and float grammar" {
 }
 
 // Beyond the Rust suite: an empty path is one empty key, as `"".split('.')` gives one piece.
-test "set_path and flatten treat empty segments as keys" {
+test "extra::store::meta::set_path and flatten treat empty segments as keys" {
     let value = json("{}")
     assert set_path(mut value, "", json("1"))
     assert set_path(mut value, "a..b", json("2"))
@@ -209,4 +209,18 @@ test "extra::meta::set_path_takes_exactly_max_depth_segments" {
     assert set_path(mut root, path, gest.serde_json.Value.from_i64(1))
     let root2 = gest.serde_json.Value.object()
     assert !set_path(mut root2, "${path}.extra", gest.serde_json.Value.from_i64(1))
+}
+
+// Issue 19: i64::MAX is still an integer, one more is a float, at both signs, as the oracle's
+// `task meta set` stores them (tests/integration/issue19_tests.blood compares the binaries).
+test "extra::issue19::parse_scalar_keeps_the_i64_edges_as_rust_does" {
+    assert parse_scalar("9223372036854775806") == json("9223372036854775806")
+    assert parse_scalar("9223372036854775807") == json("9223372036854775807")
+    assert parse_scalar("+9223372036854775807") == json("9223372036854775807")
+    assert parse_scalar("9223372036854775808") == json("9223372036854775808.0")
+    assert parse_scalar("-9223372036854775807") == json("-9223372036854775807")
+    assert parse_scalar("-9223372036854775809") == json("-9223372036854775809.0")
+    assert parse_rust_i64("9223372036854775807") == .Some(9223372036854775807)
+    assert parse_rust_i64("9223372036854775808") == .None
+    assert parse_rust_i64("18446744073709551616") == .None
 }

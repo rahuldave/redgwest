@@ -1,0 +1,6 @@
+cmd: gest iteration show <id40>
+cwd: <ROOT>/proj
+exit: 66
+--- stdout ---
+--- stderr ---
+ERROR not found: id prefix '<id40>'

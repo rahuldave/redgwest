@@ -1,0 +1,6 @@
+cmd: gest task meta set <id10> data \{oops --as-json
+cwd: <ROOT>/proj
+exit: 65
+--- stdout ---
+--- stderr ---
+ERROR key must be a string at line 1 column 2

@@ -575,6 +575,64 @@ pub fn fatal_signals() -> Vec<std.sys.Signal> {
     [.Int, .Term, .Hup, .Quit, .Usr1, .Usr2]
 }
 
+/// The `fatal_signals` to watch now: those whose disposition is not "ignore". A signal that gest
+/// inherited as ignored (a `&` job of a script ignores SIGINT and SIGQUIT, `nohup` ignores
+/// SIGHUP) does nothing to Rust gest, which installs no handler. A watcher would still report
+/// it, so the port leaves it unwatched, and curl, tar and mv inherit it as ignored too. Call it
+/// while no watcher of this process is open: an open watcher sets its signals to "ignore".
+/// The dispositions come from `SignalEnv` under `IGNORED_SIGNALS`; without that layer every
+/// fatal signal is watched.
+pub fn watched_signals() -> Vec<std.sys.Signal> needs { std.sys.Env } {
+    let ignored = std.sys.Env.var(IGNORED_SIGNALS) ?? ""
+    let out: Vec<std.sys.Signal> = []
+    for s in fatal_signals() {
+        if !ignored.split(",").contains("${s.number()}") {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The name under which `SignalEnv` answers the numbers of the `fatal_signals` that are ignored
+/// now, joined by `,`. No environment variable can have this name.
+pub const IGNORED_SIGNALS: str = "=gest.ignored_signals"
+
+/// `std.sys.Env` that also answers `IGNORED_SIGNALS` from `sigaction(2)`, which reads each
+/// disposition without changing it. Wire it at a root, which holds `std.sys.ProcSys`:
+/// `provide { std.sys.ProcSys } { provide { std.sys.Env = SignalEnv } { .. } }`.
+pub layer SignalEnv: std.sys.Env needs { std.sys.Env, std.sys.ProcSys } {
+    fn var(name: str) -> Option<str> {
+        if name == IGNORED_SIGNALS {
+            let nums: Vec<str> = []
+            for s in fatal_signals() {
+                if is_ignored(s.number()) {
+                    nums.push("${s.number()}")
+                }
+            }
+            .Some(std.text.join(nums, ","))
+        } else {
+            std.sys.Env.var(name)
+        }
+    }
+    ..
+}
+
+/// Whether the disposition of signal `num` is `SIG_IGN`. A failed query counts as not ignored,
+/// so the signal is watched.
+priv fn is_ignored(num: i32) -> bool needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let old = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.darwin_sigaction(num, .None, mut old)
+        r is .Ok(0) && old.handler == std.os.SIG_IGN
+    } else if std.os.linux() {
+        let old = std.os.LinuxSigaction { handler: 0, mask: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], flags: 0, pad: 0, restorer: 0 }
+        let r: Result<i32, std.os.Errno> = try std.sys.ProcSys.linux_sigaction(num, .None, mut old)
+        r is .Ok(0) && old.handler == std.os.SIG_IGN
+    } else {
+        false
+    }
+}
+
 /// A backstop for curl when gest dies of a signal it cannot watch (`std.sys.Signal` has only the
 /// six above; SIGKILL, SIGALRM, SIGXCPU, SIGXFSZ, SIGVTALRM and SIGPROF also end gest): curl gives
 /// up on its own after this many seconds without a connection or with less than 1 byte a second.
@@ -632,6 +690,68 @@ pub fn connection_log(host: str, proxy: Option<Intercept>) -> Vec<str> {
     lines
 }
 
+/// openssl-probe 0.2.2's `CERTIFICATE_FILE_NAMES` on Linux, in its order.
+pub const LINUX_CERT_FILES: [str; 8] = [
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem",
+    "/etc/ssl/cert.pem", "/opt/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/cacert.pem",
+]
+
+/// openssl-probe 0.2.2's `CERTIFICATE_DIRS` on Linux, in its order.
+pub const LINUX_CERT_DIRS: [str; 3] = ["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/security/certificates"]
+
+/// What `rustls_native_certs::load_native_certs()` (0.8.5) finds on Linux: the number of distinct
+/// certificates, and the `Display` text of each error, in the order met.
+@derive(Eq, Show)
+pub struct NativeRoots {
+    pub count: u64
+    pub errors: Vec<str>
+}
+
+/// `load_native_certs()` on Linux (`scan_roots` in version_roots.blood): the number of distinct
+/// certificates it gives, and its errors.
+pub fn native_roots() -> NativeRoots needs { std.sys.Env, std.sys.Fs } {
+    let scan = scan_roots()
+    NativeRoots { count: scan.certs.len(), errors: scan.errors }
+}
+
+/// rustls-platform-verifier 0.7.1's `Verifier::new` on Linux, which reqwest runs as it builds a
+/// client. rustls' `add_parsable_certificates` keeps each certificate webpki parses as a trust
+/// anchor (`trust_anchor_ok`) and counts the rest. Then: a warning with that count when it is not
+/// 0, a warning for each error of `scan_roots`, and the debug line with the number kept.
+/// `false` when none was kept, where the client cannot be built (reqwest's `builder error`).
+/// Elsewhere it logs nothing and returns `true`: on macOS the verifier asks the Security
+/// framework and logs nothing.
+pub fn platform_verifier() -> bool needs { std.sys.Env, std.sys.Fs, gest.logging.Logger } {
+    if !std.os.linux() {
+        return true
+    }
+    let scan = scan_roots()
+    let added: u64 = 0
+    let ignored: u64 = 0
+    for c in scan.certs {
+        if trust_anchor_ok(c.view_of()) {
+            added += 1
+        } else {
+            ignored += 1
+        }
+    }
+    if ignored > 0 {
+        gest.logging.warn("${ignored} platform CA root certificates were ignored due to errors")
+    }
+    for e in scan.errors {
+        gest.logging.warn("Error loading CA root certificate: ${e}")
+    }
+    if added == 0 {
+        return false
+    }
+    gest.logging.debug("Loaded ${added} CA root certificates from the system")
+    true
+}
+
+/// The reason `get` fails with when `platform_verifier` finds no certificate.
+pub const NO_ROOTS_REASON: str = "builder error: no CA certificates"
+
 /// One response as curl reported it: the status, the header lines of the final response (proxy
 /// `CONNECT` answers and `1xx` answers left out, each line with bytes that are not UTF-8 as
 /// U+FFFD), the bytes of its first `Location` value, and the body.
@@ -647,6 +767,10 @@ pub struct Response {
 /// A transport failure, a timeout, a non-2xx status, more than 10 redirects or a scheme other
 /// than `http` and `https` fails.
 pub fn get(url: str) -> Page needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, gest.logging.Logger } fails { FetchFailed } {
+    // self_update builds a new reqwest client for each request.
+    if !platform_verifier() {
+        fail FetchFailed { reason: NO_ROOTS_REASON }
+    }
     let matcher = Matcher.from_env()
     let deadline = std.sys.Clock.now() + TIMEOUT_NS
     let .Some(first) = request_target(url) else {
@@ -799,7 +923,7 @@ priv fn request(url: str, scheme: str, proxy: Option<Intercept>, deadline: u64) 
     let cmd = std.sys.command(gest.io.find_program("curl"))
     cmd.args = curl_args(url)
     cmd.env = .Some(curl_env_for(scheme, proxy))
-    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(fatal_signals())
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(watched_signals())
     let watcher = match opened {
         .Ok(w) => w,
         .Err(_) => fail FetchFailed { reason: "error sending request" },
@@ -1003,8 +1127,8 @@ pub fn status_of_line(line: str) -> u64 {
 /// its default action (as Rust's `Command` sets it), stdin empty, stdout captured and stderr
 /// captured or on the terminal (`stderr_inherit`); a fatal signal to gest stops the child and
 /// then gest. The child's exit, or `None` when it could not run.
-pub fn run_watched(cmd: std.sys.Command, stderr_inherit: bool) -> Option<std.sys.Exit> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(fatal_signals())
+pub fn run_watched(cmd: std.sys.Command, stderr_inherit: bool) -> Option<std.sys.Exit> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(watched_signals())
     let watcher = match opened {
         .Ok(w) => w,
         .Err(_) => return .None,

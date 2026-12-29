@@ -1,0 +1,7 @@
+cmd: gest task create -q
+cwd: <ROOT>/proj
+stdin: $'# Piped heading title\n\nBody from **stdin**.\n- item one\n- item two\n'
+exit: 0
+--- stdout ---
+<id10>
+--- stderr ---

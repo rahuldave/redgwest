@@ -1,0 +1,8 @@
+cmd: gest tag remove <id37> red
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  untagged task  <id37>
+
+  tags  red
+--- stderr ---

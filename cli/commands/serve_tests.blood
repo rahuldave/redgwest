@@ -64,7 +64,8 @@ test "extra::serve::open_with_reports_the_raw_wait_status_of_a_failed_launcher" 
 test "extra::serve::open_with_gives_the_launcher_null_stdio" {
     provide { std.sys.Host } {
         // Each of fds 0, 1 and 2 must be the null device (the same device numbers as /dev/null).
-        let script = "exec 3<&0 4>&1 5>&2; n=$$(/usr/bin/stat -L -f %Hr:%Lr /dev/null); for f in 3 4 5; do [ \"$$(/usr/bin/stat -L -f %Hr:%Lr /dev/fd/$$f)\" = \"$$n\" ] || exit 1; done"
+        // GNU stat (Linux) takes -c with %t:%T; BSD stat (macOS) takes -f with %Hr:%Lr.
+        let script = "exec 3<&0 4>&1 5>&2; dev() { /usr/bin/stat -L -c %t:%T \"$$1\" 2>/dev/null || /usr/bin/stat -L -f %Hr:%Lr \"$$1\"; }; n=$$(dev /dev/null); for f in 3 4 5; do [ \"$$(dev /dev/fd/$$f)\" = \"$$n\" ] || exit 1; done"
         assert open_with([("/bin/sh", ["-c", script])], true) == .None
     }
 }

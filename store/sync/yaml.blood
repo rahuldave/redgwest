@@ -182,6 +182,12 @@ pub fn is_tombstoned_yaml_file(path: str) -> bool needs { std.sys.Fs } {
     let .Some(text) = raw else {
         return false
     }
+    // A key that reads `deleted_at` is spelled out in the text, unless a double-quoted escape
+    // spells it. Without either there is no such key, and the parse is skipped: it was a third
+    // of each local-mode web write's export, since the export checks every file this way.
+    if !text.contains("deleted_at") && !text.contains("\\") {
+        return false
+    }
     let value: Option<gest.yaml_serde.Value> = try gest.yaml_serde.from_str(text)
     let .Some(v) = value else {
         return false

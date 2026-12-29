@@ -1,0 +1,17 @@
+cmd: gest artifact create JSON\ artifact -b x --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "archived_at": null,
+  "created_at": "<TS1:T.9Z>",
+  "id": "<ID27>",
+  "metadata": {},
+  "project_id": "<ID1>",
+  "title": "JSON artifact",
+  "updated_at": "<TS1:T.9Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

@@ -1,0 +1,11 @@
+cmd: gest search status:done --all
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 1 result for 'status:done'
+
+  ────────────────────────────────── tasks (1) ───────────────────────────────────
+
+  task  <id3>  Design the schema  done
+--- stderr ---

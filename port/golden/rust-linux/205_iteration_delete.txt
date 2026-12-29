@@ -1,0 +1,12 @@
+cmd: gest iteration delete <id40> --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  deleted iteration  <id40>
+
+  title             Empty sprint
+  notes             0
+  tags              0
+  relationships     0
+  task_memberships  0
+--- stderr ---

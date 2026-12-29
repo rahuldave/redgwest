@@ -142,7 +142,7 @@ test "gest::store::model::primitives::id::tests::short::it_returns_first_eight_c
 }
 
 // Beyond the Rust suite: the error texts, which reach the user through store::Error::InvalidValue.
-test "id error messages match Rust's" {
+test "extra::store::model::primitives::id::id error messages match Rust's" {
     let a: Result<Id, gest.store.model.primitives.Invalid> = try Id.parse("zzz")
     assert a is .Err(e) && e.msg == "Id must be exactly 32 characters, got 3"
     let b: Result<Id, gest.store.model.primitives.Invalid> = try Id.parse("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz1")

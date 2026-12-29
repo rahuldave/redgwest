@@ -19,7 +19,7 @@ License v3 is in `LICENSES/Unicode-3.0.txt`. The licence of gest itself is in `L
 
 | Upstream | Version | Licence | Files in this repository |
 |---|---|---|---|
-| gest | 0.6.0 | MIT | every Blood file, `templates/`, `tests/js/`, `release/`, `fixtures/`, `port/golden/rust/`, `port/cli-help/` |
+| gest | 0.6.0 | MIT | every Blood file, `templates/`, `tests/js/`, `release/`, `fixtures/`, `port/golden/rust/`, `port/golden/rust-linux/`, `port/cli-help/` |
 | Rust standard library | rustc 1.95.0 | MIT OR Apache-2.0 | `rust_str.blood`, `rust_str_tables.blood`, `rust_str_upper_tables.blood`, `rust_debug.blood`, `rust_fs.blood`, `io.blood`, `c/gest_sys.c` |
 | Unicode Character Database | as in unicode-width 0.2.3 and rustc 1.95.0 | Unicode-3.0 | `unicode_width_tables.blood`, `rust_str_tables.blood`, `rust_str_upper_tables.blood`, `rust_debug.blood` |
 | pulldown-cmark | 0.13.6 | MIT | `pulldown_cmark/*.blood`, `ui/markdown/*.blood`, `web/markdown.blood` |
@@ -87,8 +87,8 @@ License v3 is in `LICENSES/Unicode-3.0.txt`. The licence of gest itself is in `L
 |---|---|
 | Licence | MIT |
 | Copyright | Copyright (c) 2026 Aaron Allen |
-| Files | `*.blood`, `templates/`, `tests/js/`, `release/`, `fixtures/`, `port/golden/rust/`, `port/cli-help/` |
-| What comes from it | The whole program. Every Blood file translates gest's `src/`. `templates/`, `tests/js/` and `release/` copy gest's templates, JavaScript tests and release files, and `port/golden/rust/` and `port/cli-help/` hold the output of the gest binary. |
+| Files | `*.blood`, `templates/`, `tests/js/`, `release/`, `fixtures/`, `port/golden/rust/`, `port/golden/rust-linux/`, `port/cli-help/` |
+| What comes from it | The whole program. Every Blood file translates gest's `src/`. `templates/`, `tests/js/` and `release/` copy gest's templates, JavaScript tests and release files, and `port/golden/rust/`, `port/golden/rust-linux/` and `port/cli-help/` hold the output of the gest binary. |
 
 The same text is in `LICENSE`.
 

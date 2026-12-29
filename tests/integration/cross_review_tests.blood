@@ -113,7 +113,7 @@ test "extra::cross::a_malformed_sidecar_id_panics_as_the_oracle_does" {
         let bad_ids: Vec<str> = ["badid", "abcdefghabcdefghabcdefghabcdefgh"]
         for bad in bad_ids {
             for c in [a.clone(), b.clone()] {
-                let _ = xr_sh("for f in \"$$1\"/proj/.gest/task/*.yaml; do sed -i '' \"s/^id: .*/id: $$2/\" \"$$f\"; done", [c.clone(), bad.clone()])?
+                let _ = xr_sh("for f in \"$$1\"/proj/.gest/task/*.yaml; do sed -i.bak \"s/^id: .*/id: $$2/\" \"$$f\" && rm -f \"$$f.bak\"; done", [c.clone(), bad.clone()])?
             }
             let xr_cmds1: Vec<Vec<str>> = [["task", "list"], ["-v", "tag", "list"]]
             for args in xr_cmds1 {
@@ -307,9 +307,11 @@ test "extra::cross::a_database_path_over_504_bytes_fails_as_the_oracle_does" {
             let rb = if c.2 { b.replace("/private/tmp/", "/tmp/") } else { b.clone() }
             let mine = xr_sh(XR_LONG_DB, [ours.clone(), ra, "${c.1}", c.0.clone()])?
             let oracle = xr_sh(XR_LONG_DB, [theirs.clone(), rb, "${c.1}", c.0.clone()])?
-            assert oracle.starts_with("${c.3}len=${c.1}\n")
+            // On Linux /tmp is no symlink, so the path through /tmp is the full path and 497 bytes opens.
+            let want = if c.2 && std.os.linux() { "rc=0 " } else { c.3.clone() }
+            assert oracle.starts_with("${want}len=${c.1}\n")
             assert mine == oracle
-            if c.3 == "rc=74 " {
+            if want == "rc=74 " {
                 let dbname = if c.0 == "local" { "D/.gest/gest.db" } else { "D/gest/gest.db" }
                 assert oracle.contains("ERROR Failed to connect to database: `Unable to open connection to local database ${dbname}: 14`\n")
             }

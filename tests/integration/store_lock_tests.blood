@@ -61,16 +61,29 @@ priv fn sl_project(bin: str, base: str, name: str) -> (str, str) needs { std.sys
     (root, id)
 }
 
-/// Starts `sqlite3` holding `BEGIN IMMEDIATE` on the project's database for `secs` seconds in the
-/// background, and returns once it holds the lock. It touches `root/held-done` when it lets go.
+/// Starts `sqlite3` holding `BEGIN IMMEDIATE` on the project's database in the background, and
+/// returns once it holds the lock. It holds it until `sl_unhold` asks it to let go (at most
+/// `secs` seconds, so a failed test leaves no holder behind), then touches `root/held-done`.
 priv fn sl_hold(root: str, secs: u64) needs { std.sys.Process } fails { std.sys.IoError } {
-    let script = "rm -f \"$$1/held\" \"$$1/held-done\"; ( printf 'BEGIN IMMEDIATE;\\n.shell touch \"%s/held\"; sleep %s\\nROLLBACK;\\n.shell touch \"%s/held-done\"\\n' \"$$1\" \"$$2\" \"$$1\" | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 & i=0; while [ ! -e \"$$1/held\" ] && [ $$i -lt 400 ]; do sleep 0.05; i=$$((i+1)); done; sleep 0.3"
+    let script = "rm -f \"$$1/held\" \"$$1/held-done\" \"$$1/release\"; ( printf 'BEGIN IMMEDIATE;\\n.shell touch \"%s/held\"; i=0; while [ ! -e \"%s/release\" ] && [ $$i -lt %s ]; do sleep 0.05; i=$$((i+1)); done\\nROLLBACK;\\n.shell touch \"%s/held-done\"\\n' \"$$1\" \"$$1\" \"$$(($$2 * 20))\" \"$$1\" | /usr/bin/sqlite3 .gest/gest.db ) > /dev/null 2>&1 & i=0; while [ ! -e \"$$1/held\" ] && [ $$i -lt 400 ]; do sleep 0.05; i=$$((i+1)); done; sleep 0.3"
     let _ = sl_sh(root, script, [root.clone(), "${secs}"])?
 }
 
-/// Waits (at most 30 s) until the holder of `sl_hold` let go.
+/// Whether the holder of `sl_hold` still holds the lock: it has not touched `root/held-done`.
+priv fn sl_still_held(root: str) -> bool needs { std.sys.Fs } {
+    !(std.sys.Fs.exists("${root}/held-done") ?? true)
+}
+
+/// Asks the holder of `sl_hold` to let go, and waits (at most 30 s) until it has.
 priv fn sl_unhold(root: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let _ = sl_sh(root, "i=0; while [ ! -e \"$$1/held-done\" ] && [ $$i -lt 600 ]; do sleep 0.05; i=$$((i+1)); done", [root.clone()])?
+    let _ = sl_sh(root, "touch \"$$1/release\"; i=0; while [ ! -e \"$$1/held-done\" ] && [ $$i -lt 600 ]; do sleep 0.05; i=$$((i+1)); done", [root.clone()])?
+}
+
+/// How many 5 s busy timeouts a run of `ms` milliseconds waited out: 0 below 4 s, 1 below 9 s,
+/// and so on. A wait never ends early, and the rest of a run takes under 4 s even on a loaded
+/// machine, so the count does not depend on the load, as a bound on the time difference did.
+priv fn sl_waits(ms: u64) -> u64 {
+    (ms + 1000) / 5000
 }
 
 /// `text` with each 32-letter and 8-letter id as ID.
@@ -78,10 +91,13 @@ priv fn sl_mask(root: str, text: str) -> str needs { std.sys.Process } fails { s
     sl_sh(root, "printf %s \"$$1\" | sed -E 's/[k-z]{32}/ID/g; s/[k-z]{8}/ID/g'", [text.clone()])?.stdout
 }
 
-// With the lock held for 8 s, the oracle's sync import fails at once (its project upsert writes
-// inside the open SELECT) and the command's own write waits 5 s and fails: exit 74 after about
-// 5 s. The port used to wait 5 s in the import too, then got the lock and created the artifact
-// (exit 0 after about 7 s).
+// With the lock held, the oracle's sync import fails at once (its project upsert writes inside
+// the open SELECT) and the command's own write waits 5 s and fails: exit 74 after about 5 s. The
+// port used to wait 5 s in the import too, then got the lock (then held for 8 s) and created the
+// artifact (exit 0 after about 7 s). The lock is now held until the command has ended, not for a
+// fixed time, and the 5 s waits are counted, not timed to within a margin: on a loaded Mac the
+// oracle's write took up to 0.85 s longer than the port's, and the old bound of 1.5 s failed once
+// in a gate.
 @timeout(secs: 300)
 test "extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does" {
     provide { std.sys.Host } {
@@ -104,19 +120,25 @@ test "extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does" {
                 let bin = if side == "oracle" { oracle_bin()? } else { gest_bin()? }
                 let (root, id) = sl_project(bin, base, "${side}-${n}")?
                 let argv: Vec<str> = [if a == "@T" { id.clone() } else { a.clone() } for a in args]
-                sl_hold(root, 8)?
+                sl_hold(root, 60)?
                 let t0 = std.sys.Clock.now()
                 let r = sl_run(bin, root, argv)?
                 let ms = (std.sys.Clock.now() - t0) / 1000000
+                // The lock was held for the whole run: the holder lets go only when asked.
+                let held = sl_still_held(root)
                 sl_unhold(root)?
+                assert held
                 got.push((r.code, sl_mask(root, r.stderr)?, ms))
             }
             let (oc, oe, oms) = got[0].clone()
             let (pc, pe, pms) = got[1].clone()
             assert pc == oc
             assert pe == oe
-            // The same wait, to within 1.5 s: about 5 s for a write, at once for a read.
-            assert pms + 1500 > oms && oms + 1500 > pms
+            // The same waits: one 5 s busy timeout for a write, none for a read.
+            if sl_waits(pms) != sl_waits(oms) {
+                std.sys.Stdio.eprintln("${n}: port ${pms} ms, oracle ${oms} ms")
+            }
+            std.r#test.expect("${n}: ${sl_waits(pms)} waits", "${n}: ${sl_waits(oms)} waits")
             n += 1
         }
     }

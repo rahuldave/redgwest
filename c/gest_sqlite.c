@@ -12,8 +12,21 @@
 #include <limits.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <pthread.h>
 
 #define GS_NUL_REFUSED SQLITE_MISUSE
+
+// The result of a statement that a panicked `gest serve` request may not run (gs_panic_refuses in
+// gest_sys.c). No SQLite result code has these bits; the Blood side turns it into the panic.
+#define GS_PANICKED 0x47530000
+int gs_panic_refuses(const uint8_t *sql, size_t n);
+int gs_request_panicked(void);
+
+static int gs_refused_stmt(sqlite3_stmt *st) {
+  if (!gs_request_panicked()) return 0;
+  const char *q = st ? sqlite3_sql(st) : 0;
+  return gs_panic_refuses((const uint8_t *)(q ? q : ""), q ? strlen(q) : 0);
+}
 
 // Copies (ptr, len) into a fresh NUL-terminated string, or returns 0 when the bytes hold a NUL.
 static char *cstr(const uint8_t *p, size_t n) {
@@ -120,6 +133,62 @@ static int too_long_for_libsql(const char *path) {
   return strlen(zOut) + 8 > GS_LIBSQL_MAX_PATHNAME;
 }
 
+// The connections gs_open made and gs_close has not closed, for gs_close_all.
+static pthread_mutex_t gs_open_lock = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3 **gs_open_dbs = 0;
+static size_t gs_open_count = 0;
+static size_t gs_open_cap = 0;
+
+// Adds `db` to the list; returns 0, or SQLITE_NOMEM when the list cannot grow. gs_open then
+// closes `db` and fails, so every open connection is on the list (review finding 10).
+static int gs_track(sqlite3 *db) {
+  int rc = SQLITE_OK;
+  pthread_mutex_lock(&gs_open_lock);
+  if (gs_open_count == gs_open_cap) {
+    size_t cap = gs_open_cap ? gs_open_cap * 2 : 8;
+    sqlite3 **grown = realloc(gs_open_dbs, cap * sizeof(sqlite3 *));
+    if (grown) {
+      gs_open_dbs = grown;
+      gs_open_cap = cap;
+    }
+  }
+  if (gs_open_count < gs_open_cap) {
+    gs_open_dbs[gs_open_count++] = db;
+  } else {
+    rc = SQLITE_NOMEM;
+  }
+  pthread_mutex_unlock(&gs_open_lock);
+  return rc;
+}
+
+static void gs_untrack(sqlite3 *db) {
+  pthread_mutex_lock(&gs_open_lock);
+  for (size_t i = 0; i < gs_open_count; i++) {
+    if (gs_open_dbs[i] == db) {
+      gs_open_dbs[i] = gs_open_dbs[--gs_open_count];
+      break;
+    }
+  }
+  pthread_mutex_unlock(&gs_open_lock);
+}
+
+// A Rust panic of the main thread unwinds before the process ends, and the drops finalize every
+// statement and close every connection: an open transaction rolls back, and the last close
+// checkpoints the WAL and removes the -wal and -shm files. The port ends such a panic with an
+// exit (gest.chrono.RustNow), so it does the same here first.
+int gs_close_all(void) {
+  pthread_mutex_lock(&gs_open_lock);
+  for (size_t i = 0; i < gs_open_count; i++) {
+    sqlite3 *db = gs_open_dbs[i];
+    sqlite3_stmt *st;
+    while ((st = sqlite3_next_stmt(db, 0)) != 0) sqlite3_finalize(st);
+    sqlite3_close_v2(db);
+  }
+  gs_open_count = 0;
+  pthread_mutex_unlock(&gs_open_lock);
+  return 0;
+}
+
 int gs_open(const uint8_t *p, size_t n, uint64_t *out) {
   sqlite3 *db = 0;
   *out = 0;
@@ -132,6 +201,11 @@ int gs_open(const uint8_t *p, size_t n, uint64_t *out) {
   int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
   free(path);
   *out = (uint64_t)(uintptr_t)db;
+  if (db && gs_track(db) != SQLITE_OK) {
+    sqlite3_close_v2(db);
+    *out = 0;
+    return SQLITE_NOMEM;
+  }
   if (db) sqlite3_extended_result_codes(db, 1);
   // macOS's system SQLite keeps the -wal and -shm files after the last connection closes
   // (SQLITE_FCNTL_PERSIST_WAL defaults to 1 there). libsql's bundled SQLite removes them, so the
@@ -143,7 +217,10 @@ int gs_open(const uint8_t *p, size_t n, uint64_t *out) {
   return rc;
 }
 
-int gs_close(uint64_t db) { return sqlite3_close_v2((sqlite3 *)(uintptr_t)db); }
+int gs_close(uint64_t db) {
+  gs_untrack((sqlite3 *)(uintptr_t)db);
+  return sqlite3_close_v2((sqlite3 *)(uintptr_t)db);
+}
 
 int gs_busy_timeout(uint64_t db, int ms) { return sqlite3_busy_timeout((sqlite3 *)(uintptr_t)db, ms); }
 
@@ -155,6 +232,7 @@ int gs_limit(uint64_t db, int id, int v) { return sqlite3_limit((sqlite3 *)(uint
 
 // Runs every statement of a batch, in order, stopping at the first error (libsql `execute_batch`).
 int gs_exec(uint64_t db, const uint8_t *p, size_t n) {
+  if (gs_panic_refuses(p, n)) return GS_PANICKED;
   char *sql = cstr(p, n);
   if (!sql) return GS_NUL_REFUSED;
   int rc = sqlite3_exec((sqlite3 *)(uintptr_t)db, sql, 0, 0, 0);
@@ -179,6 +257,7 @@ int gs_prepare(uint64_t db, const uint8_t *sql, size_t len, uint64_t *out, int32
   const char *rest = 0;
   *out = 0;
   *tail = 0;
+  if (gs_panic_refuses(sql, len)) return GS_PANICKED;
   if (len > 0 && memchr(sql, 0, len)) return GS_NUL_REFUSED;
   if (len > 0x7fffffff) return SQLITE_TOOBIG;
   int rc = sqlite3_prepare_v2(h, (const char *)sql, (int)len, &st, &rest);
@@ -218,7 +297,10 @@ int gs_bind_blob(uint64_t st, int i, const uint8_t *p, size_t n) {
 }
 int gs_param_count(uint64_t st) { return sqlite3_bind_parameter_count((sqlite3_stmt *)(uintptr_t)st); }
 
-int gs_step(uint64_t st) { return sqlite3_step((sqlite3_stmt *)(uintptr_t)st); }
+int gs_step(uint64_t st) {
+  if (gs_refused_stmt((sqlite3_stmt *)(uintptr_t)st)) return GS_PANICKED;
+  return sqlite3_step((sqlite3_stmt *)(uintptr_t)st);
+}
 int gs_finalize(uint64_t st) { return sqlite3_finalize((sqlite3_stmt *)(uintptr_t)st); }
 int gs_column_count(uint64_t st) { return sqlite3_column_count((sqlite3_stmt *)(uintptr_t)st); }
 int gs_column_type(uint64_t st, int i) { return sqlite3_column_type((sqlite3_stmt *)(uintptr_t)st, i); }
@@ -297,7 +379,7 @@ int gs_set_trace(const uint8_t *p, size_t n) {
 int gs_trace_on(void) { return gs_trace_prefix != 0; }
 
 int gs_trace(const uint8_t *p, size_t n) {
-  if (!gs_trace_prefix) return 0;
+  if (!gs_trace_prefix || gs_request_panicked()) return 0;
   size_t len = gs_trace_prefix_len + 1 + n + 1;
   char *line = malloc(len);
   if (!line) return SQLITE_NOMEM;

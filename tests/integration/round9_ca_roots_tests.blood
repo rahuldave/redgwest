@@ -1,0 +1,32 @@
+namespace gest_itest
+
+// Review findings 3 and 4 of round 9: the Linux CA store as rustls-native-certs, the
+// rustls-pki-types PEM reader and webpki read it. port/scripts/ca_fuzz.py builds the review's
+// stores and random ones, and compares the CA lines of `gest -vv version` with the oracle's,
+// inside `unshare -rmn`. On another system the script says that it does not apply, and the test
+// checks that it says so.
+@timeout(secs: 900)
+test "extra::linux::ca_store_edge_cases_and_random_stores_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let .Some(oracle) = require_oracle()? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = ["-I", std.sys.Fs.resolve("../../port/scripts/ca_fuzz.py")?, gest_bin()?, oracle.clone(), "3", "40"]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        // On Linux the script must pass (0); exit 2 there, `unshare -rmn` refused, fails the test
+        // with the script's reason. Elsewhere it must say that it does not apply (2).
+        let want: u8 = if std.os.linux() { 0 } else { 2 }
+        let passed = out.status == .Code { code: want }
+        if !passed || !std.os.linux() {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert passed
+    }
+}

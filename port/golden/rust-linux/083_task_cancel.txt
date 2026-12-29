@@ -1,0 +1,29 @@
+cmd: gest task cancel <id8> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": "<ID17>",
+  "created_at": "<TS1:T.9Z>",
+  "description": "",
+  "id": "<ID8>",
+  "metadata": {
+    "a": {
+      "b": [
+        1,
+        2
+      ]
+    },
+    "flag": true
+  },
+  "priority": null,
+  "project_id": "<ID1>",
+  "resolved_at": "<TS2:T.9Z>",
+  "status": "cancelled",
+  "title": "Meta JSON",
+  "updated_at": "<TS2:T.9Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

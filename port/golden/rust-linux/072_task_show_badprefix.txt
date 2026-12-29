@@ -1,0 +1,6 @@
+cmd: gest task show AB\!
+cwd: <ROOT>/proj
+exit: 64
+--- stdout ---
+--- stderr ---
+ERROR Id prefix must contain only characters k-z, found 'A'

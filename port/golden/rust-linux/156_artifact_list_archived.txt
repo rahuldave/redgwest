@@ -1,0 +1,8 @@
+cmd: gest artifact list --archived
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+artifacts  1 artifact
+
+<id26>  Stdin artifact  [archived]
+--- stderr ---

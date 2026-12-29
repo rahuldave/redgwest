@@ -1,0 +1,9 @@
+cmd: gest task link <id46> <id48> --artifact
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  ✓  linked task  <id46>
+
+  rel     relates-to
+  target  <id48>
+--- stderr ---

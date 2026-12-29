@@ -1,0 +1,209 @@
+namespace gest.cmdline.commands.version
+
+// `native_roots`, the port of rustls-native-certs' `load_native_certs()` on Linux. The function
+// runs on any platform, so these tests run everywhere; only `platform_verifier` is Linux-only.
+// tests/integration checks the log lines against the oracle on Linux.
+
+priv const ROOTS_CERT_A: str = "-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n"
+priv const ROOTS_CERT_B: str = "-----BEGIN CERTIFICATE-----\r\nQkJC\r\nQkJC\r\n-----END CERTIFICATE-----\r\n"
+
+priv fn roots_ln(target: str, link: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/ln")
+    cmd.args = ["-s", target.clone(), link.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "extra::linux::native_roots_counts_each_certificate_once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-roots")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = "${t.path()}/certs"
+        std.sys.Fs.make_dir_all("${d}/sub")?
+        // A and B in the bundle, with text and a key around them.
+        std.sys.write_text("${t.path()}/bundle.pem", "${ROOTS_CERT_A}text\n-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n${ROOTS_CERT_B}")?
+        // A again, a new C, a link to the bundle and a dangling link; sub/ is not read.
+        std.sys.write_text("${d}/a.pem", ROOTS_CERT_A)?
+        std.sys.write_text("${d}/c.crt", "-----BEGIN CERTIFICATE-----\nQ0ND\n-----END CERTIFICATE-----\n")?
+        std.sys.write_text("${d}/sub/d.pem", "-----BEGIN CERTIFICATE-----\nRERE\n-----END CERTIFICATE-----\n")?
+        roots_ln("${t.path()}/bundle.pem", "${d}/bundle-link.pem")?
+        roots_ln("${t.path()}/nowhere.pem", "${d}/dangling.pem")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${t.path()}/bundle.pem"), ("SSL_CERT_DIR", d.clone())])?) } {
+            assert native_roots() == NativeRoots { count: 3, errors: [] }
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_DIR", ":${d}:")])?) } {
+            assert native_roots() == NativeRoots { count: 3, errors: [] }
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${d}/a.pem")])?) } {
+            assert native_roots() == NativeRoots { count: 1, errors: [] }
+        }
+    }
+}
+
+test "extra::linux::native_roots_reports_unreadable_paths_as_rustls_native_certs_does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-roots")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = t.path()
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${p}/none.pem"), ("SSL_CERT_DIR", "${p}/nodir")])?) } {
+            assert native_roots() == NativeRoots {
+                count: 0,
+                errors: [
+                    "failed to read PEM from file: No such file or directory (os error 2) at '${p}/none.pem'",
+                    "opening directory: No such file or directory (os error 2) at '${p}/nodir'",
+                ],
+            }
+        }
+    }
+}
+
+// Review findings 3 and 4 of round 9: the store is read as rustls-native-certs 0.8.5 and the
+// rustls-pki-types 1.16.0 PEM reader do. tests/integration/ca_roots_tests.blood checks the same
+// rules against the oracle on Linux, with generated stores.
+
+/// AffirmTrust Premium ECC, a root of the public stores: a v3 certificate webpki takes.
+priv const ROOTS_REAL_B64: str = "MIIB/jCCAYWgAwIBAgIIdJclisc/elQwCgYIKoZIzj0EAwMwRTELMAkGA1UEBhMCVVMxFDASBgNVBAoMC0FmZmlybVRydXN0MSAwHgYDVQQDDBdBZmZpcm1UcnVzdCBQcmVtaXVtIEVDQzAeFw0xMDAxMjkxNDIwMjRaFw00MDEyMzExNDIwMjRaMEUxCzAJBgNVBAYTAlVTMRQwEgYDVQQKDAtBZmZpcm1UcnVzdDEgMB4GA1UEAwwXQWZmaXJtVHJ1c3QgUHJlbWl1bSBFQ0MwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQNMF4bFZ0D0KF5Nbc6PJJ6yhUczWLznCZcBz3lVPqj1swS6vQUX+iOGasvLkjmrBhDeKzQN8O9ss0s5kfiGuZjuD0uL3jET9v0D6RoTFVya5UdThhClXjMNzyR4ptlKymjQjBAMB0GA1UdDgQWBBSaryl6wBE1NSZRMADDav5A1a7WPDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAwNnADBkAjAXCfOHiFBar8jAQr9HX/VsaobgxCd05DhT1wV/GzTjxi+zygk8N53X57hG8f2h4nECMEJZh0PUUd+60wkyWs6Iflc9nF9Ca/UHLbXwgpP5WW+uZPpY5Yse42O+tYHNbwKMeQ=="
+
+priv fn roots_run(prog: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn roots_bytes(t: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(t) {
+        out.push(b)
+    }
+    out
+}
+
+test "extra::linux::native_roots_reads_each_file_once_by_device_and_inode" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-roots")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = "${t.path()}/certs"
+        std.sys.Fs.make_dir_all(d)?
+        // One unreadable file and two links to it: one error, as SeenFiles reads it once.
+        std.sys.write_text("${d}/u.pem", ROOTS_CERT_A)?
+        roots_run("/bin/chmod", ["000", "${d}/u.pem"])?
+        roots_ln("${d}/u.pem", "${d}/l1.pem")?
+        roots_ln("${d}/u.pem", "${d}/l2.pem")?
+        // As root a file with mode 000 is still readable: then no path gives an error.
+        let readable: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("${d}/u.pem")
+        let as_root = readable is .Ok(_)
+        if as_root {
+            std.sys.Stdio.eprintln("extra::linux::native_roots_reads_each_file_once_by_device_and_inode: run as root, so the unreadable file is readable and only the no-error half applies")
+        }
+        let want: u64 = if as_root { 0 } else { 1 }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_DIR", d.clone())])?) } {
+            assert native_roots().errors.len() == want
+        }
+        // The file named by SSL_CERT_FILE is recorded first, so the directory adds no error.
+        let named: Vec<str> = if as_root { [] } else { ["failed to read PEM from file: Permission denied (os error 13) at '${d}/l1.pem'"] }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${d}/l1.pem"), ("SSL_CERT_DIR", d.clone())])?) } {
+            assert native_roots().errors == named
+        }
+        roots_run("/bin/chmod", ["644", "${d}/u.pem"])?
+    }
+}
+
+test "extra::linux::native_roots_reads_pem_bytes_as_pki_types_does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-roots")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = t.path()
+        // A Latin-1 comment: the bytes are read, not text, so the certificate counts.
+        let latin = roots_bytes("caf")
+        latin.push(0xe9)
+        latin.push('\n')
+        for b in std.bytes.of_str(ROOTS_CERT_A) {
+            latin.push(b)
+        }
+        std.sys.Fs.write_atomic("${p}/latin.pem", latin.view_of())?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${p}/latin.pem")])?) } {
+            assert native_roots() == NativeRoots { count: 1, errors: [] }
+        }
+        // Indented BEGIN and END lines are text, not markers: no certificate.
+        std.sys.write_text("${p}/indent.pem", "  -----BEGIN CERTIFICATE-----\nQUFB\n  -----END CERTIFICATE-----\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${p}/indent.pem")])?) } {
+            assert native_roots() == NativeRoots { count: 0, errors: [] }
+        }
+        // Lines may end in `\r` alone.
+        std.sys.write_text("${p}/cr.pem", "-----BEGIN CERTIFICATE-----\rQUFB\r-----END CERTIFICATE-----\r")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${p}/cr.pem")])?) } {
+            assert native_roots() == NativeRoots { count: 1, errors: [] }
+        }
+        // A section left open is an error, worded with the label's bytes and no path.
+        std.sys.write_text("${p}/open.pem", "-----BEGIN CERTIFICATE-----\nQUFB\n")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "${p}/open.pem")])?) } {
+            assert native_roots() == NativeRoots {
+                count: 0,
+                errors: ["failed to read PEM from file: missing section end marker: [67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69]"],
+            }
+        }
+    }
+}
+
+test "extra::linux::pem_reader_errors_match_pki_types" {
+    let items = pem_certificates(std.bytes.of_str("-----BEGIN X-----x\n-----BEGIN CERTIFICATE-----\nQU!B\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n"))
+    assert items.len() == 3
+    assert items[0] == .Err("illegal section start: [45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 88, 45, 45, 45, 45, 45, 120, 10]")
+    assert items[1] == .Err("base64 decode error: InvalidCharacter(33)")
+    assert items[2] == .Ok(roots_bytes("AAA"))
+    // The base64 text is kept from the last item on, across a second BEGIN line.
+    let carried = pem_certificates(std.bytes.of_str("-----BEGIN CERTIFICATE-----\nQUFB\n-----BEGIN CERTIFICATE-----\nQkJC\n-----END CERTIFICATE-----\n"))
+    assert carried == [.Ok(roots_bytes("AAABBB"))]
+    // A section of an unknown kind is dropped with its text; a known one is decoded and dropped.
+    let other = pem_certificates(std.bytes.of_str("-----BEGIN FOO-----\nQUFB\n-----END FOO-----\n-----BEGIN PRIVATE KEY-----\nQ!\n-----END PRIVATE KEY-----\n"))
+    assert other == [.Err("base64 decode error: InvalidCharacter(33)")]
+    assert base64_decode(std.bytes.of_str("QQ==")) == .Ok(roots_bytes("A"))
+    assert base64_decode(std.bytes.of_str("QQ=A")) == .Err("InvalidTrailingPadding")
+    assert base64_decode(std.bytes.of_str("Q=AAQUFB")) == .Err("PrematurePadding")
+}
+
+test "extra::linux::trust_anchor_parse_follows_webpki" {
+    let .Ok(der) = base64_decode(std.bytes.of_str(ROOTS_REAL_B64)) else {
+        assert false
+        return
+    }
+    assert trust_anchor_ok(der.view_of())
+    // Cut short, or with a byte after the end: not a certificate.
+    assert !trust_anchor_ok(der.view_of()[0..der.len() - 1])
+    let longer = der.clone()
+    longer.push(0)
+    assert !trust_anchor_ok(longer.view_of())
+    assert !trust_anchor_ok(roots_bytes("AAA").view_of())
+}
+
+/// A DER element: `head` (the tag and length bytes), then `n` zero bytes.
+priv fn der_of(head: Vec<u8>, n: u64) -> Vec<u8> {
+    let out = head.clone()
+    for _ in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+// Review round 2, finding 5 (mutant M4): webpki's `read_tag_and_get_value_limited` refuses a
+// long-form length that a shorter form could hold (below 128 in one byte, below 256 in two), and
+// a length of 0xffff or more for a trust anchor.
+test "extra::linux::der_lengths_follow_webpki_at_each_long_form_floor" {
+    let short = der_of([0x30, 0x7f], 127)
+    assert tlv(short.view_of(), 0, short.len()) == .Some((0x30, 2, 129))
+    let one_low = der_of([0x30, 0x81, 0x7f], 127)
+    assert tlv(one_low.view_of(), 0, one_low.len()) == .None
+    let one = der_of([0x30, 0x81, 0x80], 128)
+    assert tlv(one.view_of(), 0, one.len()) == .Some((0x30, 3, 131))
+    let two_low = der_of([0x30, 0x82, 0x00, 0xff], 255)
+    assert tlv(two_low.view_of(), 0, two_low.len()) == .None
+    let two = der_of([0x30, 0x82, 0x01, 0x00], 256)
+    assert tlv(two.view_of(), 0, two.len()) == .Some((0x30, 4, 260))
+    let below_limit = der_of([0x30, 0x82, 0xff, 0xfe], 0xfffe)
+    assert tlv(below_limit.view_of(), 0, below_limit.len()) == .Some((0x30, 4, 4 + 0xfffe))
+    let at_limit = der_of([0x30, 0x82, 0xff, 0xff], 0xffff)
+    assert tlv(at_limit.view_of(), 0, at_limit.len()) == .None
+    let no_count = der_of([0x30, 0x80], 4)
+    assert tlv(no_count.view_of(), 0, no_count.len()) == .None
+    let five = der_of([0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x80], 128)
+    assert tlv(five.view_of(), 0, five.len()) == .None
+}

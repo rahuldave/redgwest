@@ -54,7 +54,7 @@ priv fn corpus_refused(r: Run) -> bool {
     r.code == 2 && r.stderr.starts_with("error:")
 }
 
-test "help, version and usage errors match the oracle byte for byte" {
+test "extra::cli_parity::help, version and usage errors match the oracle byte for byte" {
     provide { std.sys.Host } {
         assert same(["--help"])?
         assert same(["-h"])?
@@ -67,7 +67,7 @@ test "help, version and usage errors match the oracle byte for byte" {
     }
 }
 
-test "the root and group usage lines are clap's" {
+test "extra::cli_parity::the root and group usage lines are clap's" {
     provide { std.sys.Host } {
         assert same(["frobnicate"])?
         assert same(["task", "-p", "1"])?
@@ -75,14 +75,14 @@ test "the root and group usage lines are clap's" {
     }
 }
 
-test "no subcommand prints the long help on stdout" {
+test "extra::cli_parity::no subcommand prints the long help on stdout" {
     provide { std.sys.Host } {
         assert same([])?
         assert same(["--no-color"])?
     }
 }
 
-test "the help subcommand matches clap's" {
+test "extra::cli_parity::the help subcommand matches clap's" {
     provide { std.sys.Host } {
         assert same(["help"])?
         assert same(["help", "task"])?
@@ -91,7 +91,7 @@ test "the help subcommand matches clap's" {
     }
 }
 
-test "global flags before the subcommand are accepted" {
+test "extra::cli_parity::global flags before the subcommand are accepted" {
     provide { std.sys.Host } {
         assert same(["--no-color", "task", "create", "--bogus"])?
         assert same(["task", "--no-color", "create", "--bogus"])?
@@ -102,7 +102,7 @@ test "global flags before the subcommand are accepted" {
     }
 }
 
-test "a plain flag given twice is refused as clap refuses it" {
+test "extra::cli_parity::a plain flag given twice is refused as clap refuses it" {
     provide { std.sys.Host } {
         assert same(["task", "create", "x", "-j", "-j"])?
         assert same(["task", "create", "x", "--json", "-j"])?
@@ -115,7 +115,7 @@ test "a plain flag given twice is refused as clap refuses it" {
     }
 }
 
-test "priority names ignore case and tag has no short flag" {
+test "extra::cli_parity::priority names ignore case and tag has no short flag" {
     provide { std.sys.Host } {
         assert both_accept(["task", "create", "x", "-p", "HIGH"])?
         assert both_accept(["task", "create", "x", "-p", "Lowest"])?
@@ -124,7 +124,7 @@ test "priority names ignore case and tag has no short flag" {
     }
 }
 
-test "usage error snapshot" {
+test "extra::cli_parity::usage error snapshot" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("gest")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -135,7 +135,7 @@ test "usage error snapshot" {
     }
 }
 
-test "the release binary has no parse dump: GEST_CLI_DUMP changes nothing" {
+test "extra::cli_parity::the release binary has no parse dump: GEST_CLI_DUMP changes nothing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("gest")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -388,7 +388,7 @@ priv fn corpus_replay(binary: str, cases: Vec<CorpusRun>) -> Vec<str> needs { st
     failed
 }
 
-test "the corpus replays: the gest binary prints the oracle's bytes, with no oracle needed" {
+test "extra::cli_parity::the corpus replays: the gest binary prints the oracle's bytes, with no oracle needed" {
     provide { std.sys.Host } {
         let cases = corpus_run_cases()?
         assert cases.len() > 1000
@@ -396,7 +396,7 @@ test "the corpus replays: the gest binary prints the oracle's bytes, with no ora
     }
 }
 
-test "the corpus is still the oracle's: re-verified when the oracle is present" {
+test "extra::cli_parity::the corpus is still the oracle's: re-verified when the oracle is present" {
     provide { std.sys.Host } {
         assert corpus_run_cases()?.len() > 0
         let .Some(oracle) = require_oracle()? else {

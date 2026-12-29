@@ -1,0 +1,15 @@
+cmd: gest config set --global serve.port notanumber
+cwd: <ROOT>/proj
+env: GEST_CONFIG=<ROOT>/tmp/bad.toml
+exit: 0
+--- stdout ---
+  ✓  set config
+
+  scope  global
+  key    serve.port
+  value  notanumber
+  path   <ROOT>/tmp/bad.toml
+--- stderr ---
+INFO  config loaded
+INFO  store opened
+INFO  command dispatched

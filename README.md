@@ -5,7 +5,7 @@ tracker with a web dashboard. The port behaves like the Rust program. It prints 
 the same database rows and `.gest/` files, and serves the same web URLs. The Rust source is
 https://github.com/rahuldave/gest, at commit c684949.
 
-The port was built and tested on macOS on Apple Silicon only.
+The port passes its tests on macOS on Apple Silicon and on Linux x86_64 (Arch Linux and Ubuntu 24.04).
 
 ## What you need
 
@@ -41,10 +41,10 @@ cp oracle/target/release/gest oracle/gest-rust
 
 The scripts in `port/scripts/` look for the gest source at `../gest`. Set `GEST_SRC` to use another path.
 
-A Rust panic message names the source path of the machine that built the binary. The port prints the
-paths of the machine that built the original oracle, so the tests of those panics can fail with an
-oracle that you build. The addendum "Final review fixes" of `PORTING.md` explains this.
-
+A Rust panic message names the source path of the machine that built the binary.
+`port/scripts/build.sh` reads that path from the oracle, so the port prints the same panic
+messages as an oracle that you build. The addendum "Final review fixes" of `PORTING.md` explains
+this.
 ## Run the gate
 
 The **gate** runs every check of the port in order. It builds the port, runs both test suites, the type
@@ -56,6 +56,18 @@ bash port/scripts/gate.sh
 ```
 
 Each step prints one line, `PASS` or `FAIL`. The gate exits 0 only when every step passes.
+
+The gate builds and tests from an empty Blood store, so an old incremental result cannot hide a
+failure. It deletes that store when it ends. The last line names the mode, `cold build`. For a
+faster run while you develop, keep the packages' own stores with `GATE_INCREMENTAL=1`:
+
+```sh
+GATE_INCREMENTAL=1 bash port/scripts/gate.sh
+```
+
+Each test name shows whether the test ports a Rust test. A ported test holds the id of its Rust
+test from `port/tests.tsv`, and every other test starts with `extra::`. The `reconcile` step fails on
+a test with neither mark. The section "Test names: ported or extra" of `PORTING.md` gives the rule.
 
 If you do not have the oracle, set `GEST_SKIP_ORACLE=1`:
 

@@ -1,0 +1,6 @@
+cmd: gest --version
+cwd: <ROOT>/other
+exit: 0
+--- stdout ---
+gest 0.6.0 (rahuldave)
+--- stderr ---

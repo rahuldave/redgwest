@@ -1,0 +1,9 @@
+cmd: gest task claim <id2>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  claimed task  <id2>
+
+  title        Write the parser v2
+  assigned to  Golden Tester
+--- stderr ---

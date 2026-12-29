@@ -47,6 +47,27 @@ priv fn connect_raw(path: str) -> i32 needs { std.sys.Unix } fails { std.sys.IoE
     std.os.into_raw(std.sys.Unix.connect(path)?)
 }
 
+/// The length of `sockaddr_un.sun_path`: 104 bytes on macOS, 108 on Linux.
+pub fn sun_path_len() -> u64 {
+    if std.os.linux() { 108 } else { 104 }
+}
+
+/// The error Rust's `SocketAddr::from_pathname` (std 1.95, which tokio's `UnixListener::bind`
+/// calls) gives before any system call: a NUL byte in `path`, or a path of `sun_path_len()`
+/// bytes or more. `None` when it takes the path.
+pub fn pathname_error(path: str) -> Option<str> {
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() {
+        if b[i] == 0 {
+            return .Some("paths must not contain interior null bytes")
+        }
+    }
+    if b.len() >= sun_path_len() {
+        return .Some("path must be shorter than SUN_LEN")
+    }
+    .None
+}
+
 /// `EADDRINUSE` (48 on macOS, 98 on Linux).
 pub fn is_addr_in_use(err: std.sys.IoError) -> bool {
     match err.kind {

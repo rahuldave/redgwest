@@ -160,11 +160,11 @@ priv fn differences(c: Cmd) -> Vec<str> {
     out
 }
 
-test "every command, alias, flag, value name and positional in port/cli-help is in the spec, and back" {
+test "extra::cli::app::every command, alias, flag, value name and positional in port/cli-help is in the spec, and back" {
     std.r#test.expect(std.text.join(differences(gest.cmdline.tree()), "\n"), "")
 }
 
-test "the spec declares 93 commands, each with a capture" {
+test "extra::cli::app::the spec declares 93 commands, each with a capture" {
     let count: u64 = 0
     let stack: Vec<Cmd> = [gest.cmdline.tree()]
     while !stack.is_empty() {
@@ -179,7 +179,7 @@ test "the spec declares 93 commands, each with a capture" {
     assert count == 93
 }
 
-test "every hidden alias of src/cli.rs and src/cli/** is declared" {
+test "extra::cli::app::every hidden alias of src/cli.rs and src/cli/** is declared" {
     let t = gest.cmdline.tree()
     let hidden: Vec<str> = []
     for s in t.subs {

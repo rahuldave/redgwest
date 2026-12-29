@@ -1,0 +1,7 @@
+cmd: gest search status:done
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  no results
+--- stderr ---

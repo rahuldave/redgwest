@@ -1,0 +1,9 @@
+id: ryozyqtvnsyusnlnmrsqsysunylxvssl
+title: 'Tests: hollow-test check can be fooled; two worker scheduling rules untested'
+status: open
+description: reconcile_tests.py passes always-true checks such as x + 0 == x or a || !a. Mutants E6 (resume stays on the same worker) and U9 (unhold never parks the worker) survive. From review round 3, findings 3 and 4.
+metadata:
+  github:
+    issue: 29
+created_at: 2026-12-29T10:16:07.912539Z
+updated_at: 2026-12-29T10:16:09.463498Z

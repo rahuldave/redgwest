@@ -149,7 +149,7 @@ test "extra::io::c_shims_stay_inside_their_out_buffers" {
         defer std.r#test.TempDir.close_quiet(move t)
         let exe = "${t.path()}/shim_guard"
         let cc = std.sys.command("clang")
-        cc.args = ["-g", "-fsanitize=address,undefined", "-Ic", "c/shim_guard_test.c", "c/gest_sys.c", "c/gest_sqlite.c", "-lsqlite3", "-o", exe.clone()]
+        cc.args = ["-g", "-fsanitize=address,undefined", "-Drealloc=gs_test_realloc", "-Ic", "c/shim_guard_test.c", "c/gest_sys.c", "c/gest_sqlite.c", "-lsqlite3", "-o", exe.clone()]
         let _ = std.sys.Process.run(cc)?
         let run = std.sys.command(exe)
         run.stdout = .Capture
@@ -202,13 +202,13 @@ test "extra::io::shell_fallback::an_editor_without_a_shebang_runs_through_sh" {
 }
 
 /// Round 2, finding 4: Rust's `Debug` of an OS `io::Error` for every errno 1..=200, as rustc
-/// 1.95 prints it on macOS (port/scripts/wp07_ref/errno_debug_macos.tsv, from errno_debug.rs there),
-/// and each named `IoKind` as the errno it stands for.
+/// 1.95 prints it on this OS (port/scripts/wp07_ref/errno_debug_macos.tsv, and
+/// errno_debug_linux.tsv from glibc 2.44, both from errno_debug.rs), and each named `IoKind` as
+/// the errno it stands for.
 test "extra::io::io_error_debug_follows_decode_error_kind" {
-    if std.os.linux() {
-        return
-    }
-    let text = provide { std.sys.Host } { std.sys.Fs.read_text("port/scripts/wp07_ref/errno_debug_macos.tsv")? }
+    let linux = std.os.linux()
+    let file = if linux { "port/scripts/wp07_ref/errno_debug_linux.tsv" } else { "port/scripts/wp07_ref/errno_debug_macos.tsv" }
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text(file)? }
     let n: u64 = 0
     for line in text.lines() {
         let f = line.split("\t")
@@ -219,10 +219,12 @@ test "extra::io::io_error_debug_follows_decode_error_kind" {
         n += 1
     }
     assert n == 200
-    assert io_error_debug(std.sys.IoError { kind: .NotEmpty, path: "" }) == "Os { code: 66, kind: DirectoryNotEmpty, message: \"Directory not empty\" }"
+    let not_empty: i32 = if linux { 39 } else { 66 }
+    let no_device = if linux { "No such device or address (os error 6)" } else { "Device not configured (os error 6)" }
+    assert io_error_debug(std.sys.IoError { kind: .NotEmpty, path: "" }) == "Os { code: ${not_empty}, kind: DirectoryNotEmpty, message: \"Directory not empty\" }"
     assert io_error_debug(std.sys.IoError { kind: .BrokenPipe, path: "" }) == "Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" }"
     assert io_error_debug(std.sys.IoError { kind: .UnexpectedEof, path: "" }) == "Error { kind: UnexpectedEof, message: \"failed to fill whole buffer\" }"
     assert decode_error_kind(28) == "StorageFull"
     assert io_error_message(std.sys.IoError { kind: .Other { code: 28 }, path: "" }) == "No space left on device (os error 28)"
-    assert io_error_message(std.sys.IoError { kind: .Other { code: 6 }, path: "" }) == "Device not configured (os error 6)"
+    assert io_error_message(std.sys.IoError { kind: .Other { code: 6 }, path: "" }) == no_device
 }

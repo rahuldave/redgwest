@@ -29,6 +29,12 @@ pub fn export_after_write(app: gest.web.App, request: gest.web.axum.Request, tar
         return sync_failed("read", e.message())
     }
     let response = gest.web.route(app, request, target)
+    if gest.store.sqlite.request_panic() is .Some((location, payload)) {
+        // The handler's clock read panicked in Rust (`gest.chrono.RustNow`): the task unwinds
+        // before the export, and the guard drops.
+        guard.release()
+        return gest.web.axum.Response { status: 500, panic_at: location, panic_payload: payload }
+    }
     let exported = try store.export_now()
     guard.release()
     if exported is .Err(e) {

@@ -1,0 +1,9 @@
+cmd: gest task claim <id3> --as agent-007
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  claimed task  <id3>
+
+  title        Design the schema
+  assigned to  agent-007
+--- stderr ---

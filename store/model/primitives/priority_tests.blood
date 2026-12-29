@@ -86,7 +86,7 @@ test "gest::store::model::primitives::priority::tests::try_from_u8::it_round_tri
 }
 
 // Beyond the Rust suite: the derived order follows the discriminant, as Rust's does.
-test "priorities order by rank" {
+test "extra::store::model::primitives::priority::priorities order by rank" {
     assert Priority.Critical < Priority.High
     assert Priority.Medium < Priority.Low
     assert Priority.Low < Priority.Lowest

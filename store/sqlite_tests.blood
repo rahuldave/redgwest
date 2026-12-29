@@ -61,7 +61,7 @@ priv fn code_of(r: Result<i64, SqlError>) -> i32 {
     }
 }
 
-test "open sets WAL and foreign keys" {
+test "extra::store::sqlite::open sets WAL and foreign keys" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -74,7 +74,7 @@ test "open sets WAL and foreign keys" {
     }
 }
 
-test "execute and query refuse a second statement and run nothing" {
+test "extra::store::sqlite::execute and query refuse a second statement and run nothing" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -90,7 +90,7 @@ test "execute and query refuse a second statement and run nothing" {
     }
 }
 
-test "a tail of whitespace comments and semicolons is one statement" {
+test "extra::store::sqlite::a tail of whitespace comments and semicolons is one statement" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -102,7 +102,7 @@ test "a tail of whitespace comments and semicolons is one statement" {
     }
 }
 
-test "exec_batch runs every statement" {
+test "extra::store::sqlite::exec_batch runs every statement" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -113,7 +113,7 @@ test "exec_batch runs every statement" {
     }
 }
 
-test "empty SQL fails" {
+test "extra::store::sqlite::empty SQL fails" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -125,7 +125,7 @@ test "empty SQL fails" {
     }
 }
 
-test "the parameter count must match" {
+test "extra::store::sqlite::the parameter count must match" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -140,7 +140,7 @@ test "the parameter count must match" {
     }
 }
 
-test "a BLOB round-trips as bytes" {
+test "extra::store::sqlite::a BLOB round-trips as bytes" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -162,7 +162,7 @@ test "a BLOB round-trips as bytes" {
     }
 }
 
-test "text that is not UTF-8 fails the read" {
+test "extra::store::sqlite::text that is not UTF-8 fails the read" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -176,7 +176,7 @@ test "text that is not UTF-8 fails the read" {
     }
 }
 
-test "bound text keeps a NUL byte, a read stops at it, and empty text is not NULL" {
+test "extra::store::sqlite::bound text keeps a NUL byte, a read stops at it, and empty text is not NULL" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -194,7 +194,7 @@ test "bound text keeps a NUL byte, a read stops at it, and empty text is not NUL
     }
 }
 
-test "a NUL byte in SQL or a path is refused before SQLite sees it" {
+test "extra::store::sqlite::a NUL byte in SQL or a path is refused before SQLite sees it" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -218,7 +218,7 @@ test "a NUL byte in SQL or a path is refused before SQLite sees it" {
     }
 }
 
-test "autocommit, begin_write, commit and rollback" {
+test "extra::store::sqlite::autocommit, begin_write, commit and rollback" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -238,7 +238,7 @@ test "autocommit, begin_write, commit and rollback" {
     }
 }
 
-test "begin_write holds the write lock before the first statement" {
+test "extra::store::sqlite::begin_write holds the write lock before the first statement" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -254,7 +254,7 @@ test "begin_write holds the write lock before the first statement" {
     }
 }
 
-test "atomically commits on success" {
+test "extra::store::sqlite::atomically commits on success" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -267,7 +267,7 @@ test "atomically commits on success" {
     }
 }
 
-test "atomically rolls back when the body fails" {
+test "extra::store::sqlite::atomically rolls back when the body fails" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -283,7 +283,7 @@ test "atomically rolls back when the body fails" {
     }
 }
 
-test "inside a transaction atomically uses a savepoint and keeps the caller's work" {
+test "extra::store::sqlite::inside a transaction atomically uses a savepoint and keeps the caller's work" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -308,7 +308,7 @@ test "inside a transaction atomically uses a savepoint and keeps the caller's wo
     }
 }
 
-test "savepoint names must be identifiers" {
+test "extra::store::sqlite::savepoint names must be identifiers" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -325,7 +325,7 @@ test "savepoint names must be identifiers" {
     }
 }
 
-test "a deferred BEGIN that read first cannot upgrade under WAL" {
+test "extra::store::sqlite::a deferred BEGIN that read first cannot upgrade under WAL" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -346,7 +346,7 @@ test "a deferred BEGIN that read first cannot upgrade under WAL" {
     }
 }
 
-test "a writer in another process makes begin_write wait, not fail" {
+test "extra::store::sqlite::a writer in another process makes begin_write wait, not fail" {
     provide { std.sys.Host, Lite } {
         let t = std.r#test.TempDir.with_prefix("sq")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -709,7 +709,7 @@ test "extra::sqlite::text_that_is_not_utf8_panics_with_libsql_s_text" {
         }
         assert e.kind == .Panic
         assert e.message == "called `Result::unwrap()` on an `Err` value: Utf8Error { valid_up_to: 1, error_len: None }"
-        assert e.location == "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsql-0.9.30/src/value.rs:237:40"
+        assert e.location == "${gest.store.sqlite.LIBSQL_SRC}/value.rs:237:40"
         let se = gest.store.Error.from_sql(e)
         assert se == gest.store.Error.Panic { location: UTF8_PANIC_LOCATION, payload: "called `Result::unwrap()` on an `Err` value: Utf8Error { valid_up_to: 1, error_len: None }" }
     }

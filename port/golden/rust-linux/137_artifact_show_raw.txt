@@ -1,0 +1,19 @@
+cmd: gest artifact show <id25> -r
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id25>
+
+  title    Spec from file
+
+  ────────────────────────────────── content ───────────────────────────────────
+
+  # Spec from file
+  
+  
+  A source file body.
+  
+  | fn main() {}
+
+  ──────────────────────────────────────────────────────────────────────────────
+--- stderr ---

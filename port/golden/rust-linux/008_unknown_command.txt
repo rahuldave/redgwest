@@ -1,0 +1,10 @@
+cmd: gest frobnicate
+cwd: <ROOT>/other
+exit: 2
+--- stdout ---
+--- stderr ---
+error: unrecognized subcommand 'frobnicate'
+
+Usage: gest [OPTIONS] [COMMAND]
+
+For more information, try '--help'.

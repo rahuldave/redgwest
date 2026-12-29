@@ -1,0 +1,6 @@
+cmd: gest task create Write\ the\ parser -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id2>
+--- stderr ---

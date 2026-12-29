@@ -1,0 +1,29 @@
+namespace gest_itest
+
+// Review findings 1 and 5 of round 9: `gest serve` under a wall clock outside 1970 to 9999.
+// A panic in a request handler drops that one connection and the server goes on; hyper's `date`
+// header and the CSRF issue time follow httpdate and gest at each edge. port/scripts/clock_web.py
+// runs both binaries under a clock shim (macOS and Linux) and compares them.
+@timeout(secs: 600)
+test "extra::issue20::the_web_server_under_a_clock_outside_1970_to_9999_matches_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = ["-I", std.sys.Fs.resolve("../../port/scripts/clock_web.py")?, gest_bin()?]
+        cmd.env = .Some(["PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let passed = out.status == .Code { code: 0 }
+        if !passed {
+            // Exit 2 is a system without a clock shim: it fails here too, with the script's reason.
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert passed
+    }
+}

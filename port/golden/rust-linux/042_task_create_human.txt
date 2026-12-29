@@ -1,0 +1,8 @@
+cmd: gest task create Plain\ human\ create -d Shown\ in\ human\ form
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  created task  <id4>
+
+  title  Plain human create
+--- stderr ---

@@ -361,3 +361,59 @@ test "extra::web::csrf::finish_rewrites_only_html_and_appends_the_cookie" {
         }
     }
 }
+
+// Issue 19 (m26): Rust reads the first `_csrf` field even when it is empty. So
+// `_csrf=&_csrf=<token>` fails, and `_csrf=` matches a cookie whose token is empty.
+// port/scripts/issue19_web.py sends both to the oracle and the port.
+test "extra::issue19::an_empty_first_csrf_field_is_the_one_read" {
+    provide { std.sys.Host, gest.logging.Logger.Off } {
+        assert extract_csrf_field(std.bytes.of_str("_csrf=&_csrf=abc").view_of()) == .Some("")
+        assert extract_csrf_field(std.bytes.of_str("a=1&_csrf=&_csrf=abc").view_of()) == .Some("")
+        assert extract_csrf_field(std.bytes.of_str("_csrf").view_of()) == .Some("")
+        assert extract_csrf_field(std.bytes.of_str("a=1").view_of()) == .None
+        let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let req = gest.web.axum.Request.new("POST", "/submit")
+        req.headers.insert("cookie", "gest_csrf=${sign_token(token, 5, fixed_key())}")
+        req.body = std.bytes.of_str("_csrf=&_csrf=${token}")
+        let rejected = match check_at(fixed_key(), req, 5) {
+            .Reject { response } => response.status == 403,
+            .Pass { token: t, set_cookie } => false,
+        }
+        assert rejected
+        // A cookie whose token is empty, and an empty field: they match.
+        let empty = gest.web.axum.Request.new("POST", "/submit")
+        empty.headers.insert("cookie", "gest_csrf=${sign_token("", 5, fixed_key())}")
+        empty.body = std.bytes.of_str("_csrf=")
+        let passed = match check_at(fixed_key(), empty, 5) {
+            .Pass { token: t, set_cookie } => t == "" && set_cookie.is_none(),
+            .Reject { response } => false,
+        }
+        assert passed
+    }
+}
+
+// Issue 19 (m32): Rust takes an `issued` part of exactly 8 bytes (`<[u8; 8]>::try_from`). A cookie
+// signed with the right key but with 7 or 9 issued bytes is refused. port/scripts/issue19_web.py
+// signs such cookies with a known key and sends them to the oracle and the port.
+test "extra::issue19::the_issued_part_of_the_cookie_is_exactly_eight_bytes" {
+    let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let token_bytes = base64url_decode(token) ?? []
+    let lengths: Vec<u64> = [0, 1, 7, 8, 9, 16]
+    let accepted: Vec<u64> = []
+    for n in lengths {
+        let issued: Vec<u8> = []
+        for i in 0..n {
+            // The low byte last, so every length holds the time 5.
+            issued.push(if i + 1 == n { 5 } else { 0 })
+        }
+        let mac = mac_of(fixed_key(), token_bytes, issued)
+        let value = "${token}.${base64url_encode(issued.view_of())}.${base64url_encode(mac.view_of())}"
+        let got = parse_csrf_cookie("gest_csrf=${value}", fixed_key(), 5)
+        if got is .Some(t) {
+            assert t == token
+            accepted.push(n)
+        }
+    }
+    let only_eight: Vec<u64> = [8]
+    assert accepted == only_eight
+}

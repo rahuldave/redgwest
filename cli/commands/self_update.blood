@@ -556,6 +556,9 @@ pub fn fetch(url: str) -> gest.cmdline.commands.version.Page needs { std.sys.Env
 /// self_update's `Display` for a failed request to `url` whose reason `version.get` reported.
 /// The response headers do not reach here, so a 403 there is never `RateLimited`.
 pub fn failure_text(reason: str, url: str) -> str {
+    if reason == gest.cmdline.commands.version.NO_ROOTS_REASON {
+        return "TransportError: builder error"
+    }
     if reason.starts_with("status ") {
         let status: Option<u64> = try std.num.parse_u64(reason[7..reason.len()])
         return status_text(status ?? 0, url, [], 0)
@@ -566,6 +569,12 @@ pub fn failure_text(reason: str, url: str) -> str {
 /// `classify_status` and the `Display` of its error: `status` from `url`, whose final response
 /// carried the header lines `headers`, at the unix time `now` in seconds.
 pub fn status_text(status: u64, url: str, headers: Vec<str>, now: u64) -> str {
+    status_text_at(status, url, headers, now.to_i64(), 0)
+}
+
+/// `status_text` at the clock reading `now_s` seconds (negative before 1970) and `now_n`
+/// nanoseconds, as `SystemTime::now()` gives it.
+pub fn status_text_at(status: u64, url: str, headers: Vec<str>, now_s: i64, now_n: i64) -> str {
     let u = redact_url(url)
     let remaining = either(num_header(headers, "x-ratelimit-remaining"), num_header(headers, "ratelimit-remaining"))
     let reset = either(num_header(headers, "x-ratelimit-reset"), num_header(headers, "ratelimit-reset"))
@@ -582,8 +591,8 @@ pub fn status_text(status: u64, url: str, headers: Vec<str>, now: u64) -> str {
         if retry is .Some(s) {
             out.push("; retry in ${s}s")
         } else if reset is .Some(at) {
-            if at > now && at - now <= 86400 {
-                out.push("; quota resets in ${at - now}s")
+            if reset_wait(at, now_s, now_n) is .Some(wait) {
+                out.push("; quota resets in ${wait}s")
             }
         }
         out.push("; set an auth token to raise the limit, or check less often")
@@ -602,6 +611,28 @@ priv fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// The value of the header `name` (any case) in `headers` as a number, after trimming.
+/// The whole seconds self_update prints for a quota that resets at `at` (unix seconds), at the
+/// clock reading `now_s` seconds and `now_n` nanoseconds: `parse_reset_epoch` keeps `at` when
+/// `UNIX_EPOCH + at` exists and lies at most 24 h ahead, and `rate_limit_delay` gives
+/// `at.duration_since(now)`, which fails for an `at` in the past. `None`: no text.
+pub fn reset_wait(at: u64, now_s: i64, now_n: i64) -> Option<u64> {
+    if at > std.i64.MAX.to_u64() {
+        return .None
+    }
+    let a = at.to_i64()
+    if a < now_s || (a == now_s && now_n > 0) {
+        return .None
+    }
+    // a >= now_s here, so a - now_s fits a u64.
+    let whole: u64 = if now_s < 0 { at + (0 - (now_s + 1)).to_u64() + 1 } else { (a - now_s).to_u64() }
+    let secs = if now_n > 0 { whole - 1 } else { whole }
+    let frac = if now_n > 0 { 1_000_000_000 - now_n } else { 0 }
+    if secs > 86400 || (secs == 86400 && frac > 0) {
+        return .None
+    }
+    .Some(secs)
+}
+
 priv fn num_header(headers: Vec<str>, name: str) -> Option<u64> {
     let .Some(v) = gest.cmdline.commands.version.header_value(headers, name) else { return .None }
     let n: Option<u64> = try std.num.parse_u64(v.trim())
@@ -739,6 +770,10 @@ priv const POLL_NS: u64 = 20000000
 /// `io::Error`, a failed request as reqwest's `error sending request`, `error following
 /// redirect` or `builder error`, with reqwest's URL.
 pub fn download(url: str, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, gest.logging.Logger } fails { UpdateFailed } {
+    // The download builds its own reqwest client first.
+    if !gest.cmdline.commands.version.platform_verifier() {
+        fail UpdateFailed { msg: "TransportError: builder error" }
+    }
     let parsed: Option<gest.rust_url.Url> = try gest.rust_url.parse(url)
     let .Some(first_url) = parsed else {
         fail UpdateFailed { msg: "TransportError: builder error" }
@@ -780,7 +815,7 @@ pub fn download(url: str, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sy
         let hop = download_hop(gest.cmdline.commands.version.curl_target(target), scheme, proxy, deadline, fd)?
         match hop {
             .Saved => return,
-            .Status { status, headers } => fail UpdateFailed { msg: status_text(status, url, headers, now_secs()) },
+            .Status { status, headers } => fail UpdateFailed { msg: status_text_now(status, url, headers) },
             .Moved { status, headers, location } => {
                 match gest.cmdline.commands.version.redirect_target(target, location) {
                     .Follow { uri } => {
@@ -796,7 +831,7 @@ pub fn download(url: str, fd: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sy
                         target = uri
                     },
                     .Refused => fail UpdateFailed { msg: "TransportError: builder error for url (${shown})" },
-                    .Kept => fail UpdateFailed { msg: status_text(status, url, headers, now_secs()) },
+                    .Kept => fail UpdateFailed { msg: status_text_now(status, url, headers) },
                 }
             },
             .Failed { body } => {
@@ -858,7 +893,7 @@ priv fn download_hop(url: str, scheme: str, proxy: Option<gest.cmdline.commands.
     let cmd = std.sys.command(gest.io.find_program("curl"))
     cmd.args = download_args(url)
     cmd.env = .Some(gest.cmdline.commands.version.curl_env_for(scheme, proxy))
-    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(gest.cmdline.commands.version.fatal_signals())
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(gest.cmdline.commands.version.watched_signals())
     let watcher = match opened {
         .Ok(w) => w,
         .Err(_) => return .Failed { body: false },
@@ -1052,9 +1087,10 @@ pub fn human_bytes(n: u64) -> str {
     "${hundredths / 100}.${pad}${frac} ${units[k]}"
 }
 
-priv fn now_secs() -> u64 needs { std.sys.Clock } {
-    let ns = std.sys.Clock.wall().ns
-    if ns < 0 { 0 } else { ns.to_u64() / 1000000000 }
+/// `status_text_at` at the present `SystemTime::now()`.
+priv fn status_text_now(status: u64, url: str, headers: Vec<str>) -> str needs { std.sys.Clock } {
+    let (s, n) = gest.chrono.system_time()
+    status_text_at(status, url, headers, s, n)
 }
 
 // ---- the extraction: self_update's `Extract::extract_file` on flate2 1.1 and tar 0.4.46 ------

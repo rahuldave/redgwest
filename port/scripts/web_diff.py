@@ -25,6 +25,7 @@ import os, random, re, socket, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proc_guard  # noqa: E402
+import port_norm  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ORACLE = os.path.join(HERE, "..", "..", "oracle", "gest-rust")
@@ -188,7 +189,7 @@ def tokens(port):
 
 
 def normalise(raw, port):
-    out = raw.replace(str(port).encode(), b"<PORT>")
+    out = port_norm.sub_bytes(raw, port)
     out = re.sub(rb"\r\ndate: [^\r]*", b"\r\ndate: <DATE>", out)
     for nonce in set(re.findall(rb"'nonce-([A-Za-z0-9_\-+/=]+)'", out)):
         out = out.replace(nonce, b"<NONCE>")

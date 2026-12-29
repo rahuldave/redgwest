@@ -1,0 +1,179 @@
+namespace gest_itest
+
+// Issue 19: three planted bugs of the final CLI review that no test caught, each compared with
+// the oracle in its own sandbox (port/scripts/golden.sh's environment): an i64::MAX metadata
+// value (store/meta.blood), a note file's `deleted_at` key (store/sync/entities.blood), and the
+// first phase of `task create --iteration` (cli/commands/task/create.blood). The values next to
+// each one are checked too.
+
+/// One `gest` run in `root`'s project: exit, stdout and stderr, with `root` as `ROOT`, and
+/// timestamps and ids masked.
+priv fn i19_run(bin: str, root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = run_in(bin, "${root}/proj", args, sandbox_env(root))?
+    i20_mask(norm("$ ${std.text.join(args, " ")} -> ${r.code}\n${r.stdout}[stderr]\n${r.stderr}", root))
+}
+
+/// The id `-q` prints for a create.
+priv fn i19_id(bin: str, root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r = run_in(bin, "${root}/proj", args, sandbox_env(root))?
+    assert r.code == 0
+    r.stdout.trim()
+}
+
+@timeout(secs: 300)
+test "extra::issue19::meta_values_at_the_i64_edges_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gm19")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let values: Vec<str> = [
+            "9223372036854775806", "9223372036854775807", "+9223372036854775807", "9223372036854775808",
+            "-9223372036854775807", "-9223372036854775808", "-9223372036854775809", "18446744073709551615",
+            "18446744073709551616",
+        ]
+        let shown: Vec<str> = []
+        let n: u64 = 0
+        for bin in [ours.clone(), theirs.clone()] {
+            let root = fresh(t.path(), "m${n}")?
+            n += 1
+            let out = ""
+            assert run_in(bin, "${root}/proj", ["init", "--local"], sandbox_env(root))?.code == 0
+            let id = i19_id(bin, root, ["task", "create", "t", "-q"])?
+            for v in values {
+                out.push(i19_run(bin, root, ["task", "meta", "set", id.clone(), "k", "--", v.clone()])?)
+                out.push(i19_run(bin, root, ["task", "meta", "get", id.clone(), "k"])?)
+                out.push(i19_run(bin, root, ["task", "meta", "get", id.clone(), "k", "-j"])?)
+            }
+            shown.push(out)
+        }
+        std.r#test.expect(shown[0], shown[1])
+        // The oracle keeps i64::MAX an integer; one more is a float.
+        assert shown[1].contains("\"k\": 9223372036854775807\n")
+        assert shown[1].contains("\"k\": 9.223372036854776e+18\n")
+    }
+}
+
+@timeout(secs: 300)
+test "extra::issue19::a_note_file_with_deleted_at_is_a_deleted_note_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gn19")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        // The line added to the note file, and what the oracle answers.
+        let edits: Vec<str> = [
+            "deleted_at: 2026-01-02T03:04:05Z\n",
+            "deleted_at: 2026-01-02T03:04:05.123456789+00:00\n",
+            "deleted_at: null\n",
+            "deleted_at: ~\n",
+            "deleted_at:\n",
+            "deleted_at: yesterday\n",
+            "deleted_at: 2026-01-02T03:04:05Z\ndeleted_at: 2026-01-02T03:04:05Z\n",
+        ]
+        let n: u64 = 0
+        for edit in edits {
+            for kind in ["task", "artifact"] {
+                let shown: Vec<str> = []
+                for bin in [ours.clone(), theirs.clone()] {
+                    let root = fresh(t.path(), "n${n}")?
+                    n += 1
+                    assert run_in(bin, "${root}/proj", ["init", "--local"], sandbox_env(root))?.code == 0
+                    let id = if kind == "task" {
+                        i19_id(bin, root, ["task", "create", "t", "-q"])?
+                    } else {
+                        i19_id(bin, root, ["artifact", "create", "a", "-b", "x", "-q"])?
+                    }
+                    let note = i19_id(bin, root, [kind.clone(), "note", "add", id.clone(), "-b", "hello", "-q"])?
+                    let dir = "${root}/proj/.gest/${kind}/notes"
+                    let files = std.sys.Fs.list(dir)?
+                    assert files.len() == 1
+                    let path = "${dir}/${files[0].name}"
+                    let text = std.sys.Fs.read_text(path)?
+                    std.sys.Fs.write(path, std.bytes.of_str("${text}${edit}"))?
+                    let out = i19_run(bin, root, [kind.clone(), "note", "list", id.clone()])?
+                    out.push(i19_run(bin, root, [kind.clone(), "note", "list", id.clone(), "-j"])?)
+                    out.push(i19_run(bin, root, [kind.clone(), "note", "show", note.clone()])?)
+                    shown.push(out)
+                }
+                std.r#test.expect("${kind} ${edit}${shown[0]}", "${kind} ${edit}${shown[1]}")
+                if edit.starts_with("deleted_at: 2026") && edit.split("\n").len() == 2 {
+                    // A tombstone: the note is gone.
+                    assert !shown[1].contains("hello")
+                }
+            }
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "extra::issue19::task_create_into_an_iteration_starts_at_phase_one_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gp19")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let shown: Vec<str> = []
+        let n: u64 = 0
+        for bin in [ours.clone(), theirs.clone()] {
+            let root = fresh(t.path(), "p${n}")?
+            n += 1
+            assert run_in(bin, "${root}/proj", ["init", "--local"], sandbox_env(root))?.code == 0
+            let it = i19_id(bin, root, ["iteration", "create", "it", "-q"])?
+            let out = ""
+            // An empty iteration: the first task goes to phase 1, the next to max + 1.
+            out.push(i19_run(bin, root, ["task", "create", "a", "-i", it.clone()])?)
+            out.push(i19_run(bin, root, ["iteration", "show", it.clone()])?)
+            out.push(i19_run(bin, root, ["task", "create", "b", "-i", it.clone()])?)
+            out.push(i19_run(bin, root, ["task", "create", "c", "-i", it.clone(), "--phase", "0"])?)
+            out.push(i19_run(bin, root, ["task", "create", "d", "-i", it.clone(), "--phase", "7"])?)
+            out.push(i19_run(bin, root, ["task", "create", "e", "-i", it.clone()])?)
+            out.push(i19_run(bin, root, ["iteration", "show", it.clone(), "-j"])?)
+            out.push(i19_run(bin, root, ["iteration", "status", it.clone(), "-j"])?)
+            // A second empty iteration, filled by `task create --phase 0` first.
+            let it2 = i19_id(bin, root, ["iteration", "create", "it2", "-q"])?
+            out.push(i19_run(bin, root, ["task", "create", "f", "-i", it2.clone(), "--phase", "0"])?)
+            out.push(i19_run(bin, root, ["task", "create", "g", "-i", it2.clone()])?)
+            out.push(i19_run(bin, root, ["iteration", "show", it2.clone(), "-j"])?)
+            shown.push(out)
+        }
+        std.r#test.expect(shown[0], shown[1])
+        // The oracle counts phases 0 to 1 after the first task: `phases  2`.
+        assert shown[1].contains("phases  2\n")
+    }
+}
+
+// The six web bugs of issue 19 (board caps, link_rel spaces, an empty `_csrf` field, the size of
+// the cookie's `issued` part, the order of iterations of one `created_at` in the graphs, and the
+// 15 s keep-alive), through the two `gest serve` binaries: port/scripts/issue19_web.py.
+@timeout(secs: 300)
+test "extra::issue19::the_web_cases_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = ["-I", std.sys.Fs.resolve("../../port/scripts/issue19_web.py")?, gest_bin()?]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let passed = out.status == .Code { code: 0 }
+        if !passed {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert passed
+    }
+}

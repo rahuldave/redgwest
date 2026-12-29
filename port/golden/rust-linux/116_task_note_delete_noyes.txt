@@ -1,0 +1,7 @@
+cmd: gest task note delete <id21>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  About to delete task note <id21>. Continue? [y/N] 
+<no newline at end>
+--- stderr ---

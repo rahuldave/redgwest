@@ -1,0 +1,6 @@
+cmd: gest artifact meta get <id26> owner.name
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+Ana
+--- stderr ---

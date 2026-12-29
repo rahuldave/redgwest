@@ -46,3 +46,25 @@ test "extra::self_update::wp10_self_update_check_installs_as_self_update_and_sel
         }
     }
 }
+
+/// Issue 17: a signal that gest inherits as ignored (SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGUSR1,
+/// SIGUSR2) does not stop the self-update download, as in Rust gest, which installs no handler:
+/// gest and its curl go on and the download connection stays open. The scenario
+/// `ignored_signals_do_not_stop_the_download` of port/scripts/self_update_check.py.
+@timeout(secs: 300)
+test "extra::issue17::an_inherited_ignored_signal_does_not_stop_the_self_update_download" {
+    provide { std.sys.Host } {
+        let py = su_python() ?? "python3"
+        let cmd = std.sys.command(py)
+        cmd.args = ["-I", std.sys.Fs.resolve("../../port/scripts/self_update_check.py")?, gest_bin()?, "ignored_signals_do_not_stop_the_download"]
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR=${tmp}"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        if !out.stdout.contains("PASS ignored_signals_do_not_stop_the_download\n") {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        std.r#test.expect(out.stdout, "PASS ignored_signals_do_not_stop_the_download\n")
+    }
+}

@@ -1,0 +1,6 @@
+cmd: gest iteration meta get <id33> goal
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+ship
+--- stderr ---

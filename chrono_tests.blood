@@ -14,7 +14,7 @@ priv fn kind_of(s: str) -> Option<ParseErrorKind> {
     }
 }
 
-test "to_rfc3339 prints 0, 3, 6 or 9 fraction digits and +00:00" {
+test "extra::chrono::to_rfc3339 prints 0, 3, 6 or 9 fraction digits and +00:00" {
     assert DateTime.from_timestamp_nanos(1798430554000000000).to_rfc3339() == "2026-12-28T04:02:34+00:00"
     assert DateTime.from_timestamp_nanos(1798430554120000000).to_rfc3339() == "2026-12-28T04:02:34.120+00:00"
     assert DateTime.from_timestamp_nanos(1798430554107973000).to_rfc3339() == "2026-12-28T04:02:34.107973+00:00"
@@ -24,7 +24,7 @@ test "to_rfc3339 prints 0, 3, 6 or 9 fraction digits and +00:00" {
     assert DateTime.from_timestamp_nanos(-1).to_serde() == "1969-12-31T23:59:59.999999999Z"
 }
 
-test "parse_from_rfc3339 reads the forms gest stores" {
+test "extra::chrono::parse_from_rfc3339 reads the forms gest stores" {
     let a = parse_from_rfc3339("2026-12-28T04:02:34.107973+00:00")?
     assert a == DateTime.from_timestamp_nanos(1798430554107973000)
     let b = parse_from_rfc3339("2026-12-28T04:01:53.740Z")?
@@ -41,7 +41,7 @@ test "parse_from_rfc3339 reads the forms gest stores" {
     assert y0.to_rfc3339() == "-0001-12-31T23:00:00+00:00"
 }
 
-test "parse_from_rfc3339 fails with chrono's error kinds" {
+test "extra::chrono::parse_from_rfc3339 fails with chrono's error kinds" {
     assert kind_of("2026-12-28") == .Some(.TooShort)
     assert kind_of("2026-12-28T04:02:34") == .Some(.TooShort)
     assert kind_of("2026-12-28T04:02:34.") == .Some(.TooShort)
@@ -60,7 +60,7 @@ test "parse_from_rfc3339 fails with chrono's error kinds" {
     assert ParseError { kind: .TooShort }.message() == "premature end of input"
 }
 
-test "days_from_civil and civil_from_days are inverse" {
+test "extra::chrono::days_from_civil and civil_from_days are inverse" {
     let ds: Vec<i64> = [-800000, -719468, -1, 0, 1, 20000, 2932896]
     for d in ds {
         let (y, m, dd) = civil_from_days(d)
@@ -104,4 +104,72 @@ test "extra::chrono::years_past_9999_get_a_plus_sign_and_short_input_is_too_shor
     assert d.to_rfc3339() == "+10000-01-01T00:00:00+00:00"
     assert d.to_serde() == "+10000-01-01T00:00:00Z"
     assert kind_of("2026-01-01T00:00:0") == .Some(.TooShort)
+}
+
+// Issue 20: the panic texts of `Utc::now()` on a clock outside chrono's range. The expected texts
+// are the oracle's, read under a faked clock (tests/integration/clock_tests.blood runs both).
+
+test "extra::issue20::the_duration_in_the_before_epoch_panic_is_rusts_debug_form" {
+    // SystemTimeError(...) as the oracle printed it at each reading.
+    std.r#test.expect(debug_duration(0, 1), "1ns")
+    std.r#test.expect(debug_duration(0, 999), "999ns")
+    std.r#test.expect(debug_duration(0, 1_000), "1µs")
+    std.r#test.expect(debug_duration(0, 1_500), "1.5µs")
+    std.r#test.expect(debug_duration(0, 999_999), "999.999µs")
+    std.r#test.expect(debug_duration(0, 1_000_000), "1ms")
+    std.r#test.expect(debug_duration(0, 876_543_211), "876.543211ms")
+    std.r#test.expect(debug_duration(0, 100_000_000), "100ms")
+    std.r#test.expect(debug_duration(1, 0), "1s")
+    std.r#test.expect(debug_duration(1, 1), "1.000000001s")
+    std.r#test.expect(debug_duration(1, 500_000_000), "1.5s")
+    std.r#test.expect(debug_duration(9_223_372_036_854_775_807, 876_543_211), "9223372036854775807.876543211s")
+    std.r#test.expect(debug_duration(9_223_372_036_854_775_808, 0), "9223372036854775808s")
+}
+
+test "extra::issue20::a_reading_before_the_epoch_gives_rusts_system_time_error" {
+    // `UNIX_EPOCH - t`, for `t` of `s` seconds and `n` nanoseconds.
+    std.r#test.expect("${before_epoch(-1, 999_999_999)}", "(0, 1)")
+    std.r#test.expect("${before_epoch(-1, 0)}", "(1, 0)")
+    std.r#test.expect("${before_epoch(-1, 123_456_789)}", "(0, 876543211)")
+    std.r#test.expect("${before_epoch(-2, 1)}", "(1, 999999999)")
+    std.r#test.expect("${before_epoch(std.i64.MIN, 0)}", "(9223372036854775808, 0)")
+    std.r#test.expect("${before_epoch(std.i64.MIN, 123_456_789)}", "(9223372036854775807, 876543211)")
+}
+
+test "extra::issue20::chronos_last_timestamp_is_the_end_of_year_262142" {
+    let d = DateTime { secs: MAX_TIMESTAMP_SECS, nanos: 999_999_999 }
+    std.r#test.expect(d.to_rfc3339(), "+262142-12-31T23:59:59.999999999+00:00")
+    std.r#test.expect(DateTime { secs: 253_402_300_800, nanos: 123_456_789 }.to_serde(), "+10000-01-01T00:00:00.123456789Z")
+    std.r#test.expect(DateTime { secs: 9_223_372_036, nanos: 854_775_808 }.to_serde(), "2262-04-11T23:47:16.854775808Z")
+}
+
+test "extra::issue20::now_without_the_rustnow_layer_reads_the_wall_clock" {
+    // Unit tests wire no `RustNow`: `DateTime.now` falls back to `std.time.wall_ns()`, here a
+    // fixed clock at the epoch.
+    provide { std.sys.Clock.Fixed } {
+        std.r#test.expect(DateTime.now().to_rfc3339(), "1970-01-01T00:00:00+00:00")
+    }
+}
+
+test "extra::issue20::now_under_the_rustnow_layer_is_the_wall_clock_read_whole" {
+    // The probes through `zone_offset` carry the seconds and nanoseconds of one `clock_gettime`
+    // reading, so `now` lies between two wall readings, to the nanosecond.
+    provide { std.sys.Host, gest.config.dirs.Sys } {
+        let before = std.time.wall_ns()
+        let d = provide { std.sys.Clock = RustNow } { DateTime.now() }
+        let after = std.time.wall_ns()
+        let ns = d.timestamp_nanos_opt() ?? 0
+        assert before <= ns
+        assert ns <= after
+        // Any other instant's zone offset is the enclosing clock's.
+        let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339("2026-06-01T12:00:00Z")
+        let .Ok(t) = parsed else {
+            assert false
+            return
+        }
+        let mine: Result<i64, std.sys.IoError> = provide { std.sys.Clock = RustNow } { try std.sys.Clock.zone_offset(t) }
+        let theirs: Result<i64, std.sys.IoError> = try std.sys.Clock.zone_offset(t)
+        assert mine.is_ok()
+        std.r#test.expect("${mine.ok()}", "${theirs.ok()}")
+    }
 }

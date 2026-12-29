@@ -1,0 +1,7 @@
+cmd: gest task note list <id2> --limit 1
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id    <id22>
+  body  Third note
+--- stderr ---

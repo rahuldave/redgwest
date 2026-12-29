@@ -1,0 +1,6 @@
+cmd: gest config get nope.nothing
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+(not set)
+--- stderr ---

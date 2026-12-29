@@ -1,0 +1,8 @@
+cmd: gest task untag <id10> alpha
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  task was not tagged  <id10>
+
+  tag  alpha
+--- stderr ---

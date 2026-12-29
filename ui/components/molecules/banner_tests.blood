@@ -160,8 +160,9 @@ priv fn find_python3() -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Runs port/scripts/build_info.py with `PATH` holding only `dir/bin`, where `date` and `git`
-/// are the shell bodies given (`""` leaves that program out). Returns the file it writes.
-priv fn run_build_info(python: str, dir: str, date_body: str, git_body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+/// are the shell bodies given (`""` leaves that program out), and the variables of `env`. Returns
+/// the file it writes.
+priv fn run_build_info(python: str, dir: str, date_body: str, git_body: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all("${dir}/bin")?
     if !date_body.is_empty() {
         std.sys.write_text("${dir}/bin/date", "#!/bin/sh\n${date_body}\n")?
@@ -174,7 +175,11 @@ priv fn run_build_info(python: str, dir: str, date_body: str, git_body: str) -> 
     let _ = std.sys.Process.run_status(chmod)?
     let cmd = std.sys.command(python)
     cmd.args = ["port/scripts/build_info.py", "--out", "${dir}/out.blood", "--cwd", dir.clone()]
-    cmd.env = .Some(["PATH=${dir}/bin"])
+    let vars: Vec<str> = ["PATH=${dir}/bin"]
+    for kv in env {
+        vars.push(kv.clone())
+    }
+    cmd.env = .Some(vars)
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     let o = std.sys.Process.run_status(cmd)?
@@ -195,18 +200,39 @@ test "extra::banner::build_info_script_follows_build_rs" {
         let python = find_python3()
         assert python is .Some(_)
         let .Some(py) = python else { return }
-        let a = run_build_info(py, "${t.path()}/a", "echo ' 2031-02-03 '", "echo abc1234")?
+        let a = run_build_info(py, "${t.path()}/a", "echo ' 2031-02-03 '", "echo abc1234", [])?
         assert a.contains("pub const BUILD_DATE: str = \"2031-02-03\"\n")
         assert a.contains("pub const GIT_SHA: str = \"abc1234\"\n")
         assert a.starts_with("namespace gest.ui.components.molecules.build_info\n")
-        let b = run_build_info(py, "${t.path()}/b", "echo x; exit 3", "echo abc1234; exit 128")?
+        let b = run_build_info(py, "${t.path()}/b", "echo x; exit 3", "echo abc1234; exit 128", [])?
         assert b.contains("pub const BUILD_DATE: str = \"x\"\n")
         assert b.contains("pub const GIT_SHA: str = \"unknown\"\n")
-        let c = run_build_info(py, "${t.path()}/c", "", "printf '  \\n'")?
+        let c = run_build_info(py, "${t.path()}/c", "", "printf '  \\n'", [])?
         assert c.contains("pub const BUILD_DATE: str = \"unknown\"\n")
         assert c.contains("pub const GIT_SHA: str = \"unknown\"\n")
-        let d = run_build_info(py, "${t.path()}/d", "printf 'a$$b\"c'", "")?
-        assert d.contains("pub const BUILD_DATE: str = \"a\\$$b\\\"c\"\n")
+        let d = run_build_info(py, "${t.path()}/d", "printf 'a$$b\"c'", "", [])?
+        assert d.contains("pub const BUILD_DATE: str = \"a$$$$b\\\"c\"\n")
         assert d.contains("pub const GIT_SHA: str = \"unknown\"\n")
+    }
+}
+
+// Not in the Rust suite: build_info.py writes CARGO_REGISTRY_SRC, the cargo registry that the
+// oracle's panic locations name, from GEST_CARGO_REGISTRY_SRC, else from the oracle binary, else
+// a placeholder with no home directory in it.
+test "extra::banner::build_info_takes_the_cargo_registry_of_the_oracle" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-build-info")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let python = find_python3()
+        assert python is .Some(_)
+        let .Some(py) = python else { return }
+        let set = run_build_info(py, "${t.path()}/a", "echo d", "echo s", ["GEST_CARGO_REGISTRY_SRC=/x y/.cargo/registry/src/index.crates.io-0a/"])?
+        assert set.contains("pub const CARGO_REGISTRY_SRC: str = \"/x y/.cargo/registry/src/index.crates.io-0a\"\n")
+        let fake = "${t.path()}/fake-oracle"
+        std.sys.write_text(fake, "junk1/opt/c h/.cargo/registry/src/index.crates.io-0123abcd/chrono-0.4.45/src/a.rs:1:2junk2/opt/c h/.cargo/registry/src/index.crates.io-0123abcd/libsql-0.9.30/src/b.rs")?
+        let found = run_build_info(py, "${t.path()}/b", "echo d", "echo s", ["GEST_ORACLE=${fake}"])?
+        assert found.contains("pub const CARGO_REGISTRY_SRC: str = \"/opt/c h/.cargo/registry/src/index.crates.io-0123abcd\"\n")
+        let none = run_build_info(py, "${t.path()}/c", "echo d", "echo s", ["GEST_ORACLE=${t.path()}/missing"])?
+        assert none.contains("pub const CARGO_REGISTRY_SRC: str = \"<cargo home>/registry/src/index.crates.io-1949cf8c6b5b557f\"\n")
     }
 }

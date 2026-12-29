@@ -1,0 +1,7 @@
+cmd: gest task create Not\ exported -q
+cwd: <ROOT>/local
+env: GEST_STORAGE__SYNC=false
+exit: 0
+--- stdout ---
+<id50>
+--- stderr ---

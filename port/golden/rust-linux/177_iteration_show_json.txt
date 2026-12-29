@@ -1,0 +1,21 @@
+cmd: gest iteration show <id33> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "completed_at": null,
+  "created_at": "<TS1:T.9Z>",
+  "description": "First sprint",
+  "id": "<ID33>",
+  "metadata": {},
+  "project_id": "<ID1>",
+  "status": "active",
+  "title": "Sprint one",
+  "updated_at": "<TS1:T.9Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": [
+    "sprint"
+  ]
+}
+--- stderr ---

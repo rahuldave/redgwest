@@ -1,0 +1,8 @@
+cmd: gest artifact list --limit 1
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+artifacts  1 artifact
+
+<id29>  Batch art 2  #x
+--- stderr ---

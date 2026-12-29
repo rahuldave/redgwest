@@ -704,3 +704,23 @@ test "extra::self_update::release_json_errors_point_where_serde_json_does" {
     std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"name\":\"\\u00e9\\n\\ud83d\\ude00ab", [0xFF, 0xFE], "cd\",\"url\":\"https://api.github.com/dl/a\"}]}"), "${p}invalid unicode code point at line 1 column 80")
     std.r#test.expect(release_error_with("{\"tag_name\":\"v0.6.1\",\"created_at\":\"x\",\"assets\":[{\"na", [0xFF], "me\":\"y\",\"url\":\"https://api.github.com/dl/a\"}]}"), "${p}invalid unicode code point at line 1 column 53")
 }
+
+// Review finding 5 of round 9: self_update's `rate_limit_delay` from the reset time, with the
+// clock read whole (seconds and nanoseconds, before 1970 too).
+test "extra::issue20::the_quota_reset_wait_follows_self_update_at_each_edge" {
+    assert reset_wait(1060, 1000, 0) == .Some(60)
+    // A fraction of a second past `now` takes a whole second off, as `as_secs` truncates.
+    assert reset_wait(1060, 1000, 1) == .Some(59)
+    assert reset_wait(1000, 1000, 0) == .Some(0)
+    assert reset_wait(1000, 1000, 1) == .None
+    assert reset_wait(999, 1000, 0) == .None
+    // At most a day.
+    assert reset_wait(87400, 1000, 0) == .Some(86400)
+    assert reset_wait(87401, 1000, 0) == .None
+    assert reset_wait(87401, 1000, 1) == .None
+    assert reset_wait(87400, 999, 1) == .None
+    // Before 1970.
+    assert reset_wait(10, -5, 0) == .Some(15)
+    assert reset_wait(10, -5, 500_000_000) == .Some(14)
+    assert status_text_at(403, "U", ["x-ratelimit-remaining: 0", "x-ratelimit-reset: 10"], -5, 0) == "RateLimitedError: request to U was rate limited (HTTP 403); quota resets in 15s; set an auth token to raise the limit, or check less often"
+}

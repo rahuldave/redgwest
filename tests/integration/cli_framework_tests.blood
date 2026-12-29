@@ -324,11 +324,23 @@ test "extra::cli_framework::closed_and_dead_streams_keep_the_data_like_the_oracl
 
 /// A TCP server in `dir` that holds every connection open and logs `open` and `closed` lines to
 /// `dir/conn.log` and to its stdout, so a test can wait for them (`cf_await`); prints its port
-/// first. It exits when its stdin closes (the test process is gone) or
+/// first. On stdout it also prints `ready` once a connection has sent a whole `CONNECT` request
+/// head: the client now waits for an answer that never comes (`i17_await_ready`). It exits when its stdin closes (the test process is gone) or
 /// after 10 minutes, so a failed test leaves no server behind. The child and the port.
 priv fn cf_hold_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    cf_hold_server_in(dir, false)?
+}
+
+/// `cf_hold_server`, and with `netns` (Linux) inside a new user and network namespace
+/// (`unshare -rn`) whose loopback the server brings up first. Nothing in that namespace reaches
+/// another machine; `nsenter -t <server pid> -U -n` puts a command in it beside the server.
+priv fn cf_hold_server_in(dir: str, netns: bool) -> (std.sys.IoChild, str) needs { std.sys.Host } fails { std.sys.IoError } {
     let src: Vec<str> = [
-        "import os, socket, sys, threading",
+        "import fcntl, os, socket, struct, sys, threading",
+        "if len(sys.argv) > 2 and sys.argv[2] == 'lo-up':",
+        "    k = socket.socket()",
+        "    f = struct.unpack('16sH', fcntl.ioctl(k, 0x8913, struct.pack('16sH', b'lo', 0)))[1]",
+        "    fcntl.ioctl(k, 0x8914, struct.pack('16sH', b'lo', f | 1))",
         "threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()",
         "threading.Timer(600, os._exit, (0,)).start()",
         "log = open(sys.argv[1], 'a', buffering=1)",
@@ -336,7 +348,13 @@ priv fn cf_hold_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Host 
         "print(s.getsockname()[1], flush=True)",
         "def hold(c):",
         "    log.write('open\\n'); print('open', flush=True)",
-        "    while c.recv(4096): pass",
+        "    head = b''",
+        "    while True:",
+        "        d = c.recv(4096)",
+        "        if not d: break",
+        "        if b'\\r\\n\\r\\n' not in head:",
+        "            head += d",
+        "            if b'\\r\\n\\r\\n' in head and head.startswith(b'CONNECT '): print('ready', flush=True)",
         "    log.write('closed\\n'); print('closed', flush=True)",
         "while True:",
         "    c, _ = s.accept()",
@@ -350,6 +368,10 @@ priv fn cf_hold_server(dir: str) -> (std.sys.IoChild, str) needs { std.sys.Host 
     std.sys.Fs.write("${dir}/hold.py", std.bytes.of_str(text))?
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args = ["python3", "-I", "${dir}/hold.py", "${dir}/conn.log"]
+    if netns {
+        cmd = std.sys.command("/usr/bin/unshare")
+        cmd.args = ["-rn", "/usr/bin/env", "python3", "-I", "${dir}/hold.py", "${dir}/conn.log", "lo-up"]
+    }
     cmd.env = .Some(["PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, opts)?
@@ -418,8 +440,11 @@ test "extra::cli_framework::a_signal_during_the_update_check_leaves_no_curl" {
                     }
                 }
                 env.push("HTTPS_PROXY=http://127.0.0.1:${port}")
-                let cmd = std.sys.command(bin.clone())
-                cmd.args = ["version"]
+                // Started by the launcher of the issue 17 tests, so the signal is at its default
+                // action and unblocked whatever the test runner inherited (a gate run as a `&` job
+                // ignores SIGINT).
+                let cmd = std.sys.command("/usr/bin/python3")
+                cmd.args = ["-I", "-c", cf_default_launcher(), bin.clone(), "version"]
                 cmd.cwd = "${root}/proj"
                 cmd.env = .Some(env)
                 let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
@@ -448,11 +473,223 @@ test "extra::cli_framework::a_signal_during_the_update_check_leaves_no_curl" {
     }
 }
 
+/// A python launcher that sets every fatal signal to its default action, unblocks every signal,
+/// and execs `sys.argv[1:]` in the same process. A shell cannot reset a signal it was started
+/// with ignored.
+priv fn cf_default_launcher() -> str {
+    "import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2)]; signal.pthread_sigmask(signal.SIG_SETMASK, []); os.execv(sys.argv[1], sys.argv[1:])"
+}
+
+/// Issue 17: the `ready` lines the hold server has logged in `seen`.
+priv fn i17_readies(seen: std.bytes.Bytes) -> u64 {
+    (seen.to_str() ?? "").split("ready\n").len() - 1
+}
+
+/// Issue 17: reads the hold server's stdout into `seen` until it has logged at least `ready`
+/// `ready` lines; false when 30 s pass with nothing new first.
+priv fn i17_await_ready(mut server: std.sys.IoChild, mut seen: std.bytes.Bytes, ready: u64) -> bool {
+    loop {
+        if i17_readies(seen) >= ready {
+            return true
+        }
+        let r: Result<u64, std.sys.IoError> = try server.read_stdout_within(mut seen, 30000000000)
+        if !(r is .Ok(n) && n > 0) {
+            return false
+        }
+    }
+}
+
+/// Issue 17: reads the hold server's stdout into `seen` for up to `ns` nanoseconds; true when it
+/// logged a new `closed` line in that time (`closes` lines were there before).
+priv fn i17_closed_within(mut server: std.sys.IoChild, mut seen: std.bytes.Bytes, closes: u64, ns: u64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    loop {
+        if (seen.to_str() ?? "").split("closed\n").len() - 1 > closes {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= end {
+            return false
+        }
+        let r: Result<u64, std.sys.IoError> = try server.read_stdout_within(mut seen, end - now)
+        let _ = r
+    }
+}
+
+/// Issue 17: `gest version` started with signal `sig` ignored (`ignore`) or at its default
+/// action, set by a python launcher that then execs gest (a shell cannot reset a signal it was
+/// started with ignored), then sent `sig` once the update check has sent its `CONNECT` to the hold
+/// proxy and waits for the answer. The outcome: whether gest still ran 3 s after the signal,
+/// whether its proxy connection had closed by then (for a gest that ended: once it ended), and
+/// the exit (a gest still running is sent SIGTERM, or SIGINT when `sig` is SIGTERM).
+/// The network is blocked but to this machine (`jail`, see `i17_jail`), and the only proxy is the
+/// hold server.
+priv fn i17_outcome(bin: str, root: str, port: str, ignore: bool, sig: i32, jail: Vec<str>, mut server: std.sys.IoChild, mut seen: std.bytes.Bytes) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for kv in sandbox_env(root) {
+        if !kv.contains("_PROXY=") {
+            env.push(kv.clone())
+        }
+    }
+    env.push("HTTPS_PROXY=http://127.0.0.1:${port}")
+    env.push("HTTP_PROXY=http://127.0.0.1:9")
+    env.push("ALL_PROXY=http://127.0.0.1:9")
+    let action = if ignore { "SIG_IGN" } else { "SIG_DFL" }
+    // Every fatal signal starts at its default action and unblocked, whatever the test runner
+    // inherited, so only `sig` is ignored, and the signal that ends a still running gest is not.
+    // A gate started as a `&` job of a script has SIGINT and SIGQUIT ignored. A runner started
+    // with SIGINT blocked passes the mask on through exec: gest then lived on after the SIGINT
+    // that should end it and exited 0 when its 30 s request timed out.
+    let launcher = "import os, signal, sys; [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2)]; signal.pthread_sigmask(signal.SIG_SETMASK, []); signal.signal(${sig}, signal.${action}); os.execv(sys.argv[1], sys.argv[1:])"
+    let cmd = std.sys.command(jail[0])
+    let args = jail.slice(1, jail.len())
+    for a in ["/usr/bin/python3", "-I", "-c", launcher, bin.clone(), "version"] {
+        args.push(a.clone())
+    }
+    cmd.args = args
+    cmd.cwd = "${root}/proj"
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts)?
+    // Each case starts with every earlier connection closed (see the end), so the next `ready`
+    // is this gest's: its update check sent the whole CONNECT and waits for the answer.
+    if !i17_await_ready(mut server, mut seen, i17_readies(seen) + 1) {
+        std.sys.IoChild.abort(move child)
+        return "no connection"
+    }
+    let closes = (seen.to_str() ?? "").split("closed\n").len() - 1
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), sig)
+    // A signal that ends gest ends it well within 3 s; the wait returns as soon as it does. An
+    // ignored one changes nothing, so only a bounded wait can show that it was ignored.
+    let done: Option<Option<std.sys.Exit>> = try child.wait_within(3000000000)
+    let running = done is .Some(.None)
+    let closed = false
+    if running {
+        // What the server logged up to now: written while gest ran, so already in the pipe.
+        closed = i17_closed_within(mut server, mut seen, closes, 100000000)
+        // Not SIGKILL: the port's curl would outlive gest. Another fatal signal, which gest
+        // still watches, ends both.
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), if sig == 15 { 2 } else { 15 })
+    } else {
+        // gest ended: its connection closes with it (the oracle's socket, the port's curl).
+        closed = cf_await(mut server, mut seen, cf_opens(seen), true)
+    }
+    let exit = std.sys.IoChild.close_exit(move child)?
+    // Every connection is closed before the next case counts `closed` and `ready` lines.
+    assert cf_await(mut server, mut seen, cf_opens(seen), true)
+    "closed=${closed} running=${running} exit=${exit}"
+}
+
+/// Issue 17: the hold server for this system and the command, with its arguments, that confines
+/// each run to this machine and execs the rest of its arguments in the same process, so a signal
+/// sent to it reaches gest. On macOS, `sandbox-exec` with a profile that allows only local
+/// connections. On Linux, the server runs in a new network namespace (`unshare -rn`), and
+/// `nsenter` puts each run in it beside the server. Where Linux allows no user namespace, the
+/// test fails and names the missing capability; it never runs gest unconfined.
+priv fn i17_jail(dir: str) -> (std.sys.IoChild, str, Vec<str>) needs { std.sys.Host } fails { std.sys.IoError } {
+    if !std.os.linux() {
+        let (server, port) = cf_hold_server(dir)?
+        let profile = "(version 1)(allow default)(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))"
+        return (server, port, ["/usr/bin/sandbox-exec", "-p", profile])
+    }
+    let probe = std.sys.command("/usr/bin/unshare")
+    probe.args = ["-rn", "/bin/true"]
+    probe.stdout = .Capture
+    probe.stderr = .Capture
+    let ok: Option<std.sys.Output> = try std.sys.Process.run_status(probe)
+    let works = false
+    if ok is .Some(o) {
+        works = o.status == .Code { code: 0 }
+    }
+    if !works {
+        std.sys.Stdio.eprintln("extra::issue17: CANNOT RUN: `unshare -rn` fails here, so gest cannot be kept off the network. Allow unprivileged user namespaces (on Ubuntu: sysctl kernel.apparmor_restrict_unprivileged_userns=0).")
+    }
+    assert works
+    let (server, port) = cf_hold_server_in(dir, true)?
+    let pid = "${server.pid().to_u64()}"
+    (server, port, ["/usr/bin/nsenter", "-t", pid, "-U", "-n", "--preserve-credentials"])
+}
+
+/// Issue 17: the fatal signals the tests send. SIGUSR1 and SIGUSR2 are 30 and 31 on macOS, 10 and
+/// 12 on Linux.
+priv fn i17_signals() -> Vec<i32> {
+    if std.os.linux() { [2, 3, 1, 15, 10, 12, 13] } else { [2, 3, 1, 15, 30, 31, 13] }
+}
+
+/// Issue 17: a signal that gest inherits as ignored (a `&` job of a script ignores SIGINT and
+/// SIGQUIT, `nohup` ignores SIGHUP) does not stop the update check of `gest version`, as in the
+/// oracle, which installs no handler: gest keeps waiting and its connection stays open. SIGPIPE,
+/// which Rust ignores itself, changes nothing either.
+@timeout(secs: 300)
+test "extra::issue17::an_inherited_ignored_signal_does_not_stop_the_update_check" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gi17")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let (server, port, jail) = i17_jail(t.path())?
+        defer std.sys.IoChild.abort(move server)
+        let seen = std.bytes.Bytes.new()
+        let n: u64 = 0
+        let sigs = i17_signals()
+        for sig in sigs {
+            let shown: Vec<str> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "i${n}")?
+                n += 1
+                shown.push(i17_outcome(bin, root, port, true, sig, jail, mut server, mut seen)?)
+            }
+            std.r#test.expect("${sig}: ${shown[0]}", "${sig}: ${shown[1]}")
+            let ender: i32 = if sig == 15 { 2 } else { 15 }
+            std.r#test.expect(shown[1], "closed=false running=true exit=signal(${ender})")
+        }
+        // Each of the 7 signals ran on both binaries.
+        assert n == 14
+    }
+}
+
+/// Issue 17, the neighbours: with each signal at its default action, SIGINT, SIGQUIT, SIGHUP,
+/// SIGTERM, SIGUSR1 and SIGUSR2 end the update check and gest with that signal, and SIGPIPE
+/// (ignored by Rust's runtime) does nothing, as in the oracle.
+@timeout(secs: 300)
+test "extra::issue17::a_default_signal_ends_the_update_check_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gd17")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let (server, port, jail) = i17_jail(t.path())?
+        defer std.sys.IoChild.abort(move server)
+        let seen = std.bytes.Bytes.new()
+        let n: u64 = 0
+        let sigs = i17_signals()
+        for sig in sigs {
+            let shown: Vec<str> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "d${n}")?
+                n += 1
+                shown.push(i17_outcome(bin, root, port, false, sig, jail, mut server, mut seen)?)
+            }
+            std.r#test.expect("${sig}: ${shown[0]}", "${sig}: ${shown[1]}")
+        }
+        // Each of the 7 signals ran on both binaries.
+        assert n == 14
+    }
+}
+
 /// Finding 4: the proxy reqwest picks from the environment (hyper-util's matcher: upper case
 /// first and an empty value counts, `REQUEST_METHOD` turns proxies off, NO_PROXY, the URI
 /// rules) and the debug lines it logs, against the oracle. Outside traffic is blocked by
-/// `sandbox-exec`, so only connections to this machine are tried; the proxy password is never
-/// logged.
+/// `sandbox-exec` on macOS and by a new network namespace (`unshare -rn`) on Linux, so only
+/// connections to this machine are tried; the proxy password is never logged. Where Linux allows
+/// no user namespace, the test fails and names the missing capability: it never runs gest
+/// unconfined, as a case that connects directly would reach api.github.com.
 @timeout(secs: 600)
 test "extra::cli_framework::the_proxy_and_its_log_lines_match_the_oracle" {
     provide { std.sys.Host } {
@@ -488,6 +725,24 @@ test "extra::cli_framework::the_proxy_and_its_log_lines_match_the_oracle" {
             ["HTTP_PROXY=http://127.0.0.1:9"],
         ]
         let profile = "(version 1)(allow default)(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))"
+        // The confining command and its arguments before the binary.
+        let jail: (str, Vec<str>) = ("/usr/bin/sandbox-exec", ["-p", profile])
+        if std.os.linux() {
+            let probe = std.sys.command("/usr/bin/unshare")
+            probe.args = ["-rn", "/bin/true"]
+            probe.stdout = .Capture
+            probe.stderr = .Capture
+            let ok: Option<std.sys.Output> = try std.sys.Process.run_status(probe)
+            let works = false
+            if ok is .Some(o) {
+                works = o.status == .Code { code: 0 }
+            }
+            if !works {
+                std.sys.Stdio.eprintln("extra::cli_framework: CANNOT RUN: `unshare -rn` fails here, so gest cannot be kept off the network. Allow unprivileged user namespaces (on Ubuntu: sysctl kernel.apparmor_restrict_unprivileged_userns=0).")
+            }
+            assert works
+            jail = ("/usr/bin/unshare", ["-rn"])
+        }
         let n: u64 = 0
         for extra in cases {
             let shown: Vec<str> = []
@@ -503,7 +758,11 @@ test "extra::cli_framework::the_proxy_and_its_log_lines_match_the_oracle" {
                 for kv in extra {
                     env.push(kv.clone())
                 }
-                let r = run_in("/usr/bin/sandbox-exec", "${root}/proj", ["-p", profile.clone(), bin.clone(), "-vv", "version"], env)?
+                let argv = jail.1.clone()
+                argv.push(bin.clone())
+                argv.push("-vv")
+                argv.push("version")
+                let r = run_in(jail.0, "${root}/proj", argv, env)?
                 assert r.code == 0
                 assert !r.stderr.contains("sekrit")
                 let lines = ""
@@ -544,7 +803,10 @@ test "extra::cli_framework::the_pager_logs_like_the_oracle" {
             }
             let env = sandbox_env(root)
             env.push("GEST_PAGER=cat")
-            let r = run_in("/usr/bin/script", "${root}/proj", ["-q", "/dev/null", "/bin/sh", "-c", "stty rows 3 cols 80; exec \"$$@\" </dev/null", "sh", bin.clone(), "-vv", "task", "list"], env)?
+            // BSD script (macOS) takes the command as arguments. util-linux script (Linux) takes
+            // one string after -c, so there the binary goes in through the variable B.
+            let pty = "if [ \"$$(uname)\" = Darwin ]; then exec /usr/bin/script -q /dev/null /bin/sh -c 'stty rows 3 cols 80; exec \"$$0\" -vv task list </dev/null' \"$$1\"; else export B=\"$$1\"; exec script -qec 'stty rows 3 cols 80; exec \"$$B\" -vv task list </dev/null' /dev/null; fi"
+            let r = run_in("/bin/sh", "${root}/proj", ["-c", pty, "sh", bin.clone()], env)?
             assert r.code == 0
             let kept = ""
             for l in r.stdout.split("\n") {
@@ -707,5 +969,127 @@ test "extra::cli_framework::a_closed_standard_stream_reaches_the_editor_as_dev_n
             ran += 1
         }
         assert ran == 4
+    }
+}
+
+/// The certificate PEM files for the CA tests, made from the first three certificates (A, B, C)
+/// of the system bundle (/etc/ssl/cert.pem on macOS), which rustls accepts: `bundle.pem` with A and B (B with CRLF line ends)
+/// and a key, and `certs/` with A again, C, a link to the bundle, a dangling link and a
+/// subdirectory, which is not read.
+priv const CA_STORE: str = r#"s=$1; sys=/etc/ssl/certs/ca-certificates.crt
+[ -f "$sys" ] || sys=/etc/ssl/cert.pem
+cert() { awk -v n="$1" '/-----BEGIN CERTIFICATE-----/{c++} c==n{print} /-----END CERTIFICATE-----/{if(c==n) exit}' "$sys"; }
+mkdir -p "$s/certs/sub" "$s/empty" || exit 1
+{ cert 1; echo text; printf -- '-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n'; cert 2 | sed 's/$/\r/'; } >"$s/bundle.pem"
+cert 1 >"$s/certs/a.pem"
+cert 3 >"$s/certs/c.crt"
+cert 4 >"$s/certs/sub/d.pem"
+ln -s "$s/bundle.pem" "$s/certs/bundle-link.pem"
+ln -s "$s/nowhere.pem" "$s/certs/dangling.pem"
+[ "$(grep -c 'BEGIN CERTIFICATE' "$s/bundle.pem")" = 2 ]"#
+
+priv fn ca_store(dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", CA_STORE, "sh", dir.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let o = std.sys.Process.run_status(cmd)?
+    assert o.status == .Code { code: 0 }
+}
+
+/// The stderr lines about CA certificates, the connection, the panic (location and thread id
+/// masked) and the transport errors, one per line.
+priv fn ca_lines(err: str) -> str {
+    let out = ""
+    for l in err.split("\n") {
+        let keep = l.contains("CA root") || l.contains("CA certificate") || l.contains("starting new connection") ||
+            l.contains("TransportError") || l.contains("Client::new()")
+        if keep {
+            out.push(l)
+            out.push("\n")
+        }
+        if l.starts_with("thread 'main' (") {
+            out.push("PANIC\n")
+        }
+    }
+    out
+}
+
+/// On Linux reqwest's rustls verifier loads the system's CA certificates as each client is built
+/// and logs how many it found, or a warning for each file it cannot read; with none it cannot
+/// build the client (`builder error`, or a panic in `serve`). The port must log and fail alike for
+/// SSL_CERT_FILE and SSL_CERT_DIR and for the system store. On macOS the verifier asks the
+/// Security framework and neither binary logs a CA line, which the same cases check there.
+@timeout(secs: 300)
+test "extra::linux::ca_certificate_lines_match_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        let t = std.r#test.TempDir.new_in("/tmp", "gca")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let s = "${t.path()}/store"
+        ca_store(s)?
+        assert std.sys.Fs.exists("${s}/certs/a.pem")?
+        let cases: Vec<Vec<str>> = [
+            [],
+            ["SSL_CERT_FILE=${s}/bundle.pem"],
+            ["SSL_CERT_DIR=${s}/certs"],
+            ["SSL_CERT_FILE=${s}/bundle.pem", "SSL_CERT_DIR=${s}/empty:${s}/certs"],
+            ["SSL_CERT_FILE=${s}/none.pem", "SSL_CERT_DIR=${s}/certs"],
+            ["SSL_CERT_FILE=${s}/none.pem"],
+            ["SSL_CERT_FILE=${s}/certs"],
+            ["SSL_CERT_DIR=${s}/empty"],
+            ["SSL_CERT_DIR=${s}/nodir"],
+            ["SSL_CERT_DIR="],
+        ]
+        let commands: Vec<Vec<str>> = [["-vv", "version"], ["-vv", "self-update"]]
+        let n: u64 = 0
+        for extra in cases {
+            for args in commands {
+                let shown: Vec<str> = []
+                let codes: Vec<u8> = []
+                for bin in [ours.clone(), theirs.clone()] {
+                    let root = fresh(t.path(), "c${n}")?
+                    n += 1
+                    let env = sandbox_env(root)
+                    for kv in extra {
+                        env.push(kv.clone())
+                    }
+                    let r = run_in(bin, "${root}/proj", args, env)?
+                    codes.push(r.code)
+                    shown.push(ca_lines(r.stderr))
+                }
+                assert codes[0] == codes[1]
+                std.r#test.expect(shown[0], shown[1])
+            }
+        }
+        if !std.os.linux() {
+            return
+        }
+        // `serve` builds its client before it binds; with no certificate it panics (exit 101).
+        // `init` makes the project first, so serve gets that far.
+        for extra in [["SSL_CERT_DIR=${s}/empty"], ["SSL_CERT_FILE=${s}/none.pem"]] {
+            let shown: Vec<str> = []
+            let codes: Vec<u8> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "c${n}")?
+                n += 1
+                let env = sandbox_env(root)
+                for kv in extra {
+                    env.push(kv.clone())
+                }
+                assert run_at(bin, root, ["init"])?.code == 0
+                // A port that did not panic would serve on: `timeout` stops it (exit 124).
+                let r = run_in("/usr/bin/timeout", "${root}/proj", ["20", bin.clone(), "-vv", "serve", "--no-open", "--port", "0"], env)?
+                codes.push(r.code)
+                shown.push(ca_lines(r.stderr))
+            }
+            assert codes[0] == 101
+            assert codes[0] == codes[1]
+            std.r#test.expect(shown[0], shown[1])
+        }
     }
 }

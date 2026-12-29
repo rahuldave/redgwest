@@ -132,39 +132,39 @@ priv fn shard_failures(shard: u64) -> str needs { std.sys.Fs } fails { std.sys.I
     std.text.join(parse_failures(corpus, shard), "\n")
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 0)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 0)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(0)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 1)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 1)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(1)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 2)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 2)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(2)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 3)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 3)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(3)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 4)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 4)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(4)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 5)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 5)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(5)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 6)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 6)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(6)?, "") }
 }
 
-test "the corpus's command lines parse as the oracle parses them, raw and typed (shard 7)" {
+test "extra::cli::dump::the corpus's command lines parse as the oracle parses them, raw and typed (shard 7)" {
     provide { std.sys.Host } { std.r#test.expect(shard_failures(7)?, "") }
 }
 
-test "corpus texts: escapes and long-text hashes" {
+test "extra::cli::dump::corpus texts: escapes and long-text hashes" {
     assert unescape("a\\\\b\\n\\t\\x1b") == [0x61, 0x5c, 0x62, 0x0a, 0x09, 0x1b]
     assert fnv1a64([]) == 0xcbf29ce484222325
     assert fnv1a64(std.bytes.of_str("a")) == 0xaf63dc4c8601ec8c

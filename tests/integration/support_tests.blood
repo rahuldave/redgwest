@@ -1,6 +1,6 @@
 namespace gest_itest
 
-test "a temp dir below a .gest project is refused" {
+test "extra::support::a temp dir below a .gest project is refused" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("iso")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -13,7 +13,7 @@ test "a temp dir below a .gest project is refused" {
     }
 }
 
-test "a temp dir under TMPDIR is isolated" {
+test "extra::support::a temp dir under TMPDIR is isolated" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("iso")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -22,7 +22,7 @@ test "a temp dir under TMPDIR is isolated" {
     }
 }
 
-test "the child gets the isolation variables and passes TZ LANG LC_ALL TERM through" {
+test "extra::support::the child gets the isolation variables and passes TZ LANG LC_ALL TERM through" {
     provide { std.sys.Host } {
         let vars: Vec<(str, str)> = [("TZ", "Asia/Tokyo"), ("LANG", "de_DE.UTF-8"), ("TERM", "xterm"), ("HOME", "/real/home"), ("GEST_DATABASE__URL", "x")]
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {

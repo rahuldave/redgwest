@@ -1,0 +1,14 @@
+namespace gest.web.forms
+
+// Tests beyond the Rust suite for the form helpers.
+
+// Issue 19 (m14): Rust pushes each `link_rel[]` value as it was decoded, spaces kept, so
+// `rel=" blocks"` is no relationship type and the link is skipped. port/scripts/issue19_web.py
+// posts such links to the oracle and the port.
+test "extra::issue19::extract_link_fields_keeps_the_spaces_of_each_value" {
+    let (rels, refs) = extract_link_fields(std.bytes.of_str("link_rel[]=+blocks&link_ref[]=+abc+&link_rel[]=blocks%20&link_rel[]=%09child-of&link_ref[]=x&link_rel[]=").view_of())
+    let want_rels: Vec<str> = [" blocks", "blocks ", "\tchild-of", ""]
+    let want_refs: Vec<str> = [" abc ", "x"]
+    assert rels == want_rels
+    assert refs == want_refs
+}

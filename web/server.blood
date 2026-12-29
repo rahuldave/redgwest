@@ -188,6 +188,11 @@ pub struct Conn {
     pub job_request: Option<gest.web.axum.Request> = .None
     pub job_response: Option<gest.web.axum.Response> = .None
     pub job_pending: Option<gest.web.Pending> = .None
+    /// The `date` value hyper's cache held at this connection's last poll.
+    pub date: str = ""
+    /// The tokio worker that polled the task last (`Workers`), and whether its handler holds it.
+    pub worker: u64 = 0
+    pub holding: bool = false
 }
 
 /// A request for a pool worker.
@@ -219,6 +224,10 @@ priv struct Done {
     pub outcome: Outcome
     /// It came from the write lane.
     pub lane: bool
+    /// The handler waited on I/O (Rust's task is polled again), and the log lines it wrote from
+    /// then on (`encode_line`).
+    pub waited: bool
+    pub deferred: Vec<u8>
 }
 
 /// The write lane: the writes waiting for the web write lock, first come first served (tokio's
@@ -330,7 +339,7 @@ pub fn serve_addr(
             state = state.with_author_id(author.id.clone())
         }
     }
-    let w = match (try watch.Watch.open(watch.Config.new())) {
+    let w = match (try watch.Watch.open(watcher_config())) {
         .Ok(w) => w,
         .Err(e) => fail gest.web.Error.Notify { msg: gest.io.io_error_message(e) },
     }
@@ -347,17 +356,23 @@ pub fn serve_addr(
     let reload: Option<i32> = .None
     let guard: Option<gest.web.reload_ipc.ReloadSocketGuard> = .None
     if socket_path is .Some(path) {
-        match (try gest.web.reload_ipc.bind_reload_socket(path)) {
-            .Ok(fd) => {
-                // tokio's `UnixListener::bind` registers the socket with mio.
-                trace_register(0)
-                gest.logging.info("listening for reload signals at ${path}")
-                reload = .Some(fd)
-                guard = .Some(gest.web.reload_ipc.ReloadSocketGuard.new(path))
-            },
-            .Err(err) => {
-                gest.logging.warn("failed to bind reload socket at ${path}: ${gest.io.io_error_message(err)}")
-            },
+        let refused = gest.web.reload_ipc.pathname_error(path)
+        if refused is .Some(msg) {
+            // Rust's std refuses the path before it binds; serve goes on without the socket.
+            gest.logging.warn("failed to bind reload socket at ${path}: ${msg}")
+        } else {
+            match (try gest.web.reload_ipc.bind_reload_socket(path)) {
+                .Ok(fd) => {
+                    // tokio's `UnixListener::bind` registers the socket with mio.
+                    trace_register(0)
+                    gest.logging.info("listening for reload signals at ${path}")
+                    reload = .Some(fd)
+                    guard = .Some(gest.web.reload_ipc.ReloadSocketGuard.new(path))
+                },
+                .Err(err) => {
+                    gest.logging.warn("failed to bind reload socket at ${path}: ${gest.io.io_error_message(err)}")
+                },
+            }
         }
     }
     let app = gest.web.App.new(state, csrf_key)
@@ -389,6 +404,16 @@ pub fn serve_addr(
     if ran is .Err(e) {
         fail gest.web.Error.Io { msg: gest.io.io_error_message(e) }
     }
+}
+
+/// The `.gest/` watcher's settings. notify hands each FSEvents batch to its callback at once, so
+/// there is no coalescing window: with watch's default 50 ms one, the change that binding
+/// `web.sock` makes reached `/events` pages up to 0.15 s after start, where Rust's reaches only
+/// those that connect within about 0.04 s.
+priv fn watcher_config() -> watch.Config {
+    let cfg = watch.Config.new()
+    cfg.coalesce_ms = 0
+    cfg
 }
 
 /// Serve on `config.listener` until `config.stop` becomes readable (never, without one), sending
@@ -461,7 +486,93 @@ priv fn worker(app: gest.web.App, env_map: std.sys.EnvMap, jobs: std.sync.Channe
     needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
 {
     provide { std.sys.Env.Fixed(env_map.clone()) } {
+        answer_jobs_waiting(app, jobs, done, wake)
+    }
+}
+
+/// `answer_jobs` under the worker's layers (`WaitsEnv`, `QuietAfterPanic`).
+priv fn answer_jobs_waiting(app: gest.web.App, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, wake: i32)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
+{
+    provide { std.sys.Env = WaitsEnv, gest.logging.Logger = QuietAfterPanic } {
         answer_jobs(app, jobs, done, wake)
+    }
+}
+
+/// A worker's environment: reading `gest.config.dirs.REQUEST_WAITS` marks the request as one
+/// whose Rust task waits on I/O there.
+pub layer WaitsEnv: std.sys.Env needs { std.sys.Env, gest.store.sqlite.Lite } {
+    fn var(name: str) -> Option<str> {
+        if name == gest.config.dirs.REQUEST_WAITS {
+            gest.store.sqlite.request_wait()
+            return .None
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+/// The process logger on a worker: silent once the calling thread's request has panicked (Rust's
+/// panicked request task writes nothing more: `gest.chrono.RustNow`,
+/// `gest.store.sqlite.request_begin`), and kept for the serve loop once the request has waited on
+/// I/O (`resume` writes the lines, or drops them when Rust's next poll panics).
+pub layer QuietAfterPanic: gest.logging.Logger needs { gest.logging.Logger, gest.store.sqlite.Lite } {
+    fn log(level: gest.logging.Level, msg: str) {
+        if gest.store.sqlite.Lite.request_panicked() != 0 {
+            return
+        }
+        if gest.store.sqlite.request_waited() {
+            gest.store.sqlite.defer_line(encode_line(level, msg).view_of())
+            return
+        }
+        gest.logging.Logger.log(level, msg)
+    }
+}
+
+/// A kept log line: the level's rank, the message's length (8 bytes, little-endian) and the
+/// message.
+pub fn encode_line(level: gest.logging.Level, msg: str) -> Vec<u8> {
+    let out: Vec<u8> = [level.rank()]
+    let n = msg.len()
+    for k in 0..8 {
+        out.push(((n >> (k * 8)) & 0xff).to_u8())
+    }
+    out.push_str(msg)
+    out
+}
+
+/// Write the kept lines `lines` (`encode_line`) to the logger, in order.
+pub fn replay_lines(lines: Vec<u8>) needs { gest.logging.Logger } {
+    let at: u64 = 0
+    while at + 9 <= lines.len() {
+        let rank = lines[at]
+        let n: u64 = 0
+        for k in 0..8 {
+            n = n | (lines[at + 1 + k].to_u64() << (k * 8))
+        }
+        let start = at + 9
+        if n > lines.len() - start {
+            return
+        }
+        let msg = std.text.from_utf8_lossy(lines.view_of()[start..start + n])
+        let level: gest.logging.Level = match rank {
+            1 => .Error,
+            2 => .Warn,
+            3 => .Info,
+            4 => .Debug,
+            _ => .Trace,
+        }
+        gest.logging.Logger.log(level, msg)
+        at = start + n
+    }
+}
+
+/// `response`, or, when the request that made it panicked (a clock that chrono refuses), the
+/// answer of a panicked task: no response, the hook's text and a dropped connection.
+priv fn unless_panicked(move response: gest.web.axum.Response) -> gest.web.axum.Response needs { gest.store.sqlite.Lite } {
+    match gest.store.sqlite.request_end() {
+        .Some((location, payload)) => gest.web.axum.Response { status: 500, panic_at: location, panic_payload: payload },
+        .None => response,
     }
 }
 
@@ -474,6 +585,8 @@ priv fn answer_jobs(app: gest.web.App, jobs: std.sync.Channel<Job>, done: std.sy
             return
         }
         let Job { slot, gen, request } = job
+        // A request is a task in Rust: a panic inside it ends it alone (`unless_panicked`).
+        gest.store.sqlite.request_begin()
         let outcome: Outcome = match gest.web.handle_front(app, request) {
             .Answered { response } => .Answer { response: response.clone() },
             .Ready { pending } => {
@@ -484,7 +597,15 @@ priv fn answer_jobs(app: gest.web.App, jobs: std.sync.Channel<Job>, done: std.sy
                 }
             },
         }
-        let _ = done.send(Done { slot, gen, outcome, lane: false })
+        // A request that waited on I/O is polled again in Rust: its lines wait for that poll.
+        let waited = gest.store.sqlite.request_waited()
+        let deferred = if waited { gest.store.sqlite.take_deferred() } else { [] }
+        if gest.store.sqlite.request_panic() is .Some(_) {
+            outcome = .Answer { response: unless_panicked(gest.web.axum.Response.status_only(500)) }
+        } else {
+            let _ = gest.store.sqlite.request_end()
+        }
+        let _ = done.send(Done { slot, gen, outcome, lane: false, waited, deferred })
         poke(wake)
     }
 }
@@ -502,15 +623,16 @@ priv fn poke(wake: i32) needs { std.sys.Net } {
 priv fn lane_worker(app: gest.web.App, env_map: std.sys.EnvMap, jobs: std.sync.Channel<LaneJob>, done: std.sync.Channel<Done>, wake: i32)
     needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net }
 {
-    provide { std.sys.Env.Fixed(env_map.clone()) } {
+    provide { std.sys.Env.Fixed(env_map.clone()), gest.logging.Logger = QuietAfterPanic } {
         loop {
             let got = try jobs.recv()
             let .Ok(job) = got else {
                 return
             }
             let LaneJob { slot, gen, pending } = job
-            let response = gest.web.handle_back(app, pending)
-            let _ = done.send(Done { slot, gen, outcome: .Answer { response }, lane: true })
+            gest.store.sqlite.request_begin()
+            let response = unless_panicked(gest.web.handle_back(app, pending))
+            let _ = done.send(Done { slot, gen, outcome: .Answer { response }, lane: true, waited: false, deferred: [] })
             poke(wake)
         }
     }
@@ -538,8 +660,9 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
     let batch: Vec<watch.Event> = []
     let overflows: Vec<watch.Overflow> = []
     let stopping = false
-    // Request tasks that panicked so far (Rust's hook adds its note to the first one only).
-    let panics: u64 = 0
+    // Request tasks that panicked so far (Rust's hook adds its note to the first one only), and
+    // tokio's workers with hyper's cached `date` value of each.
+    let hook = Hook { panics: 0, workers: Workers.new(worker_count(std.sys.Env.var("TOKIO_WORKER_THREADS"), std.tasks.Tasks.width())) }
     let next_gen: u64 = 0
     let lane = Lane {}
     // axum's `handle_accept_error`: after an accept error that is not a connection error, the
@@ -550,7 +673,7 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
             if std.sys.Clock.now() >= until {
                 accept_paused_until = .None
                 register(mut poller, config.listener, LISTENER)?
-                if accept_all(app, mut poller, mut conns, config.listener, mut panics, mut next_gen) {
+                if accept_all(app, mut poller, mut conns, config.listener, mut hook, mut next_gen) {
                     accept_paused_until = pause_accepts(mut poller, config.listener)
                 }
             }
@@ -562,7 +685,7 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
         for ev in events {
             let t = ev.token.raw
             if t == LISTENER {
-                if accept_paused_until.is_none() && accept_all(app, mut poller, mut conns, config.listener, mut panics, mut next_gen) {
+                if accept_paused_until.is_none() && accept_all(app, mut poller, mut conns, config.listener, mut hook, mut next_gen) {
                     accept_paused_until = pause_accepts(mut poller, config.listener)
                 }
             } else if t == RELOAD {
@@ -580,7 +703,7 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
                     let .Ok(d) = done.try_recv() else {
                         break
                     }
-                    let Done { slot, gen, outcome, lane: from_lane } = d
+                    let Done { slot, gen, outcome, lane: from_lane, waited, deferred } = d
                     if from_lane {
                         lane.busy = false
                     }
@@ -590,11 +713,12 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
                                 conns[slot].job = 3
                                 conns[slot].job_response = .Some(response.clone())
                                 if conns[slot].open {
-                                    drive(app, mut conns, slot, mut panics, true)
+                                    resume(app, mut conns, slot, mut hook, waited, deferred)
                                     settle(mut poller, mut conns, slot)
                                 } else {
                                     conns[slot].job = 0
                                     conns[slot].job_response = .None
+                                    end_poll(mut conns, slot, mut hook)
                                 }
                             },
                             .NeedsLock { pending } => {
@@ -608,8 +732,10 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
                                     conns[slot].job = 5
                                     lane.waiting.push(slot)
                                     if conns[slot].open {
-                                        drive(app, mut conns, slot, mut panics, false)
+                                        drive(app, mut conns, slot, mut hook, false)
                                     }
+                                    // The task waits: its worker parks.
+                                    end_poll(mut conns, slot, mut hook)
                                     cancel_if_gone(mut conns, mut lane, slot)
                                     settle(mut poller, mut conns, slot)
                                 }
@@ -620,13 +746,15 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
             } else if t >= FIRST_CONN {
                 let i = t - FIRST_CONN
                 if i < conns.len() && conns[i].open {
-                    drive(app, mut conns, i, mut panics, false)
+                    poll_task(app, mut conns, i, mut hook)
                     cancel_if_gone(mut conns, mut lane, i)
                     settle(mut poller, mut conns, i)
                 }
             }
         }
-        lane_next(mut conns, mut lane, lane_jobs)
+        for slot in lane_next(mut conns, mut lane, lane_jobs, mut hook) {
+            settle(mut poller, mut conns, slot)
+        }
         if watching {
             batch.clear()
             let got = try w.next_batch(mut batch, 0)
@@ -648,9 +776,9 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
         }
         submit_all(mut conns, jobs)
         if signals > 0 {
-            broadcast(mut conns, signals)
+            broadcast(mut conns, signals, mut hook)
         }
-        keep_alives(mut conns)
+        keep_alives(mut conns, mut hook)
         for i in 0..conns.len() {
             if conns[i].open && conns[i].sse {
                 flush(mut conns, i)
@@ -700,16 +828,28 @@ priv fn start_lane(mut conns: Vec<Conn>, mut lane: Lane, slot: u64, lane_jobs: s
     let _ = lane_jobs.send(LaneJob { slot, gen: conns[slot].gen, pending })
 }
 
-/// When the lane is free, start the write that has waited longest.
-priv fn lane_next(mut conns: Vec<Conn>, mut lane: Lane, lane_jobs: std.sync.Channel<LaneJob>) {
+/// When the lane is free, start the write that has waited longest. Rust's task waits for the
+/// lock and is polled again when it gets it, by the worker that released it (the one that parked
+/// last). A panic of that poll drops the task, and the lock goes to the next. Gives the slots
+/// whose task panicked.
+priv fn lane_next(mut conns: Vec<Conn>, mut lane: Lane, lane_jobs: std.sync.Channel<LaneJob>, mut hook: Hook) -> Vec<u64>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    let ended: Vec<u64> = []
     while !lane.busy && !lane.waiting.is_empty() {
         let .Some(slot) = lane.waiting.try_remove(0) else {
-            return
+            return ended
         }
         if conns[slot].job == 5 {
-            start_lane(mut conns, mut lane, slot, lane_jobs)
+            if begin_poll(mut conns, slot, mut hook, hook.workers.top()) {
+                start_lane(mut conns, mut lane, slot, lane_jobs)
+            } else {
+                ended.push(slot)
+            }
+            end_poll(mut conns, slot, mut hook)
         }
     }
+    ended
 }
 
 /// A write that waits for the lock on a connection that has ended is dropped, as tokio drops the
@@ -765,7 +905,7 @@ priv fn next_timeout(conns: Vec<Conn>, watching: bool) -> Option<u64> needs { st
 /// Accept every waiting connection (axum's accept loop). True when an accept failed with an error
 /// that is not a connection error: axum logs it and sleeps 1 s before it accepts again, and the
 /// clients wait in the backlog.
-priv fn accept_all(app: gest.web.App, mut poller: std.sys.Poller, mut conns: Vec<Conn>, listener: i32, mut panics: u64, mut next_gen: u64) -> bool
+priv fn accept_all(app: gest.web.App, mut poller: std.sys.Poller, mut conns: Vec<Conn>, listener: i32, mut hook: Hook, mut next_gen: u64) -> bool
     needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc }
 {
     let l: std.os.Fd = std.os.from_raw(listener)
@@ -805,7 +945,7 @@ priv fn accept_all(app: gest.web.App, mut poller: std.sys.Poller, mut conns: Vec
         } else {
             conns[slot] = c
         }
-        drive(app, mut conns, slot, mut panics, false)
+        poll_task(app, mut conns, slot, mut hook)
         settle(mut poller, mut conns, slot)
     }
     false
@@ -1128,7 +1268,7 @@ priv fn is_done(c: Conn) -> bool {
 /// hyper's `poll_loop` (read, write, flush; again while `wants_read_again`, at most 16 times,
 /// then a yield), and polls it again only when a waker fired inside. Socket readiness, the
 /// other waker, is the poller's.
-priv fn drive(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64, resume: bool)
+priv fn drive(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut hook: Hook, resume: bool)
     needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Stdio }
 {
     if !conns[i].open || conns[i].job == 1 || conns[i].job == 2 || conns[i].job == 4 {
@@ -1140,6 +1280,7 @@ priv fn drive(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64, 
             return
         }
     }
+    // hyper's `update_date` at the start of the poll is the caller's (`poll_task`, `resume`).
     let polls: u64 = 0
     // `resume`: the service future answered; go on in `poll_write` where it was called.
     let skip_read = resume
@@ -1160,7 +1301,7 @@ priv fn drive(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64, 
                     return
                 }
             }
-            poll_write(app, mut conns, i, mut panics)
+            poll_write(app, mut conns, i, mut hook)
             if conns[i].job != 0 && conns[i].job != 5 {
                 return
             }
@@ -1396,7 +1537,7 @@ priv fn on_read_head_error(mut conns: Vec<Conn>, i: u64, status: u16, what: str)
             return
         }
         if status != 0 {
-            conns[i].tx.push_bytes(gest.web.hyper.error_head_for(status, conns[i].version, now_date()).view_of())
+            conns[i].tx.push_bytes(gest.web.hyper.error_head_for(status, conns[i].version, conns[i].date).view_of())
             conns[i].writing = .Closed
             return
         }
@@ -1557,7 +1698,7 @@ priv fn poll_read_keep_alive(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net }
 }
 
 /// The dispatcher's `poll_write`: once the handler has an answer, write its head and body.
-priv fn poll_write(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: u64)
+priv fn poll_write(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut hook: Hook)
     needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Stdio }
 {
     if conns[i].closing || conns[i].sse || conns[i].writing != .Init || conns[i].in_flight.is_none() {
@@ -1572,19 +1713,16 @@ priv fn poll_write(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut panics: 
     conns[i].in_flight = .None
     if !response.panic_at.is_empty() {
         // The connection task panicked: the hook's text, and the socket is dropped unanswered.
-        panics += 1
-        let text = gest.web.worker_panic_text(response.panic_at, response.panic_payload, panics == 1)
-        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) ?? ()
-        conns[i].failed = true
+        task_panicked(mut conns, i, mut hook, response.panic_at, response.panic_payload)
         return
     }
     if response.reload {
-        broadcast(mut conns, 1)
+        broadcast(mut conns, 1, mut hook)
     }
     let method = f.request.method.clone()
     let version = conns[i].version
     let keep_alive = conns[i].ka != .Disabled
-    conns[i].tx.push_bytes(gest.web.hyper.encode_head(response, method, version, keep_alive, now_date()).view_of())
+    conns[i].tx.push_bytes(gest.web.hyper.encode_head(response, method, version, keep_alive, conns[i].date).view_of())
     if response.body is .Stream && method != "HEAD" {
         // `/events`: a chunked stream (HTTP/1.1), or close-delimited (HTTP/1.0).
         conns[i].sse = true
@@ -1713,16 +1851,230 @@ priv fn flush(mut conns: Vec<Conn>, i: u64) needs { std.sys.Net } {
     }
 }
 
-priv fn now_date() -> str needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    gest.web.hyper.imf_date(if ns < 0 { 0 } else { ns / 1_000_000_000 })
+/// The source of httpdate 1.0.3 as the oracle's build names it in a panic location.
+pub const HTTPDATE_SRC: str = "${gest.ui.components.molecules.build_info.CARGO_REGISTRY_SRC}/httpdate-1.0.3/src"
+
+/// hyper 1.12's `CachedDate` (src/common/date.rs): the `date` value and when it next changes.
+/// `ready` is false until the thread-local is made: a render that panics leaves it unmade.
+pub struct DateCache {
+    pub text: str = ""
+    pub ready: bool = false
+    pub next_s: i64 = 0
+    pub next_n: i64 = 0
+}
+
+/// The tokio worker threads, as far as hyper's thread-local date cache sees them. Rust polls each
+/// connection task on one of tokio's worker threads, and each thread keeps its own `CachedDate`.
+/// The port polls every connection on the serve loop, so it keeps one cache per worker it
+/// pretends polled the task, and picks that worker as tokio's scheduler mostly does:
+///
+/// - Idle workers park on a stack (tokio's `Idle::sleepers`, a LIFO `Vec`), and a new or woken
+///   task goes to the one that parked last (`top`). So requests one after another run on one
+///   worker, and so does every later request after that worker's first poll panicked.
+/// - A handler that runs without a wait keeps its worker (`hold`) until the answer is written;
+///   meanwhile other tasks go to the next idle worker.
+/// - A handler that waited on I/O (the avatar fetch) is polled again by another worker, the one
+///   idle longest (`longest_idle`); the oracle's avatar request at a clock before 1970 lands on a
+///   worker with no cache in every run, and later requests go to that worker.
+/// - A write that waited for the web write lock is polled again by the worker that released the
+///   lock, which is the one that parked last.
+pub struct Workers {
+    /// Each worker's date cache.
+    pub dates: Vec<DateCache> = []
+    /// The workers, the one that parked last at the end.
+    pub order: Vec<u64> = []
+    /// How many tasks hold each worker inside a handler.
+    pub holds: Vec<u64> = []
+}
+
+/// `n` workers (at least 1), none of which has made its date cache.
+pub fn Workers.new(n: u64) -> Workers {
+    let w = Workers {}
+    let count = if n < 1 { 1 } else { n }
+    for k in 0..count {
+        w.dates.push(DateCache {})
+        w.order.push(k)
+        w.holds.push(0)
+    }
+    w
+}
+
+/// The worker that parked last and is not held; the last to park when all are held.
+pub fn Workers.top(w: Workers) -> u64 {
+    let k = w.order.len()
+    while k > 0 {
+        k -= 1
+        if w.holds[w.order[k]] == 0 {
+            return w.order[k]
+        }
+    }
+    w.order[w.order.len() - 1]
+}
+
+/// The worker idle longest that is not `other` and not held; `top` when there is none.
+pub fn Workers.longest_idle(w: Workers, other: u64) -> u64 {
+    for k in w.order {
+        if k != other && w.holds[k] == 0 {
+            return k
+        }
+    }
+    w.top()
+}
+
+/// Worker `k` parks: it goes to the top of the stack.
+pub fn Workers.park(mut w: Workers, k: u64) {
+    w.order.retain(|x: u64| x != k)
+    w.order.push(k)
+}
+
+/// A handler holds worker `k`.
+pub fn Workers.hold(mut w: Workers, k: u64) {
+    w.holds[k] += 1
+}
+
+/// The handler that held worker `k` is done (or waits): the worker parks.
+pub fn Workers.unhold(mut w: Workers, k: u64) {
+    if w.holds[k] > 0 {
+        w.holds[k] -= 1
+    }
+    w.park(k)
+}
+
+/// hyper's `date::update` on worker `k` at the current clock.
+pub fn Workers.update(mut w: Workers, k: u64) -> Option<(str, str)> needs { std.sys.Clock } {
+    let (s, n) = gest.chrono.system_time()
+    w.update_at(k, s, n)
+}
+
+/// `Workers.update` at the clock reading `s` seconds and `n` nanoseconds.
+pub fn Workers.update_at(mut w: Workers, k: u64, s: i64, n: i64) -> Option<(str, str)> {
+    let d = w.dates[k].clone()
+    let got = date_update_at(mut d, s, n)
+    w.dates[k] = d
+    got
+}
+
+/// The number of tokio worker threads: `TOKIO_WORKER_THREADS` when it is a positive number, else
+/// `cores` (tokio's `available_parallelism`).
+pub fn worker_count(env: Option<str>, cores: u64) -> u64 {
+    if env is .Some(text) {
+        // Rust's `usize::from_str`: an optional `+`, then decimal digits.
+        let start: u64 = if text.len() > 0 && text.byte(0) == '+' { 1 } else { 0 }
+        let n: u64 = 0
+        let ok = text.len() > start
+        for i in start..text.len() {
+            let c = text.byte(i)
+            if c < '0' || c > '9' || n > 1_844_674_407_370_955_160 {
+                ok = false
+                break
+            }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if ok && n > 0 {
+            return n
+        }
+    }
+    if cores < 1 { 1 } else { cores }
+}
+
+/// The serve loop's share of Rust's process state: the request tasks that panicked so far (the
+/// hook adds its note to the first one only) and the workers with hyper's date caches.
+priv struct Hook {
+    pub panics: u64
+    pub workers: Workers
+}
+
+/// hyper's `CachedDate::check` (and `CachedDate::new` when `ready` is false): the cache is made at
+/// its first use, and made again when the clock has passed `next_update` (a clock that went back
+/// keeps the old value). Making it renders `HttpDate::from(now)`, which panics before 1970 and
+/// from the year 10000; the panic is given back as its location and payload, and leaves the
+/// cache as it was. `next_update` is the next whole second.
+pub fn date_update_at(mut d: DateCache, s: i64, n: i64) -> Option<(str, str)> {
+    if d.ready && !(s > d.next_s || (s == d.next_s && n > d.next_n)) {
+        return .None
+    }
+    if s < 0 {
+        let (secs, nanos) = gest.chrono.before_epoch(s, n)
+        return .Some(("${HTTPDATE_SRC}/date.rs:51:14", "all times should be after the epoch: SystemTimeError(${gest.chrono.debug_duration(secs, nanos)})"))
+    }
+    if s >= 253_402_300_800 {
+        return .Some(("${HTTPDATE_SRC}/date.rs:56:13", "date must be before year 9999"))
+    }
+    d.text = gest.web.hyper.imf_date(s)
+    d.ready = true
+    d.next_s = s + 1
+    d.next_n = 0
+    .None
+}
+
+/// A poll of connection `i`'s task by worker `k`: the dispatcher's `poll_inner` starts with
+/// `update_date`. A panic there ends the task: the hook's text, and the socket is dropped. False
+/// then.
+priv fn begin_poll(mut conns: Vec<Conn>, i: u64, mut hook: Hook, k: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    conns[i].worker = k
+    if hook.workers.update(k) is .Some((location, payload)) {
+        task_panicked(mut conns, i, mut hook, location, payload)
+        return false
+    }
+    conns[i].date = hook.workers.dates[k].text.clone()
+    true
+}
+
+/// Connection `i`'s task panicked at `location`: the hook's text (its note the first time), and
+/// the socket is dropped unanswered.
+priv fn task_panicked(mut conns: Vec<Conn>, i: u64, mut hook: Hook, location: str, payload: str) needs { std.sys.Env, std.sys.Stdio } {
+    hook.panics += 1
+    let text = gest.web.worker_panic_text(location, payload, hook.panics == 1)
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of()) ?? ()
+    conns[i].failed = true
+    conns[i].job = 0
+    conns[i].job_response = .None
+    conns[i].job_pending = .None
+}
+
+/// After a poll of connection `i`: a handler that runs on (1, 2) or holds the write lock (4)
+/// holds the worker; otherwise the task waits, and the worker parks.
+priv fn end_poll(mut conns: Vec<Conn>, i: u64, mut hook: Hook) {
+    let k = conns[i].worker
+    let inside = conns[i].open && !conns[i].failed && (conns[i].job == 1 || conns[i].job == 2 || conns[i].job == 4)
+    if inside {
+        if !conns[i].holding {
+            conns[i].holding = true
+            hook.workers.hold(k)
+        }
+    } else if conns[i].holding {
+        conns[i].holding = false
+        hook.workers.unhold(k)
+    } else {
+        hook.workers.park(k)
+    }
+}
+
+/// A fresh poll of connection `i` (a new connection, or one its socket woke) by the worker that
+/// parked last, then the dispatcher.
+priv fn poll_task(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut hook: Hook)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Stdio }
+{
+    if !conns[i].open || conns[i].job == 1 || conns[i].job == 2 || conns[i].job == 4 {
+        // The task is inside its service future (on a worker): nothing else of it runs.
+        return
+    }
+    let k = hook.workers.top()
+    if begin_poll(mut conns, i, mut hook, k) {
+        drive(app, mut conns, i, mut hook, false)
+    }
+    end_poll(mut conns, i, mut hook)
 }
 
 /// Write `signals` pings to every `/events` stream, as each subscribed receiver of Rust's
 /// broadcast channel yields one item per send.
-priv fn broadcast(mut conns: Vec<Conn>, signals: u64) needs { std.sys.Clock } {
+priv fn broadcast(mut conns: Vec<Conn>, signals: u64, mut hook: Hook) needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     for i in 0..conns.len() {
         if conns[i].open && conns[i].sse && !conns[i].failed {
+            // The send wakes the stream's task: a poll, which starts with `update_date`.
+            if !sse_poll(mut conns, i, mut hook) {
+                continue
+            }
             if conns[i].tx.len() > conns[i].sent {
                 conns[i].missed += signals
             } else {
@@ -1745,22 +2097,63 @@ priv fn push_event(mut conns: Vec<Conn>, i: u64, text: str) needs { std.sys.Cloc
 
 /// axum's `KeepAlive::default()`: a `:` comment after 15 s without an event; and pings held
 /// back while the socket was full.
-priv fn keep_alives(mut conns: Vec<Conn>) needs { std.sys.Clock } {
+priv fn keep_alives(mut conns: Vec<Conn>, mut hook: Hook) needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let now = std.sys.Clock.now()
     for i in 0..conns.len() {
         if conns[i].open && conns[i].sse && !conns[i].failed {
-            if conns[i].missed > 0 && conns[i].tx.len() <= conns[i].sent {
+            let catch_up = conns[i].missed > 0 && conns[i].tx.len() <= conns[i].sent
+            let due = now >= conns[i].last_event_ns + gest.web.sse.KEEP_ALIVE_NS
+            if !catch_up && !due {
+                continue
+            }
+            // The keep-alive timer (or the socket, writable again) wakes the task: a poll.
+            if !sse_poll(mut conns, i, mut hook) {
+                continue
+            }
+            if catch_up {
                 let n = gest.web.sse.pings_for(conns[i].missed)
                 conns[i].missed = 0
                 for _ in 0..n {
                     push_event(mut conns, i, gest.web.sse.PING)
                 }
             }
-            if now >= conns[i].last_event_ns + gest.web.sse.KEEP_ALIVE_NS {
+            if due {
                 push_event(mut conns, i, gest.web.sse.KEEP_ALIVE)
             }
         }
     }
+}
+
+/// A poll of the `/events` task `i` by the worker that parked last: false when its
+/// `update_date` panicked (the stream ends with no event).
+priv fn sse_poll(mut conns: Vec<Conn>, i: u64, mut hook: Hook) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let ok = begin_poll(mut conns, i, mut hook, hook.workers.top())
+    end_poll(mut conns, i, mut hook)
+    ok
+}
+
+/// A worker's answer reaches connection `i`. A handler that ran without a wait answers inside the
+/// poll that called it, on the worker it holds. One that waited on I/O is polled again by another
+/// worker, whose poll starts with `update_date`: so the `date` header is the time the answer
+/// leaves. When that update panics, nothing after the wait happens: the lines the handler logged
+/// from the wait on (`deferred`) are dropped; else they are written now.
+priv fn resume(app: gest.web.App, mut conns: Vec<Conn>, i: u64, mut hook: Hook, waited: bool, deferred: Vec<u8>)
+    needs { gest.store.sqlite.Lite, gest.logging.Logger, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, gest.web.nonce.Markers, gest.store.WebWriteLock, std.sys.Net, std.sys.Stdio }
+{
+    if waited {
+        let k0 = conns[i].worker
+        if conns[i].holding {
+            conns[i].holding = false
+            hook.workers.unhold(k0)
+        }
+        if !begin_poll(mut conns, i, mut hook, hook.workers.longest_idle(k0)) {
+            end_poll(mut conns, i, mut hook)
+            return
+        }
+        replay_lines(deferred)
+    }
+    drive(app, mut conns, i, mut hook, true)
+    end_poll(mut conns, i, mut hook)
 }
 
 /// After driving: end a failed or finished connection (a finished one is flushed first, then its

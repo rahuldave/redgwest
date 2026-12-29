@@ -1,0 +1,6 @@
+cmd: gest iteration advance <id35>
+cwd: <ROOT>/proj
+exit: 69
+--- stdout ---
+--- stderr ---
+ERROR iteration <id35> is cancelled, not active

@@ -1,0 +1,152 @@
+name: CI
+permissions:
+  contents: read
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # The Blood toolchain the port is built and tested with, and the SHA-256 of the installer
+  # script (https://blood-lang.org/install.sh) that installs it. The installer checks the archive
+  # against the release's SHA256SUMS.txt and writes the archive's SHA-256 to
+  # ~/.blood/toolchains/v<version>/.archive-sha256; the gate compares that with the values pinned
+  # below, so a release whose archive and SHA256SUMS.txt were both replaced is refused too.
+  BLOOD_VERSION: 0.0.19
+  BLOOD_INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+  BLOOD_ARCHIVE_SHA256_MACOS_ARM64: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+  BLOOD_ARCHIVE_SHA256_LINUX_X64: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+  # The oracle: gest 0.6.0, built from this commit of rahuldave/gest with this Rust toolchain.
+  ORACLE_REPO: rahuldave/gest
+  ORACLE_SHA: c68494943cb9b60312ebb4790927cf6ce8702b9c
+  ORACLE_RUST: 1.95.0
+jobs:
+  gate:
+    name: Gate (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      # One system's failure does not cancel the other's run.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+          # macos-latest is arm64. The macOS tests use sandbox-exec, script, hdiutil and lsof,
+          # which the runner has, and clang with the SDK's sqlite3 headers from Xcode.
+          - name: macOS
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Name the runner image
+        id: image
+        # The oracle links against the image's system libraries, so a new image builds it again.
+        run: echo "name=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Cache the oracle binary
+        id: oracle-cache
+        uses: actions/cache@v4
+        with:
+          path: oracle/gest-rust
+          key: oracle-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.name }}-${{ env.ORACLE_SHA }}-rust-${{ env.ORACLE_RUST }}
+      - name: Check out the oracle source
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.ORACLE_REPO }}
+          ref: ${{ env.ORACLE_SHA }}
+          path: gest-oracle-src
+          persist-credentials: false
+      - name: Build the oracle
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$ORACLE_RUST" --profile minimal
+          src="$RUNNER_TEMP/gest-oracle-src"
+          mv gest-oracle-src "$src"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/oracle-target" \
+            cargo +"$ORACLE_RUST" build --release --locked --manifest-path "$src/Cargo.toml"
+          mkdir -p oracle
+          cp "$RUNNER_TEMP/oracle-target/release/gest" oracle/gest-rust
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # clang with its recommends brings the sanitizer runtime the C shim test links.
+          sudo apt-get install -y sqlite3 libsqlite3-dev clang rsync
+          # The proxy and signal tests confine gest in a new network namespace (unshare -rn),
+          # which Ubuntu's AppArmor refuses to unprivileged users by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Those tests fail rather than run unconfined, so check here that it works.
+          unshare -rn true
+      - name: Check the system tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # Every tool here comes with the runner image or Xcode; the step fails early when one
+          # is missing, before the long gate.
+          for tool in /usr/bin/sandbox-exec /usr/bin/script /usr/bin/hdiutil /usr/sbin/lsof \
+            /usr/bin/python3 /usr/bin/sqlite3 /usr/bin/rsync /usr/bin/curl; do
+            test -x "$tool" || { echo "missing: $tool"; exit 1; }
+          done
+          clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/sqlite3.h"
+      - name: Install just
+        uses: extractions/setup-just@v3
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+      - name: Install Blood
+        run: |
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL https://blood-lang.org/install.sh -o "$installer"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "$installer" | cut -d ' ' -f 1)
+          else
+            got=$(shasum -a 256 "$installer" | cut -d ' ' -f 1)
+          fi
+          if [ "$got" != "$BLOOD_INSTALLER_SHA256" ]; then
+            echo "Blood installer SHA-256 $got, want $BLOOD_INSTALLER_SHA256"
+            exit 1
+          fi
+          sh "$installer" --version "$BLOOD_VERSION"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) want=$BLOOD_ARCHIVE_SHA256_MACOS_ARM64 ;;
+            Linux-X64) want=$BLOOD_ARCHIVE_SHA256_LINUX_X64 ;;
+            *) echo "no pinned Blood archive for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          stamp="$HOME/.blood/toolchains/v$BLOOD_VERSION/.archive-sha256"
+          test -f "$stamp" && test ! -L "$stamp"
+          got=$(cat "$stamp")
+          if [ "$got" != "$want" ]; then
+            echo "Blood archive SHA-256 $got, want $want"
+            exit 1
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Show the tools
+        run: |
+          blood --version
+          oracle/gest-rust --version
+          python3 --version
+          node --version
+          just --version
+          uv --version
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+      - name: Gate
+        run: bash port/scripts/gate.sh
+      - name: Collect the gate logs
+        if: failure()
+        run: |
+          # gate.sh keeps its logs in a gate.* directory under $TMPDIR, or /tmp without it.
+          mkdir -p "$RUNNER_TEMP/gate-logs"
+          cp -R "${TMPDIR:-/tmp}"/gate.* "$RUNNER_TEMP/gate-logs/" || true
+      - name: Upload the gate logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-${{ matrix.name }}
+          path: ${{ runner.temp }}/gate-logs
+          if-no-files-found: ignore

@@ -1,0 +1,12 @@
+cmd: gest purge --tasks --yes
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+Purge summary:
+  tasks: 2 (1 done, 1 cancelled)
+  ✓  Purged
+
+  total  2
+
+  Run `gest undo` to restore.
+--- stderr ---

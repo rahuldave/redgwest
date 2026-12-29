@@ -1,0 +1,13 @@
+cmd: gest artifact list
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+artifacts  6 artifacts
+
+<id29>  Batch art 2            #x           
+<id30>  Batch art            
+<id28>  Human artifact       
+<id27>  JSON artifact        
+<id25>  Spec from file v2      #one  #two   
+<id24>  Architecture decision  #adr  #design
+--- stderr ---

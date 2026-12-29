@@ -38,6 +38,27 @@ test "extra::serve::the_command_behaves_like_the_oracle_through_the_binaries" {
     }
 }
 
+// The oracle comparisons mask the listening port only where it is named as a port: port 2233
+// once turned the CSRF key `00112233…` into `0011<PORT>…` (port/scripts/port_norm_selftest.py).
+test "extra::serve::the_port_cleanup_leaves_keys_that_contain_the_port_digits" {
+    provide { std.sys.Host } {
+        let .Some(py) = require_tool("python3", serve_python())? else {
+            return
+        }
+        let cmd = std.sys.command(py)
+        cmd.args = [std.sys.Fs.resolve("../../port/scripts/port_norm_selftest.py")?]
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run_status(cmd)?
+        let passed = out.status == .Code { code: 0 }
+        if !passed {
+            std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+        }
+        assert passed
+    }
+}
+
 // Review finding 7 (WP11): at 20,000 tasks, 50 clients at once. Rust runs each connection on
 // tokio's worker threads; the port's single-threaded loop took 4-9 times as long. The port must
 // stay within 3 times the oracle (port/scripts/web_perf.py, best of three runs each).

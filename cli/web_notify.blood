@@ -24,6 +24,10 @@ pub fn reload_socket_path(gest_dir: Option<str>, data_dir: str) -> str {
 /// `connect` answers at once here (`std.sys.Unix` has no timeout), so the port has none.
 pub fn notify_web_reload(gest_dir: Option<str>, data_dir: str) needs { std.sys.Unix, std.sys.Fs } {
     let socket_path = reload_socket_path(gest_dir, data_dir)
+    if gest.web.reload_ipc.pathname_error(socket_path).is_some() {
+        // Rust's std refuses the path before it connects; the error is ignored.
+        return
+    }
     let fd: Option<std.os.Fd> = try std.sys.Unix.connect(socket_path)
     let .Some(stream) = fd else {
         return

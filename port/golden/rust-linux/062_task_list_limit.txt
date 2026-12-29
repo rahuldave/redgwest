@@ -1,0 +1,9 @@
+cmd: gest task list --limit 2
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+tasks  2 tasks
+
+○  <id11>    Bad        ○ open
+○  <id12>    Batch two  ○ open  #batch
+--- stderr ---

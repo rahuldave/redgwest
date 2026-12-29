@@ -1,0 +1,11 @@
+cmd: gest undo 2
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  undone
+
+  command  task untag
+  ✓  undone
+
+  command  artifact tag
+--- stderr ---

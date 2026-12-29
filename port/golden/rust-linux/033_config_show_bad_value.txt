@@ -1,0 +1,9 @@
+cmd: gest config show
+cwd: <ROOT>/proj
+env: GEST_CONFIG=<ROOT>/tmp/bad.toml
+exit: 78
+--- stdout ---
+--- stderr ---
+ERROR invalid type: string "notanumber", expected u16
+in `serve.port`
+

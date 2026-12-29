@@ -1,0 +1,8 @@
+cmd: gest artifact meta unset <id26> owner
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  unset metadata  <id26>
+
+  path  owner
+--- stderr ---

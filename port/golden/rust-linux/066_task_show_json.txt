@@ -1,0 +1,21 @@
+cmd: gest task show <id3> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "created_at": "<TS1:T.9Z>",
+  "description": "Tables and keys",
+  "id": "<ID3>",
+  "metadata": {},
+  "priority": 1,
+  "project_id": "<ID1>",
+  "resolved_at": null,
+  "status": "open",
+  "title": "Design the schema",
+  "updated_at": "<TS1:T.9Z>",
+  "notes": [],
+  "relationships": [],
+  "tags": []
+}
+--- stderr ---

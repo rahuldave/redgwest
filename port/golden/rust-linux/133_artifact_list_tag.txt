@@ -1,0 +1,8 @@
+cmd: gest artifact list -t adr
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+artifacts  1 artifact
+
+<id24>  Architecture decision  #adr  #design
+--- stderr ---

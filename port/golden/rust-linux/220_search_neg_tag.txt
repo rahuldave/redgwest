@@ -1,0 +1,20 @@
+cmd: gest search is:task\ -tag:release
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 10 results for 'is:task -tag:release'
+
+  ────────────────────────────────── tasks (10) ──────────────────────────────────
+
+  task  <id38>  Phase two  open
+  task  <id37>  Phase one B  in-progress
+  task  <id36>  Phase one A  open
+  task  <id11>  Bad  open
+  task  <id12>  Batch two  open
+  task  <id13>  Batch one  open
+  task  <id7>  Raw shaped  open
+  task  <id6>  JSON shaped  open
+  task  <id4>  Plain human create  open
+  task  <id2>  Write the parser v2  in-progress
+--- stderr ---

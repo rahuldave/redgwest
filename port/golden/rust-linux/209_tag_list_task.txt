@@ -1,0 +1,9 @@
+cmd: gest tag list --task
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  #batch
+  #parser
+  #release
+  #urgent
+--- stderr ---

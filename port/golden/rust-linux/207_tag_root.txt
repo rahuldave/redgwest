@@ -1,0 +1,19 @@
+cmd: gest tag
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  #adr
+  #alpha,beta
+  #batch
+  #design
+  #docs
+  #one
+  #parser
+  #q4
+  #release
+  #research
+  #sprint
+  #two
+  #urgent
+  #x
+--- stderr ---

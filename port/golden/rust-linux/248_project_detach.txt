@@ -1,0 +1,8 @@
+cmd: gest project detach
+cwd: <ROOT>/attach
+exit: 0
+--- stdout ---
+  ✓  detached workspace
+
+  path  <ROOT>/attach
+--- stderr ---

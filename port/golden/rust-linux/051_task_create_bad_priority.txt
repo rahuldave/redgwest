@@ -1,0 +1,8 @@
+cmd: gest task create Bad -p 9
+cwd: <ROOT>/proj
+exit: 2
+--- stdout ---
+--- stderr ---
+error: invalid value '9' for '--priority <PRIORITY>': invalid priority `9` (accepted: 0-4, critical, high, medium, low, lowest)
+
+For more information, try '--help'.

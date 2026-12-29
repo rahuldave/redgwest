@@ -1,0 +1,6 @@
+cmd: gest task create Child\ task -l child-of:<id2> -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id9>
+--- stderr ---

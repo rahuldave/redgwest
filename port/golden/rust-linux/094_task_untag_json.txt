@@ -1,0 +1,34 @@
+cmd: gest task untag <id10> beta --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "assigned_to": null,
+  "created_at": "<TS1:T.9Z>",
+  "description": "# Piped heading title\n\nBody from **stdin**.\n- item one\n- item two\n",
+  "id": "<ID10>",
+  "metadata": {},
+  "priority": null,
+  "project_id": "<ID1>",
+  "resolved_at": null,
+  "status": "open",
+  "title": "Piped heading title",
+  "updated_at": "<TS1:T.9Z>",
+  "notes": [],
+  "relationships": [
+    {
+      "created_at": "<TS2:T.9Z>",
+      "id": "<ID18>",
+      "rel_type": "blocks",
+      "source_id": "<ID10>",
+      "target_id": "<ID9>",
+      "target_type": "task",
+      "updated_at": "<TS2:T.9Z>"
+    }
+  ],
+  "tags": [
+    "alpha,beta",
+    "docs"
+  ]
+}
+--- stderr ---

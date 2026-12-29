@@ -84,18 +84,11 @@ pub fn build_timeline(
     stable_sort_by_time(move items)
 }
 
-/// `sort_by_key` (a stable merge sort) by `created_at`.
+/// `sort_by_key` (a stable merge sort) by `created_at`. `Vec.sort_by` keeps equal items in
+/// order, so items with equal times come out as they went in, and it takes n log n comparisons.
 pub fn stable_sort_by_time(move items: Vec<TimelineItem>) -> Vec<TimelineItem> {
-    let out: Vec<TimelineItem> = []
-    for it in items {
-        let key = it.sort_key()
-        let at = out.len()
-        while at > 0 && key.compare(out[at - 1].sort_key()) == .Less {
-            at -= 1
-        }
-        let _ = try out.insert(at, it.clone())
-    }
-    out
+    items.sort_by(|a, b| a.sort_key().compare(b.sort_key()))
+    items
 }
 
 /// The sentence for one event: `<who> <action>`, `someone` when the author is unknown.

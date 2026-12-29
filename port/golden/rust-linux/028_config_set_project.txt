@@ -1,0 +1,11 @@
+cmd: gest config set log.level info
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  set config
+
+  scope  project
+  key    log.level
+  value  info
+  path   <ROOT>/proj/.gest.toml
+--- stderr ---

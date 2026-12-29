@@ -1,0 +1,16 @@
+cmd: gest task show <id3>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id3>
+
+  title     Design the schema
+  status    ○ open
+  priority  P1
+
+  ───────────────────────────────── description ──────────────────────────────────
+
+  Tables and keys
+
+  ────────────────────────────────────────────────────────────────────────────────
+--- stderr ---

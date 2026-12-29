@@ -14,8 +14,9 @@ namespace gest.config.dirs
 // The home directory is `std::env::home_dir`: `$HOME` when it is set and not empty, else the
 // current user's entry in the password database (`getpwuid_r(getuid())`).
 
-/// The C shim in c/gest_sys.c.
-pub extern service Sys {
+/// The C shim in c/gest_sys.c. Shareable: each call is safe from any thread, so the
+/// `gest.chrono.RustNow` clock, which parallel workers may call, can read the wall clock here.
+pub shareable extern service Sys {
     fn exec_path(mut out: [u8]) -> i64 = "gs_exec_path";
     fn home_dir(mut out: [u8]) -> i64 = "gs_home_dir";
     fn open_std_fds() -> i32 = "gs_open_std_fds";
@@ -23,6 +24,11 @@ pub extern service Sys {
     fn stdin_restore(saved: i32) -> i32 = "gs_stdin_restore";
     fn temp_dir(mut out: [u8]) -> i64 = "gs_temp_dir";
     fn thread_id() -> u64 = "gs_thread_id";
+    fn wall_clock(mut out: [u8]) -> i32 = "gs_wall_clock";
+    fn rust_backtrace(mut out: [u8]) -> i64 = "gs_rust_backtrace";
+    fn close_all_databases() -> i32 = "gs_close_all";
+    fn request_panic(location: [u8], payload: [u8]) -> i32 = "gs_request_panic";
+    fn read_dir(path: [u8], mut out: [u8]) -> i64 = "gs_read_dir";
 }
 
 /// The user's home directory (`std::env::home_dir`): `$HOME` when it is set and not empty, else
@@ -58,6 +64,19 @@ pub const EXEC_PATH: str = "=gest.exec_path"
 /// Rust's panic message prints. See `gest.io.panic_text`.
 pub const THREAD_ID: str = "=gest.thread_id"
 
+/// The prefix of the name under which `PasswdEnv` answers the entries of a directory in
+/// readdir(3) order, as Rust's `fs::read_dir` gives them: the name is the prefix and the path.
+/// The answer is `D` and each entry name as lowercase hex followed by `,`, or `E` and the error
+/// text of a directory that cannot be opened. Without the layer there is no answer. See
+/// `gest.cmdline.commands.version.native_roots`.
+pub const READ_DIR: str = "=gest.read_dir:"
+
+/// The name a `gest serve` request reads where Rust's request task waits on I/O that is not ready
+/// at once (the avatar fetch). The web workers' `WaitsEnv` layer answers `None` and marks the
+/// request: tokio polls such a task again later, and that poll starts with hyper's date update.
+/// Elsewhere nothing answers the name.
+pub const REQUEST_WAITS: str = "=gest.request_waits"
+
 /// `std.sys.Env` with the process facts that only the `Sys` shim can read: the password
 /// database's home directory under `PASSWD_HOME`, the macOS per-user temp directory under
 /// `DARWIN_USER_TEMP_DIR` and the thread id under `THREAD_ID`. Every other call goes to the
@@ -73,6 +92,8 @@ pub layer PasswdEnv: std.sys.Env needs { std.sys.Env, Sys } {
             exec_path()
         } else if name == THREAD_ID {
             .Some("${Sys.thread_id()}")
+        } else if name.starts_with(READ_DIR) {
+            read_dir(name[READ_DIR.len()..name.len()])
         } else {
             std.sys.Env.var(name)
         }
@@ -115,6 +136,25 @@ pub fn exec_path() -> Option<str> needs { Sys } {
         }
     }
     let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..len])
+    text
+}
+
+/// The `READ_DIR` answer for `path` through the shim, or `None` when the shim fails.
+pub fn read_dir(path: str) -> Option<str> needs { Sys } {
+    let buf = Vec.zeroed_u8(4096)
+    let n = Sys.read_dir(std.bytes.of_str(path), mut buf)
+    loop {
+        if n < 0 {
+            return .None
+        }
+        if n.to_u64() <= buf.len() {
+            break
+        }
+        // The directory grew between the calls: ask again with the room it needed.
+        buf = Vec.zeroed_u8(n.to_u64() * 2)
+        n = Sys.read_dir(std.bytes.of_str(path), mut buf)
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()])
     text
 }
 

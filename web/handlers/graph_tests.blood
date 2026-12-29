@@ -159,3 +159,31 @@ test "extra::web::graph::relationships_are_drawn_from_the_parent_or_blocker" {
     assert !flat.contains("next iteration")
     assert flat.contains("  class I_i2 iteration;")
 }
+
+// Issue 19 (m25): Rust's `sort_by_key(created_at)` is stable: iterations with the same
+// `created_at` keep their order. port/scripts/issue19_web.py compares the graph pages of the
+// oracle and the port with two such iterations.
+test "extra::issue19::iterations_with_the_same_created_at_keep_their_order" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-web-graph-i19")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Env.Fixed(gest.testing.env(tmp.path())?) } {
+            let (store, conn, pid) = gest.store.testing.setup_project_db(tmp.path())?
+            defer gest.store.sqlite.Conn.close(move conn)
+            let same = gest.chrono.DateTime { secs: 1_767_225_600, nanos: 0 }
+            let made: Vec<gest.store.model.iteration.Model> = []
+            let order: Vec<(str, i64)> = [("late", 1_767_225_601), ("one", 0), ("two", 0), ("early", 1_767_225_599), ("three", 0)]
+            for (title, secs) in order {
+                let it = gest.store.repo.iteration.create(conn, pid, gest.store.model.iteration.New { title: title.clone() })?
+                it.created_at = if secs == 0 { same } else { gest.chrono.DateTime { secs, nanos: 0 } }
+                made.push(it)
+            }
+            let titles: Vec<str> = []
+            for it in stable_sort_by_created(made) {
+                titles.push(it.title.clone())
+            }
+            let want: Vec<str> = ["early", "one", "two", "three", "late"]
+            assert titles == want
+        }
+    }
+}

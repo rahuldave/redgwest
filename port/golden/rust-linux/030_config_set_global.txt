@@ -1,0 +1,14 @@
+cmd: gest config set --global serve.port 2400
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  set config
+
+  scope  global
+  key    serve.port
+  value  2400
+  path   <ROOT>/home/.config/gest/config.toml
+--- stderr ---
+INFO  config loaded
+INFO  store opened
+INFO  command dispatched

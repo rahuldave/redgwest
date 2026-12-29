@@ -1,0 +1,6 @@
+cmd: gest artifact note update <id32> -b Another\,\ edited
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  updated note  <id32>
+--- stderr ---

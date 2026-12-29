@@ -8,7 +8,7 @@ namespace gest.cmdline.commands.generate.completions
 
 /// Where clap_complete 4.6.11 panics when it cannot write the script (`.expect` in
 /// `src/aot/shells/shell.rs`).
-pub const PANIC_LOCATION: str = "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap_complete-4.6.11/src/aot/shells/shell.rs:86:14"
+pub const PANIC_LOCATION: str = "${gest.ui.components.molecules.build_info.CARGO_REGISTRY_SRC}/clap_complete-4.6.11/src/aot/shells/shell.rs:86:14"
 
 /// `Command::call`: write the completion script of `shell` to stdout.
 pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { gest.cmdline.Services } fails { gest.cmdline.Error, gest.io.Panic } {

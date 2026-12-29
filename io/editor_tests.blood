@@ -243,7 +243,7 @@ test "extra::editor::edit_text_with_suffix::the_temp_file_is_made_as_tempfile_ma
         gest.testing.make_dirs(t.path())?
         let ed = "${t.path()}/ed.sh"
         let log = "${t.path()}/log.txt"
-        xr_script(ed, "stat -f '%Lp %z' \"$$1\" >> '${log}'\nls -a \"$$(dirname \"$$1\")\" | grep -c tmp >> '${log}'\n")?
+        xr_script(ed, "{ stat -c '%a %s' \"$$1\" 2>/dev/null || stat -f '%Lp %z' \"$$1\"; } >> '${log}'\nls -a \"$$(dirname \"$$1\")\" | grep -c tmp >> '${log}'\n")?
         provide { std.sys.Env.Fixed(gest.testing.env(t.path())?.set("EDITOR", ed)?), gest.logging.Logger.Off } {
             assert edit_text_with_suffix("abc", ".md")? == "abc"
             assert edit_text_with_suffix("", ".md")? == ""

@@ -1,0 +1,8 @@
+cmd: gest artifact untag <id26> research
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  untagged artifact  <id26>
+
+  tag  research
+--- stderr ---

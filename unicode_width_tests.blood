@@ -467,9 +467,12 @@ priv const VECTORS: [(str, u64); 459] = [
 ]
 
 test "extra::unicode_width::str_width_matches_the_crate_on_459_strings" {
+    let checked: u64 = 0
     for v in VECTORS {
-        assert str_width(v.0) == v.1
+        std.r#test.expect("${v.0}: ${str_width(v.0)}", "${v.0}: ${v.1}")
+        checked += 1
     }
+    assert checked == 459
 }
 
 test "extra::unicode_width::char_width_is_none_for_controls" {

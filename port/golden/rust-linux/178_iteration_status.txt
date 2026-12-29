@@ -1,0 +1,14 @@
+cmd: gest iteration status <id33>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  iteration    Sprint one
+  status       active
+  phases       3
+  total tasks  4
+  open         3
+  in progress  1
+  done         0
+  cancelled    0
+  progress     0%
+--- stderr ---

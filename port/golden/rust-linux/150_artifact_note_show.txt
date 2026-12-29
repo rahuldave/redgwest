@@ -1,0 +1,10 @@
+cmd: gest artifact note show <id32>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  id       <id32>
+  body     Another
+  created  <TS1:T.9+00:00>
+  author   <id17>
+  updated  <TS1:T.9+00:00>
+--- stderr ---

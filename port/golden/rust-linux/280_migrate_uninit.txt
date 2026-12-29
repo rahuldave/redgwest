@@ -1,0 +1,6 @@
+cmd: gest migrate --from v0.4
+cwd: <ROOT>/legacy
+exit: 74
+--- stdout ---
+--- stderr ---
+ERROR no legacy .gest/ directory found from <ROOT>/legacy (checked local, ancestors, and global data dir)

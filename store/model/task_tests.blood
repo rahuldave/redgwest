@@ -18,7 +18,7 @@ priv fn message(r: Result<Model, gest.store.Error>) -> str {
     }
 }
 
-test "task rows decode and fail with the Rust messages" {
+test "extra::store::model::task::task rows decode and fail with the Rust messages" {
     let ok = Model.try_from(row("in-progress", "2026-01-02T03:04:05Z", "{\"b\":1,\"a\":[]}", .Int(258)))?
     assert ok.status == .InProgress
     assert ok.priority == .Some(2)
@@ -32,7 +32,7 @@ test "task rows decode and fail with the Rust messages" {
     assert message(try Model.try_from(null_title)) == "Null value"
 }
 
-test "setup_project_db makes a migrated store with one project" {
+test "extra::store::model::task::setup_project_db makes a migrated store with one project" {
     provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
         let tmp = std.r#test.TempDir.with_prefix("gest-task")?
         defer std.r#test.TempDir.close_quiet(move tmp)

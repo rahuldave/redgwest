@@ -1,0 +1,8 @@
+cmd: gest task note add <id46> -b Local\ note
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  ✓  added note  <id47>
+
+  task  <id46>
+--- stderr ---

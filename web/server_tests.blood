@@ -345,17 +345,18 @@ priv fn pings_in(c: Conn) -> u64 {
 // channel's 16 plus the lag item; over HTTP/1.0 the stream is not chunked.
 test "extra::web::server::a_burst_of_signals_pings_each_stream_once_per_signal_up_to_the_lag" {
     provide { std.sys.Host } {
+        let hook = Hook { panics: 0, workers: Workers.new(2) }
         let conns: Vec<Conn> = [Conn { fd: -1, sse: true }, Conn { fd: -1, sse: true, chunked: false }]
-        broadcast(mut conns, 3)
+        broadcast(mut conns, 3, mut hook)
         assert pings_in(conns[0]) == 3
         assert pings_in(conns[1]) == 3
         assert std.text.from_utf8_lossy(conns[0].tx.view_of()).starts_with("1A\r\nevent: ping\ndata: reload\n\n\r\n")
         assert std.text.from_utf8_lossy(conns[1].tx.view_of()).starts_with("event: ping\ndata: reload\n\n")
         let many: Vec<Conn> = [Conn { fd: -1, sse: true }]
-        broadcast(mut many, 16)
+        broadcast(mut many, 16, mut hook)
         assert pings_in(many[0]) == 16
         let lagged: Vec<Conn> = [Conn { fd: -1, sse: true }]
-        broadcast(mut lagged, 20)
+        broadcast(mut lagged, 20, mut hook)
         assert pings_in(lagged[0]) == 17
         assert gest.web.sse.pings_for(16) == 16
         assert gest.web.sse.pings_for(17) == 17
@@ -573,5 +574,200 @@ test "extra::web::server::reads_are_answered_while_writes_wait_for_the_lock_and_
             want.push("w${k}")
         }
         assert bodies == want
+    }
+}
+
+test "extra::issue18::the_gest_dir_watcher_has_no_coalescing_window" {
+    // A window delays every change, the startup one from binding web.sock included, so pages
+    // that open /events up to 0.15 s after start got a ping Rust sends only in the first 0.04 s.
+    assert watcher_config().coalesce_ms == 0
+}
+
+// Review finding 8 of round 9: the watcher `serve` opens hands a change on as soon as the system
+// reports it. The test clock never moves, so a coalescing window of any length (watch's default
+// is 50 ms) holds the change back for good: the poll never returns, and the test fails on its
+// 30 s timeout (checked with 50 ms). Without a window the change arrives as soon as the system
+// reports it, which takes no fixed time, so no wall-clock margin is involved.
+test "extra::issue18::a_change_reaches_the_watcher_with_the_clock_stopped" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("gest-watch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let w = watch.Watch.open(watcher_config())?
+        let attached = w.attach(dir).is_some()
+        let got: u64 = 0
+        provide { std.sys.Clock.Test } {
+            let wrote: Result<(), std.sys.IoError> = try std.sys.write_text("${dir}/web.sock", "x")
+            let batch: Vec<watch.Event> = []
+            if attached && wrote is .Ok(_) {
+                for _ in 0..500 {
+                    got += w.next_batch(mut batch, 20) ?? 0
+                    if got > 0 {
+                        break
+                    }
+                }
+            }
+        }
+        watch.Watch.close(move w)
+        assert attached
+        assert got > 0
+    }
+}
+
+// Issue 19 (m30): axum's `KeepAlive::default()` sends a `:` comment after 15 s without an event,
+// not later, and the next one 15 s after that. port/scripts/issue19_web.py times the oracle's
+// and the port's first keep-alive on an idle /events stream.
+test "extra::issue19::an_idle_stream_gets_its_keep_alive_after_fifteen_seconds" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let hook = Hook { panics: 0, workers: Workers.new(2) }
+            let conns: Vec<Conn> = [Conn { fd: -1, sse: true, last_event_ns: std.sys.Clock.now() }]
+            assert next_timeout(conns, false) == .Some(15_000_000_000)
+            std.sys.Clock.Test.advance(std.time.nanos(14_999_999_999))
+            keep_alives(mut conns, mut hook)
+            assert conns[0].tx.len() == 0
+            assert next_timeout(conns, false) == .Some(1)
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            keep_alives(mut conns, mut hook)
+            let first = std.text.from_utf8_lossy(conns[0].tx.view_of())
+            assert first == "3\r\n:\n\n\r\n"
+            assert next_timeout(conns, false) == .Some(15_000_000_000)
+            std.sys.Clock.Test.advance(std.time.nanos(15_000_000_000))
+            keep_alives(mut conns, mut hook)
+            assert std.text.from_utf8_lossy(conns[0].tx.view_of()) == "${first}${first}"
+        }
+    }
+}
+
+// Review finding 5 of round 9: hyper's cached `date` value, rendered by httpdate.
+test "extra::issue20::the_date_header_follows_hyper_and_httpdate_at_each_edge" {
+    let d = DateCache {}
+    // Before 1970 and from the year 10000 the first render panics, as httpdate does.
+    let before = date_update_at(mut d, -5, 0)
+    assert before == .Some(("${HTTPDATE_SRC}/date.rs:51:14", "all times should be after the epoch: SystemTimeError(5s)"))
+    let late = date_update_at(mut d, 253_402_300_800, 0)
+    assert late == .Some(("${HTTPDATE_SRC}/date.rs:56:13", "date must be before year 9999"))
+    assert !d.ready
+    // 2264 renders (past the end of i64 nanoseconds).
+    assert date_update_at(mut d, 9_300_000_000, 0).is_none()
+    assert d.text == "Wed, 14 Sep 2264 21:20:00 GMT"
+    // A clock that goes back keeps the rendered value, before 1970 too; the next second renders.
+    assert date_update_at(mut d, -5, 0).is_none()
+    assert d.text == "Wed, 14 Sep 2264 21:20:00 GMT"
+    assert date_update_at(mut d, 9_300_000_001, 1).is_none()
+    assert d.text == "Wed, 14 Sep 2264 21:20:01 GMT"
+}
+
+/// The exact edges of hyper's `check` (`now > next_update`, strict) and of httpdate's year limit
+/// (`secs >= 253402300800` panics): the last good instant and the first failing one.
+test "extra::issue20::the_date_cache_edges_are_exact_to_the_nanosecond" {
+    // The last instant httpdate renders, then the first it refuses, on a cache not made yet.
+    let a = DateCache {}
+    assert date_update_at(mut a, 253_402_300_799, 999_999_999).is_none()
+    assert a.text == "Fri, 31 Dec 9999 23:59:59 GMT"
+    let b = DateCache {}
+    assert date_update_at(mut b, 253_402_300_800, 0) == .Some(("${HTTPDATE_SRC}/date.rs:56:13", "date must be before year 9999"))
+    assert !b.ready
+    // A made cache: exactly at `next_update` keeps the value; one nanosecond later it renders.
+    assert date_update_at(mut a, 253_402_300_800, 0).is_none()
+    assert a.text == "Fri, 31 Dec 9999 23:59:59 GMT"
+    assert date_update_at(mut a, 253_402_300_800, 1) == .Some(("${HTTPDATE_SRC}/date.rs:56:13", "date must be before year 9999"))
+    // The panic changes nothing: the old value and its `next_update` stay.
+    assert a.text == "Fri, 31 Dec 9999 23:59:59 GMT"
+    assert date_update_at(mut a, 253_402_300_800, 0).is_none()
+    // In range: the same edge at 1000 s.
+    let c = DateCache {}
+    assert date_update_at(mut c, 1000, 500).is_none()
+    assert c.text == "Thu, 01 Jan 1970 00:16:40 GMT"
+    assert date_update_at(mut c, 1001, 0).is_none()
+    assert c.text == "Thu, 01 Jan 1970 00:16:40 GMT"
+    assert date_update_at(mut c, 1001, 1).is_none()
+    assert c.text == "Thu, 01 Jan 1970 00:16:41 GMT"
+    // The last instant before 1970 panics.
+    let e = DateCache {}
+    assert date_update_at(mut e, -1, 999_999_999) == .Some(("${HTTPDATE_SRC}/date.rs:51:14", "all times should be after the epoch: SystemTimeError(1ns)"))
+    assert date_update_at(mut e, 0, 0).is_none()
+    assert e.text == "Thu, 01 Jan 1970 00:00:00 GMT"
+}
+
+/// The workers stand for tokio's: idle workers on a stack, the one that parked last on top; a
+/// worker inside a handler is held. Each has its own date cache.
+test "extra::issue20::each_worker_keeps_its_own_date_cache_and_the_last_parked_runs_next" {
+    let w = Workers.new(3)
+    assert w.top() == 2
+    assert w.longest_idle(2) == 0
+    w.park(0)
+    assert w.top() == 0
+    w.hold(0)
+    assert w.top() == 2
+    assert w.longest_idle(5) == 1
+    w.unhold(0)
+    assert w.top() == 0
+    // A panic on one worker leaves the others' caches alone.
+    assert w.update_at(0, -5, 0).is_some()
+    assert w.update_at(1, 1000, 0).is_none()
+    assert !w.dates[0].ready
+    assert w.dates[1].text == "Thu, 01 Jan 1970 00:16:40 GMT"
+    assert !w.dates[2].ready
+    // At least one worker.
+    assert Workers.new(0).dates.len() == 1
+}
+
+/// `TOKIO_WORKER_THREADS`: a positive `usize` (an optional `+`), else the core count.
+test "extra::issue20::the_worker_count_follows_tokio_worker_threads" {
+    assert worker_count(.Some("1"), 8) == 1
+    assert worker_count(.Some("+3"), 8) == 3
+    assert worker_count(.Some("16"), 8) == 16
+    assert worker_count(.None, 8) == 8
+    assert worker_count(.None, 0) == 1
+    assert worker_count(.Some(""), 8) == 8
+    assert worker_count(.Some("+"), 8) == 8
+    assert worker_count(.Some("0"), 8) == 8
+    assert worker_count(.Some(" 2"), 8) == 8
+    assert worker_count(.Some("99999999999999999999999"), 8) == 8
+}
+
+/// A logger that appends `LEVEL message` lines to the file at `path`.
+priv layer QuietCapture(path: str): gest.logging.Logger needs { std.sys.Fs } {
+    fn log(level: gest.logging.Level, msg: str) {
+        let before: Option<str> = try std.sys.Fs.read_text(path)
+        let text = "${before ?? ""}${level.rank()} ${msg}\n"
+        let _: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    }
+}
+
+/// A request whose task panicked logs nothing more (the Rust task is gone); one that waited on
+/// I/O keeps its lines for the poll after the wait (`replay_lines`); outside a request every line
+/// is written.
+test "extra::issue20::a_request_logs_nothing_after_its_panic_and_keeps_lines_after_a_wait" {
+    provide { std.sys.Host, gest.store.sqlite.Lite, gest.config.dirs.Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("gest-quiet")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = "${tmp.path()}/log.txt"
+        let kept: Vec<u8> = []
+        provide { QuietCapture(log.clone()) } {
+            provide { QuietAfterPanic } {
+                gest.logging.Logger.log(.Info, "outside")
+                gest.store.sqlite.request_begin()
+                gest.logging.Logger.log(.Debug, "before the panic")
+                assert gest.config.dirs.Sys.request_panic(std.bytes.of_str("here.rs:1:1"), std.bytes.of_str("boom")) == 1
+                gest.logging.Logger.log(.Warn, "after the panic")
+                gest.store.sqlite.request_wait()
+                gest.logging.Logger.log(.Error, "after the panic and a wait")
+                assert gest.store.sqlite.request_end() == .Some(("here.rs:1:1", "boom"))
+                gest.logging.Logger.log(.Info, "after the request")
+                gest.store.sqlite.request_begin()
+                gest.logging.Logger.log(.Info, "before the wait")
+                gest.store.sqlite.request_wait()
+                gest.logging.Logger.log(.Trace, "after the wait")
+                gest.logging.Logger.log(.Warn, "and another")
+                kept = gest.store.sqlite.take_deferred()
+                let _ = gest.store.sqlite.request_end()
+            }
+            std.sys.Fs.write(log, std.bytes.of_str("${std.sys.Fs.read_text(log)?}--\n"))?
+            replay_lines(kept)
+        }
+        let want = "3 outside\n4 before the panic\n3 after the request\n3 before the wait\n--\n5 after the wait\n2 and another\n"
+        std.r#test.expect(std.sys.Fs.read_text(log)?, want)
     }
 }

@@ -1,0 +1,9 @@
+cmd: gest artifact create --batch
+cwd: <ROOT>/proj
+stdin: $'{"title":"Batch art","body":"b1"}\n{"title":"Batch art 2","body":"b2","tags":["x"]}\n'
+exit: 0
+--- stdout ---
+  ✓  batch created artifacts
+
+  count  2
+--- stderr ---

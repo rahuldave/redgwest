@@ -1,0 +1,8 @@
+cmd: gest task tag <id10> alpha\,beta
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  tagged task  <id10>
+
+  tag  alpha,beta
+--- stderr ---

@@ -13,13 +13,16 @@ The cases:
   same     one chrono timestamp printed with 3 fraction digits (AutoSi on a whole millisecond)
   differs  the last letter of one full id changed (a new id, not a random one)
   differs  one short id changed to another id's short form
-  differs  a 6-digit fraction printed with 9 digits
+  differs  a 6-digit fraction printed with 9 digits (on Linux: a 9-digit one with 12)
   differs  every fraction of the run printed with 3 digits (a binary that keeps milliseconds only)
-  differs  updated_at moved one microsecond away from created_at in one record
+  differs  updated_at moved one microsecond (on Linux one nanosecond) away from created_at in one record
   differs  an English word ("nonstops") added beside an id label
   same     the build date and revision of `gest version` as `unknown` (a build outside git)
   differs  the version of `gest version` changed (v0.6.1)
   differs  the platform of `gest version` changed
+
+The oracle prints 6 fraction digits on macOS and 9 on Linux, where the clock counts nanoseconds,
+so the fraction cases use the digit count of the platform that runs the script.
 """
 import re
 import shutil
@@ -33,7 +36,9 @@ raw, golden = Path(sys.argv[1]), Path(sys.argv[2])
 roots = set(re.findall(r"/(?:private/)?tmp/gg\.[A-Za-z0-9]+", "".join(
     p.read_text(errors="replace") for p in raw.iterdir())))
 root = sorted(roots, key=len)[0] if roots else "/tmp/none"
-TS6 = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.)(\d{6})(Z|\+00:00)")
+LINUX = sys.platform.startswith("linux")
+DIGITS = 9 if LINUX else 6
+TS6 = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.)(\d{%d})(Z|\+00:00)" % DIGITS)
 FULL = re.compile(r"(?<![A-Za-z0-9_])[k-z]{32}(?![A-Za-z0-9_])")
 
 
@@ -110,12 +115,12 @@ def all_three(d):
 
 
 def split_instant(d):
-    rx = re.compile(r'("created_at": "[^"]*\.)(\d{6})(Z",\s*(?:"[a-z_]+": [^\n]*\n\s*)*?"updated_at": "[^"]*\.)(\d{6})Z"')
+    rx = re.compile(r'("created_at": "[^"]*\.)(\d{%d})(Z",\s*(?:"[a-z_]+": [^\n]*\n\s*)*?"updated_at": "[^"]*\.)(\d{%d})Z"' % (DIGITS, DIGITS))
     for p in sorted(d.iterdir()):
         text = p.read_text(errors="replace")
         m = rx.search(text)
         if m and m.group(2) == m.group(4):
-            moved = f"{(int(m.group(4)) + 1) % 1000000:06d}"
+            moved = str((int(m.group(4)) + 1) % 10 ** DIGITS).zfill(DIGITS)
             p.write_text(text[:m.start(4)] + moved + text[m.end(4):])
             return
     sys.exit("no record with equal created_at and updated_at")
@@ -139,12 +144,13 @@ def build_version(d):
 
 
 def build_platform(d):
-    sub_once(d / first_file(BUILD), BUILD, lambda m: m.expand(r"\1\2\3linux-x86_64\5\6\7\8\9"))
+    other = "macos-aarch64" if LINUX else "linux-x86_64"
+    sub_once(d / first_file(BUILD), BUILD, lambda m: m.expand(r"\1\2\3" + other + r"\5\6\7\8\9"))
 
 
 cases = [("same", "as recorded", None), ("same", "3-digit fraction", three_digits),
          ("differs", "id tail changed", id_tail), ("differs", "short id swapped", short_swap),
-         ("differs", "9-digit fraction", nine_digits), ("differs", "all fractions 3 digits", all_three),
+         ("differs", "12-digit fraction" if LINUX else "9-digit fraction", nine_digits), ("differs", "all fractions 3 digits", all_three),
          ("differs", "updated_at split from created_at", split_instant),
          ("differs", "English word added to a title", english_word),
          ("same", "build date and revision unknown", build_unknown),

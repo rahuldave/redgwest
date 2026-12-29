@@ -1,0 +1,11 @@
+cmd: gest task meta get <id10> review --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "review": {
+    "score": 42,
+    "state": "approved"
+  }
+}
+--- stderr ---

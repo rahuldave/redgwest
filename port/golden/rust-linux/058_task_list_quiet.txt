@@ -1,0 +1,17 @@
+cmd: gest task list -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id11>
+<id12>
+<id13>
+<id10>
+<id9>
+<id8>
+<id7>
+<id6>
+<id5>
+<id4>
+<id3>
+<id2>
+--- stderr ---

@@ -33,7 +33,7 @@ test "gest::store::migration::tests::run::it_is_idempotent" {
 }
 
 // Beyond the Rust suite: the versions and names are the ones the oracle records, in order.
-test "migrations are numbered 1 to 15 in order with the oracle's names" {
+test "extra::store::migration::migrations are numbered 1 to 15 in order with the oracle's names" {
     let names: Vec<str> = [
         "create_projects", "create_project_workspaces", "create_authors", "create_tasks",
         "create_artifacts", "create_iterations", "create_tags", "create_entity_tags",
@@ -49,7 +49,7 @@ test "migrations are numbered 1 to 15 in order with the oracle's names" {
 }
 
 // Beyond the Rust suite: the runner logs each migration it applies at info level.
-test "run records each migration's name and a millisecond applied_at" {
+test "extra::store::migration::run records each migration's name and a millisecond applied_at" {
     provide { std.sys.Host, gest.store.sqlite.Lite, gest.logging.Logger.Off } {
         let tmp = std.r#test.TempDir.with_prefix("gest-migration")?
         defer std.r#test.TempDir.close_quiet(move tmp)

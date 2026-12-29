@@ -1,9 +1,10 @@
 id: zxuzzxnouzvztxxnuxnunymkokovszmt
 title: 'Web: detail-page timeline sort is quadratic (13x slower than Rust at 32,000 notes)'
-status: open
+status: done
 description: 'final_review_web finding 1: web/timeline.blood:88-99 stable_sort_by_time is an insertion sort; use a stable merge sort, ties notes first then events. Output is identical today.'
 metadata:
   github:
     issue: 21
 created_at: 2026-12-29T00:02:12.471560Z
-updated_at: 2026-12-29T01:16:32.864275Z
+updated_at: 2026-12-29T10:15:58.296717Z
+resolved_at: 2026-12-29T10:15:58.296717Z

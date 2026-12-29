@@ -1,0 +1,27 @@
+cmd: gest search parser --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "artifacts": [],
+  "iterations": [],
+  "query": "parser",
+  "tasks": [
+    {
+      "assigned_to": "<ID17>",
+      "created_at": "<TS1:T.9Z>",
+      "description": "New description",
+      "id": "<ID2>",
+      "metadata": {
+        "reviewer": "ana"
+      },
+      "priority": 2,
+      "project_id": "<ID1>",
+      "resolved_at": null,
+      "status": "inprogress",
+      "title": "Write the parser v2",
+      "updated_at": "<TS2:T.9Z>"
+    }
+  ]
+}
+--- stderr ---

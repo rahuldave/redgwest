@@ -1,0 +1,9 @@
+cmd: gest task block <id2> <id9>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  linked task  <id2>
+
+  rel     blocks
+  target  <id9>
+--- stderr ---

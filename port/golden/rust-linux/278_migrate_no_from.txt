@@ -1,0 +1,11 @@
+cmd: gest migrate
+cwd: <ROOT>/legacy
+exit: 2
+--- stdout ---
+--- stderr ---
+error: the following required arguments were not provided:
+  --from <FROM>
+
+Usage: gest migrate --from <FROM>
+
+For more information, try '--help'.

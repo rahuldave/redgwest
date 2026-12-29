@@ -19,6 +19,7 @@ again to refresh its output, and do not edit generated files by hand.
 | `storage.md`, `storage/` | Schema dump, pragmas, migrations, SQL features, `.gest/` layout, sync file formats with real examples, config | `scripts/schema_dump.sh`, `scripts/migrations_dump.py`, `scripts/sql_features.py`, `scripts/sync_examples.sh` |
 | `output.md` | Terminal output: components, theme, color rules, width, pager, JSON envelope, nondeterminism, golden outputs | `scripts/ui_components.py`, `scripts/theme_tokens.py`, `scripts/output_modes.py` |
 | `golden/rust/` | 300 normalized command records from the oracle | `scripts/golden.sh`, `scripts/golden_scenario.sh`, `scripts/golden_normalize.py` |
+| `golden/rust-linux/` | The same records from the oracle built on Linux x86_64. The gate uses them on Linux, where the oracle prints its platform as `linux-x86_64` and 9 fraction digits in timestamps | the same scripts |
 
 ## Tests
 

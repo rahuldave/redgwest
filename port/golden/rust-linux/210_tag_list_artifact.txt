@@ -1,0 +1,25 @@
+cmd: gest tag list --artifact --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+[
+  {
+    "created_at": "<TS1:T.9Z>",
+    "id": "<ID41>",
+    "label": "adr",
+    "updated_at": "<TS1:T.9Z>"
+  },
+  {
+    "created_at": "<TS2:T.9Z>",
+    "id": "<ID42>",
+    "label": "design",
+    "updated_at": "<TS2:T.9Z>"
+  },
+  {
+    "created_at": "<TS3:T.9Z>",
+    "id": "<ID43>",
+    "label": "x",
+    "updated_at": "<TS3:T.9Z>"
+  }
+]
+--- stderr ---

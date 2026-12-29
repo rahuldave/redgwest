@@ -1,0 +1,6 @@
+cmd: gest migrate --from v0.4 --path nowhere
+cwd: <ROOT>/legacy
+exit: 66
+--- stdout ---
+--- stderr ---
+ERROR source directory does not exist: nowhere

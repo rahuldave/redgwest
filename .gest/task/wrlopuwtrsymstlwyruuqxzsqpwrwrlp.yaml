@@ -1,9 +1,10 @@
 id: wrlopuwtrsymstlwyruuqxzsqpwrwrlp
 title: 'Test gaps: 9 surviving mutants from the final review'
-status: open
+status: done
 description: 'CLI: m20 store/meta.blood i64::MAX meta value; m22 note-file deleted_at ignored; m24 task create phase default. Web: m06 parse_board_limit 30; m14 link_rel trimmed; m26 empty _csrf field; m30 SSE keep-alive 15 s; m25 unstable iteration sort in graph; m32 9-byte issued part.'
 metadata:
   github:
     issue: 19
 created_at: 2026-12-29T00:02:12.553680Z
-updated_at: 2026-12-29T01:16:30.056888Z
+updated_at: 2026-12-29T10:15:58.207861Z
+resolved_at: 2026-12-29T10:15:58.207861Z

@@ -1,0 +1,7 @@
+cmd: gest project
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+  id    <id45>
+  root  <ROOT>/local
+--- stderr ---

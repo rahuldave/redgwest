@@ -1,0 +1,130 @@
+namespace gest_itest
+
+// Review round 10: hyper's date cache per tokio worker (findings 1 to 3), the log after a
+// handler panic (mutant M13), the reload socket path limit (finding 10) and the build scripts
+// (findings 7 and 8). Each test runs a script in port/scripts that compares the port with the
+// oracle, or checks a script, and prints each difference.
+
+/// Runs `python3 -I port/scripts/<script> <args>` with `env`; true when it exits 0, else prints
+/// its output. Exit 2 is a system the script cannot run on: that fails too, with its reason.
+/// True without a run only when `GEST_SKIP_ORACLE=1` skips the tests that need a tool.
+priv fn r10_script(script: str, args: Vec<str>, move env: Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError, ToolMissing } {
+    let .Some(py) = require_tool("python3", serve_python())? else {
+        return true
+    }
+    let cmd = std.sys.command(py)
+    let all: Vec<str> = ["-I", std.sys.Fs.resolve("../../port/scripts/${script}")?]
+    for a in args {
+        all.push(a.clone())
+    }
+    cmd.args = all
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let passed = out.status == .Code { code: 0 }
+    if !passed {
+        std.sys.Stdio.eprintln("${script}: ${out.stdout}${out.stderr}")
+    }
+    passed
+}
+
+/// `clock_web.py PORT --only <cases>` against the oracle.
+priv fn r10_clock(cases: str) -> bool needs { std.sys.Host } fails { std.sys.IoError, ToolMissing } {
+    let .Some(_) = require_oracle()? else {
+        return true
+    }
+    r10_script("clock_web.py", [gest_bin()?, "--only", cases.clone()], move ["PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"])?
+}
+
+/// Finding 1: an avatar fetch that a proxy holds 2.5 s while the clock moves 3 s on: hyper polls
+/// the request again when the fetch ends, so the `date` header is the time the answer leaves.
+@timeout(secs: 600)
+test "extra::issue20::a_slow_avatar_fetch_dates_its_answer_when_it_leaves" {
+    provide { std.sys.Host } {
+        assert r10_clock("avatar_wait")?
+    }
+}
+
+/// Finding 2: with the default worker pool, after the clock goes back before 1970, most
+/// connections of 8 concurrent clients are reset (each worker without a date cache panics), as
+/// in the oracle; the server goes on and answers at the real clock.
+@timeout(secs: 600)
+test "extra::issue20::each_worker_has_its_own_date_cache_so_most_connections_reset_before_1970" {
+    provide { std.sys.Host } {
+        assert r10_clock("concurrent_before_1970")?
+    }
+}
+
+/// Finding 3: an open `/events` stream with the clock in the year 10000: a CLI write polls the
+/// stream's task, which panics at `date.rs:56:13`, and the stream closes.
+@timeout(secs: 600)
+test "extra::issue20::an_events_stream_in_the_year_10000_closes_on_a_write_like_the_oracle" {
+    provide { std.sys.Host } {
+        assert r10_clock("sse_year_10000")?
+    }
+}
+
+/// Mutants M8 and M9: the `date` header at each side of hyper's `next_update` and of the year
+/// 10000, to the nanosecond, against the oracle.
+@timeout(secs: 600)
+test "extra::issue20::the_date_header_edges_match_the_oracle_to_the_nanosecond" {
+    provide { std.sys.Host } {
+        assert r10_clock("date_edges")?
+    }
+}
+
+/// Mutant M13: the log lines around a handler that panics before 1970 (a task create and a
+/// note), at warn, info, debug and trace, against the oracle.
+@timeout(secs: 900)
+test "extra::issue20::the_log_after_a_handler_panic_matches_the_oracle_at_each_level" {
+    provide { std.sys.Host } {
+        let cases = ""
+        for r in ["task_create", "note_add"] {
+            for lv in ["warn", "info", "debug", "trace"] {
+                let sep = if cases.len() > 0 { "," } else { "" }
+                cases = "${cases}${sep}panic_logs_${r}_${lv}"
+            }
+        }
+        assert r10_clock(cases)?
+    }
+}
+
+/// Finding 10: a reload socket path of `sun_path` bytes or more (104 on macOS, 108 on Linux) is
+/// refused before the bind with "path must be shorter than SUN_LEN"; serve warns and goes on
+/// without the socket, and a CLI write still succeeds, as in the oracle.
+@timeout(secs: 600)
+test "extra::serve::a_reload_socket_path_too_long_for_sun_path_warns_like_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        assert r10_script("socket_path_web.py", [gest_bin()?], move ["PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"])?
+    }
+}
+
+/// Finding 7: build_info.py writes any registry path as a Blood string that reads back the same
+/// (`$`, quotes, backslashes, spaces, unicode) and refuses control characters.
+@timeout(secs: 900)
+test "extra::build::build_info_writes_any_registry_path_as_a_blood_string" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        assert r10_script("build_info_check.py", [], move ["PATH=${home}/.blood/bin:/usr/bin:/bin", "HOME=${home}"])?
+    }
+}
+
+/// Finding 8: build.sh puts the placeholder back and stops `blood build` on SIGINT, SIGTERM and
+/// SIGHUP under dash, bash and sh, and keeps the exit status of a build that ends. Linux without
+/// dash checks bash and sh and says so; macOS has /bin/dash, and CI's Ubuntu has dash as /bin/sh.
+@timeout(secs: 600)
+test "extra::build::build_sh_restores_the_placeholder_on_each_signal" {
+    provide { std.sys.Host } {
+        let env: Vec<str> = ["PATH=/usr/bin:/bin"]
+        let has_dash = std.sys.Fs.exists("/bin/dash")? || std.sys.Fs.exists("/usr/bin/dash")?
+        if std.os.linux() && !has_dash {
+            std.sys.Stdio.eprintln("extra::build: dash is not installed here; build.sh is checked under bash and sh only")
+            env.push("BUILD_SIGNAL_WITHOUT_DASH=1")
+        }
+        assert r10_script("build_signal_check.py", [], move env)?
+    }
+}

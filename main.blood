@@ -39,8 +39,9 @@ pub struct AppContext {
 }
 
 /// The gest binary. Wires the extern services here, at the root, because an extern service may
-/// not appear in `main`'s `needs`: the libsqlite3 FFI, and the password database behind the home
-/// directory (`gest.config.dirs.PasswdEnv`, PORTING.md Addenda "WP01 review fixes").
+/// not appear in `main`'s `needs`: the libsqlite3 FFI, the password database behind the home
+/// directory (`gest.config.dirs.PasswdEnv`, PORTING.md Addenda "WP01 review fixes"), the signal
+/// dispositions (`SignalEnv`, issue 17) and chrono's clock (`gest.chrono.RustNow`, issue 20).
 ///
 /// Rust's runtime start comes first: a closed fd 0, 1 or 2 is opened on `/dev/null`
 /// (`open_closed_std_fds`). Rust then ignores `SIGPIPE`, so a write into a closed pipe fails with
@@ -51,11 +52,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     std.sys.Process.ignore_sigpipe()
     provide { gest.store.sqlite.Lite, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { gest.config.dirs.Sys } {
+        provide { gest.config.dirs.Sys, std.sys.ProcSys } {
             provide { std.sys.Env = gest.config.dirs.PasswdEnv } {
-                let colored = gest.ui.init()
-                provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Fixed(colored), gest.ui.Terminal.Live } {
-                    run(gest.cmdline.parse_process(), gest.config.loader.current_dir())
+                provide { std.sys.Env = gest.cmdline.commands.version.SignalEnv, std.sys.Clock = gest.chrono.RustNow } {
+                    let colored = gest.ui.init()
+                    provide { gest.ui.style.Themes.Default, gest.ui.yansi.Switch.Fixed(colored), gest.ui.Terminal.Live } {
+                        run(gest.cmdline.parse_process(), gest.config.loader.current_dir())
+                    }
                 }
             }
         }

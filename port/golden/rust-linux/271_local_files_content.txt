@@ -1,0 +1,105 @@
+sh: find .gest -type f ! -name '*.db*' | LC_ALL=C sort | while read -r f; do echo "=== $f"; cat "$f"; echo; done
+cwd: <ROOT>/local
+exit: 0
+--- stdout ---
+=== .gest/artifact/<ID48>.md
+---
+id: <ID48>
+title: Local artifact
+tags:
+- doc
+metadata: {}
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+---
+# Heading
+
+Body.
+
+=== .gest/author/<IDnew>.yaml
+id: <IDnew>
+name: Golden Tester
+email: golden@example.com
+author_type: human
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+
+=== .gest/event/<YYYY-MM>/<IDnew>.yaml
+id: <IDnew>
+table_name: artifacts
+row_id: <ID48>
+event_type: created
+semantic_type: created
+created_at: <TS1:T.9Z>
+
+=== .gest/event/<YYYY-MM>/<IDnew>.yaml
+id: <IDnew>
+table_name: iterations
+row_id: <ID49>
+event_type: created
+semantic_type: created
+created_at: <TS1:T.9Z>
+
+=== .gest/event/<YYYY-MM>/<IDnew>.yaml
+id: <IDnew>
+table_name: tasks
+row_id: <ID46>
+event_type: created
+semantic_type: created
+created_at: <TS1:T.9Z>
+
+=== .gest/iteration/<ID49>.yaml
+id: <ID49>
+title: Local sprint
+status: active
+phases:
+- phase: 1
+  tasks:
+  - <ID46>
+metadata: {}
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+
+=== .gest/project.yaml
+id: <ID45>
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+
+=== .gest/relationship/<IDnew>.yaml
+id: <IDnew>
+rel_type: relates-to
+source_type: task
+source_id: <ID46>
+target_type: artifact
+target_id: <ID48>
+
+=== .gest/tag/<IDnew>.yaml
+id: <IDnew>
+label: doc
+
+=== .gest/tag/<IDnew>.yaml
+id: <IDnew>
+label: local
+
+=== .gest/task/<ID46>.yaml
+id: <ID46>
+title: Local task
+status: open
+priority: 2
+description: Lives in .gest
+tags:
+- local
+metadata:
+  k: v
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+
+=== .gest/task/notes/<ID47>.yaml
+id: <ID47>
+entity_id: <ID46>
+author_id: <IDnew>
+body: Local note
+created_at: <TS1:T.9Z>
+updated_at: <TS1:T.9Z>
+
+--- stderr ---

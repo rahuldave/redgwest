@@ -24,7 +24,9 @@ that print a value in different shapes still give different normalized text:
      without a fraction (second precision: two events may share a second by chance) -> <TS:...> unnumbered.
      chrono's AutoSi format prints 3 fraction digits when the microseconds are a multiple of 1000 (about 1 in
      1000 stamps), so in a run whose stamps have 6-digit fractions a 3-digit fraction is shown as `.6`; a run
-     with no 6-digit fraction keeps `.3`, so a binary that always prints milliseconds still differs.
+     with no 6-digit fraction keeps `.3`, so a binary that always prints milliseconds still differs. On Linux
+     the clock counts nanoseconds and the fractions have 9 digits; AutoSi prints 3 or 6 digits for a whole
+     millisecond or microsecond, so in a run with 9-digit fractions a 3- or 6-digit fraction is shown as `.9`.
      Zone text kept verbatim; TZ is fixed. ISO dates -> <DATE>; a date followed by HH:MM -> <DATE> <HH>:<MM>;
      HTTP Date headers in IMF-fixdate form -> <HTTPDATE> (any other form stays as printed)
   4. `revision <git sha>` -> `revision <SHA:len>`; in the build line of `gest version`
@@ -46,6 +48,9 @@ import os
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import port_norm  # noqa: E402
 
 raw, out, root = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 real = os.path.realpath(root)
@@ -74,7 +79,7 @@ SHORT_CONTEXTS = [
     re.compile(r"\"(?:id|short_id|task|iteration|artifact|project|author|parent)\":\s*\"" + SHORT_RE + "\""),
     re.compile(r'class="id-prefix">' + SHORT_RE),
 ]
-SIX_DIGIT_RUN = False  # whether any timestamp of the run has a 6-digit fraction (rule 3)
+RUN_DIGITS = 0  # the longest timestamp fraction of the run, 6 or 9, else 0 (rule 3)
 TS_FRACTION_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\.(\d+)")
 full_by_short = {}  # 8 letters -> the first full id seen that starts with them
 known_short = set()
@@ -82,11 +87,12 @@ known_short = set()
 
 def scan_ids(texts):
     """Collect the full ids of the whole run, and the 8-letter words that context shows to be short ids.
-    Also notes whether the run prints 6-digit timestamp fractions (rule 3)."""
-    global SIX_DIGIT_RUN
+    Also notes whether the run prints 6- or 9-digit timestamp fractions (rule 3)."""
+    global RUN_DIGITS
     for name, text in texts:
-        if any(len(f) == 6 for f in TS_FRACTION_RE.findall(text)):
-            SIX_DIGIT_RUN = True
+        for f in TS_FRACTION_RE.findall(text):
+            if len(f) in (6, 9):
+                RUN_DIGITS = max(RUN_DIGITS, len(f))
         plain = re.sub(SGR, "", text)
         for f in FULL_RE.findall(plain):
             full_by_short.setdefault(f[:8], f)
@@ -140,8 +146,8 @@ stamps = {}  # instant (date, time, fraction) -> number, reset for each step
 def ts_sub(m):
     sep, fraction, zone = m.group(2), m.group(3), m.group(4) or ""
     digits = None if fraction is None else len(fraction)
-    if digits == 3 and SIX_DIGIT_RUN:
-        digits = 6  # chrono AutoSi on a whole millisecond (see rule 3)
+    if digits is not None and digits < RUN_DIGITS and digits in (3, 6):
+        digits = RUN_DIGITS  # chrono AutoSi on a whole millisecond or microsecond (see rule 3)
     shape = f"{sep}{'.' + str(digits) if digits is not None else ''}{zone}"
     if fraction is None:
         return f"<TS:{shape}>"
@@ -177,7 +183,7 @@ def norm(text):
                   r"\d{4} \d{2}:\d{2}:\d{2} GMT(?=\r?$)", r"\1<HTTPDATE>", text)
     text = re.sub(r"revision ([0-9a-f]{6,40})\b", lambda m: f"revision <SHA:{len(m.group(1))}>", text)
     if PORT:
-        text = text.replace(f":{PORT}", ":<PORT>")
+        text = port_norm.sub_text(text, PORT)
     text = re.sub(r"(nonce-|nonce=\"|nonce=)([A-Za-z0-9+/=_-]{8,})", lambda m: f"{m.group(1)}<NONCE:{len(m.group(2))}>", text)
     text = re.sub(r"(name=\"csrf-token\" content=\"|name=\"_csrf\" value=\"|\"csrf_token\":\s*\")([^\"]+)", lens_sub, text)
     text = re.sub(r"(?im)^(set-cookie: [^=]+=)([^;\s]+)", lens_sub, text)

@@ -1,0 +1,17 @@
+cmd: gest iteration status <id33> --json
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+{
+  "cancelled": 0,
+  "done": 0,
+  "id": "<ID33>",
+  "in_progress": 1,
+  "open": 3,
+  "phases": 3,
+  "progress": 0,
+  "status": "active",
+  "title": "Sprint one",
+  "total_tasks": 4
+}
+--- stderr ---

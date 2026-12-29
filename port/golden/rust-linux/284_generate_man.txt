@@ -1,0 +1,10 @@
+sh: gest generate man-pages "<ROOT>/tmp/man" && ls "<ROOT>/tmp/man" && cksum <"<ROOT>/tmp/man/gest.1"
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  ✓  generated man pages
+
+  output  <ROOT>/tmp/man/gest.1
+gest.1
+2336787417 2980
+--- stderr ---

@@ -35,7 +35,7 @@ test "gest::store::model::primitives::task_status::tests::is_terminal::it_return
 }
 
 // Beyond the Rust suite: the parse aliases, the error text and the serde name.
-test "task status parses its aliases and serde writes inprogress" {
+test "extra::store::model::primitives::task_status::task status parses its aliases and serde writes inprogress" {
     assert TaskStatus.parse("In_Progress")? == TaskStatus.InProgress
     assert TaskStatus.parse("INPROGRESS")? == TaskStatus.InProgress
     let r: Result<TaskStatus, gest.store.model.primitives.Invalid> = try TaskStatus.parse("Nope")

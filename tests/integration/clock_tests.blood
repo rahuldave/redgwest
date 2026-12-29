@@ -1,0 +1,195 @@
+namespace gest_itest
+
+// Issue 20: gest under a wall clock outside 1970 to 2262, against the oracle. A small DYLD shim
+// (built here with clang) answers clock_gettime, gettimeofday, time and clock_gettime_nsec_np
+// from FAKE_EPOCH seconds and FAKE_NSEC nanoseconds, for both binaries. The project is made at a
+// normal clock first; then `task create` and `task list -j` run at the faked one. The oracle's
+// answers: before 1970, chrono's `Utc::now()` panics ("system time before Unix epoch"); after
+// +262142-12-31, it panics on `unwrap()` of `None`; from the year 10000 on, gest writes dates it
+// cannot read back ("input contains invalid characters"); in between, the dates are exact, also
+// after 2262-04-11T23:47:16.854775807Z, where i64 nanoseconds end. On macOS the shim interposes
+// through DYLD_INSERT_LIBRARIES; on Linux the same functions, but clock_gettime_nsec_np, which
+// Linux lacks, are replaced through LD_PRELOAD and call the next definition through dlsym. On Linux
+// the oracle is the Linux build, so it is the judge there.
+// A panic names the cargo registry of the machine that built the oracle. port/scripts/build.sh
+// builds the port with that path (CARGO_REGISTRY_SRC), so the panic lines compare byte for byte.
+
+priv const I20_SHIM: str = "#include <time.h>
+#include <sys/time.h>
+#include <stdlib.h>
+#include <stdint.h>
+#define DYLD_INTERPOSE(_r, _e) __attribute__((used)) static struct { const void *r; const void *e; } _i_##_e __attribute__((section(\"__DATA,__interpose\"))) = { (const void *)(unsigned long)&_r, (const void *)(unsigned long)&_e };
+static long fake_nsec(void) { const char *e = getenv(\"FAKE_NSEC\"); return e ? atol(e) : 0; }
+static int fake(long long *s) { const char *e = getenv(\"FAKE_EPOCH\"); if (!e) return 0; *s = atoll(e); return 1; }
+int my_clock_gettime(clockid_t c, struct timespec *ts) { long long s; if (c == CLOCK_REALTIME && fake(&s)) { ts->tv_sec = s; ts->tv_nsec = fake_nsec(); return 0; } return clock_gettime(c, ts); }
+int my_gettimeofday(struct timeval *tv, void *tz) { long long s; if (fake(&s)) { if (tv) { tv->tv_sec = s; tv->tv_usec = (int)(fake_nsec() / 1000); } return 0; } return gettimeofday(tv, tz); }
+time_t my_time(time_t *t) { long long s; if (fake(&s)) { if (t) *t = s; return s; } return time(t); }
+uint64_t my_cgns(clockid_t c) { long long s; if (c == CLOCK_REALTIME && fake(&s)) return (uint64_t)s * 1000000000ull + (uint64_t)fake_nsec(); return clock_gettime_nsec_np(c); }
+DYLD_INTERPOSE(my_clock_gettime, clock_gettime)
+DYLD_INTERPOSE(my_gettimeofday, gettimeofday)
+DYLD_INTERPOSE(my_time, time)
+DYLD_INTERPOSE(my_cgns, clock_gettime_nsec_np)
+"
+
+priv const I20_SHIM_LINUX: str = "#define _GNU_SOURCE
+#include <time.h>
+#include <sys/time.h>
+#include <stdlib.h>
+#include <dlfcn.h>
+static long fake_nsec(void) { const char *e = getenv(\"FAKE_NSEC\"); return e ? atol(e) : 0; }
+static int fake(long long *s) { const char *e = getenv(\"FAKE_EPOCH\"); if (!e) return 0; *s = atoll(e); return 1; }
+int clock_gettime(clockid_t c, struct timespec *ts) { long long s; if (c == CLOCK_REALTIME && fake(&s)) { ts->tv_sec = s; ts->tv_nsec = fake_nsec(); return 0; } int (*r)(clockid_t, struct timespec *) = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, \"clock_gettime\"); return r(c, ts); }
+int gettimeofday(struct timeval *tv, void *tz) { long long s; if (fake(&s)) { if (tv) { tv->tv_sec = s; tv->tv_usec = (int)(fake_nsec() / 1000); } return 0; } int (*r)(struct timeval *, void *) = (int (*)(struct timeval *, void *))dlsym(RTLD_NEXT, \"gettimeofday\"); return r(tv, tz); }
+time_t time(time_t *t) { long long s; if (fake(&s)) { if (t) *t = s; return s; } time_t (*r)(time_t *) = (time_t (*)(time_t *))dlsym(RTLD_NEXT, \"time\"); return r(t); }
+"
+
+/// The shim for this system, built into `dir`: the variable that loads it and its path.
+priv fn i20_shim(dir: str, linux: bool) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cc = std.sys.command("clang")
+    if linux {
+        std.sys.Fs.write("${dir}/ft.c", std.bytes.of_str(I20_SHIM_LINUX))?
+        cc.args = ["-shared", "-fPIC", "-o", "${dir}/ft.so", "${dir}/ft.c", "-ldl"]
+    } else {
+        std.sys.Fs.write("${dir}/ft.c", std.bytes.of_str(I20_SHIM))?
+        cc.args = ["-dynamiclib", "-o", "${dir}/ft.dylib", "${dir}/ft.c"]
+    }
+    cc.stdout = .Capture
+    cc.stderr = .Capture
+    let out = std.sys.Process.run_status(cc)?
+    let built = out.status == .Code { code: 0 }
+    if !built {
+        std.sys.Stdio.eprintln("extra::issue20: the clock shim did not build:\n${out.stderr}")
+    }
+    assert built
+    if linux { ("LD_PRELOAD", "${dir}/ft.so") } else { ("DYLD_INSERT_LIBRARIES", "${dir}/ft.dylib") }
+}
+
+priv fn i20_is_id_letter(b: u8) -> bool {
+    b >= 'k' && b <= 'z'
+}
+
+/// `text` with every word of 8 or 32 letters k to z (an id or its prefix) as `ID`, and the
+/// thread id of a panic line as `TID`.
+priv fn i20_mask(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let starts = i == 0 || !((text.byte(i - 1) >= 'a' && text.byte(i - 1) <= 'z') || (text.byte(i - 1) >= '0' && text.byte(i - 1) <= '9'))
+        if starts && i20_is_id_letter(b) {
+            let j = i
+            while j < text.len() && i20_is_id_letter(text.byte(j)) {
+                j += 1
+            }
+            let ends = j == text.len() || !((text.byte(j) >= 'a' && text.byte(j) <= 'z') || (text.byte(j) >= '0' && text.byte(j) <= '9'))
+            if ends && (j - i == 8 || j - i == 32) {
+                out.push("ID")
+                i = j
+                continue
+            }
+        }
+        if text.len() - i > 15 && text.is_char_boundary(i + 15) && text[i..i + 15] == "thread 'main' (" {
+            let j = i + 15
+            while j < text.len() && text.byte(j) != ')' {
+                j += 1
+            }
+            out.push("thread 'main' (TID")
+            i = j
+            continue
+        }
+        let d = std.text.decode_char(text, i)
+        out.push(text[i..i + d.len].clone())
+        i += d.len
+    }
+    out
+}
+
+/// A project made by `bin` at 2023-11-14, then `task create a` and `task list -j` at `secs`
+/// seconds and `nsec` nanoseconds: each run's exit, stdout and stderr, then the files in
+/// `.gest/`, ids masked.
+priv fn i20_runs(bin: str, root: str, shim: (str, str), secs: str, nsec: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let base = sandbox_env(root)
+    base.push("${shim.0}=${shim.1}")
+    let setup = base.clone()
+    setup.push("FAKE_EPOCH=1700000000")
+    let init = run_in(bin, "${root}/proj", ["init", "--local"], setup)?
+    assert init.code == 0
+    let env = base.clone()
+    env.push("FAKE_EPOCH=${secs}")
+    env.push("FAKE_NSEC=${nsec}")
+    let out = ""
+    let steps: Vec<Vec<str>> = [["task", "create", "a"], ["task", "list", "-j"]]
+    for args in steps {
+        let r = run_in(bin, "${root}/proj", args.clone(), env)?
+        out.push("$ ${std.text.join(args, " ")} -> ${r.code}\n${r.stdout}[stderr]\n${r.stderr}")
+    }
+    // The files a panic leaves: Rust's unwinding closes the database, so no -wal or -shm file
+    // stays.
+    let ls = std.sys.command("/bin/sh")
+    ls.args = ["-c", "cd \"$$1/proj/.gest\" && find . -type f | sort", "sh", root.clone()]
+    ls.stdout = .Capture
+    ls.stderr = .Capture
+    out.push("[files]\n${std.sys.Process.run_status(ls)?.stdout}")
+    i20_mask(out.replace(root, "ROOT"))
+}
+
+@timeout(secs: 600)
+test "extra::issue20::a_clock_outside_1970_to_2262_acts_as_the_oracle" {
+    provide { std.sys.Host } {
+        let .Some(_) = require_oracle()? else {
+            return
+        }
+        // The clock shim interposes through DYLD on macOS and LD_PRELOAD on Linux. Elsewhere no
+        // case runs, and the test says so.
+        let mac = std.os.target() is .MacOs
+        let linux = std.os.linux()
+        let shimmed = mac || linux
+        if !shimmed {
+            std.sys.Stdio.eprintln("extra::issue20: NOT RUN: no clock shim for this system (only macOS and Linux have one); no case runs")
+        }
+        let ran: u64 = 0
+        let want: u64 = if shimmed { 15 } else { 0 }
+        let t = std.r#test.TempDir.new_in("/tmp", "gc20")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let ours = gest_bin()?
+        let theirs = oracle_link(t.path())?
+        let shim = if shimmed { i20_shim(t.path(), linux)? } else { ("", "") }
+        // Each case: seconds, nanoseconds, and a text the oracle's output holds.
+        let cases: Vec<Vec<str>> = [
+            ["-1", "999999999", "system time before Unix epoch: SystemTimeError(1ns)"],
+            ["-1", "999999000", "SystemTimeError(1µs)"],
+            ["-1", "123456789", "SystemTimeError(876.543211ms)"],
+            ["-1", "0", "SystemTimeError(1s)"],
+            ["-86400", "500000000", "SystemTimeError(86399.5s)"],
+            ["-9223372036854775808", "123456789", "SystemTimeError(9223372036854775807.876543211s)"],
+            ["0", "0", "\"created_at\": \"1970-01-01T00:00:00Z\""],
+            ["9223372036", "854775807", "\"created_at\": \"2262-04-11T23:47:16.854775807Z\""],
+            ["9223372036", "854775808", "\"created_at\": \"2262-04-11T23:47:16.854775808Z\""],
+            ["9223372037", "123456789", "\"created_at\": \"2262-04-11T23:47:17.123456789Z\""],
+            ["253402300799", "123456789", "\"created_at\": \"9999-12-31T23:59:59.123456789Z\""],
+            ["253402300800", "0", "ERROR invalid value: input contains invalid characters"],
+            ["8210266876799", "999999999", "ERROR invalid value: input contains invalid characters"],
+            ["8210266876800", "0", "chrono-0.4.45/src/offset/utc.rs:98:76:\ncalled `Option::unwrap()` on a `None` value"],
+            ["9223372036854775807", "0", "called `Option::unwrap()` on a `None` value"],
+        ]
+        let n: u64 = 0
+        for c in cases {
+            if !shimmed {
+                break
+            }
+            let shown: Vec<str> = []
+            for bin in [ours.clone(), theirs.clone()] {
+                let root = fresh(t.path(), "c${n}")?
+                n += 1
+                shown.push(i20_runs(bin, root, shim, c[0], c[1])?)
+            }
+            std.r#test.expect("${c[0]}.${c[1]}\n${shown[0]}", "${c[0]}.${c[1]}\n${shown[1]}")
+            if !shown[1].contains(c[2]) {
+                std.sys.Stdio.eprintln("expected in the oracle's output: ${c[2]}\n${shown[1]}")
+            }
+            assert shown[1].contains(c[2])
+            ran += 1
+        }
+        assert ran == want
+    }
+}

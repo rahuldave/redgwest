@@ -1,0 +1,20 @@
+cmd: gest iteration graph <id33>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  Sprint one
+  3 phases · 4 tasks
+
+  ◆  Phase 1  ──
+  ├─╮
+  ○ │  <id36>        Phase one A                          ○ open  ! blocking
+  │ ○  <id37>  [P1]  Phase one B                          ○ open
+  ├─╯
+  │
+  ◆  Phase 2  ──
+  ⊗  <id38>  Phase two                            ⊗ blocked  blocked-by <id36>
+  │
+  ◆  Phase 3  ──
+  ◐  <id5>  [P0]  Ship release                         ◐ in progress
+--- stderr ---

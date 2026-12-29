@@ -8,7 +8,7 @@ namespace gest_itest
 
 /// `mode path` for every entry of `root/proj/.gest`, ids masked, sorted.
 priv fn umask_modes(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    xr_sh("cd \"$$1/proj\" && find .gest ! -name 'gest.db*' -exec stat -f '%Lp %N' {} + | sed -E 's/[k-z]{32}/ID/g' | sort", [root.clone()])?
+    xr_sh("cd \"$$1/proj\" && find .gest ! -name 'gest.db*' -exec sh -c 'stat -c \"%a %n\" \"$$@\" 2>/dev/null || stat -f \"%Lp %N\" \"$$@\"' sh {} + | sed -E 's/[k-z]{32}/ID/g' | sort", [root.clone()])?
 }
 
 @timeout(secs: 300)

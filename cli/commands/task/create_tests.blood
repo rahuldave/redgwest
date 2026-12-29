@@ -1,6 +1,6 @@
 namespace gest.cmdline.commands.task.create
 
-test "reads the title from the parse result" {
+test "extra::cli::commands::task::create::reads the title from the parse result" {
     let o = gest.cmdline.parse(["task", "new", "Hello", "-p", "high", "--tag", "a,b", "-vv"])
     let .Run { m } = o else {
         assert false

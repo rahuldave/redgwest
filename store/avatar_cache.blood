@@ -66,6 +66,8 @@ pub fn AvatarCache.get_or_fetch(cache: AvatarCache, hash: str) -> (Vec<u8>, str)
 
     gest.logging.trace("avatar cache miss for ${hash}; fetching upstream")
     let url = "${GRAVATAR_URL}${hash}${GRAVATAR_QUERY}"
+    // Rust's `send().await` waits on the network here (see `REQUEST_WAITS`).
+    let _ = std.sys.Env.var(gest.config.dirs.REQUEST_WAITS)
     let fetched = fetch(url)?
     cache.write(path, fetched.0)?
     fetched
@@ -560,10 +562,8 @@ pub fn AvatarCache.read_fresh(cache: AvatarCache, path: str) -> Option<Vec<u8>>
         }
     }
 
-    let now = std.time.wall_ns()
-    let modified = metadata.modified.ns
-    let age: u64 = if now > modified { (now - modified).to_u64() } else { 0 }
-    if age > cache.ttl_ns {
+    let (now_s, now_n) = gest.chrono.system_time()
+    if older_than(now_s, now_n, metadata.modified.ns, cache.ttl_ns) {
         gest.logging.trace("avatar cache expired at ${path}")
         // `let _ = fs::remove_file(path)`.
         let _: Option<()> = try gest.rust_fs.remove_file(path)
@@ -574,6 +574,33 @@ pub fn AvatarCache.read_fresh(cache: AvatarCache, path: str) -> Option<Vec<u8>>
         .Ok(bytes) => .Some(bytes),
         .Err(e) => fail gest.store.Error.from_io(e),
     }
+}
+
+/// `SystemTime::now().duration_since(modified).unwrap_or_default() > ttl` for a clock reading of
+/// `now_s` seconds and `now_n` nanoseconds and a file time of `modified_ns` nanoseconds: a file
+/// from the future has age 0. The reading may lie outside 1677 to 2262, as Rust's can.
+pub fn older_than(now_s: i64, now_n: i64, modified_ns: i64, ttl_ns: u64) -> bool {
+    let mod_s = modified_ns / 1_000_000_000
+    let mod_n = modified_ns % 1_000_000_000
+    if mod_n < 0 {
+        mod_s -= 1
+        mod_n += 1_000_000_000
+    }
+    if now_s < mod_s || (now_s == mod_s && now_n <= mod_n) {
+        return false
+    }
+    let diff: Option<i64> = try std.i64.checked_sub(now_s, mod_s)
+    let .Some(ds) = diff else {
+        return true
+    }
+    let dn = now_n - mod_n
+    if dn < 0 {
+        ds -= 1
+        dn += 1_000_000_000
+    }
+    let ttl_s = (ttl_ns / 1_000_000_000).to_i64()
+    let ttl_n = (ttl_ns % 1_000_000_000).to_i64()
+    ds > ttl_s || (ds == ttl_s && dn > ttl_n)
 }
 
 /// Persist `bytes` to `path`, creating parent directories as needed.

@@ -31,6 +31,103 @@ pub shareable extern service Lite {
     fn set_trace(prefix: [u8]) -> i32 = "gs_set_trace";
     fn trace_on() -> i32 = "gs_trace_on";
     fn trace(msg: [u8]) -> i32 = "gs_trace";
+    fn request_begin() -> i32 = "gs_request_begin";
+    fn request_end() -> i32 = "gs_request_end";
+    fn request_panicked() -> i32 = "gs_request_panicked";
+    fn request_panic_text(mut out: [u8]) -> i64 = "gs_request_panic_text";
+    fn request_wait() -> i32 = "gs_request_wait";
+    fn request_waited() -> i32 = "gs_request_waited";
+    fn defer_line(line: [u8]) -> i32 = "gs_defer_line";
+    fn take_deferred(mut out: [u8]) -> i64 = "gs_take_deferred";
+    fn panic_refuses(sql: [u8]) -> i32 = "gs_panic_refuses";
+}
+
+/// The result code of a statement that a panicked `gest serve` request may not run: after a
+/// panic, Rust's request task runs nothing but the rollback of the transaction it drops. See
+/// `request_panic`.
+pub const PANICKED: i32 = 1196621824
+
+/// Marks the start of one `gest serve` request on the calling thread. A clock read that chrono
+/// refuses inside it records the panic (`gest.chrono.RustNow`) instead of ending the process.
+pub fn request_begin() needs { Lite } {
+    let _ = Lite.request_begin()
+}
+
+/// True when the calling thread's request has waited on I/O (`gest.config.dirs.REQUEST_WAITS`):
+/// from then on its log lines are kept (`defer_line`) for the serve loop.
+pub fn request_waited() -> bool needs { Lite } {
+    Lite.request_waited() != 0
+}
+
+/// Marks the calling thread's request as waiting on I/O; no effect outside a request.
+pub fn request_wait() needs { Lite } {
+    let _ = Lite.request_wait()
+}
+
+/// Keeps `line` for the calling thread's request (dropped when memory runs out).
+pub fn defer_line(line: [u8]) needs { Lite } {
+    let _ = Lite.defer_line(line)
+}
+
+/// The lines kept for the calling thread's request, which are then forgotten.
+pub fn take_deferred() -> Vec<u8> needs { Lite } {
+    let buf = Vec.zeroed_u8(1024)
+    let n = Lite.take_deferred(mut buf)
+    if n > 1024 {
+        buf = Vec.zeroed_u8(n.to_u64())
+        n = Lite.take_deferred(mut buf)
+    }
+    if n <= 0 || n.to_u64() > buf.len() {
+        return []
+    }
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// Ends the calling thread's request, and gives its panic, if any: the location and the payload.
+pub fn request_end() -> Option<(str, str)> needs { Lite } {
+    let p = request_panic()
+    let _ = Lite.request_end()
+    p
+}
+
+/// The panic of the calling thread's request so far: the location and the payload, or `None`.
+pub fn request_panic() -> Option<(str, str)> needs { Lite } {
+    if Lite.request_panicked() == 0 {
+        return .None
+    }
+    let buf = Vec.zeroed_u8(512)
+    let n = Lite.request_panic_text(mut buf)
+    if n > 512 {
+        buf = Vec.zeroed_u8(n.to_u64())
+        n = Lite.request_panic_text(mut buf)
+    }
+    if n <= 0 || n.to_u64() > buf.len() {
+        // The text could not be kept: the request still stops.
+        return .Some(("<unknown>", "panic"))
+    }
+    let len = n.to_u64()
+    let cut: u64 = 0
+    while cut < len && buf[cut] != 0 {
+        cut += 1
+    }
+    let location = std.text.from_utf8_lossy(buf.view_of()[0..cut])
+    let payload = if cut < len { std.text.from_utf8_lossy(buf.view_of()[cut + 1..len]) } else { "" }
+    .Some((location, payload))
+}
+
+/// The error a refused statement gives: libsql's kind `Panic` at the request's panic.
+priv fn panic_error() -> SqlError needs { Lite } {
+    let (location, payload) = request_panic() ?? ("<unknown>", "panic")
+    SqlError { code: PANICKED, message: payload, kind: .Panic, location }
+}
+
+/// Fails as `panic_error` when the calling thread's request has panicked and `sql` is not a
+/// ROLLBACK.
+priv fn refuse_after_panic(sql: str) needs { Lite } fails { SqlError } {
+    if Lite.panic_refuses(std.bytes.of_str(sql)) != 0 {
+        fail panic_error()
+    }
 }
 
 /// Turns libsql's trace lines on, with `prefix` (the logger's rendered `TRACE` tag) before each,
@@ -111,6 +208,9 @@ const RANGE: i32 = 25
 pub const BUSY_TIMEOUT_MS: i32 = 5000
 
 priv fn error_of(db: u64, code: i32) -> SqlError needs { Lite } {
+    if code == PANICKED {
+        return panic_error()
+    }
     // A WAL index (`-shm`) that this process cannot write, for example after a command ran on a
     // read-only gest.db: libsql's SQLite 3.45.1 refuses the write with SQLITE_READONLY, where the
     // system library answers SQLITE_BUSY at once (WP09 review finding 6).
@@ -223,6 +323,7 @@ pub fn Conn.is_autocommit(c: Conn) -> bool needs { Lite } {
 /// earlier statements stay applied. Port of libsql `execute_batch`, which gest uses only to apply
 /// a migration (src/store/migration.rs:91).
 pub fn Conn.exec_batch(c: Conn, sql: str) needs { Lite } fails { SqlError } {
+    refuse_after_panic(sql)?
     trace("executing batch `${sql}`")
     refuse_nul("SQL", sql)?
     let rc = Lite.exec(c.handle, std.bytes.of_str(sql))
@@ -243,6 +344,7 @@ pub fn Conn.exec(c: Conn, sql: str) needs { Lite } fails { SqlError } {
 /// libsql's trace lines: ``executing `<sql>` `` for `execute` before anything else; for `query`,
 /// ``preparing `<sql>` `` first and `query for prepared statement` once the statement compiled.
 priv fn prepare_bound(c: Conn, sql: str, params: [Val], query: bool) -> u64 needs { Lite } fails { SqlError } {
+    refuse_after_panic(sql)?
     trace(if query { "preparing `${sql}`" } else { "executing `${sql}`" })
     refuse_nul("SQL", sql)?
     let st: u64 = 0
@@ -289,8 +391,7 @@ priv fn prepare_bound(c: Conn, sql: str, params: [Val], query: bool) -> u64 need
 }
 
 /// The source of libsql 0.9.30 as the oracle's build names it in a panic location.
-pub const LIBSQL_SRC: str = "/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsql-0.9.30/src"
-
+pub const LIBSQL_SRC: str = "${gest.ui.components.molecules.build_info.CARGO_REGISTRY_SRC}/libsql-0.9.30/src"
 /// Where libsql panics on TEXT that is not UTF-8: `v.to_str().unwrap()` in
 /// `impl From<libsql_sys::Value> for Value`, which every `Row::get` goes through.
 pub const UTF8_PANIC_LOCATION: str = "${LIBSQL_SRC}/value.rs:237:40"

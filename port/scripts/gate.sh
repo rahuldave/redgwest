@@ -10,16 +10,45 @@
 # Support/gest, ~/.config/gest) are recorded first; then the build (port/scripts/build.sh), the
 # unit suite and the integration suite (no verdict cache), `blood check` and `blood lint` in both
 # packages, the reconcile self-test and reconcile_tests.py over all 12 work packages, the
-# namespace and stub gates, golden.sh with the port diffed against port/golden/rust, the
+# namespace and stub gates, golden.sh with the port diffed against the golden records, the
 # normalizer self-test on a fresh oracle run, and last the live locations again, which must be
-# unchanged. Without oracle/gest-rust the oracle tests and the normalizer self-test fail; with
+# unchanged. The golden records are port/golden/rust on macOS and port/golden/rust-linux on Linux:
+# the oracle prints its platform, and 9 fraction digits in timestamps on Linux, 6 on macOS. Without oracle/gest-rust the oracle tests and the normalizer self-test fail; with
 # GEST_SKIP_ORACLE=1 they skip, and the self-test prints a SKIP line.
+#
+# Every `blood` call (build, test, check, lint, in the root package and in tests/integration)
+# starts from an empty store: a `blood` wrapper first in PATH adds `--db` with a new directory in
+# the gate's temp dir, one for each package, and the gate deletes them at the end, pass or fail.
+# So a stale incremental result cannot hide a failure. GATE_INCREMENTAL=1 uses the packages' own
+# `.blood` stores instead, which is faster, for development. The last line names the mode.
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPTS="$ROOT/port/scripts"
 export PATH="$HOME/.blood/bin:$PATH"
 LOGS=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX")
+if [ "$(uname)" = Linux ]; then GOLDEN="$ROOT/port/golden/rust-linux"; else GOLDEN="$ROOT/port/golden/rust"; fi
 failed=0
+
+if [ "${GATE_INCREMENTAL:-}" = 1 ]; then
+  MODE=incremental
+else
+  MODE=cold
+  REAL_BLOOD=$(command -v blood) || { echo "FAIL setup: blood is not on PATH"; exit 1; }
+  STORES="$LOGS/stores"
+  mkdir -p "$LOGS/bin" "$STORES"
+  cat >"$LOGS/bin/blood" <<WRAP
+#!/bin/sh
+# The gate's cold mode: each package's store is a new directory.
+case "\$PWD" in
+  "$ROOT/tests/integration"*) db="$STORES/integration" ;;
+  *) db="$STORES/root" ;;
+esac
+exec "$REAL_BLOOD" --db "\$db" "\$@"
+WRAP
+  chmod +x "$LOGS/bin/blood"
+  export PATH="$LOGS/bin:$PATH"
+  trap 'rm -rf "$STORES"' EXIT
+fi
 
 # step NAME COMMAND...: runs COMMAND in ROOT with its output in LOGS/NAME.log.
 step() {
@@ -41,13 +70,13 @@ check_integration() { cd tests/integration && blood check; }
 lint_integration() { cd tests/integration && blood lint; }
 reconcile() {
   python3 "$SCRIPTS/reconcile_tests.py" WP01 WP02 WP03 WP04 WP05 WP06 WP07 WP08 WP09 WP10 WP11 WP12 &&
-    ! grep -Eq '^(missing|duplicate|trivial check|no check|multi-id|not compiled):' "$LOGS/reconcile.log"
+    ! grep -Eq '^(missing|duplicate|trivial check|no check|multi-id|not compiled|unmarked|mislabelled|unmatched):' "$LOGS/reconcile.log"
 }
 golden() {
   local out
   out=$(mktemp -d "${TMPDIR:-/tmp}/gate-golden.XXXXXX") || return 1
   rmdir "$out"
-  bash "$SCRIPTS/golden.sh" "$ROOT/gest" "$out" && diff -r "$ROOT/port/golden/rust" "$out"
+  bash "$SCRIPTS/golden.sh" "$ROOT/gest" "$out" && diff -r "$GOLDEN" "$out"
   local rc=$?
   rm -rf "$out"
   return $rc
@@ -61,7 +90,7 @@ golden_selftest() {
   out=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle.XXXXXX") || return 1
   rmdir "$out"
   bash "$SCRIPTS/golden.sh" "$ROOT/oracle/gest-rust" "$out" --keep-raw &&
-    python3 "$SCRIPTS/golden_normalize_selftest.py" "$out.raw" "$ROOT/port/golden/rust"
+    python3 "$SCRIPTS/golden_normalize_selftest.py" "$out.raw" "$GOLDEN"
   local rc=$?
   rm -rf "$out" "$out.raw"
   return $rc
@@ -92,5 +121,5 @@ else
 fi
 bash "$SCRIPTS/snapshot_live.sh" >"$LOGS/live_after.txt" 2>&1
 step live_unchanged live_unchanged
-if [ $failed -eq 0 ]; then echo "gate: all steps passed; logs in $LOGS"; else echo "gate: FAILED; logs in $LOGS"; fi
+if [ $failed -eq 0 ]; then echo "gate: all steps passed ($MODE build); logs in $LOGS"; else echo "gate: FAILED ($MODE build); logs in $LOGS"; fi
 exit $failed

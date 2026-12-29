@@ -1,0 +1,6 @@
+cmd: gest task create Phase\ one\ A -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id36>
+--- stderr ---

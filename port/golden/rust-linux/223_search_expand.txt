@@ -1,0 +1,22 @@
+cmd: gest search store --expand
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+
+  found 1 result for 'store'
+
+  ──────────────────────────────── artifacts (1) ─────────────────────────────────
+
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ artifact <id24> ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  artifact  <id24>  Architecture decision
+
+    ## Context
+    
+    We need a store.
+    
+    > quoted
+    
+    1. one
+    2. two
+
+--- stderr ---

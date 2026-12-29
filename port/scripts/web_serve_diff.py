@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import proc_guard  # noqa: E402
 import web_diff  # noqa: E402
+import port_norm  # noqa: E402
 
 ORACLE = os.path.abspath(web_diff.ORACLE)
 
@@ -33,7 +34,7 @@ def free_port():
 def norm(text, root, port):
     t = text.replace(root, "<ROOT>").replace(os.path.realpath(root), "<ROOT>")
     if port:
-        t = t.replace(str(port), "<PORT>")
+        t = port_norm.sub_text(t, port)
     t = re.sub(r" \d+(\.\d)?m?s\n", " <MS>\n", t)
     t = re.sub(r"\(\d+\) panicked", "(<TID>) panicked", t)
     t = re.sub(r"[0-9a-f]{64}", "<KEY>", t)
@@ -113,8 +114,8 @@ def mint_cookie(key_hex):
 def events_pings(port, gest_dir, gap):
     """Open `/events`, change two files in `gest_dir` `gap` seconds apart, and count the pings
     the stream sends in the next 2.5 s. The stream opens 1 s after the start: the reload socket
-    made in `.gest/` at startup is a change too, and the port's watcher reports it up to about
-    0.2 s later than notify does."""
+    made in `.gest/` at startup is a change too, and a stream opened in the first 0.05 s or so
+    gets its ping, from either binary."""
     time.sleep(1.0)
     s = socket.create_connection(("127.0.0.1", port), timeout=3)
     s.sendall(b"GET /events HTTP/1.1\r\nhost: x\r\n\r\n")

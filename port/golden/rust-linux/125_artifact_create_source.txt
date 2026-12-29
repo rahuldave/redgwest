@@ -1,0 +1,6 @@
+cmd: gest artifact create Spec\ from\ file --source spec.md -q
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+<id25>
+--- stderr ---

@@ -1705,7 +1705,7 @@ itself:
   `https`. curl runs with `--proto =http,https` and the URL after `--`.
 - Timeout: 30 s from the start to the final headers, then 30 s for each read of the body.
 - A SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1 or SIGUSR2 stops curl, and then gest dies of the
-  same signal.
+  same signal. A signal that gest started with ignored is left alone, as in Rust (issue 17).
 - The page is parsed as serde parses self_update's DTOs, with `gest.serde_json_de`. A repeated
   field fails, a struct may come as an array, and unknown fields are skipped. Bytes that are not
   UTF-8 fail only in a field that is read.
@@ -1724,8 +1724,6 @@ update check's curl now reset it.
   the panic line and the `note:` line only.
 - The self-update download's timeout is the nearest curl has. It gives 30 s to connect, and it
   stops when fewer than 1 byte a second move for 30 s.
-- A signal that gest's parent set to ignored (such as SIGINT for a `&` job of a script) still
-  stops the update check. Rust would keep waiting.
 - A non-semver tag is skipped without the debug line `self_update: skipping listed release`.
 
 **Found, not fixed (store and sync, not WP07):**
@@ -2155,7 +2153,7 @@ launcher killed by a signal shows the raw wait status (the signal number), as Ru
   from an inherited one.
 - In local mode the watcher reports a change from startup, most likely the reload socket in
   `.gest/`, about 0.05 to 0.2 s after the start. notify reports it at once. A client that opens
-  `/events` within that time gets one extra ping.
+  `/events` within that time gets one extra ping. (Fixed in round 9: see "Web issues, round 9".)
 
 ### WP07 review fixes, round 2 (proxy and redirect redesign)
 
@@ -2191,7 +2189,6 @@ that decide the outcome:
 | An https request goes through an http proxy, and the host is not a valid server name | Connects to the proxy first, then fails | Fails before it connects, so one `connecting to` debug line is missing | The check runs before curl starts |
 | gest dies of SIGKILL, SIGALRM, SIGXCPU, SIGXFSZ, SIGVTALRM or SIGPROF during the check | The connection dies with the process | curl lives on until 60 s pass with no progress, then it exits | `std.sys.Signal` has only 6 signals, so the port cannot watch these. `--speed-limit 1 --speed-time 60` and `--connect-timeout 60` are the backstop |
 | The terminal closes during an interactive delete prompt (pty hangup) | Spins at about 60% CPU and never exits | Exits 74 with `Input/output error (os error 5)` | Rust's crossterm loop polls a dead terminal forever. Copying that bug would leave a process that never ends |
-| An OS error that the std library does not name on Linux | glibc's `strerror` text | `std.sys`'s text for that code | Only the macOS table is known here. `gest.io.os_error_message` holds it, checked against rustc 1.95 |
 
 **Other fixes.**
 
@@ -2503,18 +2500,26 @@ signals during the download, and hostile archives.
 ### Final review fixes
 
 **Build paths in panic messages.** A Rust panic message names the source file of the panic. For
-code in a crate, that file is in the cargo registry of the machine that built the binary. The
-oracle prints `/Users/rahul/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/...` in these
-messages, and a run of the oracle confirmed it. So three constants keep that path, and the port
-prints the same bytes:
+code in a crate, that file is in the cargo registry of the machine that built the binary, for
+example `<cargo home>/registry/src/index.crates.io-1949cf8c6b5b557f/...`. The port must print the
+path of the oracle that it is compared with.
 
-- `LIBSQL_SRC` in `store/sqlite.blood`, for the panic on TEXT that is not UTF-8;
+So the constant `CARGO_REGISTRY_SRC` in `ui/components/molecules/build_info.blood` holds that
+directory. `port/scripts/build_info.py`, which `build.sh` runs,
+writes it from `GEST_CARGO_REGISTRY_SRC` when that variable is set. Otherwise it reads the path
+from the oracle binary, `$GEST_ORACLE` or `oracle/gest-rust`. Without an oracle it writes a
+placeholder. The checked-in copy holds the placeholder, so the source names no home directory.
+These constants build on it:
+
+- `CHRONO_SRC` in `chrono.blood`, for the clock panics.
+- `HTTPDATE_SRC` in `web/server.blood`, for the panics of the `date` header under `gest serve`.
+- `LIBSQL_SRC` in `store/sqlite.blood`, for the panic on TEXT that is not UTF-8.
 - `PANIC_LOCATION` in `cli/commands/generate/completions.blood`, for a failed write of a
-  completion script;
-- the expected location in the test of the first panic, in `store/sqlite_tests.blood`.
+  completion script.
+- `AVATAR_CLIENT_PANIC_LOCATION` in `cli/commands/serve.blood`, for the panic of reqwest's client.
 
-Do not change them to a neutral path. An oracle that is built on another machine prints its own
-path, so a test that compares one of these panics with that oracle fails.
+A port built by `build.sh` on the machine that built the oracle prints the oracle's bytes. Each run
+of the gate does that, on macOS, on Linux and in CI.
 
 **The length of a database path.** The SQLite inside libsql refuses a database whose full path
 name is longer than 504 bytes. The full path name is absolute, with every symlink resolved. The
@@ -2556,6 +2561,487 @@ no effect, and exits 74 after 5 s.
 The script now gives these signals their default action in the child. Also, its `pgrep -f` marker now holds the name of the run's temp dir, so that one
 run no longer kills the curl of another run.
 
-A deviation stays. When gest inherits an ignored SIGINT or SIGQUIT, for example as a
-background job of a script, the signal still stops a download of `gest version` or
-`gest self-update`, and gest exits 74. Rust gest ignores the signal and goes on.
+Issue 17 removed the deviation that this run showed. See the section "Issues 17, 19 and 20".
+
+### Web issues, round 9 (#18, #21, #22)
+
+**#21: the timeline sort.** A task with many notes made its page slow. `stable_sort_by_time` in
+`web/timeline.blood` was an insertion sort, and notes come newest first, its worst case. It is
+now the stable `sort_by` on the same key as Rust's `sort_by_key`. Tests:
+`extra::issue21::equal_times_keep_their_input_order` and
+`extra::issue21::the_sort_is_not_quadratic` (a step budget, not a clock).
+
+**#18a: the ping from startup.** Binding `web.sock` in `.gest/` is a change, and both binaries
+send a ping for it to the `/events` pages already open. notify delivers it about 0.03 s after
+the start. The port's watcher held each change for 50 ms more, the default window of `watch`,
+so pages that opened up to 0.15 s after the start got the ping too. `watcher_config()` in
+`web/server.blood` now sets the window to 0. Pages that connected after the start, ping counts
+per run:
+
+| Connected after | Rust | Port before | Port after |
+|---|---|---|---|
+| 0.03 s | 7/10 | 10/10 | 8/8 |
+| 0.04 s | 2/10 | 10/10 | 4/8 |
+| 0.07 s | 0/10 | 10/10 | 0/8 |
+| 0.11 s | 0/10 | 10/10 | 0/8 |
+
+Test: `extra::issue18::the_gest_dir_watcher_has_no_coalescing_window`.
+
+**#18b: slower local-mode web writes.** A note posted through the web took 0.038 s in the port
+and 0.027 s in Rust (medians of 60). The export checks every task file for a tombstone, a file
+marked deleted. It parsed each file in full to do so, which took a third of the export.
+
+`is_tombstoned_yaml_file` now returns false without parsing when the text holds neither
+`deleted_at` nor a backslash. A key that reads `deleted_at` must spell it, or spell it with a
+double-quoted escape. The port now takes 0.034 s. The rest of the gap is the YAML parser and
+SQLite. The tombstone test has 8 more cases, with the key in escapes, quotes, an explicit key
+and an alias.
+
+**Deviation, open: pings with `--debounce-ms 0`.** With the default debounce of 2000 ms, a
+burst of changes gives one ping on both sides. With 0, Rust sends one ping per notify event.
+notify turns each FSEvents record into one event per flag it carries. The flags are created,
+removed, renamed, modified, inode metadata, Finder info, owner, xattr, rescan, root changed,
+mount and unmount. A record marked history-done gives no event.
+
+The port sends one ping per changed path in each batch of `watch`, which keeps one kind per
+path. Pings counted in 4 runs each, in a local-mode project:
+
+| Action in `.gest/` | Rust | Port |
+|---|---|---|
+| create one file | 3 | 1 or 2 |
+| append to it | 1 or 3 | 1 |
+| create five files | 15 to 17 | 5 |
+| append to one file five times | 1 or 3 | 1 |
+| remove one file | 1 or 4 | 1 |
+| `gest task create` from the command line | 89 to 111 | 16 to 18 |
+
+The port cannot match this. `watch` does not hand out the FSEvents flags of a record, and Rust's
+own counts change from run to run. An overflow pings on both sides. notify reports
+`MustScanSubDirs` as an `Ok` rescan event, and the port counts an overflow as a change.
+
+**#22, open: a web write and a command-line write can undo each other.** This happens in Rust
+too. Each process imports `.gest/` into the database before it writes, and exports after.
+`gest serve` holds its write lock only against its own requests. The command line takes no
+lock. The import puts back what the files say, so a write that is in the database but not yet
+in the files is lost.
+
+Two orders lose data, on both binaries. A run that pauses one process with SIGSTOP at its first
+export statement shows both:
+
+1. The command line tags task B (`gest task tag B c1`) and commits. Before its exit export, the
+   web updates task A. Its import reads `B.yaml`, which has no `c1`, and deletes the tag. No
+   export puts `c1` back, so `B.yaml` and the database both end without it.
+2. The web updates task A (tag `w2`) and commits. Before its export, `gest task list` starts.
+   Its startup import reads `A.yaml`, which still has `w1`, and puts `w1` back. The web export
+   then writes `w1`.
+
+`port/scripts/tag_race_replay.py` replays both orders. In a scratch run, not kept, 30 web
+updates of A raced 30 `task tag` commands on B. Rust lost 5 to 7 of B's tags, and the port 7.
+
+No fix is made, since each one changes more than the race:
+
+- A lock across processes, for example `flock` on `.gest/`, held by the web from its import to
+  its export and by the command line from its import to its exit export. A web write would then
+  wait while a command shows its pager or editor, and a read-only command would hold up web
+  writes.
+- The same lock, taken by the command line only around its import and from its first write to
+  its export, with a hook before every write. Most of its waits fall inside a window where Rust
+  loses data, but not all. A web write waits for every command's startup import, also when
+  nothing would be lost. A startup import that writes, after a `git pull` for example, holds the
+  lock to the exit export. A read-only command such as `task list` would then hold up web
+  writes while its pager is open. No data is at risk then, since the web import reads the same
+  files again. The lock must also come before `BEGIN IMMEDIATE`, or the two processes deadlock.
+- An import that skips a file whose digest matches `sync_digests`, the file being unchanged
+  since the last export. This fixes both orders without a lock. It changes the SQL that `-vvv`
+  prints, and an edit made to the database outside gest would no longer be undone by the
+  import.
+
+**Test harness: the port in the oracle comparisons.** `web_serve_diff.py` replaced every run of
+the port's digits with `<PORT>`. With port 2233 the CSRF key `00112233…` became `0011<PORT>…`,
+and `extra::serve::the_command_behaves_like_the_oracle_through_the_binaries` failed.
+`web_diff.py` had the same flaw. `golden_normalize.py` replaced only `:<port>`, but also when
+more digits followed.
+
+All three now call `port_norm.py`, which replaces the port only after a colon or `port = `, and
+only when no digit follows. Test:
+`extra::serve::the_port_cleanup_leaves_keys_that_contain_the_port_digits` runs
+`port_norm_selftest.py`.
+
+### Issues 17, 19 and 20: ignored signals, the clock and test gaps
+
+**Inherited ignored signals (issue 17).** A process can start with a signal set to "ignore". A
+background job of a script starts with SIGINT and SIGQUIT ignored, and `nohup` starts its child
+with SIGHUP ignored. Rust gest installs no handler, so such a signal does nothing to it. The port
+watched all six fatal signals with a `std.sys.SignalWatcher` while curl, tar or mv ran.
+
+The watcher also reports a signal that is ignored. So the port stopped curl, sent itself the signal,
+which did nothing, and exited 74 after 5 s.
+
+The port now watches only the signals that are not ignored. `watched_signals()` in
+`cli/commands/version.blood` reads the dispositions through `SignalEnv`. That layer answers the
+name `=gest.ignored_signals` of `std.sys.Env` with the numbers of the ignored signals, which
+`sigaction(2)` reads without a change. `main` wires it, because `std.sys.ProcSys` is an extern
+service.
+
+An ignored signal is now left alone, and curl, tar and mv inherit it as ignored. The
+other signals still stop the download, as before. Without the layer, as in unit tests, every
+fatal signal is watched.
+
+Tests, each against the oracle where the oracle can run:
+
+- `extra::issue17::an_inherited_ignored_signal_does_not_stop_the_update_check` sends SIGINT,
+  SIGQUIT, SIGHUP, SIGTERM, SIGUSR1, SIGUSR2 and SIGPIPE, each ignored at the start, to
+  `gest version` while it waits on a proxy that never answers.
+- `extra::issue17::a_default_signal_ends_the_update_check_like_the_oracle` sends the same signals
+  at their default action.
+- `extra::issue17::an_inherited_ignored_signal_does_not_stop_the_self_update_download` runs the
+  scenario `ignored_signals_do_not_stop_the_download` of `port/scripts/self_update_check.py`. The
+  oracle cannot reach the fake server, so this one checks Rust's rule only.
+
+**The clock outside 1970 to 2262 (issue 20).** chrono's `Utc::now()` reads `SystemTime::now()`
+as seconds and nanoseconds. The port built `now` from the i64 nanoseconds of
+`std.sys.Clock.wall`, which end at 2262-04-11T23:47:16.854775807Z. After that the port wrote
+dates of 1677 and later. Before 1970 the port wrote 1969 dates, and the oracle panics.
+
+The oracle, under a faked clock, does this:
+
+| Clock | Oracle |
+|---|---|
+| before 1970 | panics at chrono's `utc.rs:97:58`: `system time before Unix epoch: SystemTimeError(<duration>)`, exit 101 |
+| 1970 to +262142-12-31T23:59:59.999999999Z | the exact date |
+| the year 10000 and later | writes `+10000-…` dates, which it cannot read back: `ERROR invalid value: input contains invalid characters`, exit 74 |
+| after +262142-12-31T23:59:59.999999999Z | panics at `utc.rs:98:76`: ``called `Option::unwrap()` on a `None` value``, exit 101 |
+
+`<duration>` is Rust's `Debug` form of `UNIX_EPOCH - now`, for example `1ns`, `876.543211ms` or
+`9223372036854775807.876543211s`.
+
+The port now does the same. `gest.chrono.RustNow` is a `std.sys.Clock` layer that `main` wires.
+It reads `clock_gettime(CLOCK_REALTIME)` whole through the C shim `gs_wall_clock`, as Rust does.
+
+`DateTime.now` asks it through `std.sys.Clock.zone_offset` at two probe instants. `zone_offset` is
+the one Clock call that takes a value and gives an i64 back, and gest calls it nowhere else. Probe 1 gives
+a mark plus the seconds divided by 2^33. Probe 2 gives the rest of the seconds and the
+nanoseconds of one reading. Without the layer, as in unit tests, `now` reads
+`std.time.wall_ns()` as before.
+
+On a reading that chrono refuses, the layer writes Rust's panic text and exits 101. First it
+closes every open database (`gs_close_all` in `c/gest_sqlite.c`), as Rust's unwinding does. So
+an open transaction rolls back, and no `-wal` or `-shm` file stays. The panic text reads
+`RUST_BACKTRACE` and the thread id through the shim, because `std.sys.Env` is not shareable and
+the clock layer must be. For the same reason `gest.config.dirs.Sys` is now shareable.
+
+Tests:
+
+- `extra::issue20::a_clock_outside_1970_to_2262_acts_as_the_oracle` builds a shim that fakes
+  the clock for both binaries. It compares 15 readings from before 1970 to after the year 262142,
+  with the output and the files that stay. On macOS the shim loads through
+  `DYLD_INSERT_LIBRARIES`, and on Linux through `LD_PRELOAD`. A panic names the cargo home of the
+  machine that built the binary, so the test masks the part of the path before `registry/src/`.
+- Unit tests in `chrono_tests.blood` check the `Debug` form of the duration, `UNIX_EPOCH - now` for
+  negative seconds, the last date chrono takes, and `now` with and without the layer.
+- `c/shim_guard_test.c` now checks the out-buffers of `gs_wall_clock` and `gs_rust_backtrace`.
+
+**Test gaps (issue 19).** The final reviews planted mutants, which are small bugs put in on
+purpose. Nine of them changed what gest does, and no test failed. A test now fails on each:
+
+| Mutant | Test |
+|---|---|
+| m20, i64::MAX metadata value is a float (`store/meta.blood`) | `extra::issue19::parse_scalar_keeps_the_i64_edges_as_rust_does`, `extra::issue19::meta_values_at_the_i64_edges_match_the_oracle` |
+| m22, a note file's `deleted_at` key is ignored (`store/sync/entities.blood`) | `extra::issue19::a_note_file_with_deleted_at_is_a_deleted_note_like_the_oracle` |
+| m24, the first phase of `task create -i` is 0 (`cli/commands/task/create.blood`) | `extra::issue19::task_create_into_an_iteration_starts_at_phase_one_like_the_oracle` |
+| m06, a board cap of 30 is taken (`web/handlers/task.blood`) | `extra::issue19::parse_board_limit_gives_ten_for_thirty_and_every_other_count` |
+| m14, `link_rel[]` values are trimmed (`web/forms.blood`) | `extra::issue19::extract_link_fields_keeps_the_spaces_of_each_value` |
+| m26, an empty `_csrf` field is skipped (`web/csrf.blood`) | `extra::issue19::an_empty_first_csrf_field_is_the_one_read` |
+| m30, the keep-alive comes after 16 s (`web/sse.blood`) | `extra::issue19::an_idle_stream_gets_its_keep_alive_after_fifteen_seconds` |
+| m25, iterations of one `created_at` are sorted unstably (`web/handlers/graph.blood`) | `extra::issue19::iterations_with_the_same_created_at_keep_their_order` |
+| m32, a 9-byte `issued` part of the CSRF cookie is taken (`web/csrf.blood`) | `extra::issue19::the_issued_part_of_the_cookie_is_exactly_eight_bytes` |
+
+`extra::issue19::the_web_cases_match_the_oracle` checks the six web mutants against the oracle
+too, through `port/scripts/issue19_web.py`. That script serves a copy of one project with each
+binary and sends both the same requests. It signs CSRF cookies itself with a fixed key from the
+config, so it can send a cookie with a 9-byte `issued` part.
+
+**Still open.**
+
+- On Linux the two issue 17 tests of `gest version` run the hold proxy in a new network
+  namespace (`unshare -rn`), and `nsenter` runs each binary in that namespace. They send SIGUSR1
+  and SIGUSR2 as 10 and 12 there. Where Linux allows no user namespace, these tests and the proxy
+  test fail with a message that names the missing capability. They never run gest unconfined.
+
+### Review fixes, round 9: the clock under `gest serve`, the Linux CA store
+
+**A clock panic in a web request (finding 1).** Under `gest serve`, a write with the clock
+before 1970 made chrono's panic end the whole server with exit 101. In Rust the panic ends only
+the task of that one connection. The hook prints `thread 'tokio-rt-worker' (<tid>) panicked at …`,
+the connection closes with no answer, nothing is written, and the server goes on.
+
+The port now does the same:
+
+- Each worker marks the start and the end of a request in the C shim (`gs_request_begin`,
+  `gs_request_end` in `c/gest_sys.c`), per thread.
+- On a refused clock reading, `gest.chrono.RustNow` asks `gs_request_panic`. Inside a request it
+  records the panic and goes on with a dummy time. Outside one, as in the command line, it still
+  closes every database and exits 101.
+- After the panic, the SQL shims refuse every statement but `ROLLBACK` (`gs_panic_refuses`). So
+  the transaction rolls back, as Rust's unwinding does, and nothing more is written.
+- The worker drops the answer and logs nothing more (`QuietAfterPanic` in `web/server.blood`).
+  The serve loop prints the panic text with the worker thread's name and closes the connection.
+
+`gs_close_all` is now reached only outside a request, so a worker never closes a connection that
+another worker uses.
+
+**The web layer outside 1970 to 2262 (finding 5).** Four readers of the clock still used
+`std.time.wall_ns()`. They now read the clock whole, through `gest.chrono.system_time()`:
+
+- hyper's `date` header (`date_update_at` in `web/server.blood`). hyper renders it at the first
+  poll of a connection and again after each whole second. httpdate panics before 1970
+  (`date.rs:51:14`) and from the year 10000 (`date.rs:56:13`). That panic resets the connection.
+  A clock that goes back keeps the old value.
+- the issue time of the CSRF cookie (`unix_secs` in `web/csrf.blood`). It is 0 before 1970.
+- the age of a cached avatar (`older_than` in `store/avatar_cache.blood`). A file from the
+  future has age 0.
+- the wait until the update check's quota resets (`reset_wait` in
+  `cli/commands/self_update.blood`). It is at most a day, with the fraction of a second kept.
+
+`port/scripts/clock_web.py` runs both binaries under a clock shim and compares them. It checks a
+POST before 1970, a server that starts before 1970, with and without data, a jump to the year
+10000, a jump back before 1970, the year 2264, and the avatar cache at each edge. With `--sweep`,
+the clock fails after K reads within one POST, for each K. Rust's own end states vary from run
+to run, so the oracle runs three times, and each state of the port must be one of Rust's. For 4
+routes the port reached the same set of states as Rust.
+
+Tests: `extra::issue20::the_web_server_under_a_clock_outside_1970_to_9999_matches_the_oracle`,
+`extra::issue20::the_date_header_follows_hyper_and_httpdate_at_each_edge`,
+`extra::issue20::an_avatar_is_stale_only_when_older_than_its_ttl_at_any_clock` and
+`extra::issue20::the_quota_reset_wait_follows_self_update_at_each_edge`. `c/shim_guard_test.c`
+checks the per-thread request state.
+
+**The Linux CA store (findings 3 and 4).** On Linux, reqwest's rustls verifier loads the
+system's CA certificates. The port's copy differed from the crates in four ways:
+
+1. A dangling link at a probed path counted as a file, so the port read it and found no
+   certificate. openssl-probe's `Path::exists` follows the link.
+2. A file reached by several links was read once per link. rustls-native-certs reads each file
+   once, by its device and inode.
+3. A PEM file with bytes that are not UTF-8 gave no certificate. The PEM reader works on bytes.
+4. The port trimmed each line, so indented `BEGIN` and `END` lines counted. They do not.
+
+`cli/commands/version_roots.blood` now ports the rules of rustls-native-certs 0.8.5,
+openssl-probe 0.2.2, the PEM reader of rustls-pki-types 1.16.0 with its error texts, and
+webpki 0.103.17's trust-anchor parse. A certificate that webpki cannot parse is now ignored with
+the warning `<n> platform CA root certificates were ignored due to errors`, as in
+rustls-platform-verifier 0.7.1. A directory is read in readdir order, as Rust's `read_dir`
+gives it, through the shim `gs_read_dir`.
+
+`port/scripts/ca_fuzz.py` compares the CA lines of `gest -vv version` on Linux, inside
+`unshare -rmn`. It runs the review's cases, then random stores. These hold PEM files with mixed line ends,
+broken markers, bad base64 and unknown sections, certificates mutated as DER, and links of each
+kind. On revenant, over 1,200 random stores gave the same lines from both binaries. The port
+before this fix differed on all 9 review cases and on 20 of 30 random stores.
+
+Tests: `extra::linux::ca_store_edge_cases_and_random_stores_match_the_oracle`, and unit tests in
+`cli/commands/version_roots_tests.blood`.
+
+**The watcher test (finding 8).** The old test only read the setting. The new test,
+`extra::issue18::a_change_reaches_the_watcher_with_the_clock_stopped`, writes a file under the
+watcher with the test clock stopped. With no window the change arrives. With watch's 50 ms
+window it never would, and the test fails on its timeout.
+
+**An untracked connection (finding 10).** When the list of open connections could not grow,
+`gs_open` kept the connection but left it off the list, so `gs_close_all` missed it. Now the
+open fails with `SQLITE_NOMEM` and closes the connection. `c/shim_guard_test.c` makes `realloc`
+fail to check this.
+
+**The port mask (finding 9).** `port_norm.py` does not mask `"port": N`, `%3A<port>`, and it
+does mask compact JSON `"n":<port>`. No gest output that the comparisons read holds these forms.
+A run of `gest serve` names its port only as `http://127.0.0.1:<port>`. So nothing changed.
+
+**A cold gate.** `port/scripts/gate.sh` now builds and tests from an empty Blood store, one for
+each package, and deletes it at the end. A stale incremental result can no longer hide a
+failure. `GATE_INCREMENTAL=1` keeps the packages' own stores, for development. The last line of
+the gate names the mode.
+
+### Review fixes, round 10: hyper's date cache per worker, and loose ends
+
+**The `date` header (findings 1, 2 and 3).** Round 9 kept one `date` cache for the whole
+server, and updated it when a request arrived. hyper does neither, and the gaps showed up in
+three places:
+
+1. A slow avatar fetch (2.5 s) got the `date` of the moment its request arrived. hyper's is the
+   moment the answer leaves.
+2. After the clock went back before 1970, the port answered all 160 requests of 8 concurrent
+   clients. The oracle reset about 150 of them.
+3. With the clock in the year 10000, a write from the command line did not end an open
+   `/events` stream. In the oracle the stream's task panics at `date.rs:56:13` and the stream
+   closes.
+
+How hyper and tokio do it:
+
+- hyper's `CachedDate` is thread-local. Each tokio worker thread has its own, made at its first
+  use. Making it renders the date, so before 1970 or from the year 10000 the first use panics.
+  The panic leaves the cache unmade, and the next use on that thread tries again.
+- The connection task calls `update_date` at the start of every poll (`dispatch.rs:148`). The
+  update renders again when `now > next_update`, where `next_update` is the next whole second.
+  The test is strict, so exactly at `next_update` the old value stays.
+- tokio parks idle workers on a stack. A new task goes to the worker that parked last. So
+  sequential connections stay on one worker, and a worker whose first poll panicked stays on
+  top and takes the next connection too.
+- A request that waits on I/O, such as the avatar fetch, is polled again when the I/O ends. That
+  poll may run on another worker, and it updates that worker's cache first.
+
+What the port does now (`web/server.blood`):
+
+- `Workers` stands for tokio's workers. Each has its own `DateCache`. Their number is
+  `TOKIO_WORKER_THREADS` when it is a positive number, else the number of cores, as tokio reads
+  it (`worker_count`).
+- Each poll of a connection task starts with `begin_poll`. It picks the worker as tokio would
+  (`top`, the one that parked last and is not busy in a handler), and updates that worker's
+  cache. A panic there ends the task, prints the hook's text and drops the connection.
+- A handler holds its worker while it runs. A handler that waited on I/O marks it in the C shim
+  (`gs_request_wait`, through the name `REQUEST_WAITS` read by the avatar cache). Its answer is
+  then sent from a new poll on the worker idle longest, whose cache is updated first. So the
+  `date` is the time the answer leaves.
+- The lines that handler logs after the wait are kept (`defer_line`). They are written in that
+  new poll, or dropped when its update panics, as Rust's task would never run them.
+- `/events` streams are polled with an update on each ping and each catch-up.
+
+In range, the header is the same text as before, rendered once a second.
+
+How close the mapping is. The port's choice of worker follows tokio's rule for the common case.
+It does not copy tokio's work stealing, its LIFO slot, or the timing of a loaded machine. So
+when several workers are free, the oracle's choice can differ from run to run, and from the
+port's. Measured on macOS:
+
+| Case | Oracle, 5 runs | Port |
+|---|---|---|
+| 8 GETs after the clock went back | all answered | all answered |
+| An avatar before 1970, then 6 GETs | all reset | all reset |
+| An avatar at the real clock, then the clock goes back | 500, then all answered | the same |
+| A POST before 1970, then 6 GETs | first reset, then answered (once all reset) | first reset, then answered |
+| 8 clients, 160 requests before 1970 | 0 to 17 answered | 2 to 6 answered |
+
+The flaky-test round found that the oracle differs from itself in these cases under load (6 of
+6 runs on revenant), and never with one worker. So the tests compare in two ways:
+
+- Exact records with one worker (`TOKIO_WORKER_THREADS=1`) for both binaries. All cases of
+  `clock_web.py` run like this now.
+- Classes of outcomes with the default pool. `concurrent_before_1970` checks that most
+  connections are reset, that the panics are only at `date.rs:51:14` and `utc.rs:97:58`, and
+  that the server answers at the real clock afterwards.
+
+**Deviation, open: the details of tokio's scheduling.** With more than one worker, the port's
+choice of worker is a model of tokio's. Which requests are reset after the clock leaves 1970 to
+9999 can differ from the oracle's in a given run. The share of resets is the same.
+
+**Deviation, open: a bad `TOKIO_WORKER_THREADS`.** When the value is 0, negative, not a number,
+or has a space, every Rust command panics at start and exits 101, also `task list` and `--help`.
+With 100000, `serve` panics after 30 s. The port runs normally in each case and uses the number of
+cores. This is so at a normal clock too.
+
+**Deviation, open: an avatar fetch goes on after the client leaves.** Rust drops the fetch when the
+client closes the connection. The port finishes it, writes the avatar cache file and the log line.
+Only the avatar cache differs; the database does not.
+
+**Deviation, open: `fdatasync` on Linux.** On Linux the port's SQLite calls `fdatasync` where the
+Rust binary's calls `fsync`, the same number of times for each file. Only a syscall trace shows it.
+After a power cut, file times might differ; the data does not.
+
+**Deviation, open: an avatar fetch that ends with a panic.** When the poll after a successful
+fetch panics, the oracle has not written the cache file. The port has, because the fetch and
+the write run before the poll.
+
+**Deviation, open: SQL trace lines after a wait.** The C shim writes the `TRACE` lines of SQL
+statements itself. After a wait they are not kept back, so they can come before the lines the
+handler logged earlier.
+
+**The log after a panic (mutant M13).** `QuietAfterPanic` drops every line a request logs after
+its panic. No route logs after a clock panic today, so the end-to-end cases did not catch the
+check being removed. The unit test
+`extra::issue20::a_request_logs_nothing_after_its_panic_and_keeps_lines_after_a_wait` does.
+
+Tests:
+
+- `extra::issue20::a_slow_avatar_fetch_dates_its_answer_when_it_leaves`
+- `extra::issue20::each_worker_has_its_own_date_cache_so_most_connections_reset_before_1970`
+- `extra::issue20::an_events_stream_in_the_year_10000_closes_on_a_write_like_the_oracle`
+- `extra::issue20::the_date_header_edges_match_the_oracle_to_the_nanosecond`, and the unit test
+  `extra::issue20::the_date_cache_edges_are_exact_to_the_nanosecond`. They check
+  `253402300799.999999999` (the last good instant), `253402300800.0` (a made cache keeps its value),
+  and `253402300800.000000001` (the first panic).
+- `extra::issue20::the_log_after_a_handler_panic_matches_the_oracle_at_each_level`: warn, info,
+  debug and trace, for a task create and a note. The project has no local `.gest`, so no file
+  watcher runs. On Linux, notify's trace lines are written in pieces and cut into the panic text.
+- `extra::issue20::each_worker_keeps_its_own_date_cache_and_the_last_parked_runs_next` and
+  `extra::issue20::the_worker_count_follows_tokio_worker_threads`.
+
+**Hollow tests (finding 4).** `reconcile_tests.py` checked for hollow tests only in the files of
+the ported areas. It now checks every test in every file of both packages. It flagged 3:
+
+- `extra::io::io_error_debug_follows_decode_error_kind` returned early on Linux. It now reads
+  `port/scripts/wp07_ref/errno_debug_linux.tsv`, made by rustc 1.95 on glibc 2.44. It showed a
+  real bug. On Linux the port said `Unknown error 6` for `ENXIO`. `gest.io.os_error_message` now
+  has glibc's texts for codes 1 to 134.
+- The `to_lowercase` test returned when `rustc` was missing. It now checks the checked-in dump
+  against its SHA-256 first.
+- The `unicode_width` test had all its checks under a condition. It now counts them, and asserts
+  the count.
+
+**Other fixes.**
+
+- A DER length in long form below 128 (`81 7f`) is refused, as webpki does. Unit test
+  `extra::linux::der_lengths_follow_webpki_at_each_long_form_floor`, and the case
+  `long_form_lengths` in `ca_fuzz.py`.
+- `extra::store::compat::a fresh port database has the oracle's schema and pragmas` checks
+  `synchronous` again. It must be 2 (FULL), the default of the SQLite that libsql-ffi bundles.
+- `build_info.py` writes `$` as `$$`, as a Blood string needs, and refuses a path with a control
+  character. `build_info_check.py` builds 7 tricky paths and checks that each reads back the same.
+- `build.sh` now traps INT, TERM and HUP as well as EXIT. It stops `blood build`, puts the
+  placeholder back, and dies of the same signal. dash runs no EXIT trap on a signal.
+  `build_signal_check.py` checks dash, bash and sh. revenant has no dash, so there it checks
+  bash and sh and says so; macOS and CI's Ubuntu have dash.
+- A reload socket path of `sun_path` bytes or more (104 on macOS, 108 on Linux) gave
+  `File name too long (os error 63)`. Rust's std refuses it before the bind. The port now warns
+  `failed to bind reload socket at <path>: path must be shorter than SUN_LEN`, and serves without
+  the socket, as the oracle does. The command line skips the notice. `socket_path_web.py` checks
+  103, 104 and 124 bytes.
+- CI checks the SHA-256 of the Blood installer script and of the toolchain archive for each
+  platform. The installer checks the archive against the release's `SHA256SUMS.txt` before it
+  unpacks, and writes the hash to `.archive-sha256`. CI compares that file with the pinned
+  value, so a release whose archive and sums were both replaced fails too. The oracle's cache key
+  now holds the runner image's name and version.
+- `extra::cli_framework::a_signal_during_the_update_check_leaves_no_curl` now starts gest
+  through the launcher of the issue 17 tests. Started by a gate run as a `&` job, it ignored
+  SIGINT, so it passed without testing it.
+- `extra::store::a_held_write_lock_fails_each_command_as_the_oracle_does` holds the lock until
+  the command has ended, and counts 5 s waits instead of comparing times to within 1.5 s.
+
+### Test names: ported or extra
+
+Every Blood test is either a port of one Rust test or a new test, and its name shows which.
+
+- A **ported test** names its Rust test. Its name holds exactly one id of `port/tests.tsv`, for
+  example `cli::commands::init::tests::it_works`.
+- An **extra test** is any other test. Its name starts with `extra::`, then an area, then the words of
+  the test. The area names the part of the port, for example `extra::store::sqlite::open sets WAL and
+  foreign keys`. An extra name holds no id of `port/tests.tsv`.
+
+`port/scripts/reconcile_tests.py` sorts every test that `blood --json test --list` lists, in the root
+package and in `tests/integration`. It reports a test that breaks the rule and exits 1:
+
+- `unmarked:` The name holds no id and does not start with `extra::`.
+- `mislabelled:` The name starts with `extra::` and holds an id, also after `::`.
+- `multi-id:` The name holds more than one id.
+- `unmatched:` The list names the test, but the script does not find it in the source, so it cannot sort it.
+
+It also reports a hollow test anywhere in either package. A hollow test has no check, returns
+before its first check, has only checks that always hold, or has all its checks under a condition.
+
+So the `reconcile` step of the gate fails on such a test. `port/scripts/reconcile_selftest.py` checks
+the rule on 13 names. The script ends with a line of totals. In round 9 it was:
+
+```text
+all tests: 2807 compiled, 1339 ported, 1468 extra, 0 unmarked, 0 mislabelled, 0 multi-id, 0 unmatched
+```
+
+Before round 9, 129 tests had neither mark. They were renamed to `extra::<area>::<old name>`, where
+the area is the path of the test file without `_tests.blood`. Only the names changed, not the bodies.

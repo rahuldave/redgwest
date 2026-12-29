@@ -1,0 +1,7 @@
+cmd: gest task delete <id9>
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  About to delete task <id9> (0 notes, 0 tags, 3 relationships, 0 iteration memberships). Continue? [y/N] 
+<no newline at end>
+--- stderr ---

@@ -1,0 +1,26 @@
+cmd: gest config show
+cwd: <ROOT>/proj
+exit: 0
+--- stdout ---
+  global config   (none)
+  project config  (none)
+
+[colors]
+
+[database]
+
+[log]
+level = "warn"
+
+[pager]
+enabled = true
+
+[serve]
+bind_address = "127.0.0.1"
+debounce_ms = 2000
+open = true
+port = 2300
+
+[storage]
+
+--- stderr ---

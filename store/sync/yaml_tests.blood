@@ -220,6 +220,15 @@ test "extra::sync::yaml::is_tombstoned_yaml_file needs a non-null deleted_at in 
             ("deleted_at: 1\ndeleted_at: 2\n", false),
             ("a: [\n", false),
             ("x: deleted_at\n", false),
+            // The key spelled by escapes, quoted, or by an alias still counts.
+            ("\"deleted\\x5fat\": 1\n", true),
+            ("\"deleted\\u005Fat\": 1\n", true),
+            ("'deleted_at': 1\n", true),
+            ("? deleted_at\n: 1\n", true),
+            ("k: &a deleted_at\n*a : 1\n", true),
+            ("? \"deleted_\\\n  at\"\n: 1\n", true),
+            ("id: x\ntitle: no key here\n", false),
+            ("\"deleted\\x5fax\": 1\n", false),
         ]
         let i: u64 = 0
         for (text, want) in cases {
