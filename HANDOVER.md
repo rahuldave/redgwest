@@ -2,7 +2,9 @@
 
 The port of gest 0.6.0 to Blood is complete and in use, as the binary `grest`. It covers all
 commands and the web server. The gate passes on macOS and on Linux, and CI runs it on each
-push to `main`. Eleven follow-up issues are open. One of them, issue 22, can lose data. It loses tags when the web
+push to `main`.
+
+Eleven follow-up issues are open. One of them, issue 22, can lose data. It loses tags when the web
 server and the command line write at the same moment, and Rust gest has the same race. Five decisions wait for the owner.
 
 Read `AGENTS.md` first for the rules of the work and the words that this page uses. This page gives
