@@ -1,0 +1,156 @@
+--- a/web/server.blood
++++ b/web/server.blood
+@@ -708,10 +708,10 @@
+                         lane.busy = false
+                     }
+                     if slot < conns.len() && conns[slot].gen == gen && (conns[slot].job == 2 || conns[slot].job == 4) {
+-                        match outcome {
++                        match move outcome {
+                             .Answer { response } => {
+                                 conns[slot].job = 3
+-                                conns[slot].job_response = .Some(response.clone())
++                                conns[slot].job_response = .Some(response)
+                                 if conns[slot].open {
+                                     resume(app, mut conns, slot, mut hook, waited, deferred)
+                                     settle(mut poller, mut conns, slot)
+@@ -722,7 +722,7 @@
+                                 }
+                             },
+                             .NeedsLock { pending } => {
+-                                conns[slot].job_pending = .Some(pending.clone())
++                                conns[slot].job_pending = .Some(pending)
+                                 if !lane.busy && lane.waiting.is_empty() {
+                                     // The lock is free: Rust takes it at once, without a wait.
+                                     start_lane(mut conns, mut lane, slot, lane_jobs)
+@@ -1722,7 +1722,10 @@
+     let method = f.request.method.clone()
+     let version = conns[i].version
+     let keep_alive = conns[i].ka != .Disabled
+-    conns[i].tx.push_bytes(gest.web.hyper.encode_head(response, method, version, keep_alive, conns[i].date).view_of())
++    let head = gest.web.hyper.encode_head(response, method, version, keep_alive, conns[i].date)
++    let body_len: u64 = if method != "HEAD" && response.body is .Full { bytes } { bytes.len() } else { 0 }
++    conns[i].tx.reserve(head.len() + body_len)
++    conns[i].tx.push_bytes(head.view_of())
+     if response.body is .Stream && method != "HEAD" {
+         // `/events`: a chunked stream (HTTP/1.1), or close-delimited (HTTP/1.0).
+         conns[i].sse = true
+@@ -1732,9 +1735,10 @@
+         return
+     }
+     if method != "HEAD" {
+-        let bytes = response.body_bytes()
+-        if bytes.len() > 0 {
+-            conns[i].tx.push_bytes(bytes.view_of())
++        if response.body is .Full { bytes } {
++            if bytes.len() > 0 {
++                conns[i].tx.push_bytes(bytes.view_of())
++            }
+         }
+     }
+     conns[i].writing = if keep_alive { .KeepAlive } else { .Closed }
+@@ -1753,9 +1757,7 @@
+     }
+     if conns[i].job == 3 {
+         conns[i].job = 0
+-        let r = conns[i].job_response.clone()
+-        conns[i].job_response = .None
+-        return r
++        return std.mem.replace(mut conns[i].job_response, .None)
+     }
+     if conns[i].job != 0 {
+         return .None
+--- a/web/axum.blood
++++ b/web/axum.blood
+@@ -264,6 +264,49 @@
+     r.body = .Full { bytes: std.bytes.of_str(text) }
+ }
+ 
++/// `body_text().replace(placeholder, value)` written back with `set_body_text`, copying the body
++/// once instead of three times. `.None`: the body is a stream or not UTF-8, and stays as it was.
++/// `.Some(n)`: the body was UTF-8 and `n` copies were replaced.
++pub fn Response.replace_in_body(mut r: Response, placeholder: str, value: str) -> Option<u64> {
++    if r.body is .Stream {
++        return .None
++    }
++    let old = std.mem.replace(mut r.body, .Full { bytes: [] })
++    let bytes: Vec<u8> = match move old {
++        .Full { bytes } => bytes,
++        .Stream => [],
++    }
++    if (try std.bytes.validate_utf8(bytes.view_of())).is_err() {
++        r.body = .Full { bytes }
++        return .None
++    }
++    // Valid UTF-8: the buffer becomes a `str` without a copy.
++    let text = match (try std.bytes.Bytes.from_vec(move bytes).into_str()) {
++        .Ok(t) => t,
++        .Err(_) => "",
++    }
++    if placeholder.is_empty() {
++        r.body = .Full { bytes: std.bytes.of_str(text.replace(placeholder, value)) }
++        return .Some(1)
++    }
++    let out = std.bytes.Bytes.with_capacity(text.len())
++    let at: u64 = 0
++    let n: u64 = 0
++    loop {
++        let found = try text.find_from(placeholder, at)
++        let .Ok(k) = found else {
++            break
++        }
++        out.push_str_range(text, at, k - at)
++        out.push_str(value)
++        at = k + placeholder.len()
++        n += 1
++    }
++    out.push_str_range(text, at, text.len() - at)
++    r.body = .Full { bytes: std.bytes.Bytes.into_vec(move out) }
++    .Some(n)
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // Router (matchit 0.8 priorities, axum's MethodRouter)
+ 
+--- a/web/nonce.blood
++++ b/web/nonce.blood
+@@ -110,13 +110,10 @@
+     if !response.is_html() {
+         return response
+     }
+-    let .Some(body_str) = response.body_text() else {
+-        return response
++    if response.replace_in_body(nonce_placeholder(), nonce) is .Some(_) {
++        // Body length changed, drop the stale Content-Length so the framework recomputes it.
++        response.headers.remove("content-length")
+     }
+-    let rewritten = body_str.replace(nonce_placeholder(), nonce)
+-    // Body length changed, drop the stale Content-Length so the framework recomputes it.
+-    response.headers.remove("content-length")
+-    response.set_body_text(rewritten)
+     response
+ }
+ 
+--- a/web/csrf.blood
++++ b/web/csrf.blood
+@@ -346,18 +346,12 @@
+ /// drop `Content-Length` when something was replaced.
+ pub fn rewrite_html_body(move response: gest.web.axum.Response, token: str) -> gest.web.axum.Response needs { gest.web.nonce.Markers } {
+     if !response.is_html() {
+-        return response
+-    }
+-    let .Some(body_str) = response.body_text() else {
+         return response
+     }
+-    let placeholder = csrf_token_placeholder()
+-    if !body_str.contains(placeholder) {
+-        return response
++    let replaced: u64 = response.replace_in_body(csrf_token_placeholder(), token) ?? 0
++    if replaced > 0 {
++        response.headers.remove("content-length")
+     }
+-    let rewritten = body_str.replace(placeholder, token)
+-    response.headers.remove("content-length")
+-    response.set_body_text(rewritten)
+     response
+ }
+ 

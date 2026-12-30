@@ -133,6 +133,9 @@ setting 204. PORTING.md, in the section "Issue 26", gives the reasons and the me
 
 ## Read more
 
+- `AGENTS.md` gives the rules for an agent or a person who works on the port. `HANDOVER.md` gives the
+  state of the work, the open issues and the decisions that wait for the owner.
+- `port/reports/` holds the reports of the last rounds of work, on speed, memory, the rename and CI.
 - `PORTING.md` is the handbook of the port. It covers the toolchain, the package layout, how each part
   of gest maps to Blood, and the traps.
 - The section "Addenda" of `PORTING.md` records each known difference from the Rust program and the
