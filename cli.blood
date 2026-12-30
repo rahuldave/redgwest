@@ -101,12 +101,30 @@ pub fn help_text_for(path: Vec<str>, long: bool, colored: bool, banner: bool, bi
     if bin == .Some("gest") {
         return text
     }
-    let names = path.slice(1, path.len())
-    let .Some(was) = tree().at_path(names) else {
-        return text
+    // `build_for` starts every usage name with the program name and adds a rest that does not
+    // depend on the name, so the capture's `gest` becomes the name with no tree build (each build
+    // costs about 0.3 ms of the start). Without a name only the root's usage name is known, the
+    // root's own name; a subcommand's needs the trees. The test "the quick usage rename agrees
+    // with the trees for every capture" checks this against `usage_renamed`.
+    let name = gest.cmdline.spec.ROOT_NAME
+    if bin is .Some(b) {
+        name = b.clone()
+    } else if path.len() != 1 {
+        return usage_renamed(text, path, colored, tree(), tree_for(.None))
     }
-    let .Some(now) = tree_for(bin).at_path(names) else {
-        return text
+    let head = if colored { "${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} ${gest.cmdline.style.LITERAL}" } else { "Usage: " }
+    replace_first(text, "${head}gest", "${head}${name}")
+}
+
+/// `text`, the capture of the command at `path`, with its usage line's name as `was` (the tree
+/// built as `gest`) has it replaced by the name `now` (the tree built for another name) has.
+pub fn usage_renamed(text: str, path: Vec<str>, colored: bool, was_tree: gest.cmdline.spec.Cmd, now_tree: gest.cmdline.spec.Cmd) -> str {
+    let names = path.slice(1, path.len())
+    let .Some(was) = was_tree.at_path(names) else {
+        return text.clone()
+    }
+    let .Some(now) = now_tree.at_path(names) else {
+        return text.clone()
     }
     let head = "${gest.cmdline.style.HEADER}Usage:${gest.cmdline.style.RESET} "
     let old = if colored { "${head}${gest.cmdline.style.lit(was.usage_name)}" } else { "Usage: ${was.usage_name}" }

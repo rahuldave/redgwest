@@ -11,9 +11,12 @@ pub fn app() -> Cmd {
     root()
 }
 
+/// The root's name, `grest` (Rust: `name = "gest"`; the port's binary is `grest`).
+pub const ROOT_NAME: str = "grest"
+
 /// `grest` (Rust: `name = "gest"`; the port's binary is `grest`)
 priv fn root() -> Cmd {
-    cmd("grest")
+    cmd(ROOT_NAME)
         .long_help()
         .no_version_flag()
         .arg(flag("no_color").long("no-color").value_name("NO_COLOR").global())

@@ -458,6 +458,58 @@ test "extra::cli::a subcommand's usage name carries its parent's required argume
     assert t.subs[0].bin_name == "gest sub"
 }
 
+test "extra::cli::the quick usage rename agrees with the trees for every capture" {
+    // help_text_for renames the usage line without a tree build; usage_renamed does it with the
+    // trees, as before. Every command, short and long, plain and styled (the root also with and
+    // without the banner), for names that test the edges: none, empty, a space, `$`, the old
+    // name inside, `Usage: gest` itself, and non-ASCII. The plain text must name the program.
+    let gest_tree = tree()
+    let cmds: Vec<gest.cmdline.spec.Cmd> = []
+    let stack: Vec<gest.cmdline.spec.Cmd> = [gest_tree.clone()]
+    while !stack.is_empty() {
+        let c = stack.pop() ?? gest.cmdline.spec.cmd("")
+        for s in c.subs {
+            if !s.is_help {
+                stack.push(s.clone())
+            }
+        }
+        cmds.push(c)
+    }
+    assert cmds.len() == 93
+    let names: Vec<Option<str>> = [.None, .Some("grest"), .Some("gest"), .Some("gx"), .Some(""), .Some("a b"),
+        .Some("$$x"), .Some("gest-rust"), .Some("grestgest"), .Some("Usage: gest"), .Some("gr\u{e9}st")]
+    let bad: Vec<str> = []
+    let compared: u64 = 0
+    for bin in names {
+        let now_tree = tree_for(bin)
+        let shown = "(none)"
+        if bin is .Some(b) {
+            shown = b.clone()
+        }
+        for c in cmds {
+            let root = c.path.len() == 1
+            let named = if bin.is_some() { "\nUsage: ${shown}" } else if root { "\nUsage: grest" } else { "\nUsage: ${c.path[1]}" }
+            let banners: Vec<bool> = if root { [false, true] } else { [false] }
+            for long in [false, true] {
+                for colored in [false, true] {
+                    for banner in banners {
+                        let quick = help_text_for(c.path, long, colored, banner, bin)
+                        let text = help_text(c.path, long, colored, banner)
+                        let slow = usage_renamed(text, c.path, colored, gest_tree, now_tree)
+                        compared += 1
+                        if quick != slow || (!colored && !quick.contains(named)) {
+                            let at = std.text.join(c.path, "_")
+                            bad.push("${at} ${shown} long=${long} colored=${colored} banner=${banner}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert compared == 11 * (93 * 4 + 4)
+    std.r#test.expect(std.text.join(bad, "\n"), "")
+}
+
 /// The fastest of three parses of `args`, in ms, so a busy machine does not fail the bound.
 priv fn best_ms(args: Vec<str>) -> u64 needs { std.sys.Clock } {
     let best: u64 = 0xffffffffffffffff
