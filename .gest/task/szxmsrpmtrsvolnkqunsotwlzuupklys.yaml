@@ -1,0 +1,9 @@
+id: szxmsrpmtrsvolnkqunsotwlzuupklys
+title: 'serve memory: move to glibc''s defaults once Blood allows it; small test follow-ups'
+status: open
+description: See GitHub issue 33.
+metadata:
+  github:
+    issue: 33
+created_at: 2026-12-30T07:29:49.433606Z
+updated_at: 2026-12-30T07:29:49.433606Z

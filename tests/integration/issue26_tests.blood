@@ -1,0 +1,52 @@
+namespace gest_itest
+
+// Issue 26: the memory of `grest serve` on Linux. Blood's runtime sets glibc's mmap threshold to
+// 32 MiB and its trim threshold to 64 MiB, so each malloc arena of the server kept up to 64 MiB of
+// freed memory, and the server held 2 to 6 times Rust's memory. `serve` now sets both to 1 MiB
+// before its threads start, unless the environment sets glibc's malloc options, and trims the
+// heap when it is idle. port/scripts/issue26_mem.py runs the checks; PORTING.md, "Issue 26",
+// gives the reasons and the measurements.
+
+/// Run port/scripts/issue26_mem.py CHECK on the port's binary; true when it exits 0. Prints the
+/// script's report when it fails.
+priv fn issue26_script(check: str) -> bool needs { std.sys.Host } fails { std.sys.IoError, ToolMissing } {
+    let .Some(py) = require_tool("python3", serve_python())? else {
+        return true
+    }
+    let cmd = std.sys.command(py)
+    cmd.args = ["-I", std.sys.Fs.resolve("../../port/scripts/issue26_mem.py")?, gest_bin()?, check.clone()]
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let passed = out.status == .Code { code: 0 }
+    if !passed {
+        std.sys.Stdio.eprintln("${out.stdout}${out.stderr}")
+    }
+    passed
+}
+
+// On Linux: a store of 10,000 tasks, 4 workers, 4 clients on the heavy pages for 6 s. Within 15 s
+// after the load the server's RSS must fall below 80 MB, and its peak must have passed 80 MB. On
+// revenant on 4 cores the fixed binary fell to 18 MB and the unfixed one stayed at 260 to 281 MB.
+// On macOS the mallopt call does nothing and RSS counts pages that the process gave back, so the
+// script checks there only that every answer is 200 and that serve stops on SIGTERM.
+@timeout(secs: 300)
+test "extra::issue26::serve_gives_its_heap_back_after_a_load" {
+    provide { std.sys.Host } {
+        assert issue26_script("rss")?
+    }
+}
+
+// A preload shim logs each `mallopt` call and each heap trim. On Linux `serve` sets both
+// thresholds to 1 MiB with one thread; with `GLIBC_TUNABLES`, `MALLOC_MMAP_THRESHOLD_` or
+// `MALLOC_TRIM_THRESHOLD_` in the environment it makes no call, like the runtime. Every serve
+// run trims its heap once after one answer and 2.5 s idle. The other commands keep the runtime's
+// 32 MiB and 64 MiB and never trim. On macOS the binary must not import `mallopt`, and the trim
+// (`malloc_zone_pressure_relief`) is checked the same way.
+@timeout(secs: 300)
+test "extra::issue26::only_serve_sets_the_malloc_thresholds_and_the_environment_overrides_them" {
+    provide { std.sys.Host } {
+        assert issue26_script("mallopt")?
+    }
+}

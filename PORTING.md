@@ -3259,3 +3259,93 @@ the scenario.
   No record of the corpus is affected now.
 - The update notice of `version` is compared only without colour. With colour, Rust paints the
   parts of "run gest self-update to upgrade" apart, so the row does not match it.
+
+### Issue 26: the memory of `grest serve` on Linux
+
+On Linux `grest serve` held 2 to 6 times the memory of the Rust binary, and it kept that memory
+after the load. The cause was the Blood runtime. `std.rt.tune_glibc_mmap` calls `mallopt` once in
+every process, when the heap first reaches 128 KiB. It sets glibc's mmap threshold to 32 MiB + 64 KiB
+and its trim threshold to 64 MiB + 128 KiB. So every response buffer of the server came from a malloc
+arena, and each arena kept up to 64 MiB of free memory. glibc gives each worker thread an arena.
+
+Rust does not call `mallopt`, so it runs with glibc's defaults.
+
+**What changed.** The change is a deliberate difference from the Rust program. Nothing that a user
+sees changes apart from memory and speed:
+
+- `gs_web_malloc_tune` in `c/gest_sys.c` calls `mallopt` on Linux with glibc. On macOS and with musl
+  it does nothing.
+- `run` in `web/server.blood` calls it before the worker pool starts. It sets both thresholds to
+  1 MiB (`WEB_MMAP_THRESHOLD`, `WEB_TRIM_THRESHOLD`).
+- The serve loop calls `std.mem.trim_heap()` when no request is in flight, an answer went out since
+  the last trim, and 1 s has passed (`TRIM_EVERY_NS`). The loop sets its poll timeout so that the
+  trim also runs when no more requests come. On Linux the trim is `malloc_trim(0)`, and on macOS it is
+  `malloc_zone_pressure_relief`.
+- No other command calls `gs_web_malloc_tune` or trims, so they keep the runtime's setting. A short
+  command gains speed from that setting.
+
+**When the call skips.** `gs_web_malloc_tune` skips under the runtime's own condition,
+`std.rt.env_has_malloc_override`. It skips when an entry of the environment starts with
+`MALLOC_MMAP_THRESHOLD_=`, `MALLOC_TRIM_THRESHOLD_=` or `GLIBC_TUNABLES=`, also with an empty value. In
+a secure process (AT_SECURE) it ignores the environment, as the runtime does.
+
+The runtime reads the
+environment that it saved at the start, and the C code reads the live `environ`. The two agree,
+because the port never calls `setenv`. `mallopt` is not safe with other threads, so the call also
+skips when `/proc/self/task` shows more than one thread. `grest serve` makes the call with one thread,
+in global and in local mode. An in-process server test has more threads, so the call skips there.
+
+The idle trim runs also when the environment sets glibc's options. A trim only gives free memory back.
+With glibc's defaults it cut the RSS 15 s after a load from 141 MB to 43 MB, at no cost in throughput.
+
+**Measurements.** The machine is revenant, with the server and the clients on 8 of its 16 cores, so
+the server ran 8 workers. The store had 5,000 tasks with 2 notes each, a task with 500 notes and a
+100 KB artifact. Each client cycled through eight pages for 45 s, with a new connection for each
+request.
+
+"Under load" is the median RSS of the second half of the load, and "after" is 15 s after it.
+Each cell is the mean of two rounds in alternating order. Requests per second varied by 3 % or less
+between two rounds of one setting.
+
+| setting | 4 clients: under load / after, req/s | 16 clients: under load / after, req/s |
+|---|---|---|
+| this change (1 MiB thresholds and the idle trim) | 102 / 26 MB, 133 | 116 / 27 MB, 226 |
+| `GLIBC_TUNABLES` set (glibc's defaults and the idle trim) | 161 / 63 MB, 188 | 164 / 43 MB, 297 |
+| the binary before the change, with `GLIBC_TUNABLES` set | 165 / 134 MB, 189 | 167 / 141 MB, 294 |
+| the binary before the change (the runtime's setting) | 343 / 341 MB, 204 | 362 / 355 MB, 324 |
+| Rust gest 0.6.0 | 109 / 104 MB, 184 | 137 / 113 MB, 304 |
+
+The 1 MiB thresholds cost 30 % to 35 % of the throughput. A second run separated the two parts of the
+change. The binary before the change, with both thresholds set to 1 MiB by environment variables,
+served 133 and 227 requests a second, means of two rounds. So the thresholds make the whole cost, and the trim costs
+nothing that the run could measure.
+
+A benchmark of one page at a time (`perf_compare.py --only web`) gave the cost by page. At 16
+clients the search page lost 46 %, `POST note` 39 %, the board 26 %, the dashboard 15 %, the
+artifact 14 % and `/tasks` 9 %. Task pages, the iteration board and the local-mode pages lost
+nothing. With `GLIBC_TUNABLES` set, every page served as many requests as before the change, apart
+from `/tasks` at 16 clients, 6 % fewer.
+
+The likely reason is page faults. No profile checked it. Each buffer of more than 1 MiB gets new
+pages from the system. The report of an earlier prototype gave a cost of about 10 %. These
+runs did not repeat that number.
+
+**Tests.** `tests/integration/issue26_tests.blood` runs `port/scripts/issue26_mem.py`.
+
+- `extra::issue26::serve_gives_its_heap_back_after_a_load` makes a store of 10,000 tasks and runs the
+  server with 4 workers. Four clients load the heavy pages for 6 s. On Linux the RSS must fall below
+  80 MB within 15 s, and the peak must have passed 80 MB. On revenant on 4 cores the fixed binary
+  fell to 17 MB from a peak of 156 MB. The binary before the change stayed at 260 MB, and the test
+  failed. On macOS the RSS counts pages that the process gave back, so the test checks only that every
+  answer is 200 and that the server stops on SIGTERM.
+- `extra::issue26::only_serve_sets_the_malloc_thresholds_and_the_environment_overrides_them` loads a
+  small library before the binary. The library logs each `mallopt` call with the count of threads,
+  and each trim. On Linux, serve in global and in local mode must set both thresholds to 1 MiB with
+  one thread, after the runtime's call. With each of the three variables set, serve must make no
+  call. Each serve run must trim once after one answer and 2.5 s of idle time. Six other commands must
+  show only the runtime's two calls and no trim. On macOS the binary must not import `mallopt`, and
+  the trim is checked in the same way. The binary before the change fails the test on both systems.
+
+**Follow-up.** The Blood runtime is the better place for the fix. A runtime that skipped its tuning in
+a process with a thread pool would give the server glibc's defaults with no cost in speed. A report
+for the Blood project asks for that or for an opt-out.

@@ -437,6 +437,10 @@ pub fn run(app: gest.web.App, config: Config, move w: watch.Watch, watching: boo
         close_fd(wake_rd)
         close_fd(wake_wr)
     }
+    // Before the pool's threads start (mallopt is not thread-safe): glibc's heap thresholds for a
+    // server, on Linux only, and not when the environment sets glibc's malloc options
+    // (gs_web_malloc_tune in c/gest_sys.c). Rust does not call mallopt (PORTING.md, "Issue 26").
+    let _ = gest.store.sqlite.Lite.web_malloc_tune(WEB_MMAP_THRESHOLD, WEB_TRIM_THRESHOLD)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let lane_jobs: std.sync.Channel<LaneJob> = std.sync.Channel.unbounded()
     let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
@@ -474,6 +478,18 @@ pub fn run(app: gest.web.App, config: Config, move w: watch.Watch, watching: boo
     watch.Watch.close(move w)
     ran?
 }
+
+/// glibc's `M_MMAP_THRESHOLD` for `grest serve`: a block this big or bigger is its own mapping,
+/// which goes back to the system when it is freed. Blood's runtime sets 32 MiB + 64 KiB once
+/// the heap reaches 128 KiB.
+pub const WEB_MMAP_THRESHOLD: i64 = 1048576
+/// glibc's `M_TRIM_THRESHOLD` for `grest serve`: the free memory an arena keeps at its top.
+/// Blood's runtime sets 64 MiB + 128 KiB once the heap reaches 128 KiB.
+pub const WEB_TRIM_THRESHOLD: i64 = 1048576
+/// The loop gives free heap pages back (`std.mem.trim_heap`) at most this often, and only when no
+/// request is in flight and one was answered since the last time. It also does so when the
+/// environment set glibc's malloc options, since a trim only returns free memory.
+pub const TRIM_EVERY_NS: u64 = 1_000_000_000
 
 /// A connected pair of Unix sockets, as raw descriptors.
 priv fn raw_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
@@ -668,6 +684,9 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
     // axum's `handle_accept_error`: after an accept error that is not a connection error, the
     // accept loop sleeps 1 s (the listener leaves the poller until then).
     let accept_paused_until: Option<u64> = .None
+    // Answers since the heap was last trimmed, and when that was.
+    let answered: u64 = 0
+    let last_trim: u64 = 0
     while !stopping {
         if accept_paused_until is .Some(until) {
             if std.sys.Clock.now() >= until {
@@ -678,7 +697,18 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
                 }
             }
         }
-        let timeout = earliest(next_timeout(conns, watching), accept_paused_until)
+        let trim_at: Option<u64> = if answered > 0 && !any_job(conns, lane) { .Some(last_trim + TRIM_EVERY_NS) } else { .None }
+        if trim_at is .Some(at) {
+            let now = std.sys.Clock.now()
+            // `Clock.now` is monotonic; `now < last_trim` only guards against a clock that is not.
+            if now >= at || now < last_trim {
+                let _ = std.mem.trim_heap()
+                last_trim = now
+                answered = 0
+            }
+        }
+        let trim_wait: Option<u64> = if answered > 0 && !any_job(conns, lane) { .Some(last_trim + TRIM_EVERY_NS) } else { .None }
+        let timeout = earliest(earliest(next_timeout(conns, watching), accept_paused_until), trim_wait)
         events.clear()
         let _ = try std.sys.Poll.wait(mut poller, mut events, timeout)
         let signals: u64 = 0
@@ -704,6 +734,7 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
                         break
                     }
                     let Done { slot, gen, outcome, lane: from_lane, waited, deferred } = d
+                    answered += 1
                     if from_lane {
                         lane.busy = false
                     }
@@ -793,6 +824,19 @@ priv fn serve_loop(app: gest.web.App, config: Config, mut w: watch.Watch, watchi
         }
     }
     std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Whether a request is queued, running, answered but not yet written, or waiting for the lock.
+priv fn any_job(conns: Vec<Conn>, lane: Lane) -> bool {
+    if lane.busy {
+        return true
+    }
+    for c in conns {
+        if c.job != 0 {
+            return true
+        }
+    }
+    false
 }
 
 /// The earlier of two optional timeouts, `at` given as a clock time.

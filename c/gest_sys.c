@@ -376,3 +376,64 @@ int64_t gs_read_dir(const uint8_t *p, size_t n, uint8_t *out, size_t cap) {
   free(ans);
   return (int64_t)len;
 }
+
+// The web server's glibc heap thresholds (Linux with glibc only). Blood's runtime
+// (`std.rt.tune_glibc_mmap`) sets glibc's mmap threshold to 32 MiB + 64 KiB and its trim
+// threshold to 64 MiB + 128 KiB once the heap reaches 128 KiB. In `grest serve` every response
+// buffer up to 32 MiB then comes from a malloc arena, and each arena (glibc gives each worker
+// thread one, up to 8 per core) keeps up to 64 MiB of freed memory. So
+// serve sets both thresholds to the values given, before its threads start. A negative value
+// leaves that threshold as it is. Rust's gest never calls mallopt; the change is not observable
+// apart from memory and speed (PORTING.md, "Issue 26").
+//
+// It skips under the runtime's own condition (`std.rt.env_has_malloc_override`): an entry of the
+// environment starts with `MALLOC_MMAP_THRESHOLD_=`, `MALLOC_TRIM_THRESHOLD_=` or
+// `GLIBC_TUNABLES=`. As in the runtime, a secure process (AT_SECURE, for example setuid) ignores
+// the environment. The runtime reads the environment it saved at the start, and this reads the
+// live `environ`; the two agree because the port never calls setenv. mallopt is not thread-safe, so it also skips when the process has more than
+// one thread, or when /proc/self/task cannot be read (`grest serve` calls it with one thread; an
+// in-process test of the server has more). Returns 1 when it set the thresholds, 2 when the
+// environment made it skip, 3 when other threads made it skip, -1 when mallopt failed, and 0
+// where it does nothing (macOS, musl).
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#include <sys/auxv.h>
+extern char **environ;
+static int gs_env_has_prefix(const char *prefix) {
+  size_t n = strlen(prefix);
+  if (environ == NULL) return 0;
+  for (char **e = environ; *e != NULL; e++) {
+    if (strncmp(*e, prefix, n) == 0) return 1;
+  }
+  return 0;
+}
+static int gs_thread_count(void) {
+  DIR *d = opendir("/proc/self/task");
+  if (d == NULL) return -1;
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    if (e->d_name[0] != '.') n++;
+  }
+  closedir(d);
+  return n;
+}
+#endif
+int gs_web_malloc_tune(int64_t mmap_threshold, int64_t trim_threshold) {
+#if defined(__linux__) && defined(__GLIBC__)
+  if (getauxval(AT_SECURE) == 0 &&
+      (gs_env_has_prefix("MALLOC_MMAP_THRESHOLD_=") || gs_env_has_prefix("MALLOC_TRIM_THRESHOLD_=") ||
+       gs_env_has_prefix("GLIBC_TUNABLES="))) {
+    return 2;
+  }
+  if (gs_thread_count() != 1) return 3;
+  int ok = 1;
+  if (mmap_threshold >= 0) ok &= mallopt(M_MMAP_THRESHOLD, (int)mmap_threshold);
+  if (trim_threshold >= 0) ok &= mallopt(M_TRIM_THRESHOLD, (int)trim_threshold);
+  return ok ? 1 : -1;
+#else
+  (void)mmap_threshold;
+  (void)trim_threshold;
+  return 0;
+#endif
+}

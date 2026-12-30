@@ -37,6 +37,7 @@ pub shareable extern service Lite {
     fn request_panic_text(mut out: [u8]) -> i64 = "gs_request_panic_text";
     fn request_wait() -> i32 = "gs_request_wait";
     fn request_waited() -> i32 = "gs_request_waited";
+    fn web_malloc_tune(mmap_threshold: i64, trim_threshold: i64) -> i32 = "gs_web_malloc_tune";
     fn defer_line(line: [u8]) -> i32 = "gs_defer_line";
     fn take_deferred(mut out: [u8]) -> i64 = "gs_take_deferred";
     fn panic_refuses(sql: [u8]) -> i32 = "gs_panic_refuses";

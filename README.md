@@ -88,6 +88,49 @@ The tests that compare the port with the oracle then skip, and the gate prints
 need `node` and never skip. Without the oracle and without `GEST_SKIP_ORACLE=1`, each differential test fails, and its
 message names the missing oracle.
 
+## Memory of the web server on Linux
+
+On Linux, `grest serve` sets two options of glibc's malloc before it starts its worker threads.
+It sets the mmap threshold and the trim threshold to 1 MiB. The **mmap threshold** is the size from
+which a block gets its own memory mapping, and the **trim threshold** is the free memory that each
+malloc arena may keep. The server also gives its free heap memory back when no request is in flight,
+at most once a second. The other commands keep the setting of the Blood runtime, which is 32 MiB and
+64 MiB. On macOS the server only gives its free heap memory back.
+
+The setting costs throughput. Under a load that keeps all workers busy, the server answers about 30 %
+fewer requests than with the runtime's setting. The cost depends on the page. The search page and
+`POST note` lose about 40 %, and a task page loses nothing.
+A later session measured a smaller cost under the same load, 16 % to 19 %, so the cost varies from 16 % to 35 %.
+
+The setting suits a server that is idle most of the time. With a burst of requests of 5 s every
+30 s, the server held 38 MB on average. With the runtime's setting it held 367 MB, and Rust gest
+held 111 MB.
+
+To keep glibc's own defaults, start the server with `GLIBC_TUNABLES` set:
+
+```sh
+GLIBC_TUNABLES=glibc.malloc.tcache_count=7 grest serve
+```
+
+Any value of `GLIBC_TUNABLES` works. This value sets the size of the thread cache to glibc's default,
+so it changes nothing else. When `GLIBC_TUNABLES`, `MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_`
+is set, neither the server nor the Blood runtime changes the thresholds. So explicit values of
+`MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` are kept.
+
+The table gives the resident memory (RSS) of the server and its throughput on a store of 5,000 tasks.
+The machine had 8 cores and the server ran 8 workers. Sixteen clients loaded eight pages for 45 s. Each
+number is the mean of two rounds.
+
+| setting | RSS under load | RSS 15 s after the load | requests per second |
+|---|---|---|---|
+| default, 1 MiB thresholds | 116 MB | 27 MB | 226 |
+| `GLIBC_TUNABLES` set, glibc's defaults | 164 MB | 43 MB | 297 |
+| before this change, the runtime's setting | 362 MB | 355 MB | 324 |
+| Rust gest 0.6.0 | 137 MB | 113 MB | 304 |
+
+With 4 clients the default served 133 requests a second, glibc's defaults 188, and the runtime's
+setting 204. PORTING.md, in the section "Issue 26", gives the reasons and the measurements.
+
 ## Read more
 
 - `PORTING.md` is the handbook of the port. It covers the toolchain, the package layout, how each part
