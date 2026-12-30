@@ -1,0 +1,9 @@
+id: kzpmwqytsumssltpqxzklsvkoxvprpmr
+title: 'Releases: version scheme after 0.6.0, older macOS, and wrong-target fallback'
+status: open
+description: See GitHub issue 34.
+metadata:
+  github:
+    issue: 34
+created_at: 2026-12-30T17:00:56.601823Z
+updated_at: 2026-12-30T17:00:56.601823Z

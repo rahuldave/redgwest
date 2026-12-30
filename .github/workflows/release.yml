@@ -1,0 +1,159 @@
+name: Release
+# Builds grest for each target and publishes a GitHub release when a tag v<version> is pushed.
+# `grest self-update` and the update check of `grest version` read these releases. They look for
+# an asset named grest-<target>.tar.gz that holds one entry, grest.
+#
+# This workflow does not run the gate. Push the tag only on a commit whose CI run passed.
+permissions:
+  contents: read
+on:
+  push:
+    tags:
+      - "v*"
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  # The same pins as .github/workflows/ci.yml. Change both files together.
+  BLOOD_VERSION: 0.0.19
+  BLOOD_INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+  BLOOD_ARCHIVE_SHA256_MACOS_ARM64: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+  BLOOD_ARCHIVE_SHA256_LINUX_X64: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          # The targets that self_update.blood's target_triple() names.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the runner against the target
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH-${{ matrix.target }}" in
+            Linux-X64-x86_64-unknown-linux-gnu | macOS-ARM64-aarch64-apple-darwin) ;;
+            *) echo "runner $RUNNER_OS-$RUNNER_ARCH cannot build ${{ matrix.target }}"; exit 1 ;;
+          esac
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev clang
+      - name: Install Blood
+        run: |
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL https://blood-lang.org/install.sh -o "$installer"
+          if command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "$installer" | cut -d ' ' -f 1)
+          else
+            got=$(shasum -a 256 "$installer" | cut -d ' ' -f 1)
+          fi
+          if [ "$got" != "$BLOOD_INSTALLER_SHA256" ]; then
+            echo "Blood installer SHA-256 $got, want $BLOOD_INSTALLER_SHA256"
+            exit 1
+          fi
+          sh "$installer" --version "$BLOOD_VERSION"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-ARM64) want=$BLOOD_ARCHIVE_SHA256_MACOS_ARM64 ;;
+            Linux-X64) want=$BLOOD_ARCHIVE_SHA256_LINUX_X64 ;;
+            *) echo "no pinned Blood archive for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          stamp="$HOME/.blood/toolchains/v$BLOOD_VERSION/.archive-sha256"
+          test -f "$stamp" && test ! -L "$stamp"
+          got=$(cat "$stamp")
+          if [ "$got" != "$want" ]; then
+            echo "Blood archive SHA-256 $got, want $want"
+            exit 1
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+      - name: Build
+        run: port/scripts/build.sh
+      - name: Pack and check the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          asset="grest-$TARGET.tar.gz"
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          # ustar with no extended attributes: the same plain archive from GNU tar and from bsdtar.
+          COPYFILE_DISABLE=1 tar --format ustar --no-xattrs -czf "$out/$asset" grest
+          # Check the archive as a user gets it: one entry, grest, which reports the tag's version.
+          # The binary runs outside the checkout with an empty home, so it reads no gest data.
+          scratch=$(mktemp -d)
+          mkdir "$scratch/home" "$scratch/bin"
+          test "$(tar -tzf "$out/$asset")" = grest
+          tar -xzf "$out/$asset" -C "$scratch/bin"
+          cd "$scratch"
+          got=$(env -i HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/c" \
+            XDG_DATA_HOME="$scratch/home/d" XDG_STATE_HOME="$scratch/home/s" \
+            XDG_CACHE_HOME="$scratch/home/k" \
+            https_proxy=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 \
+            "$scratch/bin/grest" --version)
+          echo "$got"
+          case "$got" in
+            "grest $version "*) ;;
+            *) echo "the binary does not report version $version of tag $GITHUB_REF_NAME"; exit 1 ;;
+          esac
+          # The checksum file's name must not hold "tar.gz": self-update takes the first asset whose
+          # name holds the target and "tar.gz", and it would install a checksum file as the binary.
+          sums="grest-$TARGET.sha256"
+          cd "$out"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$asset" > "$sums"
+          else
+            shasum -a 256 "$asset" > "$sums"
+          fi
+          cat "$sums"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          path: assets
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l assets
+          test "$(ls assets | wc -l)" -eq 4
+          # Only the two archives may have "tar.gz" in their names (see the pack step).
+          test "$(ls assets | grep -c 'tar\.gz')" -eq 2
+          test "$(ls assets | grep -c 'tar\.gz$')" -eq 2
+          version=${GITHUB_REF_NAME#v}
+          notes="grest $version, the port of gest $version to Blood. Built from commit $GITHUB_SHA.
+
+          Targets: aarch64-apple-darwin (built on macOS 15) and x86_64-unknown-linux-gnu.
+          The Linux binary was built on Ubuntu 24.04 (glibc 2.39), and it needs the system library libsqlite3.so.0.
+          Both binaries call the system curl for the version check and for self-update."
+          # A release that exists is left alone. To replace an asset of a live release would leave
+          # a moment with one archive missing, and self-update would then install the other target's.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists already; delete it by hand to publish again"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "grest $version" \
+            --notes "$notes" assets/*

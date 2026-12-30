@@ -1,6 +1,6 @@
 # `std.rt.tune_glibc_mmap` makes long-running multi-threaded programs keep memory
 
-DRAFT, not sent.
+Blood 0.0.19, Linux x86_64, glibc 2.44.
 
 ## Summary
 
@@ -8,7 +8,7 @@ On Linux with glibc, the Blood runtime sets glibc's mmap threshold to 32 MiB + 6
 threshold to 64 MiB + 128 KiB in every process. For a command that runs once, the setting saves time.
 For a long-running server with a thread pool, it makes the process keep 2 to 3 times the memory that it
 keeps with glibc's defaults, and it does not give the memory back when the load stops. We ask for a way
-to opt out, or for the runtime to skip the tuning in a process that starts a thread pool.
+to opt out, or for the runtime to put glibc's defaults back when a process starts a thread pool.
 
 ## What the runtime does
 
@@ -21,7 +21,9 @@ mallopt(M_TRIM_THRESHOLD, 64 MiB + 128 KiB);
 ```
 
 It skips the calls when the environment has an entry that starts with `MALLOC_MMAP_THRESHOLD_=`,
-`MALLOC_TRIM_THRESHOLD_=` or `GLIBC_TUNABLES=`.
+`MALLOC_TRIM_THRESHOLD_=` or `GLIBC_TUNABLES=`. It also skips them when a thread pool has already
+started. That last rule does not help a real server. A server reads its settings and opens its
+database before it starts its pool, so its heap passes 128 KiB while it still has one thread.
 
 The comment in the source gives the aim. Buffers of up to 32 MiB grow in place on the warm `brk`
 heap, with no page faults and no `munmap`. For a short command that is a good trade.
@@ -71,15 +73,25 @@ user's `GLIBC_TUNABLES` still wins.
 
 Any one of these would solve the problem for servers:
 
-1. **Skip the tuning once a thread pool starts.** A process that has started `std.tasks` workers is
-   likely long-running. The runtime could also skip the tuning when the first pool starts before the
-   heap reaches 128 KiB.
+1. **Put glibc's defaults back when the first thread pool starts.** A process that starts
+   `std.tasks` workers is likely long-running. The runtime would call `mallopt` again just before it
+   makes the first worker, while the process still has one thread.
 2. **Give an opt-out API.** For example, a function in `std.rt` or `std.mem` that a program calls
    early in `main`, or an attribute on `main`, which keeps glibc's defaults.
 3. **Give an API to set the thresholds.** A function that calls `mallopt` safely, with the runtime's
    checks for threads and for the environment. A server could then choose its own trade.
 
 Option 1 needs no change in programs. Option 2 or 3 lets each program choose.
+
+## What a program can do today
+
+- **Start the program with `GLIBC_TUNABLES` set.** Any value makes the runtime skip its tuning. For
+  example, `GLIBC_TUNABLES=glibc.malloc.tcache_count=7` sets a tunable to its default value. The user
+  of the program must do this, because the program cannot set it for itself after it starts.
+- **Call `mallopt` from C before the pool starts**, as the last row of the table does.
+- **Call `std.mem.trim_heap()` when the server is idle.** With the runtime's setting this alone
+  returned about a quarter of the memory. In a separate run with 16 clients, the server kept 281 MB
+  after the load with the call and 378 MB without it.
 
 It would also help if `std.mem.trim_heap` said in its documentation that a long-running program can
 call it when idle to return the free memory of all arenas.

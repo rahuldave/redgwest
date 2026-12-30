@@ -87,12 +87,15 @@ and 30 need an unusual setup, such as a wrong clock.
 
 ## Decisions that wait for the owner
 
-- **Send the report to the Blood project?** The draft is `port/reports/blood-upstream-report-draft.md`.
+- **Send the report to the Blood project?** The report is `port/reports/blood-upstream-report.md`, and the owner sends it.
   It asks the runtime to skip its setting of glibc's malloc in a program with a thread pool. Nobody
-  has sent it, and the place to send it is not known.
-- **Publish a first release?** `grest self-update` finds nothing until `rahuldave/redgwest` has a
-  release with an asset `grest-<target>.tar.gz`. A release must not also hold an asset that starts
-  with `gest-`. The section "The binary is grest" of `PORTING.md` gives the reason.
+  has sent it.
+- **Make the repository public, and choose a version scheme?** A tag `v<version>` now publishes a
+  release through `.github/workflows/release.yml`. But `grest self-update` sends no credentials, so
+  it finds a release only when `rahuldave/redgwest` is public. The version is fixed at 0.6.0, and
+  self-update installs only a newer release, so issue 34 asks for a version scheme. A release
+  must not hold an asset that starts with `gest-`, nor a second asset with `tar.gz` in its name.
+  The section "The binary is grest" of `PORTING.md` gives the reason for the first.
 - **Report issue 22 to gest?** The recommendation is yes.
 - **Add the owner's name and year to `LICENSE`?** It holds the MIT text of gest with its author's
   copyright only.
