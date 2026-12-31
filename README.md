@@ -131,6 +131,36 @@ number is the mean of two rounds.
 With 4 clients the default served 133 requests a second, glibc's defaults 188, and the runtime's
 setting 204. PORTING.md, in the section "Issue 26", gives the reasons and the measurements.
 
+## Releases
+
+A release is a GitHub release of rahuldave/redgwest. `grest self-update` installs one, and
+`grest version` tells the user about a newer one. The version of a release is the gest version,
+0.6.0, and a port revision. The port revision is a fourth number for fixes of the port, for example
+`0.6.0.1`. Revision 0 has no fourth number. The section "Port revisions" of `PORTING.md` gives the
+rules.
+
+To cut a release, do these steps:
+
+1. Make sure that the CI run of the commit passed. The release workflow does not run the gate.
+2. Choose the next tag. It is `v0.6.0` for revision 0, and `v0.6.0.N` for revision N, where N is
+   one more than the last revision and has no leading zero.
+3. Tag the commit and push the tag, for example `git tag v0.6.0.1 && git push origin v0.6.0.1`.
+
+The tag starts `.github/workflows/release.yml`. The workflow refuses a tag of another shape, and a
+tag whose gest version is not the version of the source. It builds `grest` on Linux and on macOS
+with the revision of the tag in `GREST_PORT_REVISION`. Then it checks that `grest --version`
+reports the version of the tag. Last, it publishes the release with the two archives
+`grest-<target>.tar.gz` and their checksum files.
+
+`self-update` finds a release only when these conditions hold:
+
+- The repository is public, because `self-update` sends no credentials.
+- The release is newer than the running binary. The order is by the gest version first, and then
+  by the revision.
+- The release has an archive whose name holds the target, for example
+  `grest-aarch64-apple-darwin.tar.gz`, with one entry `grest`. No other asset may have `tar.gz` in
+  its name, and no asset may start with `gest-`.
+
 ## Read more
 
 - `AGENTS.md` gives the rules for an agent or a person who works on the port. `HANDOVER.md` gives the

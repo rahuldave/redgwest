@@ -11,8 +11,9 @@ namespace gest.cmdline.commands.version
 // pages, each body at most 4 MiB. The port picks the proxy as reqwest does (hyper-util's
 // environment matcher), applies reqwest's redirect policy and 30 s timeout itself, and parses each
 // page as serde parses self_update's typed DTOs. The first release of the list is the latest;
-// when its version is semver-greater than 0.6.0 the notice prints. Any failure prints nothing
-// more, as in Rust.
+// when its version is greater than this build's port version (`current_version`: 0.6.0, or
+// 0.6.0.N for port revision N, see PORTING.md "Port revisions") the notice prints. Any failure
+// prints nothing more, as in Rust.
 
 /// The `self_update` crate's version, in its `User-Agent` (`self-update/<version>`).
 pub const SELF_UPDATE_USER_AGENT: str = "self-update/1.3.3"
@@ -27,11 +28,11 @@ pub const MAX_RELEASE_PAGES: u64 = 100
 /// `MAX_LISTING_BODY_BYTES`: a page body over 4 MiB fails the listing.
 pub const MAX_LISTING_BODY_BYTES: u64 = 4194304
 
-/// The one-line version that `grest --version` and `grest -V` print: `grest 0.6.0 (rahuldave)`.
-/// Rust prints `gest`; the port's binary is `grest`. The marker `(rahuldave)` tells this fork
-/// from the `gest` crate on crates.io.
+/// The one-line version that `grest --version` and `grest -V` print: `grest 0.6.0 (rahuldave)`,
+/// or `grest 0.6.0.N (rahuldave)` for port revision N. Rust prints `gest`; the port's binary is
+/// `grest`. The marker `(rahuldave)` tells this fork from the `gest` crate on crates.io.
 pub fn version_line() -> str {
-    "grest ${gest.ui.components.molecules.banner.VERSION} (rahuldave)"
+    "grest ${current_version()} (rahuldave)"
 }
 
 /// `gest version`: the banner with author and version, then (after a blank line) the update
@@ -55,14 +56,20 @@ pub fn newer_release() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.P
     newer_than_current(latest)
 }
 
-/// `remote > current` for the release version `latest` (already checked as semver), against
-/// `CARGO_PKG_VERSION`: the version text when it is greater.
+/// `remote > current` for the release version `latest` (already checked as a port version),
+/// against this build's port version (Rust: `CARGO_PKG_VERSION`): the version text when it is
+/// greater.
 pub fn newer_than_current(latest: str) -> Option<str> {
-    let current: Option<Version> = try Version.parse(gest.ui.components.molecules.banner.VERSION)
-    let remote: Option<Version> = try Version.parse(latest)
-    let .Some(c) = current else { return .None }
-    let .Some(r) = remote else { return .None }
-    if r.cmp(c) == .Greater {
+    newer_than(current_version(), latest)
+}
+
+/// `latest` when it is a port version greater than the port version `current`, else `None`.
+pub fn newer_than(current: str, latest: str) -> Option<str> {
+    let c: Option<PortVersion> = try PortVersion.parse(current)
+    let r: Option<PortVersion> = try PortVersion.parse(latest)
+    let .Some(cv) = c else { return .None }
+    let .Some(rv) = r else { return .None }
+    if rv.cmp(cv) == .Greater {
         return .Some(latest.clone())
     }
     .None
@@ -1255,7 +1262,7 @@ priv fn trim_end_byte(s: str, c: u8) -> str {
 /// number, any escape, and bytes that are not UTF-8). Any failure fails the whole listing
 /// (`InvalidResponse`), as does a release without `tag_name`, `created_at` or `assets`, or an
 /// asset without `url` or `name`. A tag whose version (the tag without its leading `v`s) is not
-/// semver is skipped.
+/// a port version (semver, or semver with a port revision, see `PortVersion.parse`) is skipped.
 pub fn parse_page(body: str) -> Vec<str> fails { FetchFailed } {
     parse_page_bytes(std.bytes.of_str(body))?
 }
@@ -1289,7 +1296,7 @@ pub fn parse_page_bytes(body: Vec<u8>) -> Vec<str> fails { FetchFailed } {
             }
         }
         let version = trim_start_byte(tag_name, 'v')
-        let parsed: Option<Version> = try Version.parse(version)
+        let parsed: Option<PortVersion> = try PortVersion.parse(version)
         if parsed.is_none() {
             // Rust logs `self_update: skipping listed release: {e}` at debug level here; the
             // port skips the release without the line (see PORTING.md Addenda, WP07).
@@ -1810,6 +1817,70 @@ pub fn Version.cmp(a: Version, b: Version) -> Ordering {
     let q = cmp_pre(a.pre, b.pre)
     if q != .Equal { return q }
     cmp_build(a.build, b.build)
+}
+
+// ---- Port revisions (PORTING.md, "Port revisions"): the port's own fourth number.
+
+/// The port revision of this build: 0 in the checked-in source, set by `GREST_PORT_REVISION`
+/// when port/scripts/build.sh writes build_info.blood.
+pub const PORT_REVISION: u64 = gest.ui.components.molecules.build_info.PORT_REVISION
+
+/// A version of the port: the gest version it ports (`semver`) and its port revision. Revision 0
+/// is the release of the gest version itself.
+@derive(Eq, Show)
+pub struct PortVersion {
+    pub semver: Version
+    pub revision: u64
+}
+
+/// The port version that `semver` and `revision` make: the semver text alone for revision 0
+/// (`0.6.0`), else the text, a dot and the revision (`0.6.0.1`).
+pub fn port_version_text(semver: str, revision: u64) -> str {
+    if revision == 0 {
+        return semver.clone()
+    }
+    "${semver}.${revision}"
+}
+
+/// The version this build reports wherever Rust prints `CARGO_PKG_VERSION`.
+pub fn current_version() -> str {
+    port_version_text(gest.ui.components.molecules.banner.VERSION, PORT_REVISION)
+}
+
+/// A release version (a tag without its leading `v`s): a semver version, revision 0; or
+/// `MAJOR.MINOR.PATCH.N`, with no pre-release or build part and N a decimal number without a
+/// leading zero, at least 1, that fits a `u64`. Anything else fails, as `Version.parse` does.
+/// A text that is semver is always read as semver, so `0.6.0-rc.1.2` stays a pre-release.
+pub fn PortVersion.parse(text: str) -> PortVersion fails { SemverError } {
+    let whole: Option<Version> = try Version.parse(text)
+    if whole is .Some(v) {
+        return PortVersion { semver: v, revision: 0 }
+    }
+    let bad = SemverError { text: text.clone() }
+    let dot: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            dot = .Some(i)
+        }
+    }
+    let .Some(k) = dot else { fail bad }
+    let base: Option<Version> = try Version.parse(text[0..k].clone())
+    let .Some(v) = base else { fail bad }
+    if !v.pre.is_empty() || !v.build.is_empty() {
+        fail bad
+    }
+    let (revision, end) = numeric(text, k + 1) ?? fail bad
+    if end != text.len() || revision == 0 {
+        fail bad
+    }
+    PortVersion { semver: v, revision }
+}
+
+/// The order of port versions: by semver (`Version.cmp`), then by revision.
+pub fn PortVersion.cmp(a: PortVersion, b: PortVersion) -> Ordering {
+    let s = a.semver.cmp(b.semver)
+    if s != .Equal { return s }
+    cmp_u64(a.revision, b.revision)
 }
 
 priv fn cmp_u64(a: u64, b: u64) -> Ordering {

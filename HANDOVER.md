@@ -4,7 +4,7 @@ The port of gest 0.6.0 to Blood is complete and in use, as the binary `grest`. I
 commands and the web server. The gate passes on macOS and on Linux, and CI runs it on each
 push to `main`.
 
-Eleven follow-up issues are open. One of them, issue 22, can lose data. It loses tags when the web
+Twelve follow-up issues are open. One of them, issue 22, can lose data. It loses tags when the web
 server and the command line write at the same moment, and Rust gest has the same race. Five decisions wait for the owner.
 
 Read `AGENTS.md` first for the rules of the work and the words that this page uses. This page gives
@@ -12,8 +12,8 @@ the state.
 
 ## What is done
 
-- **The port.** All 93 commands and the web server, with 2,849 tests. Of these, 1,339 port the
-  Rust tests, and 1,510 are extra tests. The gate compares the port's output with 300 recorded
+- **The port.** All 93 commands and the web server, with 2,858 tests. Of these, 1,339 port the
+  Rust tests, and 1,519 are extra tests. The gate compares the port's output with 300 recorded
   command outputs of the oracle.
 - **Linux.** The port builds and passes the gate on Arch Linux and on Ubuntu 24.04, x86_64.
 - **CI.** `.github/workflows/ci.yml` runs the cold gate on Ubuntu and on macOS. It builds the oracle
@@ -81,6 +81,7 @@ the same title.
 | 30 | With 2 to 4 workers and a clock before 1970, the port resets most connections and Rust does not | Fix the model of small worker pools in `web/server.blood` |
 | 29 | The check for empty tests accepts a test whose checks are always true, and two rules of the workers have no test | Make `port/scripts/reconcile_tests.py` reject constant checks |
 | 31 | Seven small gaps in the tests | The issue and its comment list each one |
+| 34 | Four gaps of the releases: the macOS binary needs macOS 15, an Intel Mac or an arm64 Linux machine gets the wrong archive, the glibc that the Linux binary needs is not measured, and `self-update` needs a public repository. Item 1, the version scheme, is done: see "Port revisions" in `PORTING.md` | Check whether Blood uses `MACOSX_DEPLOYMENT_TARGET` |
 
 Issues 23, 24 and 25 are the speed work that the owner put off until the port was done. Issues 27, 28
 and 30 need an unusual setup, such as a wrong clock.
@@ -90,12 +91,14 @@ and 30 need an unusual setup, such as a wrong clock.
 - **Send the report to the Blood project?** The report is `port/reports/blood-upstream-report.md`, and the owner sends it.
   It asks the runtime to skip its setting of glibc's malloc in a program with a thread pool. Nobody
   has sent it.
-- **Make the repository public, and choose a version scheme?** A tag `v<version>` now publishes a
-  release through `.github/workflows/release.yml`. But `grest self-update` sends no credentials, so
-  it finds a release only when `rahuldave/redgwest` is public. The version is fixed at 0.6.0, and
-  self-update installs only a newer release, so issue 34 asks for a version scheme. A release
-  must not hold an asset that starts with `gest-`, nor a second asset with `tar.gz` in its name.
-  The section "The binary is grest" of `PORTING.md` gives the reason for the first.
+- **Make the repository public?** A tag `v0.6.0` or `v0.6.0.N` publishes a release through
+  `.github/workflows/release.yml`. The section "Releases" of `README.md` says how. But
+  `grest self-update` sends no credentials, so it finds a release only when `rahuldave/redgwest` is
+  public. The owner chose the version scheme of issue 34, and it is built. A fix of the port gets the
+  next port revision, for example `0.6.0.1`, and the section "Port revisions" of `PORTING.md` gives
+  the rules. A release must not hold an asset that starts with `gest-`, nor a second asset with
+  `tar.gz` in its name. The section "The binary is grest" of `PORTING.md` gives the reason for the
+  first.
 - **Report issue 22 to gest?** The recommendation is yes.
 - **Add the owner's name and year to `LICENSE`?** It holds the MIT text of gest with its author's
   copyright only.

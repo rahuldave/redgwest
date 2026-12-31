@@ -236,3 +236,35 @@ test "extra::banner::build_info_takes_the_cargo_registry_of_the_oracle" {
         assert none.contains("pub const CARGO_REGISTRY_SRC: str = \"<cargo home>/registry/src/index.crates.io-1949cf8c6b5b557f\"\n")
     }
 }
+
+// Not in the Rust suite: build_info.py writes GREST_PORT_REVISION as PORT_REVISION (PORTING.md,
+// "Port revisions"): 0 when it is unset, and it refuses a value that is not a decimal number
+// without a leading zero within u64.
+test "extra::revision::build_info_writes_the_port_revision" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("gest-build-info")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let python = find_python3()
+        assert python is .Some(_)
+        let .Some(py) = python else { return }
+        let unset = run_build_info(py, "${t.path()}/a", "echo d", "echo s", [])?
+        assert unset.contains("\npub const PORT_REVISION: u64 = 0\n")
+        let one = run_build_info(py, "${t.path()}/b", "echo d", "echo s", ["GREST_PORT_REVISION=1"])?
+        assert one.contains("\npub const PORT_REVISION: u64 = 1\n")
+        let max = run_build_info(py, "${t.path()}/c", "echo d", "echo s", ["GREST_PORT_REVISION=18446744073709551615"])?
+        assert max.contains("\npub const PORT_REVISION: u64 = 18446744073709551615\n")
+        let k: u64 = 0
+        for bad in ["", "01", "-1", "+1", " 1", "1 ", "x", "1.0", "18446744073709551616"] {
+            k += 1
+            let why: str = try {
+                let _ = run_build_info(py, "${t.path()}/bad${k}", "echo d", "echo s", ["GREST_PORT_REVISION=${bad}"])?
+                "written"
+            } catch {
+                std.sys.IoError { kind, path } => path,
+                std.Malformed { .. } => "malformed",
+            }
+            assert why.contains("build_info.py: GREST_PORT_REVISION must be a decimal number")
+            assert !(std.sys.Fs.exists("${t.path()}/bad${k}/out.blood") ?? true)
+        }
+    }
+}

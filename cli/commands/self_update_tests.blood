@@ -742,3 +742,40 @@ test "extra::rename::self_update_names_grest_in_its_outcome_and_its_repository" 
         assert REPO_API == "https://api.github.com/repos/rahuldave/redgwest"
     }
 }
+
+// ---- Port revisions (PORTING.md, "Port revisions").
+
+test "extra::revision::a_release_tag_may_carry_a_port_revision" {
+    let a = "\"created_at\":\"x\",\"assets\":[{\"name\":\"n\",\"url\":\"u\"}]"
+    assert release_error("{\"tag_name\":\"v0.6.0.1\",${a}}") == "OK 0.6.0.1"
+    assert release_error("{\"tag_name\":\"v0.6.0-rc.1.2\",${a}}") == "OK 0.6.0-rc.1.2"
+    assert release_error("{\"tag_name\":\"v0.6.0+build.1\",${a}}") == "OK 0.6.0+build.1"
+    // A tag that is neither semver nor semver and a revision keeps the crate's SemVerError text.
+    assert release_error("{\"tag_name\":\"v0.6.0.0\",${a}}") == "SemVerError: release tag `v0.6.0.0` is not a semver version: unexpected character '.' after patch version number"
+    assert release_error("{\"tag_name\":\"v0.6.0.01\",${a}}") == "SemVerError: release tag `v0.6.0.01` is not a semver version: unexpected character '.' after patch version number"
+    assert release_error("{\"tag_name\":\"v0.6.0.1.2\",${a}}") == "SemVerError: release tag `v0.6.0.1.2` is not a semver version: unexpected character '.' after patch version number"
+    assert release_error("{\"tag_name\":\"v0.6.0.-1\",${a}}") == "SemVerError: release tag `v0.6.0.-1` is not a semver version: unexpected character '.' after patch version number"
+    assert release_error("{\"tag_name\":\"v0.6.0.99999999999999999999\",${a}}") == "SemVerError: release tag `v0.6.0.99999999999999999999` is not a semver version: unexpected character '.' after patch version number"
+}
+
+test "extra::revision::newer_means_semver_then_revision" {
+    assert is_greater_than("0.6.0", "0.6.0.1")
+    assert is_greater_than("0.6.0.1", "0.6.0.2")
+    assert is_greater_than("0.6.0.9", "0.6.1")
+    assert !is_greater_than("0.6.0.1", "0.6.0.1")
+    assert !is_greater_than("0.6.0.1", "0.6.0")
+    assert !is_greater_than("0.6.1", "0.6.0.9")
+    assert !is_greater_than("0.6.0", "0.6.0.0")
+    assert !is_greater_than("0.6.0.1", "0.6.0-rc.1.2")
+    // This build is revision 0.
+    assert is_greater("0.6.0.1") && !is_greater("0.6.0") && current_version() == "0.6.0"
+}
+
+test "extra::revision::a_greater_revision_of_the_same_semver_is_compatible" {
+    for (c, o) in [("0.6.0", "0.6.0.1"), ("0.6.0.1", "0.6.0.2"), ("0.6.0.1", "0.6.1"), ("0.6.0", "0.6.1.3"), ("1.2.0.4", "1.3.0"), ("2.0.0-alpha.0", "2.0.0.1")] {
+        assert is_compatible(c, o)
+    }
+    for (c, o) in [("0.6.0.1", "0.6.0.1"), ("0.6.0.2", "0.6.0.1"), ("0.6.0.1", "0.6.0"), ("0.6.0.1", "0.7.0"), ("0.6.0", "0.7.0.1"), ("0.6.0.1", "0.6.1-rc.1"), ("0.6.0", "0.6.0.0"), ("0.6.0.01", "0.6.1"), ("0.6.0+b", "0.6.0.1")] {
+        assert !is_compatible(c, o)
+    }
+}

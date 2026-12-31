@@ -12,8 +12,10 @@
 # packages, the reconcile self-test and reconcile_tests.py over all 12 work packages, the
 # namespace and stub gates, the program-name map's self-test, golden.sh with the port (./grest)
 # diffed against the golden records, the normalizer self-test on a fresh oracle run (its outputs
-# mapped with port/rename.tsv, golden.sh --oracle), and last the live locations again, which must
-# be unchanged. The golden records are port/golden/rust on macOS and port/golden/rust-linux on Linux:
+# mapped with port/rename.tsv, golden.sh --oracle), the port revision check (revision_check.sh:
+# a second, cold build of the tree with GREST_PORT_REVISION=1 in a private copy, then the
+# `revision_*` scenarios of self_update_check.py with both binaries), and last the live locations
+# again, which must be unchanged. The golden records are port/golden/rust on macOS and port/golden/rust-linux on Linux:
 # the oracle prints its platform, and 9 fraction digits in timestamps on Linux, 6 on macOS. Without oracle/gest-rust the oracle tests and the normalizer self-test fail; with
 # GEST_SKIP_ORACLE=1 they skip, and the self-test prints a SKIP line.
 #
@@ -121,6 +123,7 @@ if [ ! -f "$ROOT/oracle/gest-rust" ] && [ "${GEST_SKIP_ORACLE:-}" = 1 ]; then
 else
   step golden_selftest golden_selftest
 fi
+step port_revision sh "$SCRIPTS/revision_check.sh"
 bash "$SCRIPTS/snapshot_live.sh" >"$LOGS/live_after.txt" 2>&1
 step live_unchanged live_unchanged
 if [ $failed -eq 0 ]; then echo "gate: all steps passed ($MODE build); logs in $LOGS"; else echo "gate: FAILED ($MODE build); logs in $LOGS"; fi

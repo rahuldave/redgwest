@@ -3,6 +3,11 @@ name: Release
 # `grest self-update` and the update check of `grest version` read these releases. They look for
 # an asset named grest-<target>.tar.gz that holds one entry, grest.
 #
+# A tag is v<semver> or v<semver>.<N> (PORTING.md, "Port revisions"). <semver> must be the gest
+# version of the source, banner.VERSION. <N> is the port revision, a number from 1 with no leading
+# zero; without it the revision is 0. The build gets it as GREST_PORT_REVISION, and the binary
+# then reports <semver>.<N>. The tag reaches the shell only through GITHUB_REF_NAME.
+#
 # This workflow does not run the gate. Push the tag only on a commit whose CI run passed.
 permissions:
   contents: read
@@ -74,9 +79,39 @@ jobs:
             exit 1
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check the tag and find the port revision
+        run: |
+          # v<semver> or v<semver>.<N>: the numbers without leading zeros, N from 1. A semver
+          # pre-release or build part is refused: a release is cut only from the gest version.
+          tag=$GITHUB_REF_NAME
+          num='(0|[1-9][0-9]*)'
+          if printf '%s\n' "$tag" | grep -Eqx "v$num\.$num\.$num"; then
+            semver=${tag#v}
+            revision=0
+          elif printf '%s\n' "$tag" | grep -Eqx "v$num\.$num\.$num\.[1-9][0-9]*"; then
+            semver=${tag#v}
+            semver=${semver%.*}
+            revision=${tag##*.}
+          else
+            echo "tag $tag is not v<semver> or v<semver>.<N> (N a number from 1, no leading zero)"
+            exit 1
+          fi
+          # The revision must fit a u64, as build_info.py and the port read it.
+          if [ "${#revision}" -gt 20 ] || { [ "${#revision}" -eq 20 ] && [[ "$revision" > 18446744073709551615 ]]; }; then
+            echo "tag $tag: the port revision $revision does not fit a u64"
+            exit 1
+          fi
+          source=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' ui/components/molecules/banner.blood)
+          if [ "$semver" != "$source" ]; then
+            echo "tag $tag names gest $semver, but the source is gest $source (banner.VERSION)"
+            exit 1
+          fi
+          echo "GREST_PORT_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "tag $tag: gest $semver, port revision $revision"
       - name: Fetch Blood packages
         run: blood pkg fetch
       - name: Build
+        # GREST_PORT_REVISION comes from the step before; build_info.py refuses a bad value.
         run: port/scripts/build.sh
       - name: Pack and check the archive
         env:
@@ -144,7 +179,9 @@ jobs:
           test "$(ls assets | grep -c 'tar\.gz')" -eq 2
           test "$(ls assets | grep -c 'tar\.gz$')" -eq 2
           version=${GITHUB_REF_NAME#v}
-          notes="grest $version, the port of gest $version to Blood. Built from commit $GITHUB_SHA.
+          # The build job checked the tag: v<semver> or v<semver>.<N>. gest's version is <semver>.
+          gest_version=$(printf '%s\n' "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)(\.[0-9]+)?$/\1/')
+          notes="grest $version, the port of gest $gest_version to Blood. Built from commit $GITHUB_SHA.
 
           Targets: aarch64-apple-darwin (built on macOS 15) and x86_64-unknown-linux-gnu.
           The Linux binary was built on Ubuntu 24.04 (glibc 2.39), and it needs the system library libsqlite3.so.0.

@@ -12,8 +12,11 @@ namespace gest.cmdline.commands.self_update
 // does it: a temp file beside the executable, the old permissions, one rename. So the installed
 // file is always the old binary or the new one, whole, whatever fails or stops gest.
 
-/// The version this binary reports (`env!("CARGO_PKG_VERSION")`).
-pub const CURRENT_VERSION: str = "0.6.0"
+/// The version this binary reports (`env!("CARGO_PKG_VERSION")`): its port version, `0.6.0` or
+/// `0.6.0.N` for port revision N (PORTING.md, "Port revisions").
+pub fn current_version() -> str {
+    gest.cmdline.commands.version.current_version()
+}
 
 /// The GitHub API root of the release repository.
 pub const REPO_API: str = "https://api.github.com/repos/rahuldave/redgwest"
@@ -55,10 +58,10 @@ pub fn call(m: gest.cmdline.matches.Matches, context: gest.AppContext) needs { g
 pub fn outcome(updated: Option<str>) -> str needs { gest.ui.style.Themes, gest.ui.yansi.Switch } {
     let message = match updated {
         .Some(version) => gest.ui.components.molecules.success_message.Component.new("updated ${BIN_NAME}")
-            .field("previous version", CURRENT_VERSION)
+            .field("previous version", current_version())
             .field("new version", version),
         .None => gest.ui.components.molecules.success_message.Component.new("${BIN_NAME} is already up to date")
-            .field("version", CURRENT_VERSION),
+            .field("version", current_version()),
     }
     message.to_string()
 }
@@ -111,7 +114,7 @@ pub fn run(target: Option<str>) -> Option<str> needs { gest.cmdline.Services } f
         .Some(v) => v.clone(),
         .None => get_latest_release()?.version,
     }
-    if target_version != CURRENT_VERSION {
+    if target_version != current_version() {
         gest.cmdline.println("review the changelog: https://rahuldave.com/gest/changelog.html#${changelog_anchor(target_version)}")?
     }
     update(target)?
@@ -159,7 +162,7 @@ pub fn url_encode(s: str) -> str {
 /// extraction and the replacement.
 pub fn update(target: Option<str>) -> Option<str> needs { gest.cmdline.Services } fails { UpdateFailed, gest.io.Panic } {
     gest.cmdline.println("Checking target-arch... ${target_triple()}")?
-    gest.cmdline.println("Checking current version... v${CURRENT_VERSION}")?
+    gest.cmdline.println("Checking current version... v${current_version()}")?
     let release = match target {
         .Some(v) => {
             let tag = "v${v}"
@@ -270,22 +273,36 @@ pub fn newer_releases() -> Vec<Release> needs { std.sys.Env, std.sys.Fs, std.sys
     out
 }
 
-priv fn parse_version(v: str) -> Option<gest.cmdline.commands.version.Version> {
-    let p: Option<gest.cmdline.commands.version.Version> = try gest.cmdline.commands.version.Version.parse(v)
+/// A release version as a port version: semver, or semver and a port revision.
+priv fn parse_version(v: str) -> Option<gest.cmdline.commands.version.PortVersion> {
+    let p: Option<gest.cmdline.commands.version.PortVersion> = try gest.cmdline.commands.version.PortVersion.parse(v)
     p
 }
 
-/// `version::bump_is_greater(CURRENT_VERSION, other)`, false when `other` is no semver version.
+/// `version::bump_is_greater(CARGO_PKG_VERSION, other)` with this build's port version.
 pub fn is_greater(other: str) -> bool {
+    is_greater_than(current_version(), other)
+}
+
+/// `version::bump_is_greater(current, other)` for port versions: semver first, then the port
+/// revision. False when either is no port version.
+pub fn is_greater_than(current: str, other: str) -> bool {
     let .Some(o) = parse_version(other) else { return false }
-    let .Some(c) = parse_version(CURRENT_VERSION) else { return false }
+    let .Some(c) = parse_version(current) else { return false }
     o.cmp(c) == .Greater
 }
 
-/// `version::bump_is_compatible(current, other)`; false when either is no semver version.
+/// `version::bump_is_compatible(current, other)` for port versions; false when either is no port
+/// version. The same semver with a greater port revision is compatible; otherwise the crate's
+/// rule decides on the semver parts.
 pub fn is_compatible(current: str, other: str) -> bool {
-    let .Some(c) = parse_version(current) else { return false }
-    let .Some(o) = parse_version(other) else { return false }
+    let .Some(cp) = parse_version(current) else { return false }
+    let .Some(op) = parse_version(other) else { return false }
+    let c = cp.semver
+    let o = op.semver
+    if o.cmp(c) == .Equal && op.revision > cp.revision {
+        return true
+    }
     if !c.pre.is_empty() {
         return c.major == o.major && (o.minor > c.minor || (c.minor == o.minor && o.cmp(c) == .Greater))
     }
@@ -298,7 +315,7 @@ pub fn is_compatible(current: str, other: str) -> bool {
     false
 }
 
-/// `cmp_releases_newest_first`: semver descending, a version that does not parse last.
+/// `cmp_releases_newest_first`: port version descending, a version that does not parse last.
 priv fn compare_desc(a: str, b: str) -> Ordering {
     let va = parse_version(a)
     let vb = parse_version(b)
@@ -322,9 +339,10 @@ pub fn choose_latest_release(releases: Vec<Release>) -> Option<Release> needs { 
         }
     }
     newer.sort_by { a, b => compare_desc(a.version, b.version) }
+    let current = current_version()
     let compatible: Vec<Release> = []
     for r in newer {
-        if is_compatible(CURRENT_VERSION, r.version) {
+        if is_compatible(current, r.version) {
             compatible.push(r.clone())
         }
     }
@@ -338,8 +356,8 @@ pub fn choose_latest_release(releases: Vec<Release>) -> Option<Release> needs { 
         gest.cmdline.println("up-to-date.")?
         return .None
     }
-    gest.cmdline.println("New release found! v${CURRENT_VERSION} --> v${chosen.version}")?
-    let qualifier: str = if is_compatible(CURRENT_VERSION, chosen.version) { "" } else { "*NOT* " }
+    gest.cmdline.println("New release found! v${current} --> v${chosen.version}")?
+    let qualifier: str = if is_compatible(current, chosen.version) { "" } else { "*NOT* " }
     gest.cmdline.println("New release is ${qualifier}compatible")?
     .Some(chosen)
 }
@@ -444,7 +462,8 @@ pub fn parse_release(body: Vec<u8>) -> Release fails { UpdateFailed } {
 
 /// `ReleaseDto::into_release` without a tag prefix: `tag_name`, `created_at` and `assets` are
 /// required, each asset needs `url` and then `name`, and the version, the tag without its leading
-/// `v`s, must be semver.
+/// `v`s, must be a port version (semver, or semver and a port revision). The error names semver,
+/// as the crate's does.
 pub fn into_release(dto: gest.cmdline.commands.version.ReleaseDto) -> Release fails { UpdateFailed } {
     let .Some(tag) = dto.tag_name else {
         fail missing_field("tag_name")

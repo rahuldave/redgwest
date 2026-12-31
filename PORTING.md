@@ -2153,7 +2153,8 @@ launcher killed by a signal shows the raw wait status (the signal number), as Ru
   from an inherited one.
 - In local mode the watcher reports a change from startup, most likely the reload socket in
   `.gest/`, about 0.05 to 0.2 s after the start. notify reports it at once. A client that opens
-  `/events` within that time gets one extra ping. (Fixed in round 9: see "Web issues, round 9".)
+  `/events` within that time gets one extra ping. (Fixed in round 9. The section "Web issues, round 9"
+  tells how.)
 
 ### WP07 review fixes, round 2 (proxy and redirect redesign)
 
@@ -2303,7 +2304,7 @@ unit suite passed 4 times out of 5, the integration suite 0 times. These tests f
 - `extra::web::server::it_answers_like_the_oracle_byte_for_byte` failed in 1 run, at
   `wire_head_over_buffer_limit`. The oracle answered 404, and the port answered 431. The cause is
   probably that hyper checks its buffer limit after each read, so its answer depends on how the
-  head arrives. This was not checked.
+  head arrives. Nobody checked that cause.
 
 Without load, each of these passed.
 
@@ -2950,7 +2951,7 @@ oracle does not.** The difference shows only with the clock before 1970, in
 **Deviation, open: a bad `TOKIO_WORKER_THREADS`.** When the value is 0, negative, not a number,
 or has a space, every Rust command panics at start and exits 101, also `task list` and `--help`.
 With 100000, `serve` panics after 30 s. The port runs normally in each case and uses the number of
-cores. This is so at a normal clock too.
+cores. The port does the same at a normal clock too.
 
 **Deviation, open: an avatar fetch goes on after the client leaves.** Rust drops the fetch when the
 client closes the connection. The port finishes it, writes the avatar cache file and the log line.
@@ -3349,3 +3350,62 @@ runs did not repeat that number.
 **Follow-up.** The Blood runtime is the better place for the fix. A runtime that skipped its tuning in
 a process with a thread pool would give the server glibc's defaults with no cost in speed. A report
 for the Blood project asks for that or for an opt-out.
+
+### Port revisions
+
+The port has a fourth version number of its own, the port revision. It is a deliberate difference
+from Rust, and the owner chose it. The port must report gest's version, 0.6.0, so that its output
+matches the oracle. But `self-update` and the update check of `version` take only a release that is
+newer than the running binary. So after the release `v0.6.0`, no fix of the port could reach a user.
+
+**The scheme.** The port version is the gest version and the port revision, for example `0.6.0.1`.
+Revision 0 is written without the fourth number, as `0.6.0`. The source holds revision 0, so every
+test and every golden output stays the same as the oracle's. A release build sets the revision:
+
+- `port/scripts/build_info.py` reads the variable `GREST_PORT_REVISION` and writes it into
+  `ui/components/molecules/build_info.blood` as `PORT_REVISION`. When the variable is not set, the
+  revision is 0. A value that is not a decimal number without a leading zero, or that does not fit a
+  `u64`, stops the build with exit 2. `port/scripts/build.sh` puts the checked-in file back after the
+  build, as before.
+- `gest.cmdline.commands.version.current_version()` gives the port version. The port prints it
+  in each place where Rust prints `CARGO_PKG_VERSION`. These places are the line of `--version`
+  and `-V`, the version line of the banner of `version`, and the self-update lines "Checking current
+  version...", "New release found!", "previous version" and "version". The User-Agent
+  `self-update/1.3.3` names the crate's version and does not change.
+
+**Tags and order.** A release tag is `v<semver>` or `v<semver>.<N>`. `PortVersion.parse` in
+`cli/commands/version.blood` reads a tag without its leading `v`s:
+
+- A text that semver accepts is a semver version with revision 0. So `0.6.0-rc.1.2` stays a
+  pre-release, and `0.6.0+build.1` keeps its build part.
+- Otherwise the text must be `MAJOR.MINOR.PATCH.N`, with no pre-release or build part. N is a decimal
+  number from 1, without a leading zero, that fits a `u64`. So `0.6.0.0`, `0.6.0.01`, `0.6.0.-1` and
+  `0.6.0.1.2` are no port version.
+- A tag that is no port version is treated as a tag that is not semver was treated before. The
+  listings skip it, and `self-update` fails on it with the same `SemVerError` text.
+
+Port versions are ordered by semver first, with semver's own order, and then by the revision. So
+`0.6.1` is newer than `0.6.0.9`, and `0.6.0.2` is newer than `0.6.0.1`. Build metadata takes part
+in semver's order, so `0.6.0+b` sorts above `0.6.0.5`.
+
+**Compatible releases.** `self-update` prefers the newest compatible release, by the rule
+`bump_is_compatible` of the self_update crate. A release with the same semver and a greater revision
+is compatible. For any other pair the crate's rule decides on the semver parts. For example,
+`0.6.1` is compatible with `0.6.0.1`, and `0.7.0` is not.
+
+**`--target`.** `self-update --target 0.6.0.2` looks up the tag `v0.6.0.2`, as Rust looks up
+`v<target>`. The line "review the changelog" is left out when the target is the running port version.
+
+**Tests.** The unit tests `extra::revision::...` in `cli/commands/version_tests.blood`,
+`cli/commands/self_update_tests.blood` and `ui/components/molecules/banner_tests.blood` check the
+parse, the order, the rule for compatible releases, the version text and `build_info.py`.
+
+The gate step `port_revision` runs `port/scripts/revision_check.sh`. The script builds a second
+binary with `GREST_PORT_REVISION=1` in a private copy of the tree, with a new store, so the build is
+cold in both modes of the gate. The step took about 1 minute on the Mac. Then the script runs the
+`revision_*` scenarios of `port/scripts/self_update_check.py` against a local release server, with
+`./grest` and with the second binary. The integration suite runs the scenarios of the revision-0
+binary too.
+
+**Releases.** `.github/workflows/release.yml` takes the revision from the tag, and the section
+"Releases" of `README.md` says how to cut one.

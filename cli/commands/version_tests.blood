@@ -438,3 +438,85 @@ test "extra::version::proxy_values_are_taken_apart_as_hyper_util_does" {
     assert curl_of("http://[::1%25lo0]:9") == "http://[::1%25lo0]:9"
     assert curl_of("https://[::1]:9") == "https://[::1]:9"
 }
+
+// ---- Port revisions (PORTING.md, "Port revisions").
+
+priv fn port(s: str) -> Option<PortVersion> {
+    let r: Option<PortVersion> = try PortVersion.parse(s)
+    r
+}
+
+priv fn pcmp(a: str, b: str) -> Ordering {
+    let x = port(a) ?? PortVersion { semver: Version { major: 0, minor: 0, patch: 0, pre: "?", build: "?" }, revision: 0 }
+    let y = port(b) ?? PortVersion { semver: Version { major: 0, minor: 0, patch: 0, pre: "?", build: "?" }, revision: 0 }
+    x.cmp(y)
+}
+
+test "extra::revision::a_tag_is_semver_or_semver_and_a_revision" {
+    // Semver alone is revision 0, a pre-release and build metadata included.
+    for s in ["0.6.0", "1.0.0-rc.1", "0.6.0+build.1", "0.6.0-rc.1.2"] {
+        let p = port(s)
+        assert p is .Some(v) && v.revision == 0
+    }
+    // `0.6.0-rc.1.2` is a valid pre-release, and stays one.
+    assert port("0.6.0-rc.1.2") == .Some(PortVersion { semver: Version { major: 0, minor: 6, patch: 0, pre: "rc.1.2", build: "" }, revision: 0 })
+    assert port("0.6.0+build.1") == .Some(PortVersion { semver: Version { major: 0, minor: 6, patch: 0, pre: "", build: "build.1" }, revision: 0 })
+    assert port("0.6.0.1") == .Some(PortVersion { semver: Version { major: 0, minor: 6, patch: 0, pre: "", build: "" }, revision: 1 })
+    assert port("0.6.0.18446744073709551615") is .Some(v) && v.revision == 18446744073709551615
+    assert port("10.20.30.42") is .Some(w) && w.revision == 42 && w.semver.patch == 30
+    // Revision 0 has no fourth number; no leading zero, no sign, one revision, within u64, and
+    // no revision after a pre-release or build part.
+    for s in ["0.6.0.0", "0.6.0.01", "0.6.0.-1", "0.6.0.+1", "0.6.0.1.2", "0.6.0.", "0.6.0.x", "0.6.0.1x", "0.6.0.18446744073709551616", "0.6.0.99999999999999999999999", "0.6.0-rc.01.1", "0.6.0.1-rc.1", "0.6.0.1+b", "0.6", "v0.6.0.1", " 0.6.0.1", "0.6.0.1 ", "junk", ""] {
+        assert port(s).is_none()
+    }
+    // Build metadata may hold a numeric part with a leading zero: semver, revision 0.
+    assert port("0.6.0+b.01") is .Some(b) && b.revision == 0
+}
+
+test "extra::revision::versions_order_by_semver_then_by_revision" {
+    assert pcmp("0.6.0.1", "0.6.0") == .Greater
+    assert pcmp("0.6.0", "0.6.0.1") == .Less
+    assert pcmp("0.6.0.2", "0.6.0.1") == .Greater
+    assert pcmp("0.6.0.10", "0.6.0.9") == .Greater
+    assert pcmp("0.6.0.1", "0.6.0.1") == .Equal
+    assert pcmp("0.6.1", "0.6.0.9") == .Greater
+    assert pcmp("0.6.1-rc.1", "0.6.0.9") == .Greater
+    assert pcmp("0.6.0-rc.1", "0.6.0.1") == .Less
+    assert pcmp("0.7.0.1", "0.6.9.99") == .Greater
+    // Semver decides first: build metadata orders above none, whatever the revision.
+    assert pcmp("0.6.0+b", "0.6.0.5") == .Greater
+}
+
+test "extra::revision::the_update_notice_compares_port_versions" {
+    assert newer_than("0.6.0", "0.6.0.1") == .Some("0.6.0.1")
+    assert newer_than("0.6.0.1", "0.6.0.1") == .None
+    assert newer_than("0.6.0.1", "0.6.0") == .None
+    assert newer_than("0.6.0.1", "0.6.0.2") == .Some("0.6.0.2")
+    assert newer_than("0.6.0.9", "0.6.1") == .Some("0.6.1")
+    assert newer_than("0.6.0.1", "0.6.0.01") == .None
+    assert newer_than("0.6.0", "0.6.0.0") == .None
+    assert newer_than("junk", "0.6.1") == .None
+    // This build is revision 0: a revision of 0.6.0 is newer.
+    assert PORT_REVISION == 0
+    assert newer_than_current("0.6.0.1") == .Some("0.6.0.1")
+}
+
+test "extra::revision::the_version_text_adds_the_revision_after_0" {
+    assert port_version_text("0.6.0", 0) == "0.6.0"
+    assert port_version_text("0.6.0", 1) == "0.6.0.1"
+    assert port_version_text("0.6.0", 18446744073709551615) == "0.6.0.18446744073709551615"
+    assert current_version() == port_version_text(gest.ui.components.molecules.banner.VERSION, PORT_REVISION)
+    assert current_version() == "0.6.0"
+    assert version_line() == "grest ${current_version()} (rahuldave)"
+    // Each text it writes reads back as the same port version.
+    for r in [1u64, 2, 9, 10, 18446744073709551615] {
+        assert port(port_version_text("0.6.0", r)) is .Some(v) && v.revision == r
+    }
+}
+
+test "extra::revision::a_listing_keeps_revision_tags_and_skips_bad_ones" {
+    let a = "\"created_at\":\"x\",\"assets\":[]"
+    let body = "[{\"tag_name\":\"v0.6.0.2\",${a}},{\"tag_name\":\"v0.6.0.0\",${a}},{\"tag_name\":\"v0.6.0.01\",${a}},{\"tag_name\":\"v0.6.0.1.2\",${a}},{\"tag_name\":\"v0.6.0-rc.1.2\",${a}},{\"tag_name\":\"v0.6.0.99999999999999999999\",${a}},{\"tag_name\":\"vv0.6.0.1\",${a}},{\"tag_name\":\"v0.6.0\",${a}}]"
+    let got: Option<Vec<str>> = try parse_page(body)
+    assert got == .Some(["0.6.0.2", "0.6.0-rc.1.2", "0.6.0.1", "0.6.0"])
+}

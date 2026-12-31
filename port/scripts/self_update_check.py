@@ -2,7 +2,17 @@
 """Black-box checks of `grest self-update` and of the update check of `grest version` against a fake
 GitHub release server.
 
-Usage: self_update_check.py GEST_BINARY [SCENARIO ...]
+Usage: self_update_check.py GEST_BINARY [--revision-binary BINARY] [SCENARIO ...]
+       self_update_check.py --list [SCENARIO ...]
+
+Each SCENARIO is a name or a shell pattern (`revision_*`); with none, every scenario runs. --list
+prints the names that the patterns select, and runs nothing.
+
+The scenarios named `revision_*` check port revisions (PORTING.md, "Port revisions"): release
+tags `v<semver>.<N>`, their order and the version texts. Those of a revision-0 binary run with
+GEST_BINARY. Those of a revision-1 binary need --revision-binary, a binary built with
+GREST_PORT_REVISION=1 (port/scripts/revision_check.sh builds one); without it they print a SKIP
+line.
 
 The Rust oracle cannot be pointed at a fake server (rustls refuses it), so the expected output
 here is self_update 1.3.3 and self-replace 1.5.1 read from their source (see PORTING.md Addenda,
@@ -26,6 +36,7 @@ scenario and exits 0 when every one passed.
 """
 
 import http.server
+import fnmatch
 import io
 import json
 import os
@@ -308,6 +319,13 @@ class Failure(Exception):
 def expect(cond, what):
     if not cond:
         raise Failure(what)
+
+
+def outcome_lines(action, fields):
+    """success_message's text, without colour: the action, then the fields as `key  value`
+    lines, each key padded to the longest."""
+    w = max(len(k) for k, _ in fields)
+    return "  \u2713  %s\n\n%s\n" % (action, "\n".join("  %s  %s" % (k.ljust(w), v) for k, v in fields))
 
 
 def same_file(path, data):
@@ -745,6 +763,147 @@ def sc_hostile_archives(ctx):
             expect(got == 0o755, "%s: mode %o" % (name, got))
 
 
+# ---- Port revisions (PORTING.md, "Port revisions") ---------------------------------------------
+
+def listing_header(current, latest):
+    """The lines self-update prints before the listing's choice: the changelog line when the
+    latest release is not the running version, the target and the running version."""
+    head = "" if latest == current else "review the changelog: https://rahuldave.com/gest/changelog.html#v%s\n" % latest
+    return (head + "Checking target-arch... " + TARGET + "\n"
+            "Checking current version... v%s\n"
+            "Checking latest released version... " % current)
+
+
+def update_by_listing(ctx, binary, current, listing, latest, chosen, count):
+    """self-update with no target: it installs `chosen`, the newest of `count` compatible ones."""
+    sb = ctx.sandbox(binary)
+    CONFIG.update(latest=release(latest), list=[release(v) for v in listing],
+                  archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update"])
+    expect(code == 0, "exit %d stderr %r stdout %r" % (code, err, out))
+    want = (listing_header(current, latest) + "v%s (%d versions compatible)\n" % (chosen, count)
+            + "New release found! v%s --> v%s\n" % (current, chosen) + "New release is compatible\n"
+            + status_block(sb.exe) + "Downloading...\nExtracting archive... Done\nReplacing binary file... Done\n")
+    expect(out.startswith(want), "stdout %r, wanted it to start %r" % (out, want))
+    tail = outcome_lines("updated grest", [("previous version", current), ("new version", chosen)])
+    expect(out.endswith(tail), "stdout %r, wanted it to end %r" % (out, tail))
+    expect(same_file(sb.exe, NEW), "the new binary was not installed")
+
+
+def up_to_date(ctx, binary, current, listing, latest):
+    sb = ctx.sandbox(binary)
+    old = open(sb.exe, "rb").read()
+    CONFIG.update(latest=release(latest), list=[release(v) for v in listing])
+    code, out, err = sb.run(["self-update"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    want = listing_header(current, latest) + "up-to-date.\n" + outcome_lines("grest is already up to date", [("version", current)])
+    expect(out == want, "stdout %r, wanted %r" % (out, want))
+    expect(same_file(sb.exe, old), "the binary changed")
+
+
+def notice(ctx, binary, listing):
+    """The update notice of `version` for a listing, or None when it shows none."""
+    sb = ctx.sandbox(binary)
+    CONFIG.update(list=[release(v) for v in listing])
+    code, out, err = sb.run(["version"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    mark = "\n\na newer version is available "
+    if mark not in out:
+        return None
+    rest = out[out.index(mark) + len(mark):]
+    expect(rest.endswith("\nrun grest self-update to upgrade\n"), "stdout %r" % out)
+    return rest.split("\n")[0]
+
+
+def sc_revision_0_updates_to_a_port_revision(ctx):
+    update_by_listing(ctx, ctx.binary, "0.6.0", ["0.6.0.1", "0.6.0"], "0.6.0.1", "0.6.0.1", 1)
+
+
+def sc_revision_0_prefers_a_new_patch_over_a_revision(ctx):
+    update_by_listing(ctx, ctx.binary, "0.6.0", ["0.6.0.9", "0.6.1", "0.6.0.1"], "0.6.0.9", "0.6.1", 3)
+
+
+def sc_revision_0_looks_up_a_four_part_tag(ctx):
+    sb = ctx.sandbox()
+    CONFIG.update(tag=release("0.6.0.2"), archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.0.2"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    want = ("review the changelog: https://rahuldave.com/gest/changelog.html#v0.6.0.2\n"
+            "Checking target-arch... " + TARGET + "\n"
+            "Checking current version... v0.6.0\n"
+            "Looking for tag: v0.6.0.2\n")
+    expect(out.startswith(want), "stdout %r, wanted it to start %r" % (out, want))
+    expect(out.endswith(outcome_lines("updated grest", [("previous version", "0.6.0"), ("new version", "0.6.0.2")])), "stdout %r" % out)
+    expect(CONFIG.get("seen", [])[:1] == ["/api" + REPO + "/releases/tags/v0.6.0.2"], "requests %r" % CONFIG.get("seen"))
+    expect(same_file(sb.exe, NEW), "the new binary was not installed")
+
+
+def sc_revision_0_notices_a_port_revision(ctx):
+    got = notice(ctx, ctx.binary, ["0.6.0.1", "0.6.0"])
+    expect(got == "0.6.0.1", "notice %r" % got)
+    for listing in (["0.6.0"], ["0.6.0.0", "0.6.0"], ["0.6.0.01"], ["0.6.0.1.2"], ["0.6.0-rc.1.2"]):
+        got = notice(ctx, ctx.binary, listing)
+        expect(got is None, "%r: notice %r" % (listing, got))
+
+
+def sc_revision_0_skips_tags_that_are_no_port_version(ctx):
+    # A tag that is neither semver nor semver and a revision is skipped, as a tag that is not
+    # semver always was: v0.6.0.0, a leading zero, two revisions.
+    up_to_date(ctx, ctx.binary, "0.6.0", ["0.6.0.0", "0.6.0.01", "0.6.0.1.2", "0.6.0"], "0.6.0")
+
+
+def sc_revision_1_reports_its_version(ctx):
+    sb = ctx.sandbox(ctx.rev_binary)
+    code, out, err = sb.run(["--version"])
+    expect(code == 0 and out == "grest 0.6.0.1 (rahuldave)\n", "exit %d stdout %r" % (code, out))
+    code, out, err = sb.run(["-V"])
+    expect(code == 0 and out == "grest 0.6.0.1 (rahuldave)\n", "exit %d stdout %r" % (code, out))
+    CONFIG.update(list=[])
+    code, out, err = sb.run(["version"])
+    expect(code == 0 and "\nv0.6.0.1 " in out and "v0.6.0 " not in out, "exit %d stdout %r" % (code, out))
+
+
+def sc_revision_1_is_up_to_date_at_its_revision(ctx):
+    up_to_date(ctx, ctx.rev_binary, "0.6.0.1", ["0.6.0.1", "0.6.0"], "0.6.0.1")
+    up_to_date(ctx, ctx.rev_binary, "0.6.0.1", ["0.6.0", "0.5.0"], "0.6.0")
+
+
+def sc_revision_1_updates_to_a_newer_revision(ctx):
+    update_by_listing(ctx, ctx.rev_binary, "0.6.0.1", ["0.6.0.1", "0.6.0.2", "0.6.0"], "0.6.0.1", "0.6.0.2", 1)
+
+
+def sc_revision_1_prefers_a_new_patch_over_a_revision(ctx):
+    update_by_listing(ctx, ctx.rev_binary, "0.6.0.1", ["0.6.0.9", "0.6.1", "0.6.0.1"], "0.6.0.9", "0.6.1", 2)
+
+
+def sc_revision_1_notices_only_a_newer_one(ctx):
+    for listing, want in ((["0.6.0.2", "0.6.0.1"], "0.6.0.2"), (["0.6.1"], "0.6.1"), (["0.6.0.1"], None),
+                          (["0.6.0"], None), (["0.6.0-rc.1.2"], None), (["0.6.0.0"], None)):
+        got = notice(ctx, ctx.rev_binary, listing)
+        expect(got == want, "%r: notice %r, wanted %r" % (listing, got, want))
+
+
+def sc_revision_1_targets_its_own_version(ctx):
+    # The changelog line is left out when the target is the running version, 0.6.0.1.
+    sb = ctx.sandbox(ctx.rev_binary)
+    CONFIG.update(tag=release("0.6.0.1"), archive=targz([(BIN, NEW, 0o755, tarfile.REGTYPE)]))
+    code, out, err = sb.run(["self-update", "--target", "0.6.0.1"])
+    expect(code == 0, "exit %d stderr %r" % (code, err))
+    want = "Checking target-arch... " + TARGET + "\nChecking current version... v0.6.0.1\nLooking for tag: v0.6.0.1\n"
+    expect(out.startswith(want), "stdout %r, wanted it to start %r" % (out, want))
+
+
+# Scenarios of a binary built with GREST_PORT_REVISION=1 (--revision-binary).
+REVISION_SCENARIOS = {
+    "revision_1_reports_its_version",
+    "revision_1_is_up_to_date_at_its_revision",
+    "revision_1_updates_to_a_newer_revision",
+    "revision_1_prefers_a_new_patch_over_a_revision",
+    "revision_1_notices_only_a_newer_one",
+    "revision_1_targets_its_own_version",
+}
+
+
 SCENARIOS = [
     ("success_keeps_the_old_mode", sc_success_keeps_mode),
     ("the_first_entry_named_gest_wins", sc_dot_slash_entry_first_match),
@@ -769,20 +928,32 @@ SCENARIOS = [
     ("signals_leave_no_child_and_no_extra_temp_file", sc_signals_leave_no_child),
     ("hostile_archives_unpack_as_tar_does", sc_hostile_archives),
     ("ignored_signals_do_not_stop_the_download", sc_ignored_signals_do_not_stop_the_download),
+    ("revision_0_updates_to_a_port_revision", sc_revision_0_updates_to_a_port_revision),
+    ("revision_0_prefers_a_new_patch_over_a_revision", sc_revision_0_prefers_a_new_patch_over_a_revision),
+    ("revision_0_looks_up_a_four_part_tag", sc_revision_0_looks_up_a_four_part_tag),
+    ("revision_0_notices_a_port_revision", sc_revision_0_notices_a_port_revision),
+    ("revision_0_skips_tags_that_are_no_port_version", sc_revision_0_skips_tags_that_are_no_port_version),
+    ("revision_1_reports_its_version", sc_revision_1_reports_its_version),
+    ("revision_1_is_up_to_date_at_its_revision", sc_revision_1_is_up_to_date_at_its_revision),
+    ("revision_1_updates_to_a_newer_revision", sc_revision_1_updates_to_a_newer_revision),
+    ("revision_1_prefers_a_new_patch_over_a_revision", sc_revision_1_prefers_a_new_patch_over_a_revision),
+    ("revision_1_notices_only_a_newer_one", sc_revision_1_notices_only_a_newer_one),
+    ("revision_1_targets_its_own_version", sc_revision_1_targets_its_own_version),
 ]
 
 
 class Context:
-    def __init__(self, binary, root, port):
+    def __init__(self, binary, root, port, rev_binary=None):
         self.binary = binary
+        self.rev_binary = rev_binary
         self.root = root
         self.port = port
         self.images = []
         self.n = 0
 
-    def sandbox(self, exe_dir=None):
+    def sandbox(self, binary=None, exe_dir=None):
         self.n += 1
-        return Sandbox(os.path.join(self.root, "sb%d" % self.n), self.binary, self.port, exe_dir)
+        return Sandbox(os.path.join(self.root, "sb%d" % self.n), binary or self.binary, self.port, exe_dir)
 
     def disk_image(self, mb):
         self.n += 1
@@ -811,9 +982,29 @@ def network_is_blocked(root):
     return r.returncode == 7 and time.time() - t0 < 3
 
 
+def selected(patterns):
+    return [(name, fn) for name, fn in SCENARIOS
+            if not patterns or any(fnmatch.fnmatchcase(name, p) for p in patterns)]
+
+
 def main():
-    binary = os.path.abspath(sys.argv[1])
-    only = set(sys.argv[2:])
+    args = sys.argv[1:]
+    if args[:1] == ["--list"]:
+        for name, _ in selected(args[1:]):
+            print(name)
+        return
+    if not args or args[0].startswith("-"):
+        sys.exit(__doc__)
+    binary = os.path.abspath(args.pop(0))
+    rev_binary = None
+    if args[:1] == ["--revision-binary"]:
+        if len(args) < 2:
+            sys.exit(__doc__)
+        rev_binary = os.path.abspath(args[1])
+        args = args[2:]
+    chosen = selected(args)
+    if not chosen:
+        sys.exit("no scenario matches %r" % args)
     root = tempfile.mkdtemp(prefix="gest-su-")
     with open(os.path.join(root, "net.sb"), "w") as f:
         f.write(PROFILE)
@@ -825,11 +1016,12 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.handle_error = lambda *a: None  # a client gest killed mid-response
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ctx = Context(binary, root, port)
+    ctx = Context(binary, root, port, rev_binary)
     failed = 0
     try:
-        for name, fn in SCENARIOS:
-            if only and name not in only:
+        for name, fn in chosen:
+            if name in REVISION_SCENARIOS and rev_binary is None:
+                print("SKIP %s (needs --revision-binary)" % name)
                 continue
             CONFIG.clear()
             try:
