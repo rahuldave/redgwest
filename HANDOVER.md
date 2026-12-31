@@ -92,7 +92,7 @@ and 30 need an unusual setup, such as a wrong clock.
   It asks the runtime to skip its setting of glibc's malloc in a program with a thread pool. Nobody
   has sent it.
 - **Make the repository public?** A tag `v0.6.0` or `v0.6.0.N` publishes a release through
-  `.github/workflows/release.yml`. The section "Releases" of `README.md` says how. But
+  `.github/workflows/release.yml`. The section "Releases" of `DEVELOPING.md` says how. But
   `grest self-update` sends no credentials, so it finds a release only when `rahuldave/redgwest` is
   public. The owner chose the version scheme of issue 34, and it is built. A fix of the port gets the
   next port revision, for example `0.6.0.1`, and the section "Port revisions" of `PORTING.md` gives
@@ -127,7 +127,7 @@ and 30 need an unusual setup, such as a wrong clock.
 
 ## What is not in git
 
-- **The oracle**, `oracle/gest-rust`. Build it as `README.md` says.
+- **The oracle**, `oracle/gest-rust`. Build it as `DEVELOPING.md` says.
 - **The Blood stores**, `.blood/` in the root and in `tests/integration`.
 - **The Linux working copy**, `~/Projects/redgwest-linux` on `revenant`. Its oracle was built from
   `~/Projects/gest-oracle-src` into `~/Projects/gest-oracle-target`.
@@ -139,7 +139,7 @@ Nobody has done either yet, so this section is a plan and not a record.
 
 For a new version of gest:
 
-1. Build the new oracle, and set the new commit in `README.md` and in `.github/workflows/ci.yml`.
+1. Build the new oracle, and set the new commit in `DEVELOPING.md` and in `.github/workflows/ci.yml`.
 2. Run the scripts that `port/README.md` names to make the inventory again. Compare `port/tests.tsv`
    with the old one to find the new and the changed tests.
 3. Record the golden outputs again on each system. On macOS the command is

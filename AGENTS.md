@@ -14,7 +14,7 @@ for the owner.
   "Machines" describes.
 - **The port** is the Blood code in this repository, and its binary `./grest`.
 - **The oracle** is the Rust gest 0.6.0 binary at `oracle/gest-rust`. The tests run it next to the port
-  and compare the results. It is not in git. The section "Get the oracle" of `README.md` says how to
+  and compare the results. It is not in git. The section "Get the oracle" of `DEVELOPING.md` says how to
   build it.
 - **The gate** is `port/scripts/gate.sh`. It runs every check of the port in order.
 - **A ported test** is a Blood test that ports one of the 1,339 Rust tests. **An extra test** is any
@@ -43,7 +43,8 @@ The port behaves like the Rust program. It prints the same bytes, writes the sam
 
 | Path | What it holds |
 |---|---|
-| `README.md` | How to install Blood, build the port, build the oracle and run the gate |
+| `README.md` | For users: how to install `grest` and how to use it |
+| `DEVELOPING.md` | How to install Blood, build the port, build the oracle, run the gate and cut a release |
 | `PORTING.md` | The handbook: Blood conventions, how each Rust library was replaced, test rules, traps, and an addendum for each round of work with its deviations |
 | `HANDOVER.md` | The state of the work and the open items |
 | `port/README.md` | The inventory of gest: modules, tests, command line, web routes, storage |

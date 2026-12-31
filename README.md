@@ -1,92 +1,165 @@
-# gest in Blood
+# grest
 
-This repository is a port of gest 0.6.0 from Rust to the Blood language. gest is a command line issue
-tracker with a web dashboard. The port behaves like the Rust program. It prints the same bytes, writes
-the same database rows and `.gest/` files, and serves the same web URLs. The Rust source is
-https://github.com/rahuldave/gest, at commit c684949.
+`grest` is a command line issue tracker with a web dashboard, made for work with AI coding agents.
+It keeps tasks, artifacts and iterations next to your code. An **artifact** is a document that an
+agent writes, such as a spec or a plan. An **iteration** is a group of tasks in phases, and the tasks
+of one phase can run at the same time.
 
-The port passes its tests on macOS on Apple Silicon and on Linux x86_64 (Arch Linux and Ubuntu 24.04).
+`grest` is gest 0.6.0, ported from Rust to the Blood language. It behaves like gest. It takes the
+same commands, prints the same output, writes the same data and serves the same web pages. The Rust
+source is https://github.com/rahuldave/gest.
 
-## What you need
+## Install
 
-- **Blood 0.0.19.** Install it with the installer of https://github.com/anomalyco/blood, and put
-  `~/.blood/bin` on your `PATH`. Run `blood --version` and make sure that it prints `blood 0.0.19`.
-- **Tools for the build and the tests.** The tests require `python3`, `node`, `sqlite3`, `git`, `curl`,
-  `just`, `uv` and `clang` (the Xcode Command Line Tools). One script test runs `uv run --with pyyaml==6.0.2`, which can
-  download pyyaml from PyPI.
-- **macOS tools.** Some tests use `sandbox-exec`, `script`, `hdiutil` and `lsof`.
-- **Rust 1.95.0 with `cargo`.** Only the build of the oracle needs it.
+A release has a binary for macOS on Apple Silicon and for Linux on x86_64.
 
-## Build
-
-Run the build script from the repository root:
+On macOS:
 
 ```sh
-port/scripts/build.sh
+url=https://github.com/rahuldave/redgwest/releases/latest/download
+curl -fsSLO "$url/grest-aarch64-apple-darwin.tar.gz"
+curl -fsSLO "$url/grest-aarch64-apple-darwin.sha256"
+shasum -a 256 -c grest-aarch64-apple-darwin.sha256
+tar -xzf grest-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv grest ~/.local/bin/
 ```
 
-It writes the binary `./grest`.
-
-The port's binary is named `grest`, so that it does not take the place of the Rust `gest`. The
-port prints `grest` where Rust prints its own name, and `self-update` installs the releases of
-rahuldave/redgwest. The data stays the same. The port still uses the `.gest/` directory, `gest.db`,
-the `GEST_*` variables and the same web pages. The section "The binary is grest" of `PORTING.md`
-lists each change.
-
-## Get the oracle
-
-The **oracle** is the Rust gest 0.6.0 binary at `oracle/gest-rust`. The differential tests run it next
-to the port and compare the results. The oracle names itself `gest`, so the tests map its output to
-the name `grest` with the table `port/rename.tsv` before they compare. The oracle is not in the
-repository, so build it once:
+On Linux:
 
 ```sh
-git clone https://github.com/rahuldave/gest ../gest
-git -C ../gest checkout c684949
-CARGO_TARGET_DIR="$PWD/oracle/target" cargo +1.95.0 build --release --locked --manifest-path ../gest/Cargo.toml
-cp oracle/target/release/gest oracle/gest-rust
+url=https://github.com/rahuldave/redgwest/releases/latest/download
+curl -fsSLO "$url/grest-x86_64-unknown-linux-gnu.tar.gz"
+curl -fsSLO "$url/grest-x86_64-unknown-linux-gnu.sha256"
+sha256sum -c grest-x86_64-unknown-linux-gnu.sha256
+tar -xzf grest-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin && mv grest ~/.local/bin/
 ```
 
-The scripts in `port/scripts/` look for the gest source at `../gest`. Set `GEST_SRC` to use another path.
+The directory `~/.local/bin` must be on your `PATH`. Run `grest --version` to check the install. It
+prints `grest 0.6.0 (rahuldave)`.
 
-A Rust panic message names the source path of the machine that built the binary.
-`port/scripts/build.sh` reads that path from the oracle, so the port prints the same panic
-messages as an oracle that you build. The addendum "Final review fixes" of `PORTING.md` explains
-this.
-## Run the gate
+What the binary needs:
 
-The **gate** runs every check of the port in order. It builds the port, runs both test suites, the type
-checks and the lints, reconciles the 1339 Rust tests, and compares the golden outputs. Run it from the repository
-root:
+- **macOS:** macOS 15 or later, on Apple Silicon.
+- **Linux:** x86_64, glibc 2.34 or later, and the system library `libsqlite3.so.0`.
+- **Both:** `curl`. `grest` runs it for `grest self-update`, for the check for a new version, and to
+  fetch the avatars of the web dashboard.
+
+For any other system, build `grest` from the source. `DEVELOPING.md` says how.
+
+## Quick start
+
+Run these commands in the directory of your project. The file `auth-spec.md` stands for any Markdown
+file that you have:
 
 ```sh
-bash port/scripts/gate.sh
+grest init                                      # make the current directory a project
+grest task create "Implement auth middleware"
+grest artifact create "Auth spec" --source auth-spec.md
+grest iteration create "Ship auth"
+grest search "auth"
+grest task list
 ```
 
-Each step prints one line, `PASS` or `FAIL`. The gate exits 0 only when every step passes.
+An artifact needs a title. `--source` reads only the body from the file, so give the title too.
 
-The gate builds and tests from an empty Blood store, so an old incremental result cannot hide a
-failure. It deletes that store when it ends. The last line names the mode, `cold build`. For a
-faster run while you develop, keep the packages' own stores with `GATE_INCREMENTAL=1`:
+`grest serve` starts the web dashboard and opens it in the browser. Its address is
+http://127.0.0.1:2300. Use `--port` for another port, and `--no-open` to keep the browser closed.
+
+`grest --help` lists the commands, and `grest <command> --help` describes one command. The
+documentation of gest, at https://rahuldave.com/gest/, applies to `grest` too, with the name `grest`
+in place of `gest`.
+
+## Run tasks in parallel
+
+An agent often makes a plan of 15 to 20 tasks and then does them one at a time. An iteration puts
+the tasks in phases. Put tasks that do not depend on each other in one phase, so that several agents
+can do them at the same time:
 
 ```sh
-GATE_INCREMENTAL=1 bash port/scripts/gate.sh
+grest task create "Add export data types"
+grest task create "Add CSV formatter"
+grest task create "Add JSON formatter"
+grest task create "Wire up CLI command"
+
+grest iteration create "Implement export command"
+
+# Phase 1: three tasks that can run at the same time
+grest iteration add <iteration-id> <data-types-id> --phase 1
+grest iteration add <iteration-id> <csv-id>        --phase 1
+grest iteration add <iteration-id> <json-id>       --phase 1
+
+# Phase 2: a task that needs the other three
+grest iteration add <iteration-id> <cli-id>        --phase 2
+grest task link <cli-id> <data-types-id> --rel blocked-by
+grest task link <cli-id> <csv-id>        --rel blocked-by
+grest task link <cli-id> <json-id>       --rel blocked-by
+
+grest iteration graph <iteration-id>
 ```
 
-Each test name shows whether the test ports a Rust test. A ported test holds the id of its Rust
-test from `port/tests.tsv`, and every other test starts with `extra::`. The `reconcile` step fails on
-a test with neither mark. The section "Test names: ported or extra" of `PORTING.md` gives the rule.
+Each `create` command prints the id of what it made. The graph shows the tasks of each phase and
+their status.
 
-If you do not have the oracle, set `GEST_SKIP_ORACLE=1`:
+An agent takes a task with `grest iteration next <iteration-id> --claim`. The command picks an open
+task of the lowest phase and marks it in progress. The agent runs `grest task complete <task-id>`
+when it finishes. A phase does not wait for the phase before it to finish. When every task of phase 1
+is claimed, `next` hands out phase 2. The `blocked-by` links make the CLI task wait until the three
+tasks are done.
+
+To let agents in several git worktrees share one project, attach each worktree to it:
 
 ```sh
-GEST_SKIP_ORACLE=1 bash port/scripts/gate.sh
+grest project --json           # in the main checkout: the "id" field is the project id
+grest project attach <id>      # in each new worktree
+grest project detach           # before you remove the worktree
 ```
 
-The tests that compare the port with the oracle then skip, and the gate prints
-`SKIP golden_selftest`. The ported Rust tests still run. They include two JavaScript tests, which
-need `node` and never skip. Without the oracle and without `GEST_SKIP_ORACLE=1`, each differential test fails, and its
-message names the missing oracle.
+`project attach` needs the full id of 32 characters. `grest project` without `--json` prints only
+the first 8, and `attach` refuses them.
+
+## Where the data is
+
+`grest` keeps its data in a SQLite database, `gest.db`, in your user data directory. On macOS that
+is `~/Library/Application Support/gest/`, and on Linux `~/.local/share/gest/`. When `XDG_DATA_HOME`
+is set, it is `$XDG_DATA_HOME/gest/` on both systems. `grest init` writes nothing into the project
+directory. The database gives fast queries, search, undo and the web dashboard.
+
+`grest init --local` keeps the database in the project, at `.gest/gest.db`. It also writes each
+task, artifact and iteration to a YAML or Markdown file in `.gest/`, so the data can go into git
+with your code. `grest` reads these files when it starts and writes them when it ends.
+
+## grest and gest
+
+`grest` and the Rust `gest` can be installed together, because the binaries have different names.
+They use the same data:
+
+- **The same places.** Both read the `.gest/` directory, the database `gest.db`, the `GEST_*`
+  variables, and the same settings file and data directory. So a project that you made with `gest`
+  opens in `grest`, and a change in one shows in the other.
+- **The same output.** `grest` prints its own name where `gest` prints its program name, for example
+  in the help text and in `grest --version`. The tests compare the rest of the output with gest's,
+  byte for byte. Texts that name the product still say gest, such as the banner of `grest version`
+  and the error "not a gest project".
+
+These things differ on purpose:
+
+- **Updates.** `grest self-update` installs the releases of this repository, not those of gest.
+- **Versions.** A fix of the port gets a fourth number, for example `0.6.0.1`. The first three
+  numbers are the gest version that `grest` matches.
+- **Memory.** On Linux, `grest serve` gives its free memory back to the system. The section "Memory
+  of the web server on Linux" below gives the cost.
+
+`PORTING.md` records every other known difference, in its section "Addenda".
+
+## Update
+
+```sh
+grest self-update              # install the newest release
+grest version                  # print the version, and say if a newer release exists
+```
+
+`grest self-update` replaces the binary that you run. It needs write access to that file.
 
 ## Memory of the web server on Linux
 
@@ -97,12 +170,11 @@ malloc arena may keep. The server also gives its free heap memory back when no r
 at most once a second. The other commands keep the setting of the Blood runtime, which is 32 MiB and
 64 MiB. On macOS the server only gives its free heap memory back.
 
-The setting costs throughput. Under a load that keeps all workers busy, the server answers about 30 %
-fewer requests than with the runtime's setting. The cost depends on the page. The search page and
-`POST note` lose about 40 %, and a task page loses nothing.
-A later session measured a smaller cost under the same load, 16 % to 19 %, so the cost varies from 16 % to 35 %.
+The 1 MiB setting costs throughput. Under a load that keeps all workers busy, the server answered 16 % to
+35 % fewer requests than with the runtime's setting, in two sessions of measurement. The cost
+depends on the page. The search page and `POST note` lost about 40 %, and a task page lost nothing.
 
-The setting suits a server that is idle most of the time. With a burst of requests of 5 s every
+The 1 MiB setting suits a server that is idle most of the time. With a burst of requests of 5 s every
 30 s, the server held 38 MB on average. With the runtime's setting it held 367 MB, and Rust gest
 held 111 MB.
 
@@ -118,51 +190,23 @@ is set, neither the server nor the Blood runtime changes the thresholds. So expl
 `MALLOC_MMAP_THRESHOLD_` and `MALLOC_TRIM_THRESHOLD_` are kept.
 
 The table gives the resident memory (RSS) of the server and its throughput on a store of 5,000 tasks.
-The machine had 8 cores and the server ran 8 workers. Sixteen clients loaded eight pages for 45 s. Each
-number is the mean of two rounds.
+It comes from the session with the larger cost. The server and the clients ran on 8 cores of a
+Linux machine, and the server ran 8 workers. Sixteen clients loaded eight pages for 45 s. Each number
+is the mean of two rounds.
 
 | setting | RSS under load | RSS 15 s after the load | requests per second |
 |---|---|---|---|
-| default, 1 MiB thresholds | 116 MB | 27 MB | 226 |
+| `grest serve`, the 1 MiB setting | 116 MB | 27 MB | 226 |
 | `GLIBC_TUNABLES` set, glibc's defaults | 164 MB | 43 MB | 297 |
-| before this change, the runtime's setting | 362 MB | 355 MB | 324 |
+| an earlier build with the runtime's setting | 362 MB | 355 MB | 324 |
 | Rust gest 0.6.0 | 137 MB | 113 MB | 304 |
 
-With 4 clients the default served 133 requests a second, glibc's defaults 188, and the runtime's
-setting 204. PORTING.md, in the section "Issue 26", gives the reasons and the measurements.
-
-## Releases
-
-A release is a GitHub release of rahuldave/redgwest. `grest self-update` installs one, and
-`grest version` tells the user about a newer one. The version of a release is the gest version,
-0.6.0, and a port revision. The port revision is a fourth number for fixes of the port, for example
-`0.6.0.1`. Revision 0 has no fourth number. The section "Port revisions" of `PORTING.md` gives the
-rules.
-
-To cut a release, do these steps:
-
-1. Make sure that the CI run of the commit passed. The release workflow does not run the gate.
-2. Choose the next tag. It is `v0.6.0` for revision 0, and `v0.6.0.N` for revision N, where N is
-   one more than the last revision and has no leading zero.
-3. Tag the commit and push the tag, for example `git tag v0.6.0.1 && git push origin v0.6.0.1`.
-
-The tag starts `.github/workflows/release.yml`. The workflow refuses a tag of another shape, and a
-tag whose gest version is not the version of the source. It builds `grest` on Linux and on macOS
-with the revision of the tag in `GREST_PORT_REVISION`. Then it checks that `grest --version`
-reports the version of the tag. Last, it publishes the release with the two archives
-`grest-<target>.tar.gz` and their checksum files.
-
-`self-update` finds a release only when these conditions hold:
-
-- The repository is public, because `self-update` sends no credentials.
-- The release is newer than the running binary. The order is by the gest version first, and then
-  by the revision.
-- The release has an archive whose name holds the target, for example
-  `grest-aarch64-apple-darwin.tar.gz`, with one entry `grest`. No other asset may have `tar.gz` in
-  its name, and no asset may start with `gest-`.
+With 4 clients the 1 MiB setting served 133 requests a second, glibc's defaults 188, and the runtime's
+setting 204. The section "Issue 26" of `PORTING.md` gives the reasons and the measurements.
 
 ## Read more
 
+- `DEVELOPING.md` says how to build the port, how to run its tests and how to cut a release.
 - `AGENTS.md` gives the rules for an agent or a person who works on the port. `HANDOVER.md` gives the
   state of the work, the open issues and the decisions that wait for the owner.
 - `port/reports/` holds the reports of the last rounds of work, on speed, memory, the rename and CI.

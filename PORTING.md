@@ -3408,4 +3408,4 @@ cold in both modes of the gate. The step took about 1 minute on the Mac. Then th
 binary too.
 
 **Releases.** `.github/workflows/release.yml` takes the revision from the tag, and the section
-"Releases" of `README.md` says how to cut one.
+"Releases" of `DEVELOPING.md` says how to cut one.
